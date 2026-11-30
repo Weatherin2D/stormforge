@@ -50,6 +50,12 @@ export interface AdvancedValues {
   lodDistance: number;
   detailFadeNear: number;
   detailFadeFar: number;
+  /** Cloud internal render scale floor (adaptive can raise when FPS is healthy). */
+  cloudResScale: number;
+  /** Minimum raymarch step budget. */
+  cloudStepFloor: number;
+  /** Cloud TAA history mix when idle (0 = off-ish, 1 = heavy). */
+  cloudTaaMix: number;
   shadowProbes: number;
   dropletOpacity: number;
   dropletSize: number;
@@ -302,6 +308,9 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "lodDistance", category: "display", label: "Cloud view distance", min: 8000, max: 80000, step: 1000, default: 25000, unit: "m", decimals: 0 },
   { id: "detailFadeNear", category: "display", label: "Detail near", min: 1000, max: 20000, step: 250, default: 6000, unit: "m", decimals: 0 },
   { id: "detailFadeFar", category: "display", label: "Detail far", min: 8000, max: 80000, step: 500, default: 40000, unit: "m", decimals: 0 },
+  { id: "cloudResScale", category: "display", label: "Cloud resolution", min: 0.5, max: 0.9, step: 0.05, default: 0.7, decimals: 2 },
+  { id: "cloudStepFloor", category: "display", label: "Cloud step floor", min: 96, max: 224, step: 8, default: 128, decimals: 0 },
+  { id: "cloudTaaMix", category: "display", label: "Cloud TAA mix", min: 0, max: 1, step: 0.05, default: 0.62, decimals: 2 },
   { id: "shadowProbes", category: "display", label: "Shadow probes (unused)", min: 0, max: 2, step: 1, default: 0, decimals: 0 },
   { id: "dropletOpacity", category: "display", label: "Droplet opacity", min: 0.1, max: 2, step: 0.05, default: 1, decimals: 2 },
   { id: "dropletSize", category: "display", label: "Droplet size", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
@@ -408,7 +417,7 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "anvilBias", category: "lightning", label: "Anvil bias", min: 0, max: 2, step: 0.05, default: 1, decimals: 2 },
   { id: "boltBrightness", category: "lightning", label: "Bolt brightness", min: 0.2, max: 3, step: 0.05, default: 1, decimals: 2 },
   { id: "boltDuration", category: "lightning", label: "Bolt duration", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
-  { id: "boltThickness", category: "lightning", label: "Bolt thickness", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
+  { id: "boltThickness", category: "lightning", label: "Bolt thickness", min: 0.4, max: 2.5, step: 0.05, default: 1.25, decimals: 2 },
   { id: "cgFraction", category: "lightning", label: "CG tendency", min: 0.2, max: 2, step: 0.05, default: 1, decimals: 2 },
   { id: "recombination", category: "lightning", label: "Recombination", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
 

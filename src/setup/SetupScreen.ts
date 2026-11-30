@@ -182,7 +182,7 @@ export class SetupScreen {
                 <input id="sf-lock-square" type="checkbox" checked />
                 Lock square domain (X = Y)
               </label>
-              <p class="hint" id="sf-scale-hint">Scale sets physical size. Resolution below sets how many cells fill it.</p>
+              <p class="hint" id="sf-scale-hint">Scale sets physical size. Resolution below sets how many cells fill it. Sandbox / mesoscale use WebGPU when available; continental and painted terrain stay on CPU.</p>
 
               <div id="sf-batch-fields" class="batch-fields hidden">
                 <div class="field-row">

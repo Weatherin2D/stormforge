@@ -16,6 +16,30 @@ export interface LookdevPreset {
 }
 
 export const LOOKDEV_PRESETS: Record<string, LookdevPreset> = {
+  /** Default first-run hero look: afternoon supercell, strong side light. */
+  heroSupercellAfternoon: {
+    description:
+      'Hero supercell afternoon — hard side light, crisp tower carve, luminous anvil edge',
+    sunRelativeAzimuthDeg: 105,
+    sunElevationDeg: 38,
+    look: {
+      erosionLiquid: 1.05,
+      erosionIce: 0.42,
+      powder: 0.95,
+      powderLength: 1400,
+      sigmaLiquid: 0.0125,
+      sigmaIce: 0.0022,
+      sigmaRain: 0.0028,
+      shaftMax: 9,
+      iceStretch: [0.28, 0.55, 2.6],
+      ambientStrength: 0.58,
+      ambientAtten: 0.85,
+      hazeDensity: 1.4e-5,
+      exposure: 1.12,
+      phaseLiquid: [0.82, 0.16],
+      backWeight: 0.32,
+    },
+  },
   A_towerWithAnvil: {
     description: 'Side-lit congestus with a developing anvil; the anvil shadows the tower below it',
     sunRelativeAzimuthDeg: 100,

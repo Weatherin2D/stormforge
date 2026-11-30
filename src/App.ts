@@ -5,6 +5,7 @@ import {
   copyFullVolumeToDisplay,
   Grid3D,
   gridFromExtentAndResolution,
+  setVolumeDisplayCaps,
 } from "./sim/Grid3D";
 import { FluidSolver, stableOuterDt } from "./sim/FluidSolver";
 import type { LightningStrike } from "./sim/FluidSolver";
@@ -177,7 +178,8 @@ export class App {
         <span class="brand">Stormforge</span>
               <button type="button" id="btn-sim-menu-close">Close</button>
             </div>
-            <span class="stats" id="sim-stats">�</span>
+            <span class="stats" id="sim-stats">?</span>
+            <span class="solver-badge" id="solver-badge" title="Live physics backend">CPU</span>
 
             <details class="menu-section" open>
               <summary>Sim</summary>
@@ -1282,8 +1284,8 @@ export class App {
   }
 
   /**
-   * Shipping solver is always the CPU FluidSolver. WebGPU / hybrid remain for
-   * smoke and future opt-in ? GPU dynamics are not yet cloud-parity.
+   * Main-thread mirror for controls/metadata. Live physics runs in the worker
+   * (WebGPU for flat storm-scale, CPU otherwise).
    */
   private async createSolver(grid: Grid3D): Promise<SimBackend> {
     void grid;
@@ -1943,8 +1945,33 @@ export class App {
     if (!this.live) {
       this.live = new LiveBridge();
       this.live.onState = (state) => this.consumeLive(state);
+      this.live.onSolverKind = (kind, volumeCaps) => {
+        this.setSolverBadge(kind);
+        if (volumeCaps) {
+          setVolumeDisplayCaps(volumeCaps);
+          // Re-bind display volumes so pack size matches the worker caps.
+          if (this.solver && this.renderer) {
+            this.renderer.setGrid(this.solver.displayGrid);
+          }
+        }
+      };
     }
     return this.live;
+  }
+
+  private setSolverBadge(kind: "cpu" | "gpu"): void {
+    const el = this.simScreen.querySelector("#solver-badge") as HTMLElement | null;
+    if (!el) return;
+    if (kind === "gpu") {
+      el.textContent = "WebGPU";
+      el.title = "Live physics on WebGPU (storm-scale)";
+      el.dataset.kind = "gpu";
+    } else {
+      el.textContent = "CPU (fallback)";
+      el.title =
+        "Live physics on CPU ? hydrostatic, nest, painted terrain, or no WebGPU";
+      el.dataset.kind = "cpu";
+    }
   }
 
   private placeStrike(hit: LightningStrike): void {

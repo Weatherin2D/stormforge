@@ -71,22 +71,35 @@ void main(){
 `;
 
 const fragmentShader = /* glsl */ `
+uniform sampler2D uDepth;
+uniform vec2 uResolution;
+uniform float uSoftParticles;
+uniform float uCamNear;
+uniform float uCamFar;
 varying float vMelt;
 varying float vKind;
 varying float vSize;
 varying float vSeed;
+
+float linearDepth(float z) {
+  float ndc = z * 2.0 - 1.0;
+  return (2.0 * uCamNear * uCamFar) / (uCamFar + uCamNear - ndc * (uCamFar - uCamNear));
+}
+
 void main(){
   vec2 c = gl_PointCoord * 2.0 - 1.0;
   float r = length(c);
+  float alpha = 0.0;
+  vec3 col = vec3(1.0);
   if(vKind > 1.5){
     float body = smoothstep(1.0, 0.62, r);
     if(body < 0.04) discard;
     vec2 spec = c - vec2(-0.28, 0.34);
     float shine = smoothstep(0.55, 0.0, length(spec));
     vec3 ice = mix(vec3(0.55, 0.58, 0.62), vec3(0.96, 0.97, 0.99), smoothstep(0.2, 0.85, vSize));
-    vec3 col = mix(ice, vec3(1.0), shine * 0.8);
+    col = mix(ice, vec3(1.0), shine * 0.8);
     float rim = smoothstep(0.98, 0.45, r);
-    gl_FragColor = vec4(col, body * rim * 0.95);
+    alpha = body * rim * 0.95;
   } else {
     float ang = vSeed * 6.2831853;
     float cs = cos(ang), sn = sin(ang);
@@ -96,12 +109,24 @@ void main(){
     float stretch = mix(3.5, 5.2, vMelt);
     float rain = smoothstep(1.0, 0.45, length(vec2(c.x * stretch, c.y)));
     float m = vKind > 0.5 ? 1.0 : clamp(vMelt, 0.0, 1.0);
-    float alpha = mix(snow, rain, m);
+    alpha = mix(snow, rain, m);
     if(alpha < 0.05) discard;
     vec3 flake = mix(vec3(0.84, 0.90, 0.98), vec3(1.0, 0.99, 0.98), 0.55 + 0.45 * vSeed);
-    vec3 col = mix(flake, vec3(0.42, 0.62, 0.92), m);
-    gl_FragColor = vec4(col, alpha * mix(0.9, 0.95, m));
+    col = mix(flake, vec3(0.42, 0.62, 0.92), m);
+    alpha *= mix(0.9, 0.95, m);
   }
+  // Soft depth fade against the scene depth buffer (terrain / trees).
+  if (uSoftParticles > 0.5) {
+    vec2 uv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+    float sceneZ = texture2D(uDepth, uv).r;
+    float particleZ = gl_FragCoord.z;
+    float sceneLin = linearDepth(sceneZ);
+    float partLin = linearDepth(particleZ);
+    float soft = smoothstep(0.0, 18.0, sceneLin - partLin);
+    alpha *= soft;
+    if (alpha < 0.02) discard;
+  }
+  gl_FragColor = vec4(col, alpha);
   #include <colorspace_fragment>
 }
 `;
@@ -167,7 +192,14 @@ export class PrecipitationParticles {
     geo.setDrawRange(0, PARTICLE_CAPACITY);
 
     this.material = new THREE.ShaderMaterial({
-      uniforms: { uScale: { value: 500 } },
+      uniforms: {
+        uScale: { value: 500 },
+        uDepth: { value: null as THREE.Texture | null },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uSoftParticles: { value: 1 },
+        uCamNear: { value: 1 },
+        uCamFar: { value: 100000 },
+      },
       vertexShader,
       fragmentShader,
       transparent: true,
@@ -271,6 +303,24 @@ export class PrecipitationParticles {
     this.material.opacity = Math.min(1, op);
     this.material.depthTest = this.tune.depthOcclusion;
     this.material.depthWrite = false;
+    this.material.uniforms.uSoftParticles.value = this.tune.softParticles ? 1 : 0;
+  }
+
+  /** Bind scene depth for soft-particle fade against terrain / trees. */
+  setDepthTexture(
+    depth: THREE.Texture | null,
+    width: number,
+    height: number,
+    camNear: number,
+    camFar: number,
+  ): void {
+    this.material.uniforms.uDepth.value = depth;
+    (this.material.uniforms.uResolution.value as THREE.Vector2).set(
+      Math.max(1, width),
+      Math.max(1, height),
+    );
+    this.material.uniforms.uCamNear.value = Math.max(0.01, camNear);
+    this.material.uniforms.uCamFar.value = Math.max(camNear + 1, camFar);
   }
 
   private meltAt(y: number): number {

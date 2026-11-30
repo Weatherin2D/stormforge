@@ -135,20 +135,35 @@ export class Grid3D {
 }
 
 /** GPU cloud texture caps. Physics stays on the full grid. */
-const VOLUME_DISP_NX = 160;
-const VOLUME_DISP_NY = 160;
+let volumeDispNx = 160;
+let volumeDispNy = 160;
 /** Extra vertical samples — coarse Z made towers look like stacked blocks. */
-const VOLUME_DISP_NZ = 72;
+let volumeDispNz = 72;
 
-/** Stride-sampled volume size, at most 128×128×48. */
+/** Raise caps on WebGPU storm-scale; keep lower defaults for CPU / weak devices. */
+export function setVolumeDisplayCaps(caps: {
+  nx: number;
+  ny: number;
+  nz: number;
+}): void {
+  volumeDispNx = Math.max(64, Math.min(320, Math.floor(caps.nx)));
+  volumeDispNy = Math.max(64, Math.min(320, Math.floor(caps.ny)));
+  volumeDispNz = Math.max(32, Math.min(128, Math.floor(caps.nz)));
+}
+
+export function getVolumeDisplayCaps(): { nx: number; ny: number; nz: number } {
+  return { nx: volumeDispNx, ny: volumeDispNy, nz: volumeDispNz };
+}
+
+/** Stride-sampled volume size under the current display caps. */
 export function volumeDisplaySize(
   nx: number,
   ny: number,
   nz: number,
 ): { nx: number; ny: number; nz: number; sx: number; sy: number; sz: number } {
-  const sx = Math.max(1, Math.ceil(nx / VOLUME_DISP_NX));
-  const sy = Math.max(1, Math.ceil(ny / VOLUME_DISP_NY));
-  const sz = Math.max(1, Math.ceil(nz / VOLUME_DISP_NZ));
+  const sx = Math.max(1, Math.ceil(nx / volumeDispNx));
+  const sy = Math.max(1, Math.ceil(ny / volumeDispNy));
+  const sz = Math.max(1, Math.ceil(nz / volumeDispNz));
   return {
     sx,
     sy,

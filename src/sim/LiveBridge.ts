@@ -63,6 +63,8 @@ export interface LiveState {
   probe: ColumnProbe | null;
   /** Vertical curtain, when a cross-section is defined. */
   section: SectionImage | null;
+  /** Live worker backend: WebGPU storm-scale or CPU fallback. */
+  solverKind?: "cpu" | "gpu";
 }
 
 /** Physics runs off the render thread so the camera stays smooth. */
@@ -76,6 +78,12 @@ export class LiveBridge {
   failed: string | null = null;
   state: LiveState | null = null;
   onState: ((state: LiveState) => void) | null = null;
+  /** Last reported backend from the worker. */
+  solverKind: "cpu" | "gpu" | null = null;
+  onSolverKind: ((
+    kind: "cpu" | "gpu",
+    volumeCaps?: { nx: number; ny: number; nz: number },
+  ) => void) | null = null;
 
   constructor() {
     this.worker = this.open();
@@ -86,9 +94,20 @@ export class LiveBridge {
       type: "module",
     });
     worker.onmessage = (ev: MessageEvent) => {
-      const data = ev.data as { type?: string; message?: string };
+      const data = ev.data as {
+        type?: string;
+        message?: string;
+        kind?: "cpu" | "gpu";
+        solverKind?: "cpu" | "gpu";
+        volumeCaps?: { nx: number; ny: number; nz: number };
+      };
       if (data?.type === "hello") {
         this.booted = true;
+        return;
+      }
+      if (data?.type === "solver" && (data.kind === "cpu" || data.kind === "gpu")) {
+        this.solverKind = data.kind;
+        this.onSolverKind?.(data.kind, data.volumeCaps);
         return;
       }
       if (data?.type === "error") {
@@ -102,6 +121,10 @@ export class LiveBridge {
       this.ready = true;
       this.failed = null;
       this.state = ev.data as LiveState;
+      if (this.state.solverKind === "cpu" || this.state.solverKind === "gpu") {
+        this.solverKind = this.state.solverKind;
+        this.onSolverKind?.(this.state.solverKind);
+      }
       this.onState?.(this.state);
     };
     // A thrown worker still has to release the step lock, or the clock stops.

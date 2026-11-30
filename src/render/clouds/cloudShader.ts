@@ -459,8 +459,10 @@ void main() {
       continue;
     }
 
-    // Same carve/detail at every distance — close-up look from afar.
-    vec3 sig = sampleSigma(p, 1.0, 1.0);
+    // Fine Worley detail near the camera; shape carve stays readable afar.
+    float fadeFar = max(uDetailFade.y, uDetailFade.x + 1.0);
+    float fineDetail = 1.0 - smoothstep(uDetailFade.x, fadeFar, t);
+    vec3 sig = sampleSigma(p, 1.0, fineDetail);
     float cloudSig = sig.x + sig.y;
     float rainSig = sig.z;
     float hSig = hailHere * hailHere * 3.2;

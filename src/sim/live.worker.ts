@@ -1,6 +1,6 @@
-import { Grid3D, volumeDisplaySize } from "./Grid3D";
+import { Grid3D, volumeDisplaySize, setVolumeDisplayCaps } from "./Grid3D";
 import { FluidSolver, type LightningStrike } from "./FluidSolver";
-import type { SimBackend } from "./SimBackend";
+import type { HydrostaticMode, SimBackend } from "./SimBackend";
 import { SoundingLevel } from "./thermo";
 import { InitOptions } from "./InitFromSounding";
 import { RadiationOptions } from "./SurfaceRadiation";
@@ -25,12 +25,12 @@ import {
   type SectionImage,
   type SectionRequest,
 } from "./inspect";
-/**
- * Shipping live physics is the CPU FluidSolver. WebGPU / hybrid stay available
- * for smoke and opt-in experiments — the GPU dynamical core is not yet
- * cloud-parity with FluidSolver, so using it as the default wiped weather.
- */
-type LiveSolver = FluidSolver;
+import { preferWebGpuSolver, WebGPUBackend } from "./WebGPUBackend";
+
+/** Live physics: WebGPU on flat storm-scale, else CPU FluidSolver. */
+type LiveSolver = SimBackend;
+
+let lastSolverKind: "cpu" | "gpu" = "cpu";
 
 let solver: LiveSolver | null = null;
 
@@ -170,6 +170,7 @@ function publish(extra: {
     nest: live.getNestInfo(),
     probe: extra.probe ?? null,
     section: extra.section ?? null,
+    solverKind: lastSolverKind,
   };
   (self as unknown as { postMessage(message: unknown, transfer: Transferable[]): void }).postMessage(
     payload,
@@ -177,14 +178,51 @@ function publish(extra: {
   );
 }
 
+async function buildCpuSolver(
+  grid: Grid3D,
+  sounding: SoundingLevel[],
+  opts: InitOptions,
+): Promise<FluidSolver> {
+  setVolumeDisplayCaps({ nx: 160, ny: 160, nz: 72 });
+  const cpu = new FluidSolver(grid);
+  cpu.rebuild(grid, sounding, opts);
+  lastSolverKind = "cpu";
+  return cpu;
+}
+
 async function buildSolver(
   grid: Grid3D,
   sounding: SoundingLevel[],
   opts: InitOptions,
+  hydrostatic: HydrostaticMode = "auto",
 ): Promise<LiveSolver> {
-  const cpu = new FluidSolver(grid);
-  cpu.rebuild(grid, sounding, opts);
-  return cpu;
+  if (preferWebGpuSolver(grid, hydrostatic, opts.surface ?? null)) {
+    try {
+      const gpu = new WebGPUBackend();
+      await gpu.whenReady();
+      if (gpu.available) {
+        setVolumeDisplayCaps({ nx: 256, ny: 256, nz: 96 });
+        gpu.rebuild(grid, sounding, opts);
+        if (!gpu.available) {
+          console.warn(
+            "WebGPU rebuild failed, falling back to CPU:",
+            gpu.initFailure,
+          );
+          return buildCpuSolver(grid, sounding, opts);
+        }
+        gpu.hydrostatic = hydrostatic;
+        lastSolverKind = "gpu";
+        return gpu;
+      }
+      console.warn(
+        "WebGPU unavailable, falling back to CPU:",
+        gpu.initFailure ?? "unknown",
+      );
+    } catch (err) {
+      console.warn("WebGPU init failed, falling back to CPU:", err);
+    }
+  }
+  return buildCpuSolver(grid, sounding, opts);
 }
 
 self.onmessage = (ev: MessageEvent) => {
@@ -221,10 +259,11 @@ async function handleMessage(msg: unknown): Promise<void> {
   if (data.type === "rebuild") {
     try {
       const grid = new Grid3D(data.grid);
-      solver = await buildSolver(grid, data.sounding, data.opts);
+      const hydro = data.hydrostatic ?? "auto";
+      solver = await buildSolver(grid, data.sounding, data.opts, hydro);
       solver.setRadiation(data.radiation);
       solver.clockPaused = data.clockPaused;
-      if (data.hydrostatic) solver.hydrostatic = data.hydrostatic;
+      solver.hydrostatic = hydro;
       cachedStats = { cloudMax: 0, rainMax: 0, cloudMass: 0 };
       statsAge = 99;
       publish({
@@ -234,6 +273,14 @@ async function handleMessage(msg: unknown): Promise<void> {
         winds: null,
         strikes: [],
         refreshStats: true,
+      });
+      (self as unknown as { postMessage(message: unknown): void }).postMessage({
+        type: "solver",
+        kind: lastSolverKind,
+        volumeCaps:
+          lastSolverKind === "gpu"
+            ? { nx: 256, ny: 256, nz: 96 }
+            : { nx: 160, ny: 160, nz: 72 },
       });
     } catch (err) {
       console.error("Stormforge rebuild failed", err);

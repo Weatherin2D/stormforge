@@ -185,7 +185,10 @@ export class CloudRainRenderer {
   /** EMA of frame time (ms); still used to defer heavy light-volume rebuilds. */
   private frameMsEma = 48;
   /** Half-res cloud pass + TAA — ~3× fewer fragments than full-res. */
-  private cloudResScale = 0.55;
+  private cloudResScale = 0.7;
+  private cloudResFloor = 0.7;
+  private cloudStepFloor = 128;
+  private cloudTaaMixUser = 0.62;
   /** Last shadow-adapt value pushed into the cloud material. */
   private lastPushedAdapt = -1;
   /** Wall time of the last shadow + light-volume rebuild. */
@@ -195,7 +198,7 @@ export class CloudRainRenderer {
   private lastFrameDt = 16;
   private cloudMat: VolumetricCloudMaterial | null = null;
   /** Empty string follows the sim sun. A preset name locks sun and look. */
-  private lookdev: "" | keyof typeof LOOKDEV_PRESETS = "";
+  private lookdev: "" | keyof typeof LOOKDEV_PRESETS = "heroSupercellAfternoon";
   /** Environmental wind, m/s. +east, +north. */
   private envEast = 1;
   private envNorth = 0;
@@ -1292,6 +1295,9 @@ roughnessFactor = mix(roughnessFactor, 0.32, gHailDots);`,
       lodDistance: number;
       detailFadeNear: number;
       detailFadeFar: number;
+      cloudResScale: number;
+      cloudStepFloor: number;
+      cloudTaaMix: number;
       shadowProbes: number;
       sigmaIce: number;
       mammatusDepth: number;
@@ -1352,6 +1358,11 @@ roughnessFactor = mix(roughnessFactor, 0.32, gHailDots);`,
     this.groundFlashOn = tog.enableGroundFlash !== false;
     this.spritesOn = tog.enableSprites !== false;
     if (!this.cloudTaaOn) this.historyValid = false;
+
+    this.cloudResFloor = Math.min(0.9, Math.max(0.5, s.cloudResScale ?? 0.7));
+    this.cloudStepFloor = Math.min(224, Math.max(96, s.cloudStepFloor ?? 128));
+    this.cloudTaaMixUser = Math.min(1, Math.max(0, s.cloudTaaMix ?? 0.62));
+    this.cloudResScale = this.cloudResFloor;
 
     this.advSoftness = s.cloudSoftness;
     this.advRainShaft = s.rainShaftOpacity;
@@ -1583,16 +1594,25 @@ roughnessFactor = mix(roughnessFactor, 0.32, gHailDots);`,
       const sample = Math.min(dt, 80);
       this.frameMsEma = this.frameMsEma * 0.7 + sample * 0.3;
     }
-    // Map frame cost → march steps. Floor stays high so afar storms are reached.
+    // Map frame cost → march steps + cloud internal resolution.
     const night = this.sunDir.y <= -0.02 || this.sunFrac < 0.08;
     const ema = this.frameMsEma;
-    let budget = 160;
-    if (night) budget = 128;
-    else if (ema > 55) budget = 112;
-    else if (ema > 42) budget = 128;
-    else if (ema > 32) budget = 160;
+    const floor = this.cloudStepFloor;
+    let budget = Math.max(floor, 160);
+    if (night) budget = Math.max(floor, 128);
+    else if (ema > 55) budget = Math.max(96, Math.min(floor, 112));
+    else if (ema > 42) budget = Math.max(floor, 128);
+    else if (ema > 32) budget = Math.max(floor, 160);
     else if (ema < 22) budget = 224;
     this.stepBudget = budget;
+
+    // Adaptive cloud RT scale: raise when FPS is healthy, drop under load.
+    let res = this.cloudResFloor;
+    if (ema < 22) res = Math.min(0.85, this.cloudResFloor + 0.15);
+    else if (ema < 28) res = Math.min(0.8, this.cloudResFloor + 0.1);
+    else if (ema > 48) res = Math.max(0.5, this.cloudResFloor - 0.15);
+    else if (ema > 38) res = Math.max(0.55, this.cloudResFloor - 0.08);
+    this.cloudResScale = res;
     if (dt > 120 && this.volumeBlendDur > 1) this.volumeBlendDur = 1;
   }
 
@@ -2270,12 +2290,8 @@ roughnessFactor = mix(roughnessFactor, 0.32, gHailDots);`,
     this.spriteView = new SpriteView(this.sharedUniforms, this.volumeTex);
     this.scene.add(this.spriteView.mesh);
 
-    // Initialize LightningView (will need toWorld and channelShape functions)
-    // For now, use placeholder functions - these need to be connected to the actual simulation
-    const toWorld = (x: number, y: number, z: number) => [x * sx / disp.nx - sx/2, y * height / disp.nz + this.groundY, z * sz / disp.ny - sz/2] as const;
-    const channelShape = (flash: Flash) => new Float64Array(flash.nodes.length * 3).fill(0); // Placeholder
-    this.lightningView = new LightningView(toWorld, channelShape, this.sharedUniforms, this.volumeTex);
-    this.scene.add(this.lightningView.mesh);
+    // Ribbon bolts are the shipping lightning path; LightningView stays unused.
+    this.lightningView = null;
 
     // Radar composite plane (just above ground)
     this.radarNx = grid.nx;
@@ -2616,13 +2632,17 @@ roughnessFactor = mix(roughnessFactor, 0.32, gHailDots);`,
         this.lastFrameDt > 70 ||
         sinceHeavy < heavyGap);
     if (!deferHeavy) this.rebuildCloudShadowMap(false);
-    if (this.lightVolume && !deferHeavy && !night) {
+    if (this.lightVolume && !night) {
       if (this.sharedUniforms.uSunDir) {
         (this.sharedUniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
       }
       const lightRev =
         volumeMix >= 0.999 ? this.volumeRevision : Math.max(0, this.volumeRevision - 1);
-      this.lightVolume.update(this.renderer, lightRev, this.sunDir);
+      // Spread the bake when the frame is saturated instead of skipping entirely.
+      const layerBudget = deferHeavy
+        ? Math.max(4, Math.ceil(this.volNz / 8))
+        : this.volNz;
+      this.lightVolume.update(this.renderer, lightRev, this.sunDir, layerBudget);
     }
     if (!deferHeavy) this.heavyAt = frameNow;
     if (this.cloudMat && this.lightVolume) {
@@ -2697,6 +2717,13 @@ roughnessFactor = mix(roughnessFactor, 0.32, gHailDots);`,
     this.renderer.setRenderTarget(this.sceneTarget);
     this.renderer.autoClear = false;
     if (this.precipitation.points.visible) {
+      this.precipitation.setDepthTexture(
+        this.sceneTarget.depthTexture,
+        this.sceneTarget.width,
+        this.sceneTarget.height,
+        this.camera.near,
+        this.camera.far,
+      );
       this.renderer.render(this.precipScene, this.camera);
     }
     if (this.spriteView) {
@@ -2745,7 +2772,8 @@ roughnessFactor = mix(roughnessFactor, 0.32, gHailDots);`,
     }
     const k = this.moveKeys;
     const walking = k.forward || k.back || k.left || k.right || this.draggingLook;
-    return walking ? 0.28 : 0.62;
+    const idle = this.cloudTaaMixUser;
+    return walking ? Math.min(0.28, idle * 0.45) : idle;
   }
 
   /** Point bolt shaders at the live cloud/rain volume so thick media hides the channel. */

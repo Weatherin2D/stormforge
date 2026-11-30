@@ -54,7 +54,10 @@ import {
   warmKesslerWgsl,
   packVolumeWgsl,
   columnStatsWgsl,
+  coldMicroWgsl,
+  advectColdWgsl,
 } from "./webgpuWarmPack";
+import { setupNeedsCpu, type SurfaceSpec } from "./surface";
 
 const TILE_X = 16;
 const TILE_Y = 16;
@@ -631,7 +634,38 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
     { binding: 6, readonly: false },
   ]},
+  coldMicro: { wgsl: coldMicroWgsl, entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: false }, { binding: 4, readonly: false }, { binding: 5, readonly: false },
+    { binding: 6, readonly: false }, { binding: 7, readonly: false }, { binding: 8, readonly: false },
+    { binding: 9, readonly: false }, { binding: 10, readonly: false },
+  ]},
+  advectCold: { wgsl: advectColdWgsl, entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
+    { binding: 6, readonly: true },
+    { binding: 7, readonly: false }, { binding: 8, readonly: false }, { binding: 9, readonly: false },
+    { binding: 10, readonly: false },
+  ]},
 };
+
+/**
+ * Storm-scale flat domains run on WebGPU; hydrostatic / painted terrain / nest
+ * stay on the CPU FluidSolver until those paths reach parity.
+ */
+export function preferWebGpuSolver(
+  grid: { dx: number; dy: number },
+  hydrostatic: HydrostaticMode,
+  surface?: SurfaceSpec | null,
+): boolean {
+  const isHydro =
+    hydrostatic === "on" ||
+    (hydrostatic === "auto" && Math.min(grid.dx, grid.dy) > 4000);
+  if (isHydro) return false;
+  if (surface?.nest) return false;
+  if (setupNeedsCpu(surface)) return false;
+  return true;
+}
 
 export class WebGPUBackend implements SimBackend {
   readonly kind: SolverKind = "gpu";
@@ -658,6 +692,7 @@ export class WebGPUBackend implements SimBackend {
     qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer;
     u: GPUBuffer; v: GPUBuffer; w: GPUBuffer;
     thetaNext: GPUBuffer; qvNext: GPUBuffer; qcNext: GPUBuffer; qrNext: GPUBuffer;
+    qiNext: GPUBuffer; qsNext: GPUBuffer; qgNext: GPUBuffer; qhNext: GPUBuffer;
     uNext: GPUBuffer; vNext: GPUBuffer; wNext: GPUBuffer;
     div: GPUBuffer; pNext: GPUBuffer;
     theta0: GPUBuffer; qv0: GPUBuffer; p0: GPUBuffer; rho0: GPUBuffer; rho0w: GPUBuffer;
@@ -750,6 +785,7 @@ export class WebGPUBackend implements SimBackend {
       qi: mk(g.n, "qi")!, qs: mk(g.n, "qs")!, qg: mk(g.n, "qg")!, qh: mk(g.n, "qh")!,
       u: mk(g.nu, "u")!, v: mk(g.nv, "v")!, w: mk(g.nw, "w")!,
       thetaNext: mk(g.n, "thetaNext")!, qvNext: mk(g.n, "qvNext")!, qcNext: mk(g.n, "qcNext")!, qrNext: mk(g.n, "qrNext")!,
+      qiNext: mk(g.n, "qiNext")!, qsNext: mk(g.n, "qsNext")!, qgNext: mk(g.n, "qgNext")!, qhNext: mk(g.n, "qhNext")!,
       uNext: mk(g.nu, "uNext")!, vNext: mk(g.nv, "vNext")!, wNext: mk(g.nw, "wNext")!,
       div: mk(g.n, "div")!, pNext: mk(g.n, "pNext")!,
       theta0: mk(g.nz, "theta0")!, qv0: mk(g.nz, "qv0")!, p0: mk(g.nz, "p0")!, rho0: mk(g.nz, "rho0")!, rho0w: mk(g.nz + 1, "rho0w")!,
@@ -785,6 +821,10 @@ export class WebGPUBackend implements SimBackend {
     this.writeBuffer(b.qvNext, fields.qv);
     this.writeBuffer(b.qcNext, fields.qc);
     this.writeBuffer(b.qrNext, fields.qr);
+    this.writeBuffer(b.qiNext, fields.qi);
+    this.writeBuffer(b.qsNext, fields.qs);
+    this.writeBuffer(b.qgNext, fields.qg);
+    this.writeBuffer(b.qhNext, fields.qh);
     this.writeBuffer(b.uNext, fields.u);
     this.writeBuffer(b.vNext, fields.v);
     this.writeBuffer(b.wNext, fields.w);
@@ -956,108 +996,134 @@ export class WebGPUBackend implements SimBackend {
   }
 
   /**
-   * Submit GPU dynamical core + warm sat/Kessler. Fields stay device-resident;
+   * Submit GPU dynamical core + warm/cold micro. Fields stay device-resident;
    * only pack/stats are read back via syncDisplay(). Set fullReadback for
    * hybrid nest sync or debug mirrors.
    */
   async step(dt: number): Promise<void> {
-    if (!this.b || !this.pipe) return;
+    if (!this.b || !this.pipe || dt <= 0) return;
     const g = this.grid;
     const b = this.b;
     const d = this.dev();
-    this.setUniforms(g, dt);
-
-    const enc = d.device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-
-    const dispatch = (
-      key: string,
-      nxg: number,
-      nyg: number,
-      nzg: number,
-      bg1: GPUBindGroup,
-      unifBG: GPUBindGroup = this.unifBG!,
-    ) => {
-      const pipeline = this.pipe!.get(key)!;
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, unifBG);
-      pass.setBindGroup(1, bg1);
-      const tileX = key === "packVolume" ? 4 : TILE_X;
-      const tileY = key === "packVolume" ? 4 : TILE_Y;
-      const tileZ = key === "packVolume" ? 4 : 1;
-      const gx = Math.max(1, Math.ceil(nxg / tileX));
-      const gy = Math.max(1, Math.ceil(nyg / tileY));
-      const gz = Math.max(1, Math.ceil(nzg / tileZ));
-      pass.dispatchWorkgroups(gx, gy, gz);
-    };
-
-    const makeBG = (key: string, bufs: GPUBuffer[]): GPUBindGroup =>
-      this.bindGroup(bufs, this.storLayout.get(key)!);
 
     const isHydrostatic =
       this.hydrostatic === "on" ||
-      (this.hydrostatic === "auto" && Math.min(g.dx, g.dy) > 5000);
-    if (!isHydrostatic) {
-      dispatch("buoyancy", g.nx, g.ny, 1, makeBG("buoyancy", [b.theta, b.qv, b.qc, b.qr, b.theta0, b.qv0, b.w]));
+      (this.hydrostatic === "auto" && Math.min(g.dx, g.dy) > 4000);
+    // Conservative CFL without a device max-wind reduction (stable, may substep).
+    const cflSafe = 0.5;
+    const cflLen = isHydrostatic
+      ? Math.min(g.dx, g.dy)
+      : Math.min(g.dx, g.dy, g.dz);
+    const wind = 60;
+    const hMax = Math.max(1e-3, (cflSafe * cflLen) / wind);
+    let sub = Math.max(1, Math.ceil(dt / hMax));
+    if (sub > 64) sub = 64;
+    const h = Math.min(hMax, dt / sub);
+    // Deeper Jacobi so storms do not smear vs the CPU multigrid path.
+    const jacobiIters = 80;
+
+    for (let s = 0; s < sub; s++) {
+      this.setUniforms(g, h);
+      const enc = d.device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+
+      const dispatch = (
+        key: string,
+        nxg: number,
+        nyg: number,
+        nzg: number,
+        bg1: GPUBindGroup,
+        unifBG: GPUBindGroup = this.unifBG!,
+      ) => {
+        const pipeline = this.pipe!.get(key)!;
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, unifBG);
+        pass.setBindGroup(1, bg1);
+        const tileX = key === "packVolume" ? 4 : TILE_X;
+        const tileY = key === "packVolume" ? 4 : TILE_Y;
+        const tileZ = key === "packVolume" ? 4 : 1;
+        const gx = Math.max(1, Math.ceil(nxg / tileX));
+        const gy = Math.max(1, Math.ceil(nyg / tileY));
+        const gz = Math.max(1, Math.ceil(nzg / tileZ));
+        pass.dispatchWorkgroups(gx, gy, gz);
+      };
+
+      const makeBG = (key: string, bufs: GPUBuffer[]): GPUBindGroup =>
+        this.bindGroup(bufs, this.storLayout.get(key)!);
+
+      if (!isHydrostatic) {
+        dispatch("buoyancy", g.nx, g.ny, 1, makeBG("buoyancy", [b.theta, b.qv, b.qc, b.qr, b.theta0, b.qv0, b.w]));
+      }
+
+      dispatch("advectU", g.nx + 1, g.ny, g.nz, makeBG("advectU", [b.u, b.v, b.w, b.uNext]));
+      dispatch("advectV", g.nx, g.ny + 1, g.nz, makeBG("advectV", [b.u, b.v, b.w, b.vNext]));
+      dispatch("advectW", g.nx, g.ny, g.nz + 1, makeBG("advectW", [b.u, b.v, b.w, b.wNext]));
+
+      dispatch("copy", g.nu, 1, 1, makeBG("copy", [b.uNext, b.u]));
+      dispatch("copy", g.nv, 1, 1, makeBG("copy", [b.vNext, b.v]));
+      dispatch("copy", g.nw, 1, 1, makeBG("copy", [b.wNext, b.w]));
+
+      dispatch("fillDiv", g.nx, g.ny, g.nz, makeBG("fillDiv", [b.u, b.v, b.w, b.rho0, b.rho0w, b.div]));
+
+      let pSrc = b.p;
+      let pDst = b.pNext;
+      for (let it = 0; it < jacobiIters; it++) {
+        dispatch("jacobi", g.nx, g.ny, g.nz, makeBG("jacobi", [pSrc, b.div, b.rho0, b.rho0w, pDst]));
+        const tmp = pSrc;
+        pSrc = pDst;
+        pDst = tmp;
+      }
+      if (pSrc !== b.p) {
+        dispatch("copy", g.n, 1, 1, makeBG("copy", [pSrc, b.p]));
+      }
+
+      dispatch("correctVel", g.nx, g.ny, g.nz, makeBG("correctVel", [b.p, b.rho0, b.u, b.v, b.w]));
+
+      dispatch("advectScalars", g.nx, g.ny, g.nz, makeBG("advectScalars", [
+        b.u, b.v, b.w, b.theta, b.qv, b.qc, b.qr, b.theta0, b.qv0,
+        b.thetaNext, b.qvNext, b.qcNext, b.qrNext,
+      ]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.thetaNext, b.theta]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qvNext, b.qv]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qcNext, b.qc]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qrNext, b.qr]));
+
+      dispatch("advectCold", g.nx, g.ny, g.nz, makeBG("advectCold", [
+        b.u, b.v, b.w, b.qi, b.qs, b.qg, b.qh,
+        b.qiNext, b.qsNext, b.qgNext, b.qhNext,
+      ]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qiNext, b.qi]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qsNext, b.qs]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qgNext, b.qg]));
+      dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qhNext, b.qh]));
+
+      // Warm sat + Kessler + cold micro stay on GPU so residency is real.
+      dispatch("warmSat", g.nx, g.ny, 1, makeBG("warmSat", [b.p0, b.exner, b.theta, b.qv, b.qc]));
+      dispatch("warmKessler", g.nx, g.ny, 1, makeBG("warmKessler", [
+        b.p0, b.exner, b.rho0, b.theta, b.qv, b.qc, b.qr,
+      ]));
+      dispatch("coldMicro", g.nx, g.ny, 1, makeBG("coldMicro", [
+        b.p0, b.exner, b.rho0, b.theta, b.qv, b.qc, b.qr, b.qi, b.qs, b.qg, b.qh,
+      ]));
+
+      pass.end();
+      d.queue.submit([enc.finish()]);
+      await d.queue.onSubmittedWorkDone();
+
+      this.time += h;
+      this.stepCount++;
+      if (this.followStorm) {
+        this.groundEast += this.frameU * h;
+        this.groundNorth += this.frameV * h;
+      }
     }
-
-    dispatch("advectU", g.nx + 1, g.ny, g.nz, makeBG("advectU", [b.u, b.v, b.w, b.uNext]));
-    dispatch("advectV", g.nx, g.ny + 1, g.nz, makeBG("advectV", [b.u, b.v, b.w, b.vNext]));
-    dispatch("advectW", g.nx, g.ny, g.nz + 1, makeBG("advectW", [b.u, b.v, b.w, b.wNext]));
-
-    dispatch("copy", g.nu, 1, 1, makeBG("copy", [b.uNext, b.u]));
-    dispatch("copy", g.nv, 1, 1, makeBG("copy", [b.vNext, b.v]));
-    dispatch("copy", g.nw, 1, 1, makeBG("copy", [b.wNext, b.w]));
-
-    dispatch("fillDiv", g.nx, g.ny, g.nz, makeBG("fillDiv", [b.u, b.v, b.w, b.rho0, b.rho0w, b.div]));
-
-    let pSrc = b.p; let pDst = b.pNext;
-    // Deeper than the original flat 32 when residency is real.
-    const jacobiIters = 48;
-    for (let it = 0; it < jacobiIters; it++) {
-      dispatch("jacobi", g.nx, g.ny, g.nz, makeBG("jacobi", [pSrc, b.div, b.rho0, b.rho0w, pDst]));
-      const tmp = pSrc; pSrc = pDst; pDst = tmp;
-    }
-    if (pSrc !== b.p) {
-      dispatch("copy", g.n, 1, 1, makeBG("copy", [pSrc, b.p]));
-    }
-
-    dispatch("correctVel", g.nx, g.ny, g.nz, makeBG("correctVel", [b.p, b.rho0, b.u, b.v, b.w]));
-
-    dispatch("advectScalars", g.nx, g.ny, g.nz, makeBG("advectScalars", [
-      b.u, b.v, b.w, b.theta, b.qv, b.qc, b.qr, b.theta0, b.qv0,
-      b.thetaNext, b.qvNext, b.qcNext, b.qrNext,
-    ]));
-
-    dispatch("copy", g.n, 1, 1, makeBG("copy", [b.thetaNext, b.theta]));
-    dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qvNext, b.qv]));
-    dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qcNext, b.qc]));
-    dispatch("copy", g.n, 1, 1, makeBG("copy", [b.qrNext, b.qr]));
-
-    // Warm sat + Kessler stay on GPU so residency is real.
-    dispatch("warmSat", g.nx, g.ny, 1, makeBG("warmSat", [b.p0, b.exner, b.theta, b.qv, b.qc]));
-    dispatch("warmKessler", g.nx, g.ny, 1, makeBG("warmKessler", [
-      b.p0, b.exner, b.rho0, b.theta, b.qv, b.qc, b.qr,
-    ]));
-
-    pass.end();
-    d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
 
     this.packDirty = true;
     if (this.fullReadback) {
       await this.readbackFields();
-      // Cold micro still on CPU when a full mirror is requested (hybrid nest).
-      this.applyColdMicroOnly(dt);
+      this.applyColdMicroOnly(h);
       this.uploadFields(this.fields, g, b);
     }
-
-    this.time += dt;
-    if (this.followStorm) {
-      this.groundEast += this.frameU * dt;
-      this.groundNorth += this.frameV * dt;
-    }
-    this.stepCount++;
   }
 
   /**
@@ -1214,10 +1280,27 @@ export class WebGPUBackend implements SimBackend {
     const { nx, ny, nz } = this.grid;
     const d = volumeDisplaySize(nx, ny, nz);
     const cloudOpacity = (c: number): number =>
-      c > 3e-5 ? 1 - Math.exp(-(c - 3e-5) / 4e-4) : 0;
+      c > 2.5e-5 ? 1 - Math.exp(-(c - 2.5e-5) / 6e-4) : 0;
+    const coldOpacity = (id: number): number => {
+      const iceCloud = cloudOpacity(0.25 * f.qi[id]);
+      const qs = f.qs[id];
+      const snow = qs > 1e-8 ? Math.min(1, Math.pow(qs / 0.00015, 0.55)) : 0;
+      const graupel = cloudOpacity(0.2 * f.qg[id]);
+      return Math.min(1, iceCloud + snow * 0.85 + graupel);
+    };
     const byte01 = (v: number): number => {
       if (v <= 0) return 0;
       const x = v * 255;
+      return x >= 255 ? 255 : x | 0;
+    };
+    const rainByte = (qr: number): number => {
+      if (qr <= 0) return 0;
+      const x = Math.pow(qr / 0.0015, 0.65) * 255;
+      return x >= 255 ? 255 : x | 0;
+    };
+    const hailByte = (qh: number): number => {
+      if (qh <= 1e-7) return 0;
+      const x = Math.pow(qh / 0.0008, 0.65) * 255;
       return x >= 255 ? 255 : x | 0;
     };
     for (let k = 0; k < d.nz; k++) {
@@ -1230,9 +1313,9 @@ export class WebGPUBackend implements SimBackend {
           const id = is + nx * (js + ny * ks);
           const o = (i + d.nx * row) * 4;
           out[o] = byte01(cloudOpacity(f.qc[id]));
-          out[o + 1] = byte01(cloudOpacity(0.25 * f.qi[id]));
-          out[o + 2] = byte01(Math.min(1, f.qr[id] / 0.0015));
-          out[o + 3] = byte01(Math.min(1, f.qh[id] / 0.0008));
+          out[o + 1] = byte01(coldOpacity(id));
+          out[o + 2] = rainByte(f.qr[id]);
+          out[o + 3] = hailByte(f.qh[id]);
         }
       }
     }

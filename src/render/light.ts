@@ -14,11 +14,18 @@ export class LightVolume {
   private readonly layers: number
   /** What the last pass was computed for: the model time and the sun direction. */
   private time = NaN; private readonly sun = new THREE.Vector3()
+  /** Incremental layer cursor so slow frames can spread the bake. */
+  private nextLayer = 0
+  private dirty = true
 
   constructor(nx: number, ny: number, nz: number, shared: Record<string, THREE.IUniform>, density: THREE.Texture) {
     this.layers = nz
-    // 8 bits per channel: every WebGL2 device can render to it (half floats need an extension on some phones).
-    this.target = new THREE.WebGL3DRenderTarget(nx, ny, nz, { depthBuffer: false, type: THREE.UnsignedByteType, format: THREE.RGBAFormat })
+    // Prefer half-float on desktop (Electron / discrete GPU) to cut banding;
+    // fall back to 8-bit for broader WebGL2 coverage.
+    const gl = document.createElement('canvas').getContext('webgl2')
+    const halfOk = !!gl?.getExtension('EXT_color_buffer_float') || !!gl?.getExtension('EXT_color_buffer_half_float')
+    const type = halfOk ? THREE.HalfFloatType : THREE.UnsignedByteType
+    this.target = new THREE.WebGL3DRenderTarget(nx, ny, nz, { depthBuffer: false, type, format: THREE.RGBAFormat })
     const t = this.target.texture
     t.minFilter = t.magFilter = THREE.LinearFilter; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.wrapR = THREE.ClampToEdgeWrapping; t.generateMipmaps = false
     // Stormforge boxes are metres; the MeteoLAB fragment assumes km (60 km sun
@@ -35,21 +42,42 @@ export class LightVolume {
 
   get texture() { return this.target.texture }
 
-  /** Recomputes the light when the clouds (new model time) or the sun changed. */
-  update(renderer: THREE.WebGLRenderer, time: number, sun: THREE.Vector3) {
+  /**
+   * Recomputes the light when the clouds (new model time) or the sun changed.
+   * `maxLayers` spreads the bake across frames under load (partial updates).
+   */
+  update(renderer: THREE.WebGLRenderer, time: number, sun: THREE.Vector3, maxLayers?: number) {
     // Night: sun channel is unused. Skipping every volume revision here is what
     // kept night frames from hitching on a full 3D light rebuild each pack.
     const night = sun.y <= -0.02
     if (night) {
       this.time = time
       this.sun.copy(sun)
+      this.dirty = false
+      this.nextLayer = 0
       return
     }
-    if (time === this.time && sun.distanceToSquared(this.sun) < 1e-5) return
-    this.time = time; this.sun.copy(sun)
+    if (time !== this.time || sun.distanceToSquared(this.sun) >= 1e-5) {
+      this.time = time
+      this.sun.copy(sun)
+      this.dirty = true
+      this.nextLayer = 0
+    }
+    if (!this.dirty) return
+    const budget = Math.max(1, Math.min(this.layers, maxLayers ?? this.layers))
+    const end = Math.min(this.layers, this.nextLayer + budget)
     const before = renderer.getRenderTarget()
-    for (let k = 0; k < this.layers; k++) { this.material.uniforms.uLayer.value = k; renderer.setRenderTarget(this.target, k); renderer.render(this.scene, this.camera) }
+    for (let k = this.nextLayer; k < end; k++) {
+      this.material.uniforms.uLayer.value = k
+      renderer.setRenderTarget(this.target, k)
+      renderer.render(this.scene, this.camera)
+    }
     renderer.setRenderTarget(before)
+    this.nextLayer = end
+    if (this.nextLayer >= this.layers) {
+      this.dirty = false
+      this.nextLayer = 0
+    }
   }
 
   dispose() { this.target.dispose(); this.material.dispose(); this.quad.geometry.dispose() }

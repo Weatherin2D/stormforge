@@ -818,6 +818,25 @@ label {
   font-variant-numeric: tabular-nums;
 }
 
+.solver-badge {
+  display: inline-block;
+  margin: 0.35rem 0 0.6rem;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: color-mix(in srgb, var(--bg) 70%, var(--border));
+}
+
+.solver-badge[data-kind="gpu"] {
+  color: #c8f0d8;
+  border-color: #3a7a55;
+  background: color-mix(in srgb, #1a3d2a 55%, var(--bg));
+}
+
 .sim-speed {
   display: flex;
   flex-direction: column;
