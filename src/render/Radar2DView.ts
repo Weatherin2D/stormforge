@@ -14,6 +14,10 @@ import {
 } from "../sim/viewCatalog";
 import { upsampleRgba } from "./upsampleRgba";
 import {
+  paintRealisticRadar,
+  radarRingStepKm,
+} from "./realisticRadar";
+import {
   SurfaceWindSample,
   windSpeedScale,
 } from "../sim/surfaceWinds";
@@ -125,6 +129,11 @@ export class Radar2DView {
   private upImage: ImageData | null = null;
   /** Display samples per grid cell. 1 keeps the view pixelated. */
   private detail = 2;
+  /** Polar PPI presentation of the current map image. */
+  private realisticRadar = false;
+  private polarImage: ImageData | null = null;
+  private captionProduct = "COLUMN-MAX REFLECTIVITY";
+  private captionUnits = "dBZ";
   private onDetailChange: ((scale: number) => void) | null = null;
   private detailVal: HTMLElement | null = null;
   /** Zoom factor applied to the map image. */
@@ -436,6 +445,10 @@ export class Radar2DView {
               <input id="map2d-detail" type="range" min="1" max="4" step="1" value="2" />
               <span id="map2d-detail-val">2×</span>
             </label>
+            <label class="map2d-realistic">
+              <input id="map2d-realistic" type="checkbox" />
+              Realistic radar display
+            </label>
           </section>
           <section class="psec">
             <h3 class="psec__title">Cursor</h3>
@@ -645,6 +658,18 @@ export class Radar2DView {
       this.canvas.style.imageRendering = this.detail <= 1 ? "pixelated" : "auto";
       this.draw();
       this.onDetailChange?.(next);
+    });
+
+    const realisticInput = this.root.querySelector(
+      "#map2d-realistic",
+    ) as HTMLInputElement;
+    this.realisticRadar = this.readRealisticPref();
+    realisticInput.checked = this.realisticRadar;
+    realisticInput.addEventListener("change", () => {
+      this.realisticRadar = realisticInput.checked;
+      this.writeRealisticPref(this.realisticRadar);
+      this.refreshCaption();
+      this.draw();
     });
 
     this.ro = new ResizeObserver(() => this.layout());
@@ -1180,10 +1205,9 @@ export class Radar2DView {
     this.provenanceEl.title = view?.level ? `Layer: ${view.level}` : "";
     this.fieldLayerEl.textContent = layer;
 
-    const captionTitle = meta.title.toUpperCase();
-    this.captionEl.innerHTML =
-      `<span>${captionTitle}</span>` +
-      `<span>CARTESIAN · N ↑ · ${meta.units}</span>`;
+    this.captionProduct = meta.title.toUpperCase();
+    this.captionUnits = meta.units;
+    this.refreshCaption();
 
     const summary = this.aboutEl.querySelector(".group__title") as HTMLElement;
     if (view) {
@@ -1416,7 +1440,18 @@ export class Radar2DView {
     const tw = this.nx * f;
     const th = this.ny * f;
     const tctx = this.blitTarget(tw, th);
-    if (f <= 1) {
+    if (this.realisticRadar) {
+      if (!this.polarImage || this.polarImage.width !== tw || this.polarImage.height !== th) {
+        this.polarImage = new ImageData(tw, th);
+      }
+      paintRealisticRadar(this.image.data, tw, th, this.polarImage.data, {
+        extentX: this.extentX,
+        extentY: this.extentY,
+        nx: this.nx,
+        ny: this.ny,
+      });
+      tctx.putImageData(this.polarImage, 0, 0);
+    } else if (f <= 1) {
       tctx.putImageData(this.image, 0, 0);
     } else {
       if (!this.upImage || this.upImage.width !== tw || this.upImage.height !== th) {
@@ -1446,7 +1481,8 @@ export class Radar2DView {
     }
     if (this.fronts.length > 0) this.drawFronts(box);
     if (this.lightning.length > 0) this.drawLightning(box);
-    this.drawGrid(box);
+    if (this.realisticRadar) this.drawRadarRings(box);
+    else this.drawGrid(box);
     this.drawInspect(box);
     this.ctx.restore();
 
@@ -1639,6 +1675,85 @@ export class Radar2DView {
       this.ctx.fill();
     }
     this.ctx.restore();
+  }
+
+  private refreshCaption(): void {
+    const mode = this.realisticRadar ? "POLAR PPI" : "CARTESIAN";
+    this.captionEl.innerHTML =
+      `<span>${this.captionProduct}</span>` +
+      `<span>${mode} · N ↑ · ${this.captionUnits}</span>`;
+  }
+
+  private readRealisticPref(): boolean {
+    try {
+      return localStorage.getItem("stormforge.map2d.realisticRadar") === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  private writeRealisticPref(on: boolean): void {
+    try {
+      localStorage.setItem("stormforge.map2d.realisticRadar", on ? "1" : "0");
+    } catch {
+      /* private mode */
+    }
+  }
+
+  /** Range rings, azimuth spokes, and the radar site for the polar PPI. */
+  private drawRadarRings(box: { x: number; y: number; w: number; h: number }): void {
+    const ctx = this.ctx;
+    const cx = box.x + box.w * 0.5;
+    const cy = box.y + box.h * 0.5;
+    const pxPerMx = box.w / this.extentX;
+    const pxPerMy = box.h / this.extentY;
+    const maxRange = 0.5 * Math.hypot(this.extentX, this.extentY);
+    const stepKm = radarRingStepKm(maxRange);
+
+    ctx.save();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = INST.gridStrong;
+    ctx.font = '11px "IBM Plex Mono", "Cascadia Mono", ui-monospace, monospace';
+    ctx.fillStyle = INST.label;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+
+    for (let km = stepKm; km * 1000 <= maxRange + 1; km += stepKm) {
+      const rx = km * 1000 * pxPerMx;
+      const ry = km * 1000 * pxPerMy;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      const lx = cx + rx * 0.72;
+      const ly = cy - ry * 0.72;
+      if (lx > box.x + 8 && lx < box.x + box.w - 28 && ly > box.y + 16) {
+        ctx.fillText(`${km}`, lx, ly);
+      }
+    }
+
+    ctx.strokeStyle = INST.grid;
+    for (let deg = 0; deg < 360; deg += 30) {
+      const rad = (deg * Math.PI) / 180;
+      const ex = cx + Math.sin(rad) * maxRange * pxPerMx;
+      const ey = cy - Math.cos(rad) * maxRange * pxPerMy;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = INST.text;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 7, cy);
+    ctx.lineTo(cx + 7, cy);
+    ctx.moveTo(cx, cy - 7);
+    ctx.lineTo(cx, cy + 7);
+    ctx.stroke();
+    ctx.restore();
   }
 
   /** Cartesian km grid over the domain (MeteoLAB instrument colours). */
