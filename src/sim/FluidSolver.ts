@@ -2187,17 +2187,17 @@ export class FluidSolver implements SimBackend {
           ePos = Math.max(ePos, (maxQl / (zMid * zMid)) * 2e6);
         }
         const eSpi =
-          qUpper > 2 && anvil >= 3 && wMax < 12 ? qUpper * anvil * 0.12 : 0;
+          qUpper > 1.2 && anvil >= 2 && wMax < 16 ? qUpper * anvil * 0.2 : 0;
         const eBest = Math.max(eIc, eNeg, ePos, eSpi);
         if (eBest < 0.6) continue;
         const rate = Math.min(36, 2 + eBest * 3);
 
         const cg = Math.max(0.2, getAdvanced().cgFraction);
-        const wIc = lightningTog.enableIC ? (eIc * 0.55) / cg : 0;
-        const wNeg = lightningTog.enableCG ? eNeg * 1.45 * cg : 0;
-        const wPos = lightningTog.enableCG ? ePos * 0.85 * cg : 0;
+        const wIc = lightningTog.enableIC ? (eIc * 0.22) / cg : 0;
+        const wNeg = lightningTog.enableCG ? eNeg * 2.15 * cg : 0;
+        const wPos = lightningTog.enableCG ? ePos * 1.4 * cg : 0;
         const wSpi = lightningTog.enableSpider
-          ? eSpi * 0.85 * getAdvanced().anvilBias
+          ? eSpi * 1.7 * getAdvanced().anvilBias
           : 0;
         if (wIc + wNeg + wPos + wSpi <= 0) continue;
         const tot = wIc + wNeg + wPos + wSpi;
@@ -2226,7 +2226,7 @@ export class FluidSolver implements SimBackend {
               polarity = 1;
               k = Math.max(kPosU, Math.min(nz - 2, topK), kNeg + 5);
               endK = 1;
-              if ((anvil >= 1 || wMax < 12) && Math.random() < 0.7) {
+              if ((anvil >= 1 || wMax < 12) && Math.random() < 0.82) {
                 kind = "anvil";
                 const far = stepAway(6, 8);
                 endI = far.i;
@@ -2275,7 +2275,7 @@ export class FluidSolver implements SimBackend {
               endJ = cj;
             }
           }
-        } else if (wMax > 10 && topK > kNeg + 2 && Math.random() < 0.4) {
+        } else if (wMax > 10 && topK > kNeg + 2 && Math.random() < 0.08) {
           kind = "ca";
           polarity = qUpper >= -qMid ? 1 : -1;
           k = Math.max(kNeg, Math.min(nz - 3, topK));

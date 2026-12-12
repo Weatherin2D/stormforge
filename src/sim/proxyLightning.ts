@@ -74,10 +74,11 @@ export function sampleProxyLightning(
       }
 
       const cg = Math.max(0.2, getAdvanced().cgFraction);
-      const wIc = tog.enableIC ? score * 0.45 : 0;
-      const wNeg = tog.enableCG && shaft > 1e-4 ? score * 1.25 * cg : 0;
-      const wPos = tog.enableCG && (anvil >= 1 || wMax < 12) ? score * 0.7 * cg : 0;
-      const wSpi = tog.enableSpider && anvil >= 2 ? score * 0.75 * getAdvanced().anvilBias : 0;
+      const wIc = tog.enableIC ? score * 0.16 : 0;
+      const wNeg = tog.enableCG && shaft > 1e-4 ? score * 1.95 * cg : 0;
+      const wPos = tog.enableCG && (anvil >= 1 || wMax < 12) ? score * 1.2 * cg : 0;
+      const wSpi =
+        tog.enableSpider && anvil >= 1 ? score * 1.45 * getAdvanced().anvilBias : 0;
       const tot = wIc + wNeg + wPos + wSpi;
       if (tot <= 0) continue;
 
@@ -102,7 +103,7 @@ export function sampleProxyLightning(
             polarity = 1;
             k = Math.max(kTop, kMid + 4);
             endK = 1;
-            if ((anvil >= 1 || wMax < 12) && Math.random() < 0.7) {
+            if ((anvil >= 1 || wMax < 12) && Math.random() < 0.82) {
               kind = "anvil";
               const far = stepAway(i, j, 6, 8);
               endI = far.i;
@@ -123,7 +124,7 @@ export function sampleProxyLightning(
             endJ = crawl.j;
           }
         }
-      } else if (wMax > 10 && topK > kMid + 2 && Math.random() < 0.4) {
+      } else if (wMax > 10 && topK > kMid + 2 && Math.random() < 0.08) {
         kind = "ca";
         polarity = Math.random() < 0.5 ? 1 : -1;
         k = Math.max(kMid, Math.min(nz - 3, topK));
