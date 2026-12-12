@@ -19,6 +19,10 @@ import {
   packMapProduct as packMapProductRGBA,
 } from "./mapProducts";
 import { isPlannedProduct, packChargeProduct, packPlannedProduct } from "./mapPlanned";
+import {
+  assignStormLightning,
+  type StormLightningMemory,
+} from "./lightningStorms";
 import { volumeDisplaySize } from "./Grid3D";
 import {
   RadiationOptions,
@@ -96,6 +100,16 @@ export interface LightningStrike {
   endK: number;
 }
 
+/** Column that can flash, with a wall-clock rate in flashes per minute. */
+export interface LightningCandidate extends LightningStrike {
+  rate: number;
+  score: number;
+  /** Shared id for every column in the same storm. */
+  stormId: number;
+  /** Local lightning-product response, flashes/min. */
+  product: number;
+}
+
 export function isCgKind(kind: LightningKind): boolean {
   return kind === "negcg" || kind === "poscg" || kind === "anvil" || kind === "bead";
 }
@@ -157,6 +171,9 @@ export class FluidSolver implements SimBackend {
   private plumeCooldown: Float32Array;
   /** Recent flash rate, flashes per minute, decaying over ~5 minutes. */
   private flash: Float32Array;
+  /** Lightning-product activity used by the map and storm flash rates. */
+  private lightningActivity: Float32Array;
+  private stormLightningMemory: StormLightningMemory[] = [];
   /** Persistent net charge density (nC/m³), cell-centred. */
   private charge: Float32Array;
   private tmpCharge: Float32Array;
@@ -232,6 +249,7 @@ export class FluidSolver implements SimBackend {
     this.landMask = this.tmp;
     this.plumeCooldown = this.tmp;
     this.flash = this.tmp;
+    this.lightningActivity = this.tmp;
     this.charge = this.tmp;
     this.tmpCharge = this.tmp;
     this.chargeCol = this.tmp;
@@ -269,6 +287,7 @@ export class FluidSolver implements SimBackend {
     this.landMask = buildLandMask(g.nx, g.ny);
     this.plumeCooldown = new Float32Array(g.nx * g.ny);
     this.flash = new Float32Array(g.nx * g.ny);
+    this.lightningActivity = new Float32Array(g.nx * g.ny);
     this.charge = new Float32Array(n);
     this.tmpCharge = new Float32Array(n);
     this.chargeCol = new Float32Array(g.nx * g.ny);
@@ -375,6 +394,8 @@ export class FluidSolver implements SimBackend {
     this.refreshLandMask();
     this.plumeCooldown.fill(0);
     this.flash.fill(0);
+    this.lightningActivity.fill(0);
+    this.stormLightningMemory = [];
     this.charge.fill(0);
     this.chargeCol.fill(0);
     this.refreshExner();
@@ -2051,25 +2072,38 @@ export class FluidSolver implements SimBackend {
     return (this.child ?? this).rollLightning(dt);
   }
 
+  /** Storm columns that can flash, for wall-clock spawning on the display thread. */
+  sampleDisplayLightning(): LightningCandidate[] {
+    return (this.child ?? this).assignStormCandidates();
+  }
+
+  private assignStormCandidates(): LightningCandidate[] {
+    const assigned = assignStormLightning(
+      this.grid,
+      this.collectLightningCandidates(),
+      this.stormLightningMemory,
+    );
+    this.stormLightningMemory = assigned.memory;
+    this.lightningActivity = assigned.product;
+    return assigned.candidates;
+  }
+
   rollLightning(dt: number): LightningStrike[] {
     if (dt <= 0) return [];
+    const hits = this.collectLightningCandidates().filter(
+      (hit) => Math.random() <= 1 - Math.exp(-(hit.rate / 60) * dt),
+    );
+    return this.commitLightningHits(hits);
+  }
+
+  private collectLightningCandidates(): LightningCandidate[] {
     const lightningTog = getToggles();
     if (!lightningTog.enableLightning) return [];
     const { nx, ny, nz, dz } = this.grid;
     const f = this.fields;
     const nxny = nx * ny;
     const q = this.charge;
-    const hits: {
-      i: number;
-      j: number;
-      k: number;
-      endI: number;
-      endJ: number;
-      endK: number;
-      kind: LightningKind;
-      polarity: 1 | -1;
-      score: number;
-    }[] = [];
+    const hits: LightningCandidate[] = [];
 
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
@@ -2156,7 +2190,6 @@ export class FluidSolver implements SimBackend {
         const eBest = Math.max(eIc, eNeg, ePos, eSpi);
         if (eBest < 0.6) continue;
         const rate = Math.min(36, 2 + eBest * 3);
-        if (Math.random() > 1 - Math.exp(-(rate / 60) * dt)) continue;
 
         const cg = Math.max(0.2, getAdvanced().cgFraction);
         const wIc = lightningTog.enableIC ? (eIc * 1.6) / cg : 0;
@@ -2276,11 +2309,32 @@ export class FluidSolver implements SimBackend {
           kind,
           polarity,
           score: eBest,
+          rate,
+          stormId: 0,
+          product: rate,
         });
       }
     }
 
     hits.sort((a, b) => b.score - a.score);
+    return hits.slice(0, 48);
+  }
+
+  private commitLightningHits(
+    hits: {
+      i: number;
+      j: number;
+      k: number;
+      endI: number;
+      endJ: number;
+      endK: number;
+      kind: LightningKind;
+      polarity: 1 | -1;
+      score: number;
+    }[],
+  ): LightningStrike[] {
+    const lightningTog = getToggles();
+    const { nx, nz } = this.grid;
     const out: LightningStrike[] = [];
     for (const hit of hits) {
       if (out.length >= 4) break;
@@ -3032,7 +3086,11 @@ export class FluidSolver implements SimBackend {
     if (out.length < need) return;
     this.prepareView();
     if (id === "ltg") {
-      packLightning(this.grid, this.flash, out);
+      const activity =
+        this.lightningActivity.length === this.grid.nx * this.grid.ny
+          ? this.lightningActivity
+          : this.flash;
+      packLightning(this.grid, activity, out);
       return;
     }
     if (id === "charge") {

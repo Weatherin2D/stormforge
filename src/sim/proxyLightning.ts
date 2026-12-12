@@ -1,6 +1,7 @@
 import { getAdvanced, getToggles } from "./AdvancedSettings";
 import type { Grid3D } from "./Grid3D";
-import type { LightningKind, LightningStrike } from "./FluidSolver";
+import type { LightningCandidate, LightningKind, LightningStrike } from "./FluidSolver";
+import { assignStormLightning, type StormLightningMemory } from "./lightningStorms";
 import type { SimFields } from "./InitFromSounding";
 import { TFromTheta } from "./thermo";
 
@@ -8,18 +9,23 @@ import { TFromTheta } from "./thermo";
  * Display flashes for backends that do not keep a charge field (WebGPU).
  * Rate comes from column ice, rain shaft, and updraft on the wall clock.
  */
-export function rollProxyLightning(
+export function sampleProxyLightning(
   grid: Grid3D,
   fields: SimFields,
-  dt: number,
-): LightningStrike[] {
-  if (dt <= 0) return [];
+  memory: StormLightningMemory[] = [],
+): { candidates: LightningCandidate[]; product: Float32Array; memory: StormLightningMemory[] } {
   const tog = getToggles();
-  if (!tog.enableLightning) return [];
+  if (!tog.enableLightning) {
+    return {
+      candidates: [],
+      product: new Float32Array(grid.nx * grid.ny),
+      memory: [],
+    };
+  }
 
   const { nx, ny, nz, dz } = grid;
   const nxny = nx * ny;
-  const hits: (LightningStrike & { score: number })[] = [];
+  const hits: LightningCandidate[] = [];
   const stride = nxny > 40_000 ? 2 : 1;
   const clampI = (v: number) => Math.max(0, Math.min(nx - 1, v));
   const clampJ = (v: number) => Math.max(0, Math.min(ny - 1, v));
@@ -56,7 +62,6 @@ export function rollProxyLightning(
       const score = cold * 900 + shaft * 1400 + Math.max(0, wMax - 4) * 0.35;
       if (score < 0.55) continue;
       const rate = Math.min(32, 1.5 + score * 2.4);
-      if (Math.random() > 1 - Math.exp(-(rate / 60) * dt)) continue;
 
       let anvil = 0;
       const gate = tog.enableAnvilLightning ? 0.35 : 1e9;
@@ -144,11 +149,38 @@ export function rollProxyLightning(
         endJ = icEnd.j;
       }
 
-      hits.push({ i, j, k, endI, endJ, endK, kind, polarity, score });
+      hits.push({
+        i,
+        j,
+        k,
+        endI,
+        endJ,
+        endK,
+        kind,
+        polarity,
+        score,
+        rate,
+        stormId: 0,
+        product: rate,
+      });
     }
   }
 
   hits.sort((a, b) => b.score - a.score);
+  return assignStormLightning(grid, hits, memory);
+}
+
+export function rollProxyLightning(
+  grid: Grid3D,
+  fields: SimFields,
+  dt: number,
+): LightningStrike[] {
+  if (dt <= 0) return [];
+  const tog = getToggles();
+  const { nz } = grid;
+  const hits = sampleProxyLightning(grid, fields).candidates.filter(
+    (hit) => Math.random() <= 1 - Math.exp(-(hit.rate / 60) * dt),
+  );
   const out: LightningStrike[] = [];
   for (const hit of hits) {
     if (out.length >= 4) break;

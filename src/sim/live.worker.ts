@@ -263,20 +263,17 @@ self.onmessage = (ev: MessageEvent) => {
     });
 };
 
-/** Roll display lightning on the wall clock, even when no sim step is due. */
-setInterval(() => {
-  if (!solver || lightningPaused || handling) return;
-  try {
-    const strikes = rollWallLightning();
-    if (!strikes.length) return;
-    (self as unknown as { postMessage(message: unknown): void }).postMessage({
-      type: "ltg",
-      strikes,
-    });
-  } catch (err) {
-    console.error("Stormforge lightning tick failed", err);
-  }
-}, 16);
+function publishLightningMap(): void {
+  if (!solver) return;
+  const live = asLive(solver) as ReturnType<typeof asLive> & {
+    sampleDisplayLightning?: () => unknown[];
+  };
+  const candidates = live.sampleDisplayLightning?.() ?? [];
+  (self as unknown as { postMessage(message: unknown): void }).postMessage({
+    type: "ltgmap",
+    candidates,
+  });
+}
 
 async function handleMessage(msg: unknown): Promise<void> {
   const data = msg as
@@ -327,6 +324,7 @@ async function handleMessage(msg: unknown): Promise<void> {
         strikes: [],
         refreshStats: true,
       });
+      publishLightningMap();
       (self as unknown as { postMessage(message: unknown): void }).postMessage({
         type: "solver",
         kind: lastSolverKind,
@@ -400,6 +398,7 @@ async function handleMessage(msg: unknown): Promise<void> {
         strikes: [],
         refreshStats: false,
       });
+      publishLightningMap();
     } catch (err) {
       console.error("Stormforge step failed", err);
       publish({

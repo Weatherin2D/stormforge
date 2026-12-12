@@ -3,7 +3,7 @@ import { InitOptions } from "./InitFromSounding";
 import { RadiationOptions } from "./SurfaceRadiation";
 import { MapProductId } from "./mapProducts";
 import { SurfaceWindSample } from "./surfaceWinds";
-import type { LightningStrike } from "./FluidSolver";
+import type { LightningCandidate, LightningStrike } from "./FluidSolver";
 import type { DrawnFront, SynopticSetup } from "./synoptic";
 import type { OverlayField } from "../render/fields";
 import type { ColumnProbe, SectionImage, SectionRequest, ProbeRequest } from "./inspect";
@@ -80,6 +80,8 @@ export class LiveBridge {
   onState: ((state: LiveState) => void) | null = null;
   /** Wall-clock strikes, independent of step/view replies. */
   onLightning: ((strikes: LightningStrike[]) => void) | null = null;
+  /** Latest storm columns that can flash between sim updates. */
+  onLightningMap: ((candidates: LightningCandidate[]) => void) | null = null;
   /** Last reported backend from the worker. */
   solverKind: "cpu" | "gpu" | null = null;
   onSolverKind: ((
@@ -115,6 +117,12 @@ export class LiveBridge {
       if (data?.type === "ltg") {
         const strikes = (ev.data as { strikes?: LightningStrike[] }).strikes ?? [];
         if (strikes.length) this.onLightning?.(strikes);
+        return;
+      }
+      if (data?.type === "ltgmap") {
+        this.onLightningMap?.(
+          (ev.data as { candidates?: LightningCandidate[] }).candidates ?? [],
+        );
         return;
       }
       if (data?.type === "error") {

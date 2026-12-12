@@ -41,7 +41,8 @@ import { applySynopticPattern } from "./synopticForcing";
 import { stepSlowColumnPhysics } from "./boundaryLayer";
 import { WebGPUDevice } from "./WebGPUDevice";
 import type { LightningStrike } from "./FluidSolver";
-import { rollProxyLightning } from "./proxyLightning";
+import { rollProxyLightning, sampleProxyLightning } from "./proxyLightning";
+import type { StormLightningMemory } from "./lightningStorms";
 import { volumeDisplaySize } from "./Grid3D";
 import { bindColumnFloor, bindSurfaceDraw } from "./surface";
 import {
@@ -692,6 +693,8 @@ export class WebGPUBackend implements SimBackend {
   vorticityStrength = 0;
   hydrostatic: HydrostaticMode = "auto";
   private followStorm = false;
+  private stormLightningMemory: StormLightningMemory[] = [];
+  private lightningActivity: Float32Array = new Float32Array(0);
   private frameU = 0;
   private frameV = 0;
   private groundEast = 0;
@@ -1338,7 +1341,10 @@ export class WebGPUBackend implements SimBackend {
     bindColumnFloor(null, 0);
     bindSurfaceDraw(null, null, 22);
     if (id === "ltg") {
-      packLightning(this.grid, this.flashField(), out);
+      if (this.lightningActivity.length !== this.grid.nx * this.grid.ny) {
+        this.sampleDisplayLightning();
+      }
+      packLightning(this.grid, this.lightningActivity, out);
       return;
     }
     if (isPlannedProduct(id)) {
@@ -1405,6 +1411,16 @@ export class WebGPUBackend implements SimBackend {
   }
   rollDisplayLightning(dt: number): LightningStrike[] {
     return this.rollLightning(dt);
+  }
+  sampleDisplayLightning() {
+    const assigned = sampleProxyLightning(
+      this.grid,
+      this.fields,
+      this.stormLightningMemory,
+    );
+    this.stormLightningMemory = assigned.memory;
+    this.lightningActivity = assigned.product;
+    return assigned.candidates;
   }
   getNestRect(): null {
     return null;

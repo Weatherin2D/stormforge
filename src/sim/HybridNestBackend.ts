@@ -232,6 +232,9 @@ export class HybridNestBackend implements SimBackend {
   rollDisplayLightning(dt: number): LightningStrike[] {
     return this.host.rollDisplayLightning(dt);
   }
+  sampleDisplayLightning() {
+    return this.host.sampleDisplayLightning();
+  }
   getNestRect() {
     return this.host.getNestRect();
   }
