@@ -196,10 +196,18 @@ export class LiveBridge {
   }
 
   /** Advance physics only. The view is packed by `view` so this can return first. */
-  step(payload: { dt: number; wall: number }): boolean {
+  step(payload: { dt: number; wall?: number }): boolean {
     if (this.busy || !this.ready) return false;
     this.busy = true;
     this.worker.postMessage({ type: "step", ...payload });
+    return true;
+  }
+
+  /** Roll display lightning on the wall clock. Does not advance the solver. */
+  flash(payload: { wall: number }): boolean {
+    if (this.busy || !this.ready) return false;
+    this.busy = true;
+    this.worker.postMessage({ type: "flash", ...payload });
     return true;
   }
 

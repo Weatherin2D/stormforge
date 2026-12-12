@@ -106,6 +106,10 @@ export class SoundingCreator {
     this.root.innerHTML = this.buildMarkup();
     this.bindElements();
     this.bindEvents();
+    const ioDetails = this.root.querySelector(
+      "#sc-io-details",
+    ) as HTMLDetailsElement | null;
+    if (ioDetails && !this.compact) ioDetails.open = true;
     this.levels = loadPreset("0", this.hemi);
     this.update(false, true);
     window.addEventListener("pointerup", this.onPointerUp);
@@ -176,7 +180,7 @@ export class SoundingCreator {
       (o) => `<option value="${o.value}">${o.label}</option>`,
     ).join("");
     return `
-      <div class="sc-bar">
+      <div class="sc-bar sf-toolbar">
         <label>Preset
           <select id="sc-pre">${presets}</select>
         </label>
@@ -186,7 +190,7 @@ export class SoundingCreator {
             <option value="S">Southern</option>
           </select>
         </label>
-        <button type="button" id="sc-mir" title="Mirror wind directions">Flip hemisphere winds</button>
+        <button type="button" id="sc-mir" title="Mirror wind directions">Flip winds</button>
         <label>Parcel
           <select id="sc-par">
             <option value="SB">SB</option>
@@ -194,8 +198,11 @@ export class SoundingCreator {
             <option value="MU">MU</option>
           </select>
         </label>
+        <div class="sf-toolbar-spacer"></div>
+        <button type="button" id="sc-help-toggle" class="sc-help-toggle" aria-expanded="false">Help</button>
       </div>
-      <p class="sc-hint">Drag red (T) and green (Td) dots · drag hodograph tips · double-click Skew-T to add a level · edit the table. Heights are AGL.</p>
+      <p class="sc-hint sc-hint-short">Drag T / Td and hodograph tips. Heights are AGL.</p>
+      <p class="sc-hint sc-hint-long hidden">Drag red (T) and green (Td) dots · drag hodograph tips · double-click Skew-T to add a level · edit the table. Heights are AGL. Height colours: 0-1 km red, 1-3 green, 3-6 yellow, 6-9 cyan, 9-12 violet. RM/LM are Bunkers storm motions; MW is 0-6 km mean wind.</p>
       <div class="sc-main">
         <div class="sc-card sc-skewt-wrap">
           <canvas id="sc-st"></canvas>
@@ -203,7 +210,7 @@ export class SoundingCreator {
         <div class="sc-side">
           <div class="sc-card">
             <canvas id="sc-ho"></canvas>
-            <p class="sc-hint sc-hodo-legend">Height colours: 0–1 km red, 1–3 green, 3–6 yellow, 6–9 cyan, 9–12 violet. RM/LM are Bunkers storm motions; MW is 0–6 km mean wind.</p>
+            <p class="sc-hint sc-hodo-legend">0-1 red · 1-3 green · 3-6 yellow · 6-9 cyan · 9-12 violet</p>
           </div>
           <div class="sc-card sc-hz" id="sc-hz"></div>
           <div class="sc-card sc-params" id="sc-pm"></div>
@@ -213,13 +220,14 @@ export class SoundingCreator {
         <div class="sc-table-scroll">
           <table>
             <thead>
-              <tr><th>z m</th><th>p hPa</th><th>T °C</th><th>Td °C</th><th>Dir °</th><th>Spd kt</th><th></th></tr>
+              <tr><th>z m</th><th>p hPa</th><th>T C</th><th>Td C</th><th>Dir</th><th>Spd kt</th><th></th></tr>
             </thead>
             <tbody id="sc-tb"></tbody>
           </table>
         </div>
       </div>
-      <div class="sc-card sc-io">
+      <details class="sc-card sc-io" id="sc-io-details">
+        <summary class="sc-io-summary">Import / export</summary>
         <div class="sc-row">
           <label>Export format
             <select id="sc-fmt">
@@ -240,7 +248,7 @@ export class SoundingCreator {
           </label>
           <span class="sc-hint" id="sc-msg"></span>
         </div>
-      </div>
+      </details>
     `;
   }
 
@@ -275,6 +283,13 @@ export class SoundingCreator {
     this.parSelect.addEventListener("change", () => {
       this.parcel = this.parSelect.value as ParcelKey;
       this.update(true, true);
+    });
+
+    const helpBtn = this.root.querySelector("#sc-help-toggle") as HTMLButtonElement | null;
+    const helpLong = this.root.querySelector(".sc-hint-long") as HTMLElement | null;
+    helpBtn?.addEventListener("click", () => {
+      const open = helpLong?.classList.toggle("hidden") === false;
+      helpBtn.setAttribute("aria-expanded", open ? "true" : "false");
     });
 
     this.stCanvas.addEventListener("pointerdown", (e) => this.onStDown(e));

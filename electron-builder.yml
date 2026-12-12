@@ -1,0 +1,39 @@
+appId: com.stormforge.app
+productName: Stormforge
+copyright: Copyright © Stormforge
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+asar: true
+extraMetadata:
+  main: electron/main.cjs
+win:
+  # Avoid winCodeSign symlink extraction (needs admin on many Windows setups).
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+  icon: public/icons/icon-256.png
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: Stormforge
+mac:
+  target:
+    - target: dmg
+      arch: [x64, arm64]
+  icon: public/icons/icon-512.png
+  category: public.app-category.education
+  identity: null
+linux:
+  target:
+    - AppImage
+  icon: public/icons/icon-512.png
+  category: Science

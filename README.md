@@ -2,14 +2,14 @@
 
 **3D clouds & rain sandbox** — a CM1-inspired weather sandbox driven by a custom Skew-T sounding, terrain, and drawn synoptic patterns.
 
-The browser build is published at [weatherin2d.github.io/stormforge](https://weatherin2d.github.io/stormforge/).
+**Use it on the web:** [weatherin2d.github.io/stormforge](https://weatherin2d.github.io/stormforge/)
 
 ## Requirements
 
 - Node.js 18+
 - Windows / macOS / Linux with a WebGL2 GPU
 
-## Run (desktop)
+## Run (desktop, development)
 
 ```bash
 npm install
@@ -28,14 +28,49 @@ npm run dev
 
 Then open the URL Vite prints (usually `http://127.0.0.1:5173`).
 
-`npm run build` writes the static site to `dist/`. Pushes to `master` publish that build to GitHub Pages.
+## Product flow
+
+1. **Home** — branded landing with **Launch**
+2. **Setup** — resolution, domain, sounding, fronts, land/water, then **Start simulation**
+3. **Sim** — 3D view, maps, and editors; **Main menu** returns to setup
+
+## Ship builds
+
+### Web (GitHub Pages)
+
+```bash
+npm run dist:web
+```
+
+Writes the static site to `dist/`. Pushes to `master` publish that build via `.github/workflows/pages.yml`.
+
+### Desktop installers
+
+```bash
+npm run dist:desktop
+```
+
+Uses `electron-builder` after a production web build. Artifacts land in `release/`:
+
+- Windows: NSIS installer + portable exe
+- macOS: DMG (unsigned; local distribute)
+- Linux: AppImage
+
+For a faster unpackaged smoke check:
+
+```bash
+npm run dist:desktop:dir
+```
+
+Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 
 ## How to use
 
-1. **Setup** — set resolution **X / Y / Z**, domain **altitude**, and warm-bubble strength, then **Start**.
-2. **Sim** — orbit the 3D view (drag / scroll).
-3. **Skew-T** — drag to edit **T** (orange) or **Td** (green). **Apply sounding** re-initializes the domain from the profile + bubble.
-4. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
+1. **Launch** from the home screen into setup.
+2. **Setup** — set resolution **X / Y / Z**, domain **altitude**, and warm-bubble strength, then **Start**.
+3. **Sim** — orbit the 3D view (drag / scroll).
+4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). **Apply sounding** re-initializes the domain from the profile + bubble.
+5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
 
 ## Dynamics
 
@@ -54,10 +89,13 @@ Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave coo
 - High grids show a performance warning on the setup screen.
 - The time step is CFL-limited (Courant ~0.5) with no hard substep cap; simulated time may lag the frame on large grids instead of going unstable.
 - A WebGPU compute scaffold exists for experiments; the shipping solver is the CPU `FluidSolver`.
+- The browser build is installable as a lightweight PWA (shell caching only).
 
 ## Project layout
 
 - `electron/` — desktop shell
+- `public/` — favicon, PWA manifest, service worker, icons
+- `src/home/` — landing screen
 - `src/sim/` — grid, fluid, microphysics, sounding init, synoptic, cumulus
 - `src/skewt/` — Skew-T editor
 - `src/render/` — Three.js volume renderer

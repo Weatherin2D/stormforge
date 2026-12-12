@@ -74,7 +74,16 @@ import {
   shiftNestTo,
 } from "./nestTrack";
 
-export type LightningKind = "negcg" | "poscg" | "spider" | "ic" | "sprite";
+export type LightningKind =
+  | "negcg"
+  | "poscg"
+  | "spider"
+  | "ic"
+  | "sprite"
+  | "anvil"
+  | "ca"
+  | "ribbon"
+  | "bead";
 
 export interface LightningStrike {
   i: number;
@@ -88,7 +97,7 @@ export interface LightningStrike {
 }
 
 export function isCgKind(kind: LightningKind): boolean {
-  return kind === "negcg" || kind === "poscg";
+  return kind === "negcg" || kind === "poscg" || kind === "anvil" || kind === "bead";
 }
 
 /** One xy-coarsened level of the anelastic pressure V-cycle. */
@@ -2179,20 +2188,27 @@ export class FluidSolver implements SimBackend {
         if (r > 0) {
           r -= wNeg;
           if (r <= 0) {
-            kind = "negcg";
+            kind = Math.random() < 0.24 ? "bead" : "negcg";
             polarity = -1;
             k = kNeg;
             endK = 1;
           } else {
             r -= wPos;
             if (r <= 0) {
-              kind = "poscg";
               polarity = 1;
               k = Math.max(kPosU, Math.min(nz - 2, topK), kNeg + 5);
               endK = 1;
-              const ground = stepAway(2, 4);
-              endI = ground.i;
-              endJ = ground.j;
+              if ((anvil >= 2 || wMax < 11) && Math.random() < 0.55) {
+                kind = "anvil";
+                const far = stepAway(6, 8);
+                endI = far.i;
+                endJ = far.j;
+              } else {
+                kind = "poscg";
+                const ground = stepAway(2, 4);
+                endI = ground.i;
+                endJ = ground.j;
+              }
             } else {
               kind = "spider";
               polarity = 1;
@@ -2231,6 +2247,19 @@ export class FluidSolver implements SimBackend {
               endJ = cj;
             }
           }
+        } else if (wMax > 12 && topK > kNeg + 3 && Math.random() < 0.22) {
+          kind = "ca";
+          polarity = qUpper >= -qMid ? 1 : -1;
+          k = Math.max(kNeg, Math.min(nz - 3, topK));
+          endK = Math.min(nz - 2, k + 3 + Math.floor(Math.random() * 3));
+          const air = stepAway(1, 3);
+          endI = air.i;
+          endJ = air.j;
+        } else if (Math.random() < 0.28) {
+          kind = "ribbon";
+          const icEnd = stepAway(4, 6);
+          endI = icEnd.i;
+          endJ = icEnd.j;
         } else {
           const icEnd = stepAway(3, 5);
           endI = icEnd.i;
@@ -2256,13 +2285,15 @@ export class FluidSolver implements SimBackend {
     for (const hit of hits) {
       if (out.length >= 4) break;
       const frac =
-        hit.kind === "ic"
+        hit.kind === "ic" || hit.kind === "ribbon"
           ? 0.45
-          : hit.kind === "negcg"
-            ? 0.55
-            : hit.kind === "poscg"
-              ? 0.5
-              : 0.4;
+          : hit.kind === "ca"
+            ? 0.35
+            : hit.kind === "negcg" || hit.kind === "bead"
+              ? 0.55
+              : hit.kind === "poscg" || hit.kind === "anvil"
+                ? 0.5
+                : 0.4;
       this.neutralizeCharge(
         hit.i,
         hit.j,
@@ -2285,7 +2316,8 @@ export class FluidSolver implements SimBackend {
         endK: hit.endK,
       });
       if (
-        hit.kind === "poscg" &&
+        lightningTog.enableSprites &&
+        (hit.kind === "poscg" || hit.kind === "anvil") &&
         hit.score > 8 &&
         out.length < 4 &&
         Math.random() < 0.08
@@ -2293,12 +2325,12 @@ export class FluidSolver implements SimBackend {
         out.push({
           i: hit.i,
           j: hit.j,
-          k: hit.k,
+          k: Math.min(nz - 2, hit.k),
           kind: "sprite",
           polarity: 1,
           endI: hit.i,
           endJ: hit.j,
-          endK: hit.k,
+          endK: nz - 2,
         });
       }
     }
