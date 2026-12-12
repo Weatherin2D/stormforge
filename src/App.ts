@@ -195,6 +195,7 @@ export class App {
         <div id="viewport">
           <header class="sf-toolbar sim-top-bar" aria-label="Simulation toolbar">
             <div class="sf-toolbar-cluster">
+              <button type="button" id="btn-menu" class="sim-leave-btn" title="Leave the simulation and return to setup">Leave sim</button>
               <span class="sf-brand-mark">Stormforge</span>
               <span class="solver-badge" id="solver-badge" title="Live physics backend">CPU</span>
               <span class="stats" id="sim-stats">—</span>
@@ -222,7 +223,6 @@ export class App {
             <div class="sf-toolbar-cluster">
               <button type="button" id="btn-open-sounding" title="Open sounding &amp; fronts drawer">Sounding</button>
               <button type="button" id="btn-sim-menu" aria-expanded="false" aria-controls="sim-menu">More</button>
-              <button type="button" id="btn-menu" title="Return to setup">Setup</button>
             </div>
           </header>
 
@@ -386,6 +386,16 @@ export class App {
             <div class="radar-legend-title">dBZ</div>
             <div class="radar-legend-bar"></div>
             <div class="radar-legend-ticks"><span>5</span><span>30</span><span>50</span><span>70</span></div>
+          </div>
+          <div id="leave-sim-confirm" class="leave-sim-confirm hidden" role="dialog" aria-modal="true" aria-labelledby="leave-sim-title">
+            <div class="leave-sim-card">
+              <h3 id="leave-sim-title">Leave sim?</h3>
+              <p>The current run will stop and you will return to setup.</p>
+              <div class="leave-sim-actions">
+                <button type="button" id="btn-leave-stay">Stay</button>
+                <button type="button" id="btn-leave-confirm" class="sim-leave-btn">Leave sim</button>
+              </div>
+            </div>
           </div>
           <div id="batch-overlay" class="batch-overlay hidden" aria-live="polite">
             <div class="batch-overlay-card">
@@ -744,16 +754,17 @@ export class App {
     });
 
     q("#btn-menu").addEventListener("click", () => {
-      if (this.sessionMode === "batching") {
-        // Let beginBatch observe cancel and tear down safely
-        this.batchCancel = true;
-        const status = this.simScreen.querySelector(
-          "#batch-status",
-        ) as HTMLElement | null;
-        if (status) status.textContent = "Cancelling…";
-        return;
-      }
-      this.returnToMenu();
+      this.setLeaveConfirm(true);
+    });
+    q("#btn-leave-stay").addEventListener("click", () => {
+      this.setLeaveConfirm(false);
+    });
+    q("#btn-leave-confirm").addEventListener("click", () => {
+      this.setLeaveConfirm(false);
+      this.leaveSim();
+    });
+    q("#leave-sim-confirm").addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) this.setLeaveConfirm(false);
     });
 
     const anyRadar = () => this.showRadar3d || this.showRadar2d;
@@ -885,6 +896,12 @@ export class App {
     });
     window.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
+      const leaveConfirm = this.simScreen.querySelector("#leave-sim-confirm");
+      if (leaveConfirm && !leaveConfirm.classList.contains("hidden")) {
+        this.setLeaveConfirm(false);
+        e.preventDefault();
+        return;
+      }
       if (!menu.classList.contains("hidden")) {
         setMenu(false);
         e.preventDefault();
@@ -1824,7 +1841,26 @@ export class App {
     this.setup.show();
   }
 
+  private setLeaveConfirm(open: boolean): void {
+    const el = this.simScreen.querySelector("#leave-sim-confirm");
+    el?.classList.toggle("hidden", !open);
+  }
+
+  private leaveSim(): void {
+    if (this.sessionMode === "batching") {
+      // Let beginBatch observe cancel and tear down safely
+      this.batchCancel = true;
+      const status = this.simScreen.querySelector(
+        "#batch-status",
+      ) as HTMLElement | null;
+      if (status) status.textContent = "Cancelling…";
+      return;
+    }
+    this.returnToMenu();
+  }
+
   private returnToMenu(): void {
+    this.setLeaveConfirm(false);
     this.stopLoop();
     this.frameStore = null;
     this.sessionMode = "live";

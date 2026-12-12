@@ -1126,6 +1126,73 @@ label {
   padding: 0 0.25rem;
 }
 
+.sim-leave-btn,
+.sf-toolbar-cluster > button.sim-leave-btn,
+.leave-sim-card button.sim-leave-btn {
+  background: #c43c3c;
+  border-color: #c43c3c;
+  color: #fff;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+}
+
+.sim-leave-btn:hover,
+.sf-toolbar-cluster > button.sim-leave-btn:hover,
+.leave-sim-card button.sim-leave-btn:hover {
+  background: #e05555;
+  border-color: #e05555;
+  color: #fff;
+}
+
+.leave-sim-confirm {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(7, 11, 20, 0.78);
+}
+
+.leave-sim-confirm.hidden {
+  display: none;
+}
+
+.leave-sim-card {
+  width: min(420px, 90%);
+  padding: 1.25rem 1.35rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  box-shadow: var(--shadow);
+}
+
+.leave-sim-card h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.leave-sim-card p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.leave-sim-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
+.leave-sim-actions button {
+  padding: 0.45rem 0.85rem;
+  border-radius: var(--radius-sm);
+}
+
 .sim-top-bar .stats {
   color: var(--muted);
   font-size: 0.72rem;
