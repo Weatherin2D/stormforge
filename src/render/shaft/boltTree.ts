@@ -106,10 +106,12 @@ export function genBoltTree(
   const ic = !isCgKind(kind) && kind !== "spider";
   const segs: BoltSeg3[] = [];
   const cg = isCgKind(kind);
+  /** Slightly below the surface so the channel visually meets the ground. */
+  const strikeY = groundY - 8;
   const add = (a: P3, b: P3, br: number, w: number) => {
     if (segs.length >= MAX_SEGS) return;
-    const ay = cg ? Math.max(groundY, a[1]) : a[1];
-    const by = cg ? Math.max(groundY, b[1]) : b[1];
+    const ay = cg ? Math.max(strikeY, a[1]) : a[1];
+    const by = cg ? Math.max(strikeY, b[1]) : b[1];
     segs.push({
       ax: a[0],
       ay,
@@ -126,7 +128,7 @@ export function genBoltTree(
   const sprite = kind === "sprite";
   const B: P3 = sprite
     ? [end[0], Math.max(A[1] + 3.5 * U, end[1]), end[2]]
-    : [end[0], kind === "ca" ? end[1] : cg ? groundY : Math.max(groundY, end[1]), end[2]];
+    : [end[0], kind === "ca" ? end[1] : cg ? strikeY : Math.max(groundY, end[1]), end[2]];
   const len = Math.max(1e-3, Math.hypot(B[0] - A[0], B[1] - A[1], B[2] - A[2]));
 
   const main: P3[] = [A];
@@ -149,10 +151,11 @@ export function genBoltTree(
   } else if (kind === "ribbon") {
     chain(R, A, B, len * 0.16, 6, main, 0.28);
   } else {
-    chain(R, A, B, len * (ic ? 0.12 : 0.16), 7, main);
+    // Level 7 is 128 segments and the slot only holds 100, which cut CGs off above the ground.
+    chain(R, A, B, len * (ic ? 0.12 : 0.16), cg ? 6 : 7, main);
   }
   if (cg && main.length) {
-    main[main.length - 1] = [B[0], groundY, B[2]];
+    main[main.length - 1] = [B[0], strikeY, B[2]];
   }
 
   const mainW =
@@ -298,6 +301,37 @@ export function genBoltTree(
     lp[i * 4 + 2] = p[2];
     lp[i * 4 + 3] = w;
   });
+
+  if (cg) {
+    let lowY = 1e9;
+    let lowX = B[0];
+    let lowZ = B[2];
+    for (const seg of segs) {
+      if (seg.ay < lowY) {
+        lowY = seg.ay;
+        lowX = seg.ax;
+        lowZ = seg.az;
+      }
+      if (seg.by < lowY) {
+        lowY = seg.by;
+        lowX = seg.bx;
+        lowZ = seg.bz;
+      }
+    }
+    if (lowY > strikeY + 0.5) {
+      if (segs.length >= MAX_SEGS) segs.pop();
+      segs.push({
+        ax: lowX,
+        ay: lowY,
+        az: lowZ,
+        bx: B[0],
+        by: strikeY,
+        bz: B[2],
+        bright: 1,
+        width: mainW * W,
+      });
+    }
+  }
 
   return {
     segs,
