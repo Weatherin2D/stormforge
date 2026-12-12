@@ -363,11 +363,12 @@ void main() {
     float fa = smoothstep(0.15, 0.7, FI);
     float bri = clamp(max(max(uBC[s].r, uBC[s].g), uBC[s].b) * 1.25, 0.0, 1.0);
     vec3 hue = uBC[s] / max(max(uBC[s].r, uBC[s].g), max(uBC[s].b, 1e-3));
-    hue = clamp(mix(vec3(dot(hue, vec3(0.33))), hue, 0.8), 0.0, 1.0);
-    c *= 1.0 - clamp(bg.y, 0.0, 1.0) * fa * 0.3 * Tb;
-    vec3 bc = mix(hue, vec3(1.0), smoothstep(0.3, 1.0, bg.x));
-    float al = clamp(bg.x * 1.15 + bg.y * 0.18, 0.0, 1.0) * fa * bri * Tb;
-    c = mix(c, bc, al) + hue * clamp(bg.y, 0.0, 1.0) * 0.12 * fa * bri * Tb;
+    // Core colour, shared by the filament and the surrounding glow.
+    vec3 bc = mix(hue, vec3(1.0), 0.72);
+    float core = clamp(bg.x * 1.15, 0.0, 1.0) * fa * bri * Tb;
+    float glow = clamp(bg.y, 0.0, 1.0) * fa * bri * Tb;
+    c = mix(c, bc, core);
+    c = mix(c, bc, glow * 0.55);
   }
 
   o = vec4(c, 1.0);
