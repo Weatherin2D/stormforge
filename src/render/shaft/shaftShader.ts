@@ -1,6 +1,6 @@
 /**
  * Fullscreen cloud & rain-shaft raymarcher, ported from
- * "Cloud & Rain Shaft Renderer4.html".
+ * "Cloud & Rain Shaft Renderer5.html".
  *
  * Sim pack: R = liquid, G = cold/ice, B = rain, A = hail (unused here).
  * dens() remaps to HTML-style cloud + rain. World space is metres (Y-up);
@@ -182,7 +182,7 @@ vec3 sky(vec3 rd) {
   }
   vec2 a = normalize(rd.xz + 1e-4);
   vec2 sa = normalize(uSun.xz + 1e-4);
-  c += vec3(1.0, 0.4, 0.15) * tw * pow(max(dot(a, sa), 0.0), 3.0) * exp(-e * 5.0) * 1.0;
+  c += vec3(1.0, 0.4, 0.15) * tw * pow(max(dot(a, sa), 0.0), 3.0) * exp(-e * 5.0) * 1.3;
   float s = max(dot(rd, uSun), 0.0);
   c += sunC() * (smoothstep(0.99985, 0.99995, s) * 0.15 + pow(s, 48.0) * 0.04) * vis(uBoxMin.y);
   return c;
@@ -200,7 +200,7 @@ vec2 boltG(vec2 uv, int slot) {
   vec2 g = vec2(0.0);
   int n = uNSeg[slot];
   int off = uSegOff[slot];
-  for (int i = 0; i < 100; i++) {
+  for (int i = 0; i < 240; i++) {
     if (i >= n) break;
     vec4 sg = texelFetch(uBolt, ivec2(off + i, 0), 0);
     vec4 m = texelFetch(uBolt, ivec2(off + i, 1), 0);
@@ -248,13 +248,15 @@ void main() {
 
   gLod = log2(max((tn / U) / uRes.y / 0.0154, 1.0));
 
+  // Renderer5: transmittance of cloud in front of the bolt's camera depth.
   float boltT[4];
   float boltDepth[4];
+  float fwdZ = max(dot(rd, uB[2]), 1e-4);
   for (int i = 0; i < 4; i++) {
     boltT[i] = 1.0;
     boltDepth[i] = 1e9;
     if (uFI[i] * uLtn < 0.08) continue;
-    float td = dot(uFB[i] - ro, rd);
+    float td = dot(uFB[i] - ro, uB[2]) / fwdZ;
     if (td > 0.0) boltDepth[i] = td;
   }
 
@@ -276,6 +278,9 @@ void main() {
     back = rd.y < hh
       ? mix(vec3(0.05, 0.07, 0.06) * (ambC() * 0.9 + 0.05), h0, 0.9 - 0.45 * smoothstep(0.0, hh, rd.y))
       : sky(rd);
+  }
+  for (int s = 0; s < 4; s++) {
+    back += uBC[s] * (uFI[s] * uLtn) * 0.05;
   }
 
   vec3 col = vec3(0.0);
@@ -353,11 +358,11 @@ void main() {
   c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
   c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
 
-  // Renderer4 bolt overlay in display space, occluded by cloud in front of each channel.
+  // Renderer5 bolt overlay in display space, occluded by cloud in front of each channel.
   for (int s = 0; s < 4; s++) {
     float FI = uFI[s] * uLtn;
     if (FI <= 0.15) continue;
-    float Tb = boltT[s] * boltT[s];
+    float Tb = boltT[s];
     if (Tb < 0.004) continue;
     vec2 bg = boltG(uv, s);
     float fa = smoothstep(0.15, 0.7, FI);

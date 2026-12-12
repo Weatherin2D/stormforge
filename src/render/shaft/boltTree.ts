@@ -1,4 +1,4 @@
-/** Renderer4 bolt tree: midpoint-displacement channel + forks, in world metres. */
+/** Renderer5 bolt tree: midpoint-displacement channel + forks, in world metres. */
 
 import { isCgKind, type LightningKind } from "../../sim/FluidSolver";
 
@@ -11,6 +11,8 @@ export interface BoltSeg3 {
   bz: number;
   bright: number;
   width: number;
+  /** Seconds after the strike before this segment is drawn. */
+  born: number;
 }
 
 export interface BoltTree {
@@ -21,7 +23,75 @@ export interface BoltTree {
   strength: number;
 }
 
-const MAX_SEGS = 100;
+const MAX_SEGS = 240;
+
+/** Channel propagation time in seconds, from Renderer5. */
+export function boltGrowSeconds(kind: LightningKind): number {
+  if (kind === "spider" || kind === "anvil") return 1.1;
+  if (kind === "ic") return 0.12;
+  if (kind === "ribbon") return 0.09;
+  if (kind === "poscg") return 0.05;
+  if (kind === "ca" || kind === "sprite") return 0.05;
+  return 0.035;
+}
+
+export interface Renderer5Flash {
+  dur: number;
+  dk: number;
+  grow: number;
+  cc: number;
+  ccDec: number;
+  strokes: { at: number; amp: number }[];
+}
+
+/** Stroke train and continuing current from Renderer5, keyed by Stormforge kind. */
+export function renderer5Flash(
+  kind: LightningKind,
+  strength: number,
+  seed: number,
+): Renderer5Flash {
+  const R = mulberry32((seed * 1e9) | 0);
+  const s = Math.min(1, Math.max(0, strength));
+  const crawl = kind === "spider" || kind === "anvil";
+  const ic = kind === "ic" || kind === "sprite";
+  const dur = crawl ? 2.6 : kind === "poscg" ? 2 : kind === "ca" || kind === "ribbon" ? 1.4 : 1.5;
+  const dk = crawl ? 8 : kind === "poscg" ? 14 : ic ? 26 : kind === "ca" ? 20 : 22;
+  const grow = boltGrowSeconds(kind);
+  const cc = kind === "poscg" ? 0.55 : crawl || ic ? 0.1 : 0.12 + 0.25 * s;
+  const ccDec = kind === "poscg" ? 3 : crawl ? 2.5 : 5;
+  const gap: [number, number] =
+    kind === "poscg" ? [0.08, 0.12] : crawl ? [0.12, 0.16] : ic ? [0.03, 0.04] : [0.04, 0.09];
+  const n = crawl
+    ? 7 + Math.floor(R() * 3)
+    : kind === "poscg"
+      ? 1 + Math.floor(R() * 2)
+      : ic
+        ? 4 + Math.floor(R() * 4)
+        : kind === "ca" || kind === "ribbon"
+          ? 1 + Math.floor(R() * 3)
+          : 2 + Math.floor(R() * (2 + 4 * s));
+  const strokes: { at: number; amp: number }[] = [];
+  let t = 0;
+  for (let k = 0; k < n; k++) {
+    const amp = k
+      ? ic || crawl
+        ? 0.4 + 0.45 * R()
+        : 0.45 + 0.45 * R()
+      : 1;
+    strokes.push({ at: t, amp });
+    t += gap[0] + R() * gap[1];
+  }
+  return { dur, dk, grow, cc, ccDec, strokes };
+}
+
+export function renderer5Intensity(flash: Renderer5Flash, age: number): number {
+  let I = 0;
+  for (const stroke of flash.strokes) {
+    if (age >= stroke.at) I += stroke.amp * Math.exp(-(age - stroke.at) * flash.dk);
+  }
+  if (age >= 0 && age < 1.4) I += flash.cc * Math.exp(-age * flash.ccDec);
+  return I;
+}
 
 function mulberry32(seed: number): () => number {
   let a = seed | 0;
@@ -114,6 +184,7 @@ export function genBoltTree(
       bz: b[2],
       bright: br * (0.8 + 0.4 * R()),
       width: w * (0.85 + 0.3 * R()),
+      born: 0,
     });
   };
 
@@ -278,6 +349,21 @@ export function genBoltTree(
     lp[i * 4 + 2] = p[2];
     lp[i * 4 + 3] = w;
   });
+
+  const grow = boltGrowSeconds(kind);
+  let maxD = 1e-6;
+  for (const seg of segs) {
+    const dx = (seg.ax + seg.bx) * 0.5 - A[0];
+    const dy = (seg.ay + seg.by) * 0.5 - A[1];
+    const dz = (seg.az + seg.bz) * 0.5 - A[2];
+    maxD = Math.max(maxD, Math.hypot(dx, dy, dz));
+  }
+  for (const seg of segs) {
+    const dx = (seg.ax + seg.bx) * 0.5 - A[0];
+    const dy = (seg.ay + seg.by) * 0.5 - A[1];
+    const dz = (seg.az + seg.bz) * 0.5 - A[2];
+    seg.born = (Math.hypot(dx, dy, dz) / maxD) * grow;
+  }
 
   return {
     segs,

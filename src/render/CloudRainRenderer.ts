@@ -5,7 +5,7 @@ import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
 import type { VortexLevel } from "../sim/fieldPack";
 import type { OverlayField } from "./fields";
-import { brightness, course, type LightningCourse } from "./lightning";
+import { course, type LightningCourse } from "./lightning";
 import { createShapeNoise } from "./clouds/noiseTextures";
 import { shaftFragmentShader, shaftVertexShader } from "./shaft/shaftShader";
 import {
@@ -14,7 +14,10 @@ import {
   BOLT_SLOTS,
   BOLT_TEX_W,
   genBoltTree,
+  renderer5Flash,
+  renderer5Intensity,
   strikeColor,
+  type Renderer5Flash,
   type BoltTree,
 } from "./shaft/boltTree";
 
@@ -38,6 +41,7 @@ interface LiveBolt {
   course: LightningCourse;
   isCg: boolean;
   tree: BoltTree;
+  flash: Renderer5Flash;
 }
 
 /**
@@ -596,9 +600,8 @@ export class CloudRainRenderer {
       rng,
       extent,
     );
-    if (kind === "bead") c.end += 180 + rng() * 160;
-    if (kind === "sprite") c.end += 220 + rng() * 280;
-    const life = Math.max(0.25, (c.end / 1000) * this.boltLifeScale);
+    const flash = renderer5Flash(kind, Math.min(1, 0.7 + rng() * 0.3), rng());
+    const life = Math.max(0.25, flash.dur * this.boltLifeScale);
     const bright =
       (kind === "poscg" || kind === "anvil"
         ? 1.1 + Math.random() * 0.35
@@ -638,6 +641,7 @@ export class CloudRainRenderer {
         this.groundY,
         rng(),
       ),
+      flash,
     });
     // Cap concurrent channels so the 4 GPU slots stay readable.
     if (this.liveBolts.length > 12) {
@@ -647,7 +651,7 @@ export class CloudRainRenderer {
 
   lightningMarks(): { i: number; j: number; alpha: number; kind: LightningKind }[] {
     return this.liveBolts.map((b) => {
-      const pulse = brightness(b.course, b.isCg, b.age * 1000).main * b.brightness;
+      const pulse = renderer5Intensity(b.flash, b.age) * b.brightness;
       return {
         i: b.i,
         j: b.j,
@@ -661,7 +665,7 @@ export class CloudRainRenderer {
   private uploadFlashes(): void {
     const ranked = this.liveBolts
       .map((b) => {
-        const pulse = brightness(b.course, b.isCg, b.age * 1000).main * b.brightness;
+        const pulse = renderer5Intensity(b.flash, b.age) * b.brightness;
         return { b, pulse };
       })
       .filter((x) => x.pulse > 0.02)
@@ -696,7 +700,7 @@ export class CloudRainRenderer {
         continue;
       }
       const { b, pulse } = slot;
-      const gain = 0.55 + 0.9 * b.tree.strength;
+      const gain = (0.55 + 0.9 * b.tree.strength) * (b.kind === "sprite" ? 0.8 : 1);
       this.flashFI[i] = pulse * gain;
       this.flashFB[i].set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2]);
 
@@ -734,6 +738,15 @@ export class CloudRainRenderer {
       const off = this.flashOff[i];
       for (const seg of b.tree.segs) {
         if (n >= BOLT_SEGS_PER_SLOT) break;
+        const ag = b.age - seg.born;
+        if (ag < 0) {
+          n++;
+          continue;
+        }
+        const crawl = b.kind === "spider" || b.kind === "anvil";
+        const head = crawl
+          ? (0.35 + 1.1 * Math.exp(-ag * 7)) * Math.exp(-Math.max(0, b.age - b.flash.grow) * 1.6)
+          : 1;
         const a = project(seg.ax, seg.ay, seg.az);
         const c = project(seg.bx, seg.by, seg.bz);
         const pix = (off + n) * 4;
@@ -743,7 +756,7 @@ export class CloudRainRenderer {
           this.boltPixels[pix + 1] = a[1];
           this.boltPixels[pix + 2] = c[0];
           this.boltPixels[pix + 3] = c[1];
-          this.boltPixels[meta] = seg.bright;
+          this.boltPixels[meta] = seg.bright * head;
           this.boltPixels[meta + 1] = seg.width;
           x0 = Math.min(x0, a[0], c[0]);
           y0 = Math.min(y0, a[1], c[1]);
