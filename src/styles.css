@@ -2508,6 +2508,21 @@ label {
   color: var(--text);
 }
 
+.map2d-realistic {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.45rem;
+  font-size: 0.78rem;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.map2d-realistic input {
+  margin: 0;
+  accent-color: var(--accent, #7eb6d6);
+}
+
 .map2d-tabs {
   display: flex;
   flex-wrap: wrap;
