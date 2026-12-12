@@ -1,7 +1,12 @@
 import { getAdvanced, getToggles } from "./AdvancedSettings";
-import { stepBoltAway } from "./boltScale";
+import { holdBoltInCloud, stepBoltAway } from "./boltScale";
 import type { Grid3D } from "./Grid3D";
-import type { LightningCandidate, LightningKind, LightningStrike } from "./FluidSolver";
+import {
+  isCgKind,
+  type LightningCandidate,
+  type LightningKind,
+  type LightningStrike,
+} from "./FluidSolver";
 import { assignStormLightning, type StormLightningMemory } from "./lightningStorms";
 import type { SimFields } from "./InitFromSounding";
 import { TFromTheta } from "./thermo";
@@ -30,6 +35,33 @@ export function sampleProxyLightning(
   const stride = nxny > 40_000 ? 2 : 1;
   const stepAway = (i: number, j: number, minCells: number, extra: number) =>
     stepBoltAway(i, j, nx, ny, dx, dy, minCells, extra);
+  const cloudyCell = (ii: number, jj: number, kk: number) => {
+    const id = ii + nx * (jj + ny * kk);
+    return (
+      fields.qc[id] > 2.5e-5 ||
+      fields.qi[id] + fields.qs[id] + fields.qg[id] + fields.qh[id] > 3e-5 ||
+      fields.qr[id] > 2e-5
+    );
+  };
+  const cloudyCol = (ii: number, jj: number) => {
+    for (let kk = 1; kk < nz - 1; kk++) {
+      if (cloudyCell(ii, jj, kk)) return true;
+    }
+    return false;
+  };
+  const cloudLevel = (ii: number, jj: number, prefer: number) => {
+    let best = prefer;
+    let bestD = 1e9;
+    for (let kk = 1; kk < nz - 1; kk++) {
+      if (!cloudyCell(ii, jj, kk)) continue;
+      const d = Math.abs(kk - prefer);
+      if (d < bestD) {
+        best = kk;
+        bestD = d;
+      }
+    }
+    return best;
+  };
 
   for (let j = 0; j < ny; j += stride) {
     for (let i = 0; i < nx; i += stride) {
@@ -105,12 +137,12 @@ export function sampleProxyLightning(
             endK = 1;
             if ((anvil >= 1 || wMax < 12) && Math.random() < 0.82) {
               kind = "anvil";
-              const far = stepAway(i, j, 6, 8);
+              const far = stepAway(i, j, 3, 4);
               endI = far.i;
               endJ = far.j;
             } else {
               kind = "poscg";
-              const ground = stepAway(i, j, 2, 4);
+              const ground = stepAway(i, j, 1, 2);
               endI = ground.i;
               endJ = ground.j;
             }
@@ -119,7 +151,7 @@ export function sampleProxyLightning(
             polarity = 1;
             k = Math.max(kTop, Math.min(nz - 2, topK));
             endK = k;
-            const crawl = stepAway(i, j, 8, 10);
+            const crawl = stepAway(i, j, 4, 5);
             endI = crawl.i;
             endJ = crawl.j;
           }
@@ -129,19 +161,25 @@ export function sampleProxyLightning(
         polarity = Math.random() < 0.5 ? 1 : -1;
         k = Math.max(kMid, Math.min(nz - 3, topK));
         endK = Math.min(nz - 2, k + 3 + Math.floor(Math.random() * 3));
-        const air = stepAway(i, j, 1, 3);
+        const air = stepAway(i, j, 1, 1);
         endI = air.i;
         endJ = air.j;
       } else if (Math.random() < 0.62) {
         kind = "ribbon";
-        const icEnd = stepAway(i, j, 4, 6);
+        const icEnd = stepAway(i, j, 2, 3);
         endI = icEnd.i;
         endJ = icEnd.j;
       } else {
-        const icEnd = stepAway(i, j, 3, 5);
+        const icEnd = stepAway(i, j, 1, 3);
         endI = icEnd.i;
         endJ = icEnd.j;
       }
+
+      const held = holdBoltInCloud(i, j, endI, endJ, cloudyCol);
+      endI = held.i;
+      endJ = held.j;
+      k = cloudLevel(i, j, k);
+      if (!isCgKind(kind)) endK = cloudLevel(endI, endJ, endK);
 
       hits.push({
         i,

@@ -72,6 +72,9 @@ export class CloudRainRenderer {
   private unit = 1000 / 14;
   private boltUnit = 1000 / 14;
   private boltWidthScale = 1;
+  private surfH: Float32Array | null = null;
+  private surfNx = 0;
+  private surfNy = 0;
 
   private draggingLook = false;
   private lookX = 0;
@@ -286,12 +289,32 @@ export class CloudRainRenderer {
   setEnvironmentWind(_east: number, _north: number): void {}
   setCloudLook(_name: string): void {}
   setSurface(
-    _height: Float32Array | null,
+    height: Float32Array | null,
     _water: Float32Array | null,
-    _nx: number,
-    _ny: number,
+    nx: number,
+    ny: number,
     _cover?: { kind: Float32Array; soil: Float32Array; veg: Float32Array } | null,
-  ): void {}
+  ): void {
+    if (height && nx > 0 && ny > 0 && height.length >= nx * ny) {
+      this.surfH = height;
+      this.surfNx = nx;
+      this.surfNy = ny;
+    } else {
+      this.surfH = null;
+      this.surfNx = 0;
+      this.surfNy = 0;
+    }
+  }
+
+  /** World Y of the ground or terrain under a bolt. */
+  private surfaceYAt(x: number, z: number): number {
+    if (!this.surfH || this.surfNx < 1 || this.surfNy < 1) return this.groundY;
+    const xn = this.spanX > 0 ? x / this.spanX + 0.5 : 0.5;
+    const yn = this.spanZ > 0 ? -z / this.spanZ + 0.5 : 0.5;
+    const i = Math.min(this.surfNx - 1, Math.max(0, Math.floor(xn * this.surfNx)));
+    const j = Math.min(this.surfNy - 1, Math.max(0, Math.floor(yn * this.surfNy)));
+    return this.groundY + Math.max(0, this.surfH[i + j * this.surfNx] ?? 0);
+  }
   updateGroundCover(_bytes: Uint8Array): void {}
   updateSwath(_pack: (out: Uint8Array) => void): void {}
   updateColdPool(_pack: (out: Uint8Array) => void): void {}
@@ -577,14 +600,14 @@ export class CloudRainRenderer {
     };
     const isCg = isCgKind(kind);
     const endX = hit.endX ?? hit.x;
-    const endY =
-      hit.endY ??
-      (kind === "sprite"
-        ? hit.y + Math.max(900, this.boltUnit * 8)
-        : isCg
-          ? this.groundY + 2
-          : hit.y);
     const endZ = hit.endZ ?? hit.z;
+    const strikeY = this.surfaceYAt(endX, endZ);
+    const endY = isCg
+      ? strikeY + 1
+      : (hit.endY ??
+        (kind === "sprite"
+          ? hit.y + Math.max(900, this.boltUnit * 8)
+          : hit.y));
     const extent = Math.hypot(endX - hit.x, endY - hit.y, endZ - hit.z);
     const flashKind =
       kind === "spider" ? "SPIDER" : isCg ? "CG" : "IC";
@@ -638,7 +661,7 @@ export class CloudRainRenderer {
         Math.min(1, bright / 1.4),
         kind,
         this.boltUnit,
-        this.groundY,
+        isCg ? strikeY : this.groundY,
         rng(),
         this.boltWidthScale,
       ),

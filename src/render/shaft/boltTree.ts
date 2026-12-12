@@ -105,14 +105,17 @@ export function genBoltTree(
   const s = Math.min(1, Math.max(0, strength));
   const ic = !isCgKind(kind) && kind !== "spider";
   const segs: BoltSeg3[] = [];
+  const cg = isCgKind(kind);
   const add = (a: P3, b: P3, br: number, w: number) => {
     if (segs.length >= MAX_SEGS) return;
+    const ay = cg ? Math.max(groundY, a[1]) : a[1];
+    const by = cg ? Math.max(groundY, b[1]) : b[1];
     segs.push({
       ax: a[0],
-      ay: a[1],
+      ay,
       az: a[2],
       bx: b[0],
-      by: b[1],
+      by,
       bz: b[2],
       bright: br * (0.8 + 0.4 * R()),
       width: w * W * (0.85 + 0.3 * R()),
@@ -123,7 +126,7 @@ export function genBoltTree(
   const sprite = kind === "sprite";
   const B: P3 = sprite
     ? [end[0], Math.max(A[1] + 3.5 * U, end[1]), end[2]]
-    : [end[0], kind === "ca" ? end[1] : Math.max(groundY, end[1]), end[2]];
+    : [end[0], kind === "ca" ? end[1] : cg ? groundY : Math.max(groundY, end[1]), end[2]];
   const len = Math.max(1e-3, Math.hypot(B[0] - A[0], B[1] - A[1], B[2] - A[2]));
 
   const main: P3[] = [A];
@@ -146,7 +149,10 @@ export function genBoltTree(
   } else if (kind === "ribbon") {
     chain(R, A, B, len * 0.16, 6, main, 0.28);
   } else {
-    chain(R, A, B, len * (ic ? 0.22 : 0.2), 7, main);
+    chain(R, A, B, len * (ic ? 0.12 : 0.16), 7, main);
+  }
+  if (cg && main.length) {
+    main[main.length - 1] = [B[0], groundY, B[2]];
   }
 
   const mainW =
@@ -219,10 +225,12 @@ export function genBoltTree(
         d[2] * 0.4 + (R() - 0.5) * 1.8,
       ];
     }
+    const reach = kind === "spider" ? 0.58 : ic ? 0.46 : cg ? 0.72 : 0.7;
     const bl =
       (kind === "spider" ? 2.2 + R() * 4.5 : sprite ? 1.2 + R() * 2.4 : 1.5 + R() * 3) *
       (0.6 + 0.8 * s) *
-      U;
+      U *
+      reach;
     const E = branchOut(R, add, P0, v, bl, sprite || kind === "ca" ? A[1] - 8 * U : groundY, U, sprite ? 0.28 : 0.55, sprite ? 0.35 : 0.65, kind === "spider" ? 3 : 4);
     tips.push(E);
     if (!sprite && R() < (kind === "spider" ? 0.8 : 0.65)) {
@@ -236,7 +244,10 @@ export function genBoltTree(
   for (let k = 0; k < twigN; k++) {
     const P0 = main[1 + Math.floor(R() * Math.max(1, main.length - 2))] ?? A;
     const an = R() * 6.283;
-    const l = (kind === "spider" ? 0.7 + R() * 1.4 : 0.4 + R() * 0.9) * U;
+    const l =
+      (kind === "spider" ? 0.7 + R() * 1.4 : 0.4 + R() * 0.9) *
+      U *
+      (kind === "spider" ? 0.62 : ic ? 0.5 : 0.75);
     const E: P3 = [
       P0[0] + Math.cos(an) * l,
       sprite || kind === "ca"

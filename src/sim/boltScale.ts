@@ -34,3 +34,23 @@ export function boltResolutionScale(dx: number, dy: number): number {
   const cell = Math.max(1, Math.min(dx, dy));
   return Math.min(1.2, Math.max(0.32, BOLT_REF_CELL_M / cell));
 }
+
+/** Walk an endpoint back toward the origin until its column is inside cloud. */
+export function holdBoltInCloud(
+  i: number,
+  j: number,
+  endI: number,
+  endJ: number,
+  cloudy: (i: number, j: number) => boolean,
+): { i: number; j: number } {
+  let x = endI;
+  let y = endJ;
+  const guard = Math.abs(endI - i) + Math.abs(endJ - j) + 2;
+  for (let n = 0; n < guard; n++) {
+    if (cloudy(x, y)) return { i: x, j: y };
+    if (x === i && y === j) break;
+    if (x !== i) x += x < i ? 1 : -1;
+    if (y !== j) y += y < j ? 1 : -1;
+  }
+  return { i, j };
+}

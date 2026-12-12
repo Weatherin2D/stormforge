@@ -23,7 +23,7 @@ import {
   assignStormLightning,
   type StormLightningMemory,
 } from "./lightningStorms";
-import { stepBoltAway } from "./boltScale";
+import { holdBoltInCloud, stepBoltAway } from "./boltScale";
 import { volumeDisplaySize } from "./Grid3D";
 import {
   RadiationOptions,
@@ -2212,6 +2212,33 @@ export class FluidSolver implements SimBackend {
         const clampJ = (v: number) => Math.max(0, Math.min(ny - 1, v));
         const stepAway = (minCells: number, extra: number) =>
           stepBoltAway(i, j, nx, ny, dx, dy, minCells, extra);
+        const cloudyCell = (ii: number, jj: number, kk: number) => {
+          const id = ii + nx * (jj + ny * kk);
+          return (
+            f.qc[id] > 2.5e-5 ||
+            f.qi[id] + f.qs[id] + f.qg[id] + f.qh[id] > 3e-5 ||
+            f.qr[id] > 2e-5
+          );
+        };
+        const cloudyCol = (ii: number, jj: number) => {
+          for (let kk = 1; kk < nz - 1; kk++) {
+            if (cloudyCell(ii, jj, kk)) return true;
+          }
+          return false;
+        };
+        const cloudLevel = (ii: number, jj: number, prefer: number) => {
+          let best = prefer;
+          let bestD = 1e9;
+          for (let kk = 1; kk < nz - 1; kk++) {
+            if (!cloudyCell(ii, jj, kk)) continue;
+            const d = Math.abs(kk - prefer);
+            if (d < bestD) {
+              best = kk;
+              bestD = d;
+            }
+          }
+          return best;
+        };
         r -= wIc;
         if (r > 0) {
           r -= wNeg;
@@ -2228,12 +2255,12 @@ export class FluidSolver implements SimBackend {
               endK = 1;
               if ((anvil >= 1 || wMax < 12) && Math.random() < 0.82) {
                 kind = "anvil";
-                const far = stepAway(6, 8);
+                const far = stepAway(3, 4);
                 endI = far.i;
                 endJ = far.j;
               } else {
                 kind = "poscg";
-                const ground = stepAway(2, 4);
+                const ground = stepAway(1, 2);
                 endI = ground.i;
                 endJ = ground.j;
               }
@@ -2242,7 +2269,7 @@ export class FluidSolver implements SimBackend {
               polarity = 1;
               k = Math.max(kPosU, Math.min(nz - 2, topK));
               endK = k;
-              const crawl = stepAway(8, 10);
+              const crawl = stepAway(4, 5);
               let ci = i;
               let cj = j;
               const di = Math.sign(crawl.i - i) || (Math.random() < 0.5 ? -1 : 1);
@@ -2252,14 +2279,15 @@ export class FluidSolver implements SimBackend {
                 Math.round(Math.hypot(crawl.i - i, crawl.j - j)),
               );
               for (let s = 0; s < steps; s++) {
-                let bestI = clampI(ci + di);
-                let bestJ = clampJ(cj + dj);
+                let bestI = ci;
+                let bestJ = cj;
                 let bestC = -1e9;
                 for (let oj = -1; oj <= 1; oj++) {
                   for (let oi = -1; oi <= 1; oi++) {
                     const ni = clampI(ci + di + oi);
                     const nj = clampJ(cj + dj + oj);
                     if (ni === ci && nj === cj) continue;
+                    if (!cloudyCol(ni, nj)) continue;
                     const cq = q[ni + nx * (nj + ny * k)];
                     if (cq > bestC) {
                       bestC = cq;
@@ -2268,6 +2296,7 @@ export class FluidSolver implements SimBackend {
                     }
                   }
                 }
+                if (bestI === ci && bestJ === cj) break;
                 ci = bestI;
                 cj = bestJ;
               }
@@ -2280,19 +2309,25 @@ export class FluidSolver implements SimBackend {
           polarity = qUpper >= -qMid ? 1 : -1;
           k = Math.max(kNeg, Math.min(nz - 3, topK));
           endK = Math.min(nz - 2, k + 3 + Math.floor(Math.random() * 3));
-          const air = stepAway(1, 3);
+          const air = stepAway(1, 1);
           endI = air.i;
           endJ = air.j;
         } else if (Math.random() < 0.62) {
           kind = "ribbon";
-          const icEnd = stepAway(4, 6);
+          const icEnd = stepAway(2, 3);
           endI = icEnd.i;
           endJ = icEnd.j;
         } else {
-          const icEnd = stepAway(3, 5);
+          const icEnd = stepAway(1, 3);
           endI = icEnd.i;
           endJ = icEnd.j;
         }
+
+        const held = holdBoltInCloud(i, j, endI, endJ, cloudyCol);
+        endI = held.i;
+        endJ = held.j;
+        k = cloudLevel(i, j, k);
+        if (!isCgKind(kind)) endK = cloudLevel(endI, endJ, endK);
 
         hits.push({
           i,
