@@ -40,6 +40,11 @@ interface StepMsg {
   wall: number;
 }
 
+interface FlashMsg {
+  type: "flash";
+  wall: number;
+}
+
 interface ViewMsg {
   type: "view";
   wantVolume: boolean;
@@ -81,6 +86,20 @@ function frontPositions(): DrawnFront[] {
 /** Last full hydrometeor scan — reused when the volume was not repacked. */
 let cachedStats = { cloudMax: 0, rainMax: 0, cloudMass: 0 };
 let statsAge = 0;
+/** Wall clock of the last display-lightning roll. */
+let lastLightningMs = 0;
+
+/** Flash chance uses wall seconds since the previous roll, on any publish. */
+function rollWallLightning(): LightningStrike[] {
+  if (!solver) return [];
+  const now = performance.now();
+  const dt = lastLightningMs
+    ? Math.min(0.3, Math.max(0, (now - lastLightningMs) / 1000))
+    : 1 / 60;
+  lastLightningMs = now;
+  if (dt <= 0) return [];
+  return asLive(solver).rollDisplayLightning(dt);
+}
 
 function asLive(s: LiveSolver): {
   prepareView(): void;
@@ -225,9 +244,39 @@ async function buildSolver(
   return buildCpuSolver(grid, sounding, opts);
 }
 
+let handleChain = Promise.resolve();
+let handling = false;
+let lightningPaused = false;
 self.onmessage = (ev: MessageEvent) => {
-  void handleMessage(ev.data);
+  handleChain = handleChain
+    .then(async () => {
+      handling = true;
+      try {
+        await handleMessage(ev.data);
+      } finally {
+        handling = false;
+      }
+    })
+    .catch((err) => {
+      handling = false;
+      console.error("Stormforge worker message failed", err);
+    });
 };
+
+/** Roll display lightning on the wall clock, even when no sim step is due. */
+setInterval(() => {
+  if (!solver || lightningPaused || handling) return;
+  try {
+    const strikes = rollWallLightning();
+    if (!strikes.length) return;
+    (self as unknown as { postMessage(message: unknown): void }).postMessage({
+      type: "ltg",
+      strikes,
+    });
+  } catch (err) {
+    console.error("Stormforge lightning tick failed", err);
+  }
+}, 16);
 
 async function handleMessage(msg: unknown): Promise<void> {
   const data = msg as
@@ -251,10 +300,12 @@ async function handleMessage(msg: unknown): Promise<void> {
     | { type: "bubble"; strength: number }
     | { type: "radiation"; radiation: Partial<RadiationOptions> }
     | { type: "clock"; paused: boolean }
+    | { type: "ltgPause"; paused: boolean }
     | { type: "synoptic"; setup: SynopticSetup }
     | { type: "followStorm"; on: boolean }
     | StepMsg
-    | ViewMsg;
+    | ViewMsg
+    | FlashMsg;
 
   if (data.type === "rebuild") {
     try {
@@ -266,6 +317,8 @@ async function handleMessage(msg: unknown): Promise<void> {
       solver.hydrostatic = hydro;
       cachedStats = { cloudMax: 0, rainMax: 0, cloudMass: 0 };
       statsAge = 99;
+      lastLightningMs = 0;
+      lightningPaused = false;
       publish({
         volume: null,
         map: null,
@@ -292,7 +345,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     return;
   }
   if (!solver) {
-    if (data.type === "step" || data.type === "view") {
+    if (data.type === "step" || data.type === "view" || data.type === "flash") {
       (self as unknown as { postMessage(message: unknown): void }).postMessage({
         type: "error",
         message: "Physics is not ready.",
@@ -317,6 +370,11 @@ async function handleMessage(msg: unknown): Promise<void> {
     solver.clockPaused = data.paused;
     return;
   }
+  if (data.type === "ltgPause") {
+    lightningPaused = !!data.paused;
+    if (!lightningPaused) lastLightningMs = 0;
+    return;
+  }
   if (data.type === "synoptic") {
     solver.setSynoptic(data.setup);
     return;
@@ -339,11 +397,35 @@ async function handleMessage(msg: unknown): Promise<void> {
         map: null,
         mapId: null,
         winds: null,
-        strikes: live.rollDisplayLightning(data.wall),
+        strikes: [],
         refreshStats: false,
       });
     } catch (err) {
       console.error("Stormforge step failed", err);
+      publish({
+        volume: null,
+        map: null,
+        mapId: null,
+        winds: null,
+        strikes: [],
+        refreshStats: false,
+      });
+    }
+    return;
+  }
+  if (data.type === "flash") {
+    try {
+      const live = asLive(solver);
+      publish({
+        volume: null,
+        map: null,
+        mapId: null,
+        winds: null,
+        strikes: rollWallLightning(),
+        refreshStats: false,
+      });
+    } catch (err) {
+      console.error("Stormforge lightning roll failed", err);
       publish({
         volume: null,
         map: null,

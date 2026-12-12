@@ -20,12 +20,9 @@ export class LightVolume {
 
   constructor(nx: number, ny: number, nz: number, shared: Record<string, THREE.IUniform>, density: THREE.Texture) {
     this.layers = nz
-    // Prefer half-float on desktop (Electron / discrete GPU) to cut banding;
-    // fall back to 8-bit for broader WebGL2 coverage.
-    const gl = document.createElement('canvas').getContext('webgl2')
-    const halfOk = !!gl?.getExtension('EXT_color_buffer_float') || !!gl?.getExtension('EXT_color_buffer_half_float')
-    const type = halfOk ? THREE.HalfFloatType : THREE.UnsignedByteType
-    this.target = new THREE.WebGL3DRenderTarget(nx, ny, nz, { depthBuffer: false, type, format: THREE.RGBAFormat })
+    // 8-bit: every WebGL2 device can render to a 3D target. Half-float 3D RTs
+    // are flaky across Electron/GPU combos and can abort setGrid entirely.
+    this.target = new THREE.WebGL3DRenderTarget(nx, ny, nz, { depthBuffer: false, type: THREE.UnsignedByteType, format: THREE.RGBAFormat })
     const t = this.target.texture
     t.minFilter = t.magFilter = THREE.LinearFilter; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.wrapR = THREE.ClampToEdgeWrapping; t.generateMipmaps = false
     // Stormforge boxes are metres; the MeteoLAB fragment assumes km (60 km sun

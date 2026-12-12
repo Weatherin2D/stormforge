@@ -12,9 +12,9 @@ export interface CreatorLevel {
   s: number;
   /** Height AGL (m), filled by hydrostatic integration. */
   z?: number;
-  /** u wind (m/s). */
+  /** u wind (kt) — same units as s; filled by integrateLevels / hodograph. */
   u?: number;
-  /** v wind (m/s). */
+  /** v wind (kt) — same units as s; filled by integrateLevels / hodograph. */
   v?: number;
 }
 

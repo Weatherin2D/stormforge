@@ -116,14 +116,15 @@ void main(){
     alpha *= mix(0.9, 0.95, m);
   }
   // Soft depth fade against the scene depth buffer (terrain / trees).
-  if (uSoftParticles > 0.5) {
-    vec2 uv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+  // Skip when depth is unbound — a missing sampler must not zero precip.
+  if (uSoftParticles > 0.5 && uResolution.x > 1.5) {
+    vec2 uv = gl_FragCoord.xy / uResolution;
     float sceneZ = texture2D(uDepth, uv).r;
     float particleZ = gl_FragCoord.z;
     float sceneLin = linearDepth(sceneZ);
     float partLin = linearDepth(particleZ);
     float soft = smoothstep(0.0, 18.0, sceneLin - partLin);
-    alpha *= soft;
+    alpha *= clamp(soft, 0.15, 1.0);
     if (alpha < 0.02) discard;
   }
   gl_FragColor = vec4(col, alpha);

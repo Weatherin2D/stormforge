@@ -1559,7 +1559,7 @@ export class Radar2DView {
         ctx.strokeStyle = `rgba(255, 72, 96, ${a})`;
         ctx.lineWidth = 1.5;
         ctx.stroke();
-      } else if (m.kind === "ic") {
+      } else if (m.kind === "ic" || m.kind === "ribbon" || m.kind === "ca") {
         ctx.beginPath();
         for (let n = 0; n < 8; n++) {
           const r = n % 2 === 0 ? 8 : 3.2;
@@ -1593,7 +1593,7 @@ export class Radar2DView {
         ctx.strokeStyle = `rgba(180, 200, 240, ${a * 0.85})`;
         ctx.lineWidth = 1.1;
         ctx.stroke();
-      } else if (m.kind === "poscg") {
+      } else if (m.kind === "poscg" || m.kind === "anvil") {
         ctx.beginPath();
         ctx.moveTo(0, -9);
         ctx.lineTo(-5, -1);
@@ -2085,15 +2085,17 @@ export class Radar2DView {
     const wind = spdDirFromUv(lv[o + 4] || 0, lv[o + 5] || 0);
     const t = lv[o + 2];
     const td = Math.min(t, lv[o + 3]);
+    // Probe winds are m/s; CreatorLevel u/v/s are knots for the hodograph.
+    const kt = 1.943844;
     return {
       z: lv[o],
       p: lv[o + 1],
       T: t,
       Td: td,
       d: wind.dir,
-      s: wind.spd * 1.943844,
-      u: lv[o + 4],
-      v: lv[o + 5],
+      s: wind.spd * kt,
+      u: (lv[o + 4] || 0) * kt,
+      v: (lv[o + 5] || 0) * kt,
     };
   }
 

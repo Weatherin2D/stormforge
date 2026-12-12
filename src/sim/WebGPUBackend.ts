@@ -41,6 +41,7 @@ import { applySynopticPattern } from "./synopticForcing";
 import { stepSlowColumnPhysics } from "./boundaryLayer";
 import { WebGPUDevice } from "./WebGPUDevice";
 import type { LightningStrike } from "./FluidSolver";
+import { rollProxyLightning } from "./proxyLightning";
 import { volumeDisplaySize } from "./Grid3D";
 import { bindColumnFloor, bindSurfaceDraw } from "./surface";
 import {
@@ -650,14 +651,24 @@ const KERNELS: Record<string, KernelSpec> = {
 };
 
 /**
- * Storm-scale flat domains run on WebGPU; hydrostatic / painted terrain / nest
- * stay on the CPU FluidSolver until those paths reach parity.
+ * Live WebGPU gate. Kept off for shipping: several compute kernels bind more
+ * storage buffers than the WebGPU minimum (8) / common desktop limit (~10),
+ * so dispatches fail validation and the sim never forms cloud. Re-enable only
+ * after kernels are packed to ≤8 storage bindings and a cloud-forming smoke
+ * passes in-browser.
+ */
+export const LIVE_WEBGPU_ENABLED = false;
+
+/**
+ * Storm-scale flat domains *may* run on WebGPU when LIVE_WEBGPU_ENABLED;
+ * hydrostatic / painted terrain / nest stay on the CPU FluidSolver.
  */
 export function preferWebGpuSolver(
   grid: { dx: number; dy: number },
   hydrostatic: HydrostaticMode,
   surface?: SurfaceSpec | null,
 ): boolean {
+  if (!LIVE_WEBGPU_ENABLED) return false;
   const isHydro =
     hydrostatic === "on" ||
     (hydrostatic === "auto" && Math.min(grid.dx, grid.dy) > 4000);
@@ -1373,8 +1384,8 @@ export class WebGPUBackend implements SimBackend {
     }
     return { cloudMax, rainMax, cloudMass };
   }
-  rollLightning(_dt: number): LightningStrike[] {
-    return [];
+  rollLightning(dt: number): LightningStrike[] {
+    return rollProxyLightning(this.grid, this.fields, dt);
   }
 
   /** Display-path shims so the live worker can treat GPU like FluidSolver. */
@@ -1392,8 +1403,8 @@ export class WebGPUBackend implements SimBackend {
   groundCoverOffset(): { east: number; north: number } {
     return this.frameOffset();
   }
-  rollDisplayLightning(_dt: number): LightningStrike[] {
-    return [];
+  rollDisplayLightning(dt: number): LightningStrike[] {
+    return this.rollLightning(dt);
   }
   getNestRect(): null {
     return null;

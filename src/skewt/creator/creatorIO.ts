@@ -83,15 +83,17 @@ export function tryParseStormforge(t: string): CreatorLevel[] | null {
     const parts = lines[i].split(/[\s,;]+/).map(Number);
     if (parts.length < 6 || parts.some((n) => Number.isNaN(n))) continue;
     const [z, pHpa, tC, tdC, u, v] = parts;
+    // Stormforge CSV stores u/v in m/s; creator keeps them in knots.
+    const spdKt = Math.hypot(u, v) / KT;
     rows.push({
       p: pHpa,
       T: tC,
       Td: Math.min(tdC, tC),
       d: dirOf(u, v),
-      s: Math.hypot(u, v) / KT,
+      s: spdKt,
       z,
-      u,
-      v,
+      u: u / KT,
+      v: v / KT,
     });
   }
   return rows.length >= 3 ? rows : null;
