@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { boltResolutionScale } from "../sim/boltScale";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
 import { isCgKind, type LightningKind } from "../sim/FluidSolver";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
@@ -69,6 +70,8 @@ export class CloudRainRenderer {
   private boxMin = new THREE.Vector3(-500, -500, -500);
   private boxMax = new THREE.Vector3(500, 500, 500);
   private unit = 1000 / 14;
+  private boltUnit = 1000 / 14;
+  private boltWidthScale = 1;
 
   private draggingLook = false;
   private lookX = 0;
@@ -425,6 +428,8 @@ export class CloudRainRenderer {
     this.boxMin.set(-sx / 2, this.groundY, -sz / 2);
     this.boxMax.set(sx / 2, this.groundY + height, sz / 2);
     this.unit = height / 14;
+    this.boltWidthScale = boltResolutionScale(grid.dx, grid.dy);
+    this.boltUnit = this.unit * this.boltWidthScale;
 
     if (this.volumeTex) {
       this.volumeTex.dispose();
@@ -575,7 +580,7 @@ export class CloudRainRenderer {
     const endY =
       hit.endY ??
       (kind === "sprite"
-        ? hit.y + Math.max(1800, this.unit * 8)
+        ? hit.y + Math.max(900, this.boltUnit * 8)
         : isCg
           ? this.groundY + 2
           : hit.y);
@@ -632,9 +637,10 @@ export class CloudRainRenderer {
         [endX, endY, endZ],
         Math.min(1, bright / 1.4),
         kind,
-        this.unit,
+        this.boltUnit,
         this.groundY,
         rng(),
+        this.boltWidthScale,
       ),
     });
     // Cap concurrent channels so the 4 GPU slots stay readable.

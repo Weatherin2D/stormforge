@@ -97,9 +97,11 @@ export function genBoltTree(
   unit: number,
   groundY: number,
   seed: number,
+  widthScale = 1,
 ): BoltTree {
   const R = mulberry32((seed * 1e9) | 0);
   const U = Math.max(unit, 1);
+  const W = Math.max(0.28, widthScale);
   const s = Math.min(1, Math.max(0, strength));
   const ic = !isCgKind(kind) && kind !== "spider";
   const segs: BoltSeg3[] = [];
@@ -113,7 +115,7 @@ export function genBoltTree(
       by: b[1],
       bz: b[2],
       bright: br * (0.8 + 0.4 * R()),
-      width: w * (0.85 + 0.3 * R()),
+      width: w * W * (0.85 + 0.3 * R()),
     });
   };
 

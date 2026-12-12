@@ -23,6 +23,7 @@ import {
   assignStormLightning,
   type StormLightningMemory,
 } from "./lightningStorms";
+import { stepBoltAway } from "./boltScale";
 import { volumeDisplaySize } from "./Grid3D";
 import {
   RadiationOptions,
@@ -2099,7 +2100,7 @@ export class FluidSolver implements SimBackend {
   private collectLightningCandidates(): LightningCandidate[] {
     const lightningTog = getToggles();
     if (!lightningTog.enableLightning) return [];
-    const { nx, ny, nz, dz } = this.grid;
+    const { nx, ny, nz, dz, dx, dy } = this.grid;
     const f = this.fields;
     const nxny = nx * ny;
     const q = this.charge;
@@ -2209,14 +2210,8 @@ export class FluidSolver implements SimBackend {
         let endK = Math.max(kNeg + 4, kPosU, Math.min(nz - 2, topK));
         const clampI = (v: number) => Math.max(0, Math.min(nx - 1, v));
         const clampJ = (v: number) => Math.max(0, Math.min(ny - 1, v));
-        const stepAway = (minCells: number, extra: number) => {
-          const cells = minCells + Math.floor(Math.random() * extra);
-          const ang = Math.random() * Math.PI * 2;
-          return {
-            i: clampI(i + Math.round(Math.cos(ang) * cells)),
-            j: clampJ(j + Math.round(Math.sin(ang) * cells)),
-          };
-        };
+        const stepAway = (minCells: number, extra: number) =>
+          stepBoltAway(i, j, nx, ny, dx, dy, minCells, extra);
         r -= wIc;
         if (r > 0) {
           r -= wNeg;
@@ -2253,8 +2248,8 @@ export class FluidSolver implements SimBackend {
               const di = Math.sign(crawl.i - i) || (Math.random() < 0.5 ? -1 : 1);
               const dj = Math.sign(crawl.j - j) || (Math.random() < 0.5 ? -1 : 1);
               const steps = Math.max(
-                8,
-                Math.abs(crawl.i - i) + Math.abs(crawl.j - j),
+                3,
+                Math.round(Math.hypot(crawl.i - i, crawl.j - j)),
               );
               for (let s = 0; s < steps; s++) {
                 let bestI = clampI(ci + di);

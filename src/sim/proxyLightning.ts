@@ -1,4 +1,5 @@
 import { getAdvanced, getToggles } from "./AdvancedSettings";
+import { stepBoltAway } from "./boltScale";
 import type { Grid3D } from "./Grid3D";
 import type { LightningCandidate, LightningKind, LightningStrike } from "./FluidSolver";
 import { assignStormLightning, type StormLightningMemory } from "./lightningStorms";
@@ -23,20 +24,12 @@ export function sampleProxyLightning(
     };
   }
 
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, dz, dx, dy } = grid;
   const nxny = nx * ny;
   const hits: LightningCandidate[] = [];
   const stride = nxny > 40_000 ? 2 : 1;
-  const clampI = (v: number) => Math.max(0, Math.min(nx - 1, v));
-  const clampJ = (v: number) => Math.max(0, Math.min(ny - 1, v));
-  const stepAway = (i: number, j: number, minCells: number, extra: number) => {
-    const cells = minCells + Math.floor(Math.random() * extra);
-    const ang = Math.random() * Math.PI * 2;
-    return {
-      i: clampI(i + Math.round(Math.cos(ang) * cells)),
-      j: clampJ(j + Math.round(Math.sin(ang) * cells)),
-    };
-  };
+  const stepAway = (i: number, j: number, minCells: number, extra: number) =>
+    stepBoltAway(i, j, nx, ny, dx, dy, minCells, extra);
 
   for (let j = 0; j < ny; j += stride) {
     for (let i = 0; i < nx; i += stride) {
