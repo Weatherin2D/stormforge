@@ -866,11 +866,11 @@ export class CloudRainRenderer {
     };
     const setMoveKey = (code: string, downKey: boolean): boolean => {
       switch (code) {
-        case "KeyW":
+        case "KeyS":
         case "ArrowUp":
           this.moveKeys.forward = downKey;
           return true;
-        case "KeyS":
+        case "KeyW":
         case "ArrowDown":
           this.moveKeys.back = downKey;
           return true;
