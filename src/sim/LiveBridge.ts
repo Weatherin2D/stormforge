@@ -78,6 +78,8 @@ export class LiveBridge {
   failed: string | null = null;
   state: LiveState | null = null;
   onState: ((state: LiveState) => void) | null = null;
+  /** Wall-clock strikes, independent of step/view replies. */
+  onLightning: ((strikes: LightningStrike[]) => void) | null = null;
   /** Last reported backend from the worker. */
   solverKind: "cpu" | "gpu" | null = null;
   onSolverKind: ((
@@ -108,6 +110,11 @@ export class LiveBridge {
       if (data?.type === "solver" && (data.kind === "cpu" || data.kind === "gpu")) {
         this.solverKind = data.kind;
         this.onSolverKind?.(data.kind, data.volumeCaps);
+        return;
+      }
+      if (data?.type === "ltg") {
+        const strikes = (ev.data as { strikes?: LightningStrike[] }).strikes ?? [];
+        if (strikes.length) this.onLightning?.(strikes);
         return;
       }
       if (data?.type === "error") {
@@ -183,6 +190,11 @@ export class LiveBridge {
 
   clock(paused: boolean): void {
     this.worker.postMessage({ type: "clock", paused });
+  }
+
+  /** Pause or resume wall-clock lightning without touching the physics lock. */
+  lightning(paused: boolean): void {
+    this.worker.postMessage({ type: "ltgPause", paused });
   }
 
   /** Replace the synoptic pattern of the running simulation. */

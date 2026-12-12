@@ -486,12 +486,8 @@ export class App {
 
   private setPaused(paused: boolean): void {
     this.paused = paused;
-    if (!paused) {
-      // Resume from a clean lightning clock so a pause cannot drain the
-      // next roll or leave the worker busy with leftover flash jobs.
-      this.lightningWall = 0;
-      this.liveLastKind = this.liveLastKind === "flash" ? "" : this.liveLastKind;
-    }
+    this.live?.lightning(paused);
+    if (!paused) this.lightningWall = 0;
     this.syncPauseButton();
   }
 
@@ -2026,6 +2022,7 @@ export class App {
     if (!this.live) {
       this.live = new LiveBridge();
       this.live.onState = (state) => this.consumeLive(state);
+      this.live.onLightning = (strikes) => this.queueStrikes(strikes, 0.04);
       this.live.onSolverKind = (kind, volumeCaps) => {
         this.setSolverBadge(kind);
         if (!volumeCaps || !this.solver || !this.renderer) return;
@@ -2207,12 +2204,6 @@ export class App {
     if (st.vortex) {
       this.renderer.updateVortex(unpackVortexLevels(st.vortex));
     }
-    const nowMs = performance.now();
-    const windowSec = this.lastStrikePublishAt
-      ? Math.min(0.3, Math.max(0.012, (nowMs - this.lastStrikePublishAt) / 1000))
-      : this.lightningWindow;
-    this.lastStrikePublishAt = nowMs;
-    this.queueStrikes(st.strikes ?? [], windowSec);
     this.syncSunUi(true);
     this.updateStatsLine(false);
   }
@@ -2220,7 +2211,7 @@ export class App {
   private queueStrikes(strikes: LightningStrike[], windowSec: number): void {
     if (!strikes.length) return;
     const now = performance.now();
-    const span = Math.max(16, Math.min(220, windowSec * 1000));
+    const span = Math.max(8, Math.min(80, windowSec * 1000));
     for (const hit of strikes) {
       if (this.lightningFreq < 1 && Math.random() >= this.lightningFreq) continue;
       this.pendingStrikes.push({ hit, at: now + Math.random() * span });

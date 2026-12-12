@@ -245,13 +245,38 @@ async function buildSolver(
 }
 
 let handleChain = Promise.resolve();
+let handling = false;
+let lightningPaused = false;
 self.onmessage = (ev: MessageEvent) => {
   handleChain = handleChain
-    .then(() => handleMessage(ev.data))
+    .then(async () => {
+      handling = true;
+      try {
+        await handleMessage(ev.data);
+      } finally {
+        handling = false;
+      }
+    })
     .catch((err) => {
+      handling = false;
       console.error("Stormforge worker message failed", err);
     });
 };
+
+/** Roll display lightning on the wall clock, even when no sim step is due. */
+setInterval(() => {
+  if (!solver || lightningPaused || handling) return;
+  try {
+    const strikes = rollWallLightning();
+    if (!strikes.length) return;
+    (self as unknown as { postMessage(message: unknown): void }).postMessage({
+      type: "ltg",
+      strikes,
+    });
+  } catch (err) {
+    console.error("Stormforge lightning tick failed", err);
+  }
+}, 16);
 
 async function handleMessage(msg: unknown): Promise<void> {
   const data = msg as
@@ -275,6 +300,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     | { type: "bubble"; strength: number }
     | { type: "radiation"; radiation: Partial<RadiationOptions> }
     | { type: "clock"; paused: boolean }
+    | { type: "ltgPause"; paused: boolean }
     | { type: "synoptic"; setup: SynopticSetup }
     | { type: "followStorm"; on: boolean }
     | StepMsg
@@ -292,6 +318,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       cachedStats = { cloudMax: 0, rainMax: 0, cloudMass: 0 };
       statsAge = 99;
       lastLightningMs = 0;
+      lightningPaused = false;
       publish({
         volume: null,
         map: null,
@@ -343,6 +370,11 @@ async function handleMessage(msg: unknown): Promise<void> {
     solver.clockPaused = data.paused;
     return;
   }
+  if (data.type === "ltgPause") {
+    lightningPaused = !!data.paused;
+    if (!lightningPaused) lastLightningMs = 0;
+    return;
+  }
   if (data.type === "synoptic") {
     solver.setSynoptic(data.setup);
     return;
@@ -365,7 +397,7 @@ async function handleMessage(msg: unknown): Promise<void> {
         map: null,
         mapId: null,
         winds: null,
-        strikes: rollWallLightning(),
+        strikes: [],
         refreshStats: false,
       });
     } catch (err) {
