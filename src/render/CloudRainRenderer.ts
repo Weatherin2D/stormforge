@@ -601,16 +601,14 @@ export class CloudRainRenderer {
     const life = Math.max(0.25, (c.end / 1000) * this.boltLifeScale);
     const bright =
       (kind === "poscg" || kind === "anvil"
-        ? 1.1 + Math.random() * 0.35
-        : kind === "spider"
-          ? 1.0 + Math.random() * 0.3
-          : kind === "ic" || kind === "ribbon" || kind === "ca"
-            ? 1.0 + Math.random() * 0.35
+        ? 1.2 + Math.random() * 0.4
+        : kind === "spider" || kind === "ca" || kind === "ribbon"
+          ? 1.1 + Math.random() * 0.35
+          : kind === "negcg" || kind === "bead"
+            ? 1.05 + Math.random() * 0.4
             : kind === "sprite"
-              ? 0.4 + Math.random() * 0.25
-              : kind === "bead"
-                ? 0.85 + Math.random() * 0.4
-                : 0.7 + Math.random() * 0.5) * this.boltBrightScale;
+              ? 0.45 + Math.random() * 0.25
+              : 0.85 + Math.random() * 0.3) * this.boltBrightScale;
 
     this.liveBolts.push({
       i: hit.i,

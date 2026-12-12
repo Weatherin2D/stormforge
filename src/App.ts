@@ -2323,11 +2323,16 @@ export class App {
   }
 
   private pickStormStrike(cells: LightningCandidate[]): LightningCandidate {
+    const weight = (cell: LightningCandidate) => {
+      const base = Math.max(0.05, cell.product || cell.score);
+      // Plain IC stays possible, but bolt variants get the flash.
+      return cell.kind === "ic" ? base * 0.28 : base * 1.35;
+    };
     let total = 0;
-    for (const cell of cells) total += Math.max(0.05, cell.product || cell.score);
+    for (const cell of cells) total += weight(cell);
     let pick = Math.random() * total;
     for (const cell of cells) {
-      pick -= Math.max(0.05, cell.product || cell.score);
+      pick -= weight(cell);
       if (pick <= 0) return cell;
     }
     return cells[cells.length - 1];

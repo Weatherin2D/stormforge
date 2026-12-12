@@ -81,10 +81,10 @@ export function sampleProxyLightning(
       }
 
       const cg = Math.max(0.2, getAdvanced().cgFraction);
-      const wIc = tog.enableIC ? score * 1.3 : 0;
-      const wNeg = tog.enableCG && shaft > 1e-4 ? score * 0.7 * cg : 0;
-      const wPos = tog.enableCG && (anvil >= 1 || wMax < 12) ? score * 0.22 * cg : 0;
-      const wSpi = tog.enableSpider && anvil >= 2 ? score * 0.35 * getAdvanced().anvilBias : 0;
+      const wIc = tog.enableIC ? score * 0.45 : 0;
+      const wNeg = tog.enableCG && shaft > 1e-4 ? score * 1.25 * cg : 0;
+      const wPos = tog.enableCG && (anvil >= 1 || wMax < 12) ? score * 0.7 * cg : 0;
+      const wSpi = tog.enableSpider && anvil >= 2 ? score * 0.75 * getAdvanced().anvilBias : 0;
       const tot = wIc + wNeg + wPos + wSpi;
       if (tot <= 0) continue;
 
@@ -99,7 +99,7 @@ export function sampleProxyLightning(
       if (r > 0) {
         r -= wNeg;
         if (r <= 0) {
-          kind = Math.random() < 0.24 ? "bead" : "negcg";
+          kind = Math.random() < 0.38 ? "bead" : "negcg";
           polarity = -1;
           k = kMid;
           endK = 1;
@@ -109,7 +109,7 @@ export function sampleProxyLightning(
             polarity = 1;
             k = Math.max(kTop, kMid + 4);
             endK = 1;
-            if ((anvil >= 1 || wMax < 11) && Math.random() < 0.55) {
+            if ((anvil >= 1 || wMax < 12) && Math.random() < 0.7) {
               kind = "anvil";
               const far = stepAway(i, j, 6, 8);
               endI = far.i;
@@ -130,7 +130,7 @@ export function sampleProxyLightning(
             endJ = crawl.j;
           }
         }
-      } else if (wMax > 12 && topK > kMid + 3 && Math.random() < 0.22) {
+      } else if (wMax > 10 && topK > kMid + 2 && Math.random() < 0.4) {
         kind = "ca";
         polarity = Math.random() < 0.5 ? 1 : -1;
         k = Math.max(kMid, Math.min(nz - 3, topK));
@@ -138,7 +138,7 @@ export function sampleProxyLightning(
         const air = stepAway(i, j, 1, 3);
         endI = air.i;
         endJ = air.j;
-      } else if (Math.random() < 0.28) {
+      } else if (Math.random() < 0.62) {
         kind = "ribbon";
         const icEnd = stepAway(i, j, 4, 6);
         endI = icEnd.i;

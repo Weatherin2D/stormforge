@@ -2192,11 +2192,11 @@ export class FluidSolver implements SimBackend {
         const rate = Math.min(36, 2 + eBest * 3);
 
         const cg = Math.max(0.2, getAdvanced().cgFraction);
-        const wIc = lightningTog.enableIC ? (eIc * 1.6) / cg : 0;
-        const wNeg = lightningTog.enableCG ? eNeg * 0.85 * cg : 0;
-        const wPos = lightningTog.enableCG ? ePos * 0.28 * cg : 0;
+        const wIc = lightningTog.enableIC ? (eIc * 0.55) / cg : 0;
+        const wNeg = lightningTog.enableCG ? eNeg * 1.45 * cg : 0;
+        const wPos = lightningTog.enableCG ? ePos * 0.85 * cg : 0;
         const wSpi = lightningTog.enableSpider
-          ? eSpi * 0.4 * getAdvanced().anvilBias
+          ? eSpi * 0.85 * getAdvanced().anvilBias
           : 0;
         if (wIc + wNeg + wPos + wSpi <= 0) continue;
         const tot = wIc + wNeg + wPos + wSpi;
@@ -2221,7 +2221,7 @@ export class FluidSolver implements SimBackend {
         if (r > 0) {
           r -= wNeg;
           if (r <= 0) {
-            kind = Math.random() < 0.24 ? "bead" : "negcg";
+            kind = Math.random() < 0.38 ? "bead" : "negcg";
             polarity = -1;
             k = kNeg;
             endK = 1;
@@ -2231,7 +2231,7 @@ export class FluidSolver implements SimBackend {
               polarity = 1;
               k = Math.max(kPosU, Math.min(nz - 2, topK), kNeg + 5);
               endK = 1;
-              if ((anvil >= 2 || wMax < 11) && Math.random() < 0.55) {
+              if ((anvil >= 1 || wMax < 12) && Math.random() < 0.7) {
                 kind = "anvil";
                 const far = stepAway(6, 8);
                 endI = far.i;
@@ -2280,7 +2280,7 @@ export class FluidSolver implements SimBackend {
               endJ = cj;
             }
           }
-        } else if (wMax > 12 && topK > kNeg + 3 && Math.random() < 0.22) {
+        } else if (wMax > 10 && topK > kNeg + 2 && Math.random() < 0.4) {
           kind = "ca";
           polarity = qUpper >= -qMid ? 1 : -1;
           k = Math.max(kNeg, Math.min(nz - 3, topK));
@@ -2288,7 +2288,7 @@ export class FluidSolver implements SimBackend {
           const air = stepAway(1, 3);
           endI = air.i;
           endJ = air.j;
-        } else if (Math.random() < 0.28) {
+        } else if (Math.random() < 0.62) {
           kind = "ribbon";
           const icEnd = stepAway(4, 6);
           endI = icEnd.i;

@@ -147,7 +147,14 @@ export function genBoltTree(
     chain(R, A, B, len * (ic ? 0.22 : 0.2), 7, main);
   }
 
-  const mainW = kind === "poscg" || kind === "anvil" ? 1.35 : sprite ? 0.55 : 1;
+  const mainW =
+    kind === "poscg" || kind === "anvil"
+      ? 1.5
+      : kind === "negcg" || kind === "bead" || kind === "ca"
+        ? 1.2
+        : sprite
+          ? 0.55
+          : 1;
   const mainBr = sprite ? 0.42 : 1;
   for (let i = 1; i < main.length; i++) add(main[i - 1], main[i], mainBr, mainW);
 
