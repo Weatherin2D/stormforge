@@ -125,13 +125,17 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   }
   if (rain > 0.004) {
     float mist = rain * uRain * 0.45 * exp(-pl.y * 1.5);
-    if (fine) {
+    // Near shafts keep curtains and falling streaks. Past a couple of pixels
+    // those streaks alias, so the shaft falls back to its mean extinction.
+    float rainDetail = fine ? 1.0 - smoothstep(0.55, 2.2, gLod) : 0.0;
+    if (rainDetail > 0.04) {
       float rx = pl.x + 0.12 * pl.y;
-      float cu = textureLod(uDet, vec3(rx * 0.2, pl.y * 0.012 + uTime * 0.006, pl.z * 0.2), max(gLod - 2.0, 0.0)).g;
-      float st = textureLod(uDet, vec3(rx * 0.31, pl.y * 0.028 + uTime * 0.03, pl.z * 0.31), max(gLod - 2.1, 0.0)).a;
-      r = rain * uRain * (0.3 + 1.1 * smoothstep(0.3, 0.8, cu)) * (0.2 + 1.6 * st * st) + mist;
+      float cu = textureLod(uDet, vec3(rx * 0.2, pl.y * 0.012 + uTime * 0.006, pl.z * 0.2), max(gLod - 1.2, 0.0)).g;
+      float st = textureLod(uDet, vec3(rx * 0.31, pl.y * 0.028 + uTime * 0.03, pl.z * 0.31), max(gLod - 0.6, 0.0)).a;
+      float streak = (0.35 + 0.9 * smoothstep(0.28, 0.78, cu)) * (0.4 + 0.95 * st);
+      r = rain * uRain * mix(0.72, streak, rainDetail) + mist;
     } else {
-      r = rain * uRain * 0.6 + mist;
+      r = rain * uRain * (fine ? 0.72 : 0.6) + mist;
     }
   }
 }
@@ -148,6 +152,25 @@ float ltau(vec3 p) {
     t += s;
   }
   return tau;
+}
+
+/** Rain shafts are soft, so three longer shadow taps are enough. */
+float ltauRain(vec3 p) {
+  float tau = 0.0;
+  float t = 0.0;
+  float U = max(uUnit, 1.0);
+  for (int i = 0; i < 3; i++) {
+    float s = 0.55 * pow(2.15, float(i)) * U;
+    float c, r;
+    dens(p + uSun * (t + 0.5 * s), false, c, r);
+    tau += (c * SC * uDens + r * SR) * (s / U);
+    t += s;
+  }
+  return tau;
+}
+
+float sampleLod(float dist, float U) {
+  return log2(max((max(dist, 0.2 * U) / U) / uRes.y / 0.0154, 1.0));
 }
 
 float vis(float y) {
@@ -260,7 +283,7 @@ void main() {
   float groundY = uBoxMin.y;
   float tg = rd.y < -1e-4 ? (groundY - ro.y) / rd.y : 1e9;
 
-  gLod = log2(max((tn / U) / uRes.y / 0.0154, 1.0));
+  gLod = sampleLod(tn, U);
 
   float boltT[4];
   float boltDepth[4];
@@ -278,6 +301,7 @@ void main() {
     vec3 gpl = toLocal(gp);
     float n = nz(gpl * 0.8) * 0.6 + nz(gpl * 3.0) * 0.4;
     vec3 g = mix(vec3(0.09, 0.12, 0.06), vec3(0.2, 0.23, 0.11), n);
+    gLod = sampleLod(tg, U);
     float sh = exp(-ltau(gp + vec3(0.0, 0.02 * U, 0.0)));
     g *= ambC() * 0.8 + sunC() * max(uSun.y, 0.0) * sh * vis(groundY) * 0.18;
     g += flashLightAt(gp + vec3(0.0, 0.35 * U, 0.0)) * 0.05;
@@ -308,15 +332,17 @@ void main() {
       for (int k = 0; k < 4; k++) {
         if (t < boltDepth[k]) boltT[k] = T;
       }
+      gLod = sampleLod(t, U);
       float c, r;
       dens(p, true, c, r);
       float sc = c * SC * uDens / U;
       float sr = r * SR / U;
       float ext = sc + sr;
       if (ext > 0.002 / U) {
-        bool rr = sr > sc * 1.5 && (i & 1) == 1;
+        bool rainStep = sr > sc * 1.5;
+        bool rr = rainStep && (i & 1) == 1;
         float tau = tauP;
-        if (!rr) tau = ltau(p);
+        if (!rr) tau = rainStep ? ltauRain(p) : ltau(p);
         tauP = tau;
         float v = vis(p.y);
         vec3 Lc = vec3(0.0);
