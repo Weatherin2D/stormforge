@@ -6,6 +6,7 @@ import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { TFromTheta, qsat } from "./thermo";
 import { sampleSynoptic } from "./synoptic";
+import { edgeFaceWind, sampleBoundaryInflow } from "./boundarySoundings";
 import { musclFace, clampIdx } from "./advection";
 
 /** Advect face winds with a single MUSCL upwind step (RK2-ready caller). */
@@ -17,6 +18,7 @@ export function musclAdvectVelocity(
   tmpV: Float32Array,
   tmpW: Float32Array,
   openK?: Uint16Array | null,
+  useEdgeSoundings = true,
 ): void {
   const g = grid;
   const { nx, ny, nz, dx, dy, dz } = g;
@@ -81,11 +83,14 @@ export function musclAdvectVelocity(
             : wc * (f.u[g.uIdx(i, j, kU)] - f.u[id])) /
             dz);
 
-        // Lateral inflow from synoptic boundary.
+        // Edge faces take the sounding feeding that edge. Model feed
+        // already includes the synoptic wind; the manual feed does not.
         if (i === 0 || i === nx) {
           const yn = j / Math.max(1, ny - 1);
-          const s = sampleSynoptic(i === 0 ? 0 : 1, yn, (k + 0.5) * dz);
-          tmpU[id] = f.u0[k] + s.du;
+          const base = useEdgeSoundings
+            ? edgeFaceWind(i === 0 ? "west" : "east", yn, k).u
+            : f.u0[k] + sampleSynoptic(i === 0 ? 0 : 1, yn, (k + 0.5) * dz).du;
+          tmpU[id] = base;
         } else {
           tmpU[id] = f.u[id] + du * dt;
         }
@@ -154,8 +159,10 @@ export function musclAdvectVelocity(
 
         if (j === 0 || j === ny) {
           const xn = i / Math.max(1, nx - 1);
-          const s = sampleSynoptic(xn, j === 0 ? 0 : 1, (k + 0.5) * dz);
-          tmpV[id] = f.v0[k] + s.dv;
+          const base = useEdgeSoundings
+            ? edgeFaceWind(j === 0 ? "south" : "north", xn, k).v
+            : f.v0[k] + sampleSynoptic(xn, j === 0 ? 0 : 1, (k + 0.5) * dz).dv;
+          tmpV[id] = base;
         } else {
           tmpV[id] = f.v[id] + dv * dt;
         }
@@ -224,7 +231,8 @@ export function musclAdvectVelocity(
 
 /**
  * Flux-form MUSCL advection of θ, qv, and all condensate species.
- * Lateral inflow uses the synoptic boundary state; condensate is zero there.
+ * Lateral inflow uses the edge sounding plus the synoptic perturbation.
+ * Condensate is zero on inflow. Nest grids keep the domain base state.
  */
 export function musclAdvectScalars(
   grid: Grid3D,
@@ -242,6 +250,7 @@ export function musclAdvectScalars(
     ni: Float32Array;
   },
   openK?: Uint16Array | null,
+  useEdgeSoundings = true,
 ): void {
   const g = grid;
   const { nx, ny, nz, dx, dy, dz } = g;
@@ -353,18 +362,35 @@ export function musclAdvectScalars(
                 ww * (fzU - fzD) / dz);
           }
 
-          // Edge inflow: replace with boundary state for θ/qv.
+          // Edge inflow: replace with the sounding feeding that edge.
+          const inflow = useEdgeSoundings
+            ? sampleBoundaryInflow(i, j, nx, ny, k, uu, vv)
+            : null;
           const onEdge = i === 0 || i === nx - 1 || j === 0 || j === ny - 1;
-          if (onEdge && (uu < 0 && i === 0 || uu > 0 && i === nx - 1 || vv < 0 && j === 0 || vv > 0 && j === ny - 1)) {
+          const legacyInflow =
+            !useEdgeSoundings &&
+            onEdge &&
+            ((uu < 0 && i === 0) ||
+              (uu > 0 && i === nx - 1) ||
+              (vv < 0 && j === 0) ||
+              (vv > 0 && j === ny - 1));
+          if (inflow || legacyInflow) {
             const xn = i / Math.max(1, nx - 1);
             const yn = j / Math.max(1, ny - 1);
-            const syn = sampleSynoptic(xn, yn, (k + 0.5) * dz);
+            // Manual edge soundings enter as stored. The synoptic model
+            // sounding already includes the local pattern. Nest edges keep
+            // the older base-state plus synoptic inflow.
+            const syn = inflow
+              ? { dTheta: 0, qScale: 1 }
+              : sampleSynoptic(xn, yn, (k + 0.5) * dz);
+            const thBase = inflow ? inflow.theta : th0;
+            const qvBase = inflow ? inflow.qv : qv0;
             if (isTheta) {
-              dst[id] = th0 + syn.dTheta;
+              dst[id] = thBase + syn.dTheta;
             } else if (isQv) {
-              const th = th0 + syn.dTheta;
+              const th = thBase + syn.dTheta;
               const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * 0.98;
-              dst[id] = Math.min(cap, Math.max(0, qv0 * syn.qScale));
+              dst[id] = Math.min(cap, Math.max(0, qvBase * syn.qScale));
             } else {
               dst[id] = 0;
             }

@@ -18,6 +18,18 @@ import { Radar2DView } from "./render/Radar2DView";
 import { SoundingCreator } from "./skewt/creator";
 import { SynopticEditor } from "./setup/SynopticEditor";
 import { defaultSounding, SoundingLevel } from "./sim/thermo";
+import {
+  cloneBoundarySoundings,
+  defaultBoundarySoundings,
+  type BoundarySoundingSetup,
+  type DomainEdge,
+} from "./sim/boundarySoundings";
+import {
+  bindSoundingFeed,
+  defaultSoundingFeed,
+  edgeListLabel,
+  soundingFeedMarkup,
+} from "./setup/SoundingFeedControls";
 import { formatSolarClock, sunDirection } from "./sim/SurfaceRadiation";
 import { MAP_PRODUCTS, MapProductId, paintLegend } from "./sim/mapProducts";
 import { sampleSurfaceWinds } from "./sim/surfaceWinds";
@@ -88,6 +100,11 @@ export class App {
   private frontEditor: SynopticEditor | null = null;
   private frontsApplyTimer = 0;
   private sounding: SoundingLevel[] = defaultSounding(12000, 41);
+  /** Soundings currently feeding each domain edge. */
+  private boundaries: BoundarySoundingSetup = defaultBoundarySoundings(
+    this.sounding,
+  );
+  private soundingFeed: ReturnType<typeof bindSoundingFeed> | null = null;
   private bubbleStrength = 3;
   private paused = false;
   /** Freeze sun/clock only; simulation keeps running. */
@@ -428,10 +445,11 @@ export class App {
             <button type="button" id="btn-hide-panel" class="panel-close" title="Close">×</button>
           </div>
           <div class="sounding-drawer-body">
-            <p class="panel-desc" id="panel-desc">Edit the sounding above, fronts below — apply to push into the live run.</p>
+            <p class="panel-desc" id="panel-desc">Edit the sounding, choose which edges receive it, then apply. The running storm stays in place.</p>
+            ${soundingFeedMarkup("snd")}
             <div id="creator-host"></div>
             <div class="sounding-drawer-actions panel-actions">
-              <button type="button" id="btn-apply" class="primary">Apply sounding</button>
+              <button type="button" id="btn-apply" class="primary">Apply to edges</button>
               <button type="button" id="btn-export">Export</button>
               <button type="button" id="btn-default">Default</button>
             </div>
@@ -463,8 +481,63 @@ export class App {
   }
 
   private syncSoundingFromEditors(): SoundingLevel[] {
-    if (this.creator) this.sounding = this.creator.getLevels();
+    if (this.creator) return this.creator.getLevels();
     return this.sounding;
+  }
+
+  private refreshSoundingFeedStatus(applied?: DomainEdge[]): void {
+    const state = this.soundingFeed?.getState() ?? defaultSoundingFeed();
+    const applyBtn = this.simScreen.querySelector(
+      "#btn-apply",
+    ) as HTMLButtonElement | null;
+    if (applyBtn && this.sessionMode === "live") {
+      applyBtn.disabled = state.edges.length === 0;
+    }
+    if (state.synopticModel) {
+      this.soundingFeed?.setStatus(
+        "Edges feed soundings from the live synoptic model. Apply still sets the background sounding the model builds from.",
+      );
+      return;
+    }
+    if (applied?.length) {
+      this.soundingFeed?.setStatus(
+        `${edgeListLabel(applied)} now feed this sounding. The storm already in the domain is unchanged.`,
+      );
+      return;
+    }
+    this.soundingFeed?.setStatus(
+      `Apply updates ${edgeListLabel(state.edges)} only. The run keeps going.`,
+    );
+  }
+
+  private onSoundingFeedChange(edges: DomainEdge[], synopticModel: boolean): void {
+    this.boundaries.synopticModel = synopticModel;
+    if (this.sessionMode === "live" && this.solver) {
+      this.solver.setBoundarySoundings(this.boundaries);
+      this.live?.boundaries(this.boundaries);
+    }
+    if (edges.length === 1 && this.creator) {
+      this.creator.setLevels(this.boundaries[edges[0]]);
+    }
+    this.refreshSoundingFeedStatus();
+  }
+
+  /** Write the editor sounding onto the selected edges. Does not reset the run. */
+  private applyEdgeSoundings(): void {
+    if (this.sessionMode !== "live" || !this.solver) return;
+    const state = this.soundingFeed?.getState() ?? defaultSoundingFeed();
+    if (!state.edges.length) {
+      this.refreshSoundingFeedStatus();
+      return;
+    }
+    const levels = this.syncSoundingFromEditors().map((l) => ({ ...l }));
+    for (const edge of state.edges) {
+      this.boundaries[edge] = levels.map((l) => ({ ...l }));
+    }
+    this.boundaries.synopticModel = state.synopticModel;
+    this.solver.setBoundarySoundings(this.boundaries);
+    this.live?.boundaries(this.boundaries);
+    this.refreshSoundingFeedStatus(state.edges);
   }
 
   private openSoundingDrawer(): void {
@@ -598,6 +671,7 @@ export class App {
     const review = this.sessionMode === "playback";
     const batching = this.sessionMode === "batching";
     const lockPhysics = review || batching;
+    this.soundingFeed?.setDisabled(lockPhysics);
     for (const id of [
       "#btn-bubble",
       "#btn-reset",
@@ -616,6 +690,7 @@ export class App {
       }
     }
     this.radar2d?.setRecordedOnly(review);
+    if (!lockPhysics) this.refreshSoundingFeedStatus();
     // Winds need live fields — not stored in batch frames
     if (review && this.showSurfaceWinds) {
       this.showSurfaceWinds = false;
@@ -721,12 +796,18 @@ export class App {
     q("#btn-reset").addEventListener("click", () => {
       if (this.sessionMode !== "live" || !this.solver) return;
       const levels = this.syncSoundingFromEditors();
+      this.sounding = levels.map((l) => ({ ...l }));
+      this.boundaries = defaultBoundarySoundings(this.sounding);
+      this.boundaries.synopticModel =
+        this.soundingFeed?.getState().synopticModel ?? false;
       const opts = {
         bubbleStrength: this.bubbleStrength,
         synoptic: this.synoptic,
+        boundaries: this.boundaries,
       };
       this.solver.reset(levels, opts);
       this.live?.reset(levels, opts);
+      this.refreshSoundingFeedStatus();
       if (this.followStorm) {
         this.solver.setFollowStorm(true);
         this.live?.followStorm(true);
@@ -1055,15 +1136,12 @@ export class App {
       this.applyFronts(this.frontEditor.getSetup());
     });
 
+    this.soundingFeed = bindSoundingFeed(this.simScreen, "snd", (state) => {
+      this.onSoundingFeedChange(state.edges, state.synopticModel);
+    });
+
     q("#btn-apply").addEventListener("click", () => {
-      if (this.sessionMode !== "live" || !this.solver) return;
-      const levels = this.syncSoundingFromEditors();
-      const opts = {
-        bubbleStrength: this.bubbleStrength,
-        synoptic: this.synoptic,
-      };
-      this.solver.reset(levels, opts);
-      this.live?.reset(levels, opts);
+      this.applyEdgeSoundings();
     });
 
     q("#btn-export").addEventListener("click", () => {
@@ -1079,10 +1157,7 @@ export class App {
 
     q("#btn-default").addEventListener("click", () => {
       this.creator?.resetDefault();
-      if (this.creator) {
-        this.sounding = this.creator.getLevels();
-        this.syncFreezingLevel();
-      }
+      if (this.creator) this.syncFreezingLevel();
     });
 
     // -- Save ------------------------------------------------------------------
@@ -1284,6 +1359,12 @@ export class App {
       values.sounding?.length > 0
         ? values.sounding.map((l) => ({ ...l }))
         : defaultSounding(values.zTop, Math.max(20, values.nz + 1));
+    this.boundaries = values.boundaries
+      ? cloneBoundarySoundings(values.boundaries)
+      : defaultBoundarySoundings(this.sounding);
+    this.boundaries.synopticModel = !!(
+      values.synopticModelFeed || values.boundaries?.synopticModel
+    );
     this.solver = await this.createSolver(grid);
     this.synoptic = values.synoptic;
     const surface = this.surfaceOf(values);
@@ -1291,6 +1372,7 @@ export class App {
       bubbleStrength: values.bubbleStrength,
       synoptic: this.synoptic,
       surface,
+      boundaries: this.boundaries,
     });
     this.solver.hydrostatic = values.hydrostatic ? "on" : "off";
     const radiation = {
@@ -1321,6 +1403,7 @@ export class App {
         bubbleStrength: values.bubbleStrength,
         synoptic: this.synoptic,
         surface,
+        boundaries: this.boundaries,
       },
       radiation,
       clockPaused: this.clockPaused,
@@ -1567,8 +1650,7 @@ export class App {
     this.creator = new SoundingCreator({ compact: true });
     this.creator.setZTop(zTop);
     this.creator.setLevels(this.sounding);
-    this.creator.onChange = (levels) => {
-      this.sounding = levels;
+    this.creator.onChange = () => {
       this.syncFreezingLevel();
     };
     const creatorHost = this.simScreen.querySelector(
@@ -1594,6 +1676,13 @@ export class App {
     frontsHost?.appendChild(this.frontEditor.root);
     this.pushFrontsToMap();
 
+    this.soundingFeed?.setState({
+      edges: this.pendingSetup?.edgeTargets?.length
+        ? this.pendingSetup.edgeTargets
+        : defaultSoundingFeed().edges,
+      synopticModel: this.boundaries.synopticModel,
+    });
+    this.refreshSoundingFeedStatus();
     this.closeSoundingDrawer();
     this.creator.resize();
     this.renderer.resize();
@@ -1689,10 +1778,13 @@ export class App {
 
     // Build a complete SetupValues snapshot from current live state so that
     // the restored run starts with exactly the same sounding and synoptic.
-    const currentSounding = this.syncSoundingFromEditors();
+    const feed = this.soundingFeed?.getState() ?? defaultSoundingFeed();
     const setup: typeof this.pendingSetup = {
       ...this.pendingSetup,
-      sounding: currentSounding.map((l) => ({ ...l })),
+      sounding: this.sounding.map((l) => ({ ...l })),
+      edgeTargets: feed.edges,
+      synopticModelFeed: feed.synopticModel,
+      boundaries: cloneBoundarySoundings(this.boundaries),
       synoptic: JSON.parse(JSON.stringify(this.synoptic)),
       // Radiation fields at save time (lat, month, startHour captured from solver)
       latitudeDeg: this.solver.radiation.latitudeDeg,

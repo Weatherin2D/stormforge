@@ -1,6 +1,6 @@
 /**
  * Fullscreen cloud & rain-shaft raymarcher, ported from
- * "Cloud & Rain Shaft Renderer4.html".
+ * "Cloud & Rain Shaft Renderer6.html".
  *
  * Sim pack: R = liquid, G = cold/ice, B = rain, A = hail (unused here).
  * dens() remaps to HTML-style cloud + rain. World space is metres (Y-up);
@@ -26,6 +26,7 @@ uniform sampler2D uBolt;
 uniform vec2 uRes;
 uniform vec3 uCam;
 uniform vec3 uSun;
+uniform vec3 uMoon;
 uniform mat3 uB;
 uniform vec3 uBoxMin;
 uniform vec3 uBoxMax;
@@ -39,8 +40,10 @@ uniform float uLtn;
 uniform float uFieldGain;
 uniform float uTanHalfFov;
 uniform int uSteps;
-/** Storm green hue (Renderer4 uGreen). */
+/** Storm green hue (Renderer6 uGreen). */
 uniform float uGreen;
+/** Horizon haze amount. */
+uniform float uHaze;
 /** Per-slot flash intensity. */
 uniform float uFI[4];
 uniform float uBW[4];
@@ -121,11 +124,15 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     c = clamp((cloud * dn - e * 0.55) / max(1.0 - e * 0.55, 1e-3), 0.0, 1.0);
   }
   if (rain > 0.004) {
-    float st = nz(vec3((pl.x + 0.12 * pl.y) * 9.0, pl.y * 0.35 + uTime * 0.5, pl.z * 9.0));
-    st = st * 0.6 + 0.4 * nz(vec3((pl.x + 0.12 * pl.y) * 21.0, pl.y * 0.8 + uTime * 0.8, pl.z * 21.0));
-    float cu = nz(vec3(pl.x * 1.2, pl.y * 0.12 + uTime * 0.15, pl.z * 1.2));
-    r = rain * uRain * (0.3 + 1.1 * smoothstep(0.3, 0.8, cu)) * (0.25 + 1.5 * st * st)
-      + rain * uRain * 0.45 * exp(-pl.y * 1.5);
+    float mist = rain * uRain * 0.45 * exp(-pl.y * 1.5);
+    if (fine) {
+      float rx = pl.x + 0.12 * pl.y;
+      float cu = textureLod(uDet, vec3(rx * 0.2, pl.y * 0.012 + uTime * 0.006, pl.z * 0.2), max(gLod - 2.0, 0.0)).g;
+      float st = textureLod(uDet, vec3(rx * 0.31, pl.y * 0.028 + uTime * 0.03, pl.z * 0.31), max(gLod - 2.1, 0.0)).a;
+      r = rain * uRain * (0.3 + 1.1 * smoothstep(0.3, 0.8, cu)) * (0.2 + 1.6 * st * st) + mist;
+    } else {
+      r = rain * uRain * 0.6 + mist;
+    }
   }
 }
 
@@ -174,17 +181,24 @@ vec3 sky(vec3 rd) {
   vec3 h = mix(vec3(0.0012, 0.0014, 0.0028), vec3(0.7, 0.82, 0.95), d);
   vec3 c = mix(h, z, pow(e, 0.45));
   float tw = exp(-pow(uSun.y * 4.5, 2.0));
-  if (rd.y > 0.02) {
-    vec2 q = rd.xz / rd.y * 0.35;
-    float ci = nz(vec3(q * 1.3, uTime * 0.01)) * 0.6 + nz(vec3(q * 3.0, 2.0)) * 0.3 + nz(vec3(q * 8.0, 5.0)) * 0.15;
-    ci = smoothstep(0.55, 0.95, ci) * smoothstep(0.02, 0.25, rd.y) * d;
-    c = mix(c, vec3(0.9, 0.92, 0.98) * (0.5 + 0.5 * d), ci * 0.5);
-  }
   vec2 a = normalize(rd.xz + 1e-4);
   vec2 sa = normalize(uSun.xz + 1e-4);
   c += vec3(1.0, 0.4, 0.15) * tw * pow(max(dot(a, sa), 0.0), 3.0) * exp(-e * 5.0) * 1.0;
   float s = max(dot(rd, uSun), 0.0);
   c += sunC() * (smoothstep(0.99985, 0.99995, s) * 0.15 + pow(s, 48.0) * 0.04) * vis(uBoxMin.y);
+  float mu = smoothstep(-0.02, 0.08, uMoon.y);
+  float md = max(dot(rd, uMoon), 0.0);
+  float nS = 1.0 - smoothstep(-0.2, 0.0, uSun.y);
+  c += vec3(0.9, 0.94, 1.0) * (smoothstep(0.99988, 0.99993, md) * 0.55 + pow(md, 160.0) * 0.02) * mu * (1.0 - 0.85 * d);
+  if (rd.y > 0.01) {
+    vec3 q = rd * 170.0;
+    vec3 ci = floor(q);
+    float hs = hash(ci);
+    float sd = length(fract(q) - 0.5);
+    c += vec3(0.85, 0.9, 1.0) * smoothstep(0.992, 1.0, hs) * (1.0 - smoothstep(0.0, 0.32, sd))
+      * (0.65 + 0.35 * sin(uTime * 2.5 + hs * 60.0)) * nS * smoothstep(0.02, 0.25, rd.y)
+      * (1.0 - 0.7 * mu * pow(md, 0.4));
+  }
   return c;
 }
 
@@ -270,23 +284,23 @@ void main() {
     float fogK = 0.018 / U;
     back = mix(g, sky(normalize(vec3(rd.x, 0.02, rd.z))), 1.0 - exp(-tg * fogK));
   } else {
-    float az = atan(rd.z, rd.x);
-    float hh = 0.012 + 0.035 * nz(vec3(az * 3.0, 1.0, 2.0)) + 0.018 * nz(vec3(az * 9.0, 3.0, 4.0));
-    vec3 h0 = sky(normalize(vec3(rd.x, 0.02, rd.z)));
-    back = rd.y < hh
-      ? mix(vec3(0.05, 0.07, 0.06) * (ambC() * 0.9 + 0.05), h0, 0.9 - 0.45 * smoothstep(0.0, hh, rd.y))
-      : sky(rd);
+    back = sky(rd);
   }
 
   vec3 col = vec3(0.0);
   float T = 1.0;
   float te = min(tf, tg);
+  float hw = 0.0;
+  float ht = 0.0;
+  float hy = 0.0;
   if (tf > tn && te > tn) {
     float dt = (te - tn) / float(uSteps);
     float t = tn + dt * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     vec3 S = sunC();
     vec3 amb = ambC();
     float cs = dot(rd, uSun);
+    float tauP = 0.0;
+    float tuP = 0.0;
 
     for (int i = 0; i < 160; i++) {
       if (i >= uSteps) break;
@@ -300,7 +314,10 @@ void main() {
       float sr = r * SR / U;
       float ext = sc + sr;
       if (ext > 0.002 / U) {
-        float tau = ltau(p);
+        bool rr = sr > sc * 1.5 && (i & 1) == 1;
+        float tau = tauP;
+        if (!rr) tau = ltau(p);
+        tauP = tau;
         float v = vis(p.y);
         vec3 Lc = vec3(0.0);
         float a = 1.0;
@@ -313,11 +330,17 @@ void main() {
           b *= 0.65;
           g *= 0.5;
         }
-        float c1, r1, c2, r2;
-        dens(p + vec3(0.0, 1.2 * U, 0.0), false, c1, r1);
-        dens(p + vec3(0.0, 3.5 * U, 0.0), false, c2, r2);
+        float tu = tuP;
+        if (!rr) {
+          float c1, r1, c2, r2;
+          dens(p + vec3(0.0, 1.2 * U, 0.0), false, c1, r1);
+          dens(p + vec3(0.0, 3.5 * U, 0.0), false, c2, r2);
+          tu = c1 * 1.2 + c2 * 2.3;
+        }
+        tuP = tu;
         vec3 ambTint = mix(vec3(1.0), vec3(1.55, 1.0, 1.15), G);
-        vec3 am = amb * (0.28 + 0.72 * exp(-(c1 * 1.2 + c2 * 2.3) * SC * uDens * 0.9 * ambTint));
+        vec3 am = amb * (0.28 + 0.72 * exp(-tu * SC * uDens * 0.9 * ambTint));
+        am += vec3(1.0, 0.5, 0.25) * exp(-pow(uSun.y * 4.5, 2.0)) * 0.2 * exp(-max(p.y - uBoxMin.y, 0.0) / U * 0.3);
         float ee = uSun.y + sqrt(2.0 * max(p.y - uBoxMin.y, 0.0) / EARTH_R);
         vec3 Sv = S * mix(vec3(1.0, 0.5, 0.28), vec3(1.0), smoothstep(0.0, 0.15, ee));
         float pd = mix(1.0, 1.0 - exp(-sc * U * 2.2), 0.65);
@@ -330,6 +353,10 @@ void main() {
         vec3 Ls = (sc * (Lcl + fl) + sr * 0.55 * (Lrn + fl * 0.6)) / ext;
         float a2 = 1.0 - exp(-ext * dt);
         col += T * Ls * a2;
+        float wg = T * a2;
+        hw += wg;
+        ht += wg * t;
+        hy += wg * max(p.y - uBoxMin.y, 0.0) / U;
         T *= 1.0 - a2;
         if (T < 0.02) {
           for (int k = 0; k < 4; k++) {
@@ -346,8 +373,10 @@ void main() {
     if (te < boltDepth[k]) boltT[k] = min(boltT[k], T);
   }
 
-  float hz = 1.0 - exp(-tn * (0.005 / U));
-  col = mix(col, sky(normalize(vec3(rd.x, 0.03, rd.z))) * (1.0 - T), hz * 0.3);
+  float tAv = hw > 1e-4 ? ht / hw : 0.0;
+  float yAv = hw > 1e-4 ? hy / hw : 0.0;
+  float hz = hw > 1e-4 ? 1.0 - exp(-uHaze * 0.035 * (tAv / U) * exp(-max(yAv, 0.0) / 2.2)) : 0.0;
+  col = mix(col, sky(normalize(vec3(rd.x, 0.03, rd.z))) * (1.0 - T), hz);
   vec3 c = (col + back * T) * uExp;
   c = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14);
   c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));

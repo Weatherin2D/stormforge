@@ -211,6 +211,7 @@ export class CloudRainRenderer {
         uRes: { value: this.resVec },
         uCam: { value: new THREE.Vector3() },
         uSun: { value: this.sunDir.clone() },
+        uMoon: { value: this.sunDir.clone().multiplyScalar(-1) },
         uB: { value: this.basis },
         uBoxMin: { value: this.boxMin },
         uBoxMax: { value: this.boxMax },
@@ -224,6 +225,7 @@ export class CloudRainRenderer {
         uTanHalfFov: { value: Math.tan((68 * Math.PI) / 360) },
         uSteps: { value: this.stepBudget },
         uGreen: { value: this.tune.greenHue },
+        uHaze: { value: 1 },
         uFI: { value: this.flashFI },
         uBW: { value: this.flashBW },
         uBC: { value: this.flashBC },
@@ -547,6 +549,7 @@ export class CloudRainRenderer {
     const u = this.presentMat.uniforms;
     (u.uCam.value as THREE.Vector3).copy(this.camera.position);
     (u.uSun.value as THREE.Vector3).copy(this.sunDir);
+    (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
     u.uB.value = this.basis;
     u.uTime.value = this.timeSeconds;
     u.uDens.value = this.cloudsOn ? this.dens : 0;

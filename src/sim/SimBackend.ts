@@ -21,6 +21,7 @@ import type { RadiationOptions, SolarStatus } from "./SurfaceRadiation";
 import type { MapProductId } from "./mapProducts";
 import type { LightningStrike } from "./FluidSolver";
 import type { SynopticSetup } from "./synoptic";
+import type { BoundarySoundingSetup } from "./boundarySoundings";
 
 /** Backend selector. "cpu" is the only shipping backend; "gpu" is Phase 2. */
 export type SolverKind = "cpu" | "gpu";
@@ -103,6 +104,11 @@ export interface SimBackend {
    * there is no per-step front relaxation.
    */
   setSynoptic(setup: SynopticSetup): void;
+  /**
+   * Replace the soundings that feed lateral inflow.
+   * Does not reinitialize the domain or restart the clock.
+   */
+  setBoundarySoundings(setup: BoundarySoundingSetup): void;
   setRadiation(partial: Partial<RadiationOptions>): void;
   setSolarHour(hour: number): void;
   getSolarStatus(): SolarStatus;

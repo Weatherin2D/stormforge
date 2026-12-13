@@ -17,6 +17,17 @@ import { TerrainEditor } from "./TerrainEditor";
 import { SynopticSetup } from "../sim/synoptic";
 import type { NestRect } from "../sim/surface";
 import {
+  defaultBoundarySoundings,
+  isDomainEdge,
+  type BoundarySoundingSetup,
+  type DomainEdge,
+} from "../sim/boundarySoundings";
+import {
+  bindSoundingFeed,
+  defaultSoundingFeed,
+  soundingFeedMarkup,
+} from "./SoundingFeedControls";
+import {
   downloadSave,
   parseSave,
   saveFromSetup,
@@ -76,6 +87,12 @@ export interface SetupValues {
   outputIntervalSec: number;
   /** Initial sounding for the run (live or batch). */
   sounding: SoundingLevel[];
+  /** Edges the live sounding editor will update. All edges start on `sounding`. */
+  edgeTargets?: DomainEdge[];
+  /** Framework flag: later, edges can feed from the synoptic model. */
+  synopticModelFeed?: boolean;
+  /** Per-edge inflow soundings. Absent on older saves. */
+  boundaries?: BoundarySoundingSetup;
   /** Fronts, highs, and lows drawn on the setup map. */
   synoptic: SynopticSetup;
   /** Preset domain scale label (sandbox / mesoscale / continental / custom). */
@@ -114,6 +131,7 @@ export class SetupScreen {
   private onStart: (values: SetupValues) => void;
   private creator: SoundingCreator;
   private sounding: SoundingLevel[];
+  private soundingFeed: ReturnType<typeof bindSoundingFeed> | null = null;
   private fronts: SynopticEditor;
   private terrain: TerrainEditor;
 
@@ -269,8 +287,10 @@ export class SetupScreen {
             <section id="sf-sec-sounding">
               <h2>Sounding</h2>
               <p class="hint setup-sounding-desc">
-                Drag temperature and dewpoint, or hodograph tips. Pick a preset or import a sounding.
+                Drag temperature and dewpoint, or hodograph tips. This profile starts the domain.
+                After the run begins, applying a sounding updates only the selected edges.
               </p>
+              ${soundingFeedMarkup("sf")}
               <div id="sf-creator-host"></div>
             </section>
             <section id="sf-sec-fronts" class="fronts-embedded-host">
@@ -311,6 +331,16 @@ export class SetupScreen {
       this.sounding = levels;
     };
     this.root.querySelector("#sf-creator-host")!.appendChild(this.creator.root);
+    this.soundingFeed = bindSoundingFeed(this.root, "sf", (state) => {
+      this.soundingFeed?.setStatus(
+        state.synopticModel
+          ? "After start, edges feed soundings from the synoptic model. This profile is the background."
+          : "The run starts with this sounding on every edge. Edge choices apply after start.",
+      );
+    });
+    this.soundingFeed.setStatus(
+      "The run starts with this sounding on every edge. Edge choices apply after start.",
+    );
     this.fronts.resize();
     this.terrain.resize();
     this.terrain.setTerrainCeiling(12000);
@@ -507,6 +537,7 @@ export class SetupScreen {
     ) as HTMLInputElement | null;
     const runMode = (modeRadio?.value === "batch" ? "batch" : "live") as RunMode;
     this.sounding = this.creator.getLevels();
+    const feed = this.soundingFeed?.getState() ?? defaultSoundingFeed();
     const scaleRaw = (this.root.querySelector(
       "#sf-scale",
     ) as HTMLSelectElement).value;
@@ -569,6 +600,12 @@ export class SetupScreen {
         (this.root.querySelector("#sf-outint") as HTMLInputElement).value,
       ),
       sounding: this.sounding.map((l) => ({ ...l })),
+      edgeTargets: feed.edges,
+      synopticModelFeed: feed.synopticModel,
+      boundaries: {
+        ...defaultBoundarySoundings(this.sounding),
+        synopticModel: feed.synopticModel,
+      },
       synoptic: this.readSynoptic(),
       scale,
       extentXKm,
@@ -665,6 +702,11 @@ export class SetupScreen {
     this.creator.setZTop(v.zTop);
     this.creator.setLevels(v.sounding);
     this.sounding = this.creator.getLevels();
+    const edges = (v.edgeTargets ?? []).filter((edge) => isDomainEdge(edge));
+    this.soundingFeed?.setState({
+      edges: edges.length ? edges : defaultSoundingFeed().edges,
+      synopticModel: !!v.synopticModelFeed || !!v.boundaries?.synopticModel,
+    });
 
     this.terrain.setTerrainCeiling(v.zTop);
     this.terrain.importSurface(

@@ -10,7 +10,19 @@ import {
 import { stepMicrophysics } from "./Microphysics";
 import { SoundingLevel, G, TFromTheta, exnerFromP, qsat } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
-import { fillSynopticEnvironment, getActiveSynoptic, sampleSynoptic, advanceSynoptic, setActiveSynoptic } from "./synoptic";
+import {
+  defaultBoundarySoundings,
+  edgeFaceWind,
+  setActiveBoundarySoundings,
+  setBoundaryFrameShift,
+  type BoundarySoundingSetup,
+} from "./boundarySoundings";
+import {
+  fillSynopticEnvironment,
+  getActiveSynoptic,
+  advanceSynoptic,
+  setActiveSynoptic,
+} from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import { applySynopticPattern } from "./synopticForcing";
 import {
@@ -376,6 +388,7 @@ export class FluidSolver implements SimBackend {
     this.allocWork();
     this.prepareSurface(opts.surface);
     initFromSounding(grid, sounding, this.fields, opts);
+    this.installBoundarySoundings(sounding, opts);
     this.finishSurface(opts.surface, sounding, opts);
     this.refreshLandMask();
     this.refreshExner();
@@ -391,6 +404,7 @@ export class FluidSolver implements SimBackend {
     this.lastBubbleOpts = { ...opts, synoptic };
     this.prepareSurface(this.lastBubbleOpts.surface);
     initFromSounding(this.grid, sounding, this.fields, this.lastBubbleOpts);
+    this.installBoundarySoundings(sounding, this.lastBubbleOpts);
     this.finishSurface(this.lastBubbleOpts.surface, sounding, this.lastBubbleOpts);
     this.refreshLandMask();
     this.plumeCooldown.fill(0);
@@ -453,6 +467,53 @@ export class FluidSolver implements SimBackend {
     }
     for (let i = 0; i < f.u.length; i++) f.u[i] += du;
     for (let i = 0; i < f.v.length; i++) f.v[i] += dv;
+    if (!this.nestChild) {
+      setBoundaryFrameShift(enter ? -this.frameU : 0, enter ? -this.frameV : 0);
+    }
+  }
+
+  /**
+   * Seed lateral inflow from the init sounding, or from explicit edge profiles.
+   * Nest children do not own the parent boundary feed.
+   */
+  private installBoundarySoundings(
+    sounding: SoundingLevel[],
+    opts: InitOptions,
+  ): void {
+    if (this.nestChild) return;
+    setActiveBoundarySoundings(
+      opts.boundaries ?? defaultBoundarySoundings(sounding),
+      this.grid.nz,
+      this.grid.dz,
+      sounding,
+    );
+    if (this.followStorm) {
+      setBoundaryFrameShift(-this.frameU, -this.frameV);
+    } else {
+      setBoundaryFrameShift(0, 0);
+    }
+  }
+
+  /**
+   * Change the soundings that feed the domain edges.
+   * Interior fields, time, and the init base state stay as they are.
+   */
+  setBoundarySoundings(setup: BoundarySoundingSetup): void {
+    if (this.nestChild) return;
+    const fallback =
+      this.nestSounding ??
+      setup.west ??
+      defaultBoundarySoundings([]).west;
+    setActiveBoundarySoundings(
+      setup,
+      this.grid.nz,
+      this.grid.dz,
+      fallback.length ? fallback : setup.west,
+    );
+    this.lastBubbleOpts = { ...this.lastBubbleOpts, boundaries: setup };
+    if (this.followStorm) {
+      setBoundaryFrameShift(-this.frameU, -this.frameV);
+    }
   }
 
   /** Swap the synoptic pattern of the running simulation. */
@@ -563,6 +624,7 @@ export class FluidSolver implements SimBackend {
           this.qvEnv,
           this.openK,
         );
+        this.applyEdgeWindFaces();
         this.advectScalars(h);
       } else {
         if (tog.enableBuoyancy) this.applyBuoyancy(h);
@@ -1104,6 +1166,7 @@ export class FluidSolver implements SimBackend {
       this.tmpV,
       this.tmpW,
       this.openK,
+      !this.nestChild,
     );
     // Quiet air relaxes toward the hodograph. Stormy cells keep their winds.
     const g = this.grid;
@@ -1183,7 +1246,31 @@ export class FluidSolver implements SimBackend {
         ni: this.tmpNi,
       },
       this.openK,
+      !this.nestChild,
     );
+  }
+
+  /**
+   * Hold the outer normal faces at the sounding feeding that edge.
+   * Hydrostatic steps do not Dirichlet those faces during advection.
+   */
+  private applyEdgeWindFaces(): void {
+    if (this.nestChild) return;
+    const g = this.grid;
+    const f = this.fields;
+    const { nx, ny, nz } = g;
+    for (let k = 0; k < nz; k++) {
+      for (let j = 0; j < ny; j++) {
+        const yn = j / Math.max(1, ny - 1);
+        f.u[g.uIdx(0, j, k)] = edgeFaceWind("west", yn, k).u;
+        f.u[g.uIdx(nx, j, k)] = edgeFaceWind("east", yn, k).u;
+      }
+      for (let i = 0; i < nx; i++) {
+        const xn = i / Math.max(1, nx - 1);
+        f.v[g.vIdx(i, 0, k)] = edgeFaceWind("south", xn, k).v;
+        f.v[g.vIdx(i, ny, k)] = edgeFaceWind("north", xn, k).v;
+      }
+    }
   }
 
   /**
@@ -1824,18 +1911,26 @@ export class FluidSolver implements SimBackend {
         for (let k = 0; k < nz; k++) {
           f.w[g.wIdx(i, j, k)] *= 1 - damp;
           f.w[g.wIdx(i, j, k + 1)] *= 1 - damp;
-          // Nudge only the outward-normal wind faces toward the base state.
+          // Nudge only the outward-normal wind faces toward the edge sounding.
           if (di <= dj) {
             const iu = i === 0 ? 0 : i === nx - 1 ? nx : i;
             if (i === 0 || i === nx - 1) {
+              const along = j / Math.max(1, ny - 1);
+              const target = this.nestChild
+                ? f.u0[k]
+                : edgeFaceWind(i === 0 ? "west" : "east", along, k).u;
               f.u[g.uIdx(iu, j, k)] +=
-                (f.u0[k] - f.u[g.uIdx(iu, j, k)]) * damp;
+                (target - f.u[g.uIdx(iu, j, k)]) * damp;
             }
           } else {
             const jv = j === 0 ? 0 : j === ny - 1 ? ny : j;
             if (j === 0 || j === ny - 1) {
+              const along = i / Math.max(1, nx - 1);
+              const target = this.nestChild
+                ? f.v0[k]
+                : edgeFaceWind(j === 0 ? "south" : "north", along, k).v;
               f.v[g.vIdx(i, jv, k)] +=
-                (f.v0[k] - f.v[g.vIdx(i, jv, k)]) * damp;
+                (target - f.v[g.vIdx(i, jv, k)]) * damp;
             }
           }
         }

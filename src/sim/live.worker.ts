@@ -8,6 +8,7 @@ import { MapProductId } from "./mapProducts";
 import { sampleSurfaceWinds, SurfaceWindSample } from "./surfaceWinds";
 import { DrawnFront, getActiveSynoptic } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
+import type { BoundarySoundingSetup } from "./boundarySoundings";
 import type { OverlayField } from "../render/fields";
 import {
   packRainSwath,
@@ -299,6 +300,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     | { type: "clock"; paused: boolean }
     | { type: "ltgPause"; paused: boolean }
     | { type: "synoptic"; setup: SynopticSetup }
+    | { type: "boundaries"; setup: BoundarySoundingSetup }
     | { type: "followStorm"; on: boolean }
     | StepMsg
     | ViewMsg
@@ -375,6 +377,10 @@ async function handleMessage(msg: unknown): Promise<void> {
   }
   if (data.type === "synoptic") {
     solver.setSynoptic(data.setup);
+    return;
+  }
+  if (data.type === "boundaries") {
+    solver.setBoundarySoundings(data.setup);
     return;
   }
   if (data.type === "followStorm") {

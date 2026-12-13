@@ -69,7 +69,7 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 1. **Launch** from the home screen into setup.
 2. **Setup** — set resolution **X / Y / Z**, domain **altitude**, and warm-bubble strength, then **Start**.
 3. **Sim** — orbit the 3D view (drag / scroll).
-4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). **Apply sounding** re-initializes the domain from the profile + bubble.
+4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). Choose **West / East / South / North**, then **Apply to edges**. That updates only the air feeding in through those edges; the running storm stays. **Reset** still rebuilds the whole domain. Turn on **Feed edges from the synoptic model** and each edge follows the live fronts, pressure centers, marine layer, and jet.
 5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
 
 ## Dynamics

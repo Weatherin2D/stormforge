@@ -1,6 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import type { SurfaceSpec } from "./surface";
 import { SynopticSetup, applySynopticFeatures } from "./synoptic";
+import type { BoundarySoundingSetup } from "./boundarySoundings";
 import {
   SoundingLevel,
   eFromDewpointC,
@@ -100,6 +101,8 @@ export interface InitOptions {
   synoptic?: SynopticSetup;
   /** Painted height field, sea mask, SST, and one nest. */
   surface?: SurfaceSpec | null;
+  /** Per-edge soundings that feed lateral inflow. Omitted copies `sounding`. */
+  boundaries?: BoundarySoundingSetup;
 }
 
 /** Near-surface warm/moist bubble geometry (domain horizontal center). */

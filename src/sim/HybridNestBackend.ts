@@ -13,6 +13,7 @@ import type { LightningStrike } from "./FluidSolver";
 import { FluidSolver } from "./FluidSolver";
 import { WebGPUBackend } from "./WebGPUBackend";
 import type { SynopticSetup } from "./synoptic";
+import type { BoundarySoundingSetup } from "./boundarySoundings";
 import { setupNeedsCpu, type SurfaceSpec } from "./surface";
 
 export class HybridNestBackend implements SimBackend {
@@ -136,6 +137,11 @@ export class HybridNestBackend implements SimBackend {
   setSynoptic(setup: SynopticSetup): void {
     this.gpu.setSynoptic(setup);
     this.host.setSynoptic(setup);
+  }
+
+  setBoundarySoundings(setup: BoundarySoundingSetup): void {
+    this.gpu.setBoundarySoundings(setup);
+    this.host.setBoundarySoundings(setup);
   }
 
   setRadiation(partial: Partial<RadiationOptions>): void {

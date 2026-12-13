@@ -37,6 +37,11 @@ import { exnerFromP, qsat, TFromTheta } from "./thermo";
 import { stepColdMicrophysics } from "./coldMicrophysics";
 import { getActiveSynoptic, advanceSynoptic, setActiveSynoptic } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
+import {
+  defaultBoundarySoundings,
+  setActiveBoundarySoundings,
+  type BoundarySoundingSetup,
+} from "./boundarySoundings";
 import { applySynopticPattern } from "./synopticForcing";
 import { stepSlowColumnPhysics } from "./boundaryLayer";
 import { WebGPUDevice } from "./WebGPUDevice";
@@ -913,6 +918,12 @@ export class WebGPUBackend implements SimBackend {
     this.time = 0;
     this.stepCount = 0;
     initFromSounding(grid, sounding, this.fields, opts);
+    setActiveBoundarySoundings(
+      opts.boundaries ?? defaultBoundarySoundings(sounding),
+      grid.nz,
+      grid.dz,
+      sounding,
+    );
     const b = this.allocBuffers(grid);
     if (!b) {
       this.ready = false;
@@ -940,8 +951,24 @@ export class WebGPUBackend implements SimBackend {
     this.groundEast = 0;
     this.groundNorth = 0;
     initFromSounding(this.grid, sounding, this.fields, opts);
+    setActiveBoundarySoundings(
+      opts.boundaries ?? defaultBoundarySoundings(sounding),
+      this.grid.nz,
+      this.grid.dz,
+      sounding,
+    );
     if (this.followStorm) this.applyFrameToWinds(true);
     this.uploadFields(this.fields, this.grid, this.b!);
+  }
+
+  /** Change lateral inflow soundings without restarting the run. */
+  setBoundarySoundings(setup: BoundarySoundingSetup): void {
+    setActiveBoundarySoundings(
+      setup,
+      this.grid.nz,
+      this.grid.dz,
+      setup.west,
+    );
   }
 
   /** Swap the synoptic pattern of the running simulation. */
