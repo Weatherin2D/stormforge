@@ -105,6 +105,8 @@ export class App {
     this.sounding,
   );
   private soundingFeed: ReturnType<typeof bindSoundingFeed> | null = null;
+  /** Edge currently loaded in the sounding editor, if exactly one is selected. */
+  private loadedBoundaryEdge: DomainEdge | null = null;
   private bubbleStrength = 3;
   private paused = false;
   /** Freeze sun/clock only; simulation keeps running. */
@@ -517,7 +519,15 @@ export class App {
       this.live?.boundaries(this.boundaries);
     }
     if (edges.length === 1 && this.creator) {
-      this.creator.setLevels(this.boundaries[edges[0]]);
+      const edge = edges[0];
+      // Reload only when the edited edge changes. Reselecting the same edge
+      // must keep the sounding the user is about to apply again.
+      if (edge !== this.loadedBoundaryEdge) {
+        this.creator.setLevels(this.boundaries[edge]);
+        this.loadedBoundaryEdge = edge;
+      }
+    } else {
+      this.loadedBoundaryEdge = null;
     }
     this.refreshSoundingFeedStatus();
   }
@@ -537,6 +547,7 @@ export class App {
     this.boundaries.synopticModel = state.synopticModel;
     this.solver.setBoundarySoundings(this.boundaries);
     this.live?.boundaries(this.boundaries);
+    this.loadedBoundaryEdge = state.edges.length === 1 ? state.edges[0] : null;
     this.refreshSoundingFeedStatus(state.edges);
   }
 
@@ -1676,6 +1687,7 @@ export class App {
     frontsHost?.appendChild(this.frontEditor.root);
     this.pushFrontsToMap();
 
+    this.loadedBoundaryEdge = null;
     this.soundingFeed?.setState({
       edges: this.pendingSetup?.edgeTargets?.length
         ? this.pendingSetup.edgeTargets

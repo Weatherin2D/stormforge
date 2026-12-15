@@ -112,8 +112,13 @@ export function bindSoundingFeed(
     if (!chip || chip.disabled) return;
     const edge = chip.dataset.edge ?? "";
     if (!isDomainEdge(edge)) return;
-    if (edges.has(edge)) edges.delete(edge);
-    else edges.add(edge);
+    if (edges.has(edge)) {
+      // Keep the last edge selected so the same edge can be edited and applied again.
+      if (edges.size === 1) return;
+      edges.delete(edge);
+    } else {
+      edges.add(edge);
+    }
     paint();
     emit();
   });
