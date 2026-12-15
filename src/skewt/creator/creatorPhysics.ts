@@ -20,7 +20,7 @@ export const es = (T: number): number =>
   6.112 * Math.exp((17.67 * T) / (T + 243.5));
 
 export const wm = (p: number, Td: number): number => {
-  const e = es(Td);
+  const e = Math.min(es(Td), p * 0.999);
   return (622 * e) / (p - e);
 };
 

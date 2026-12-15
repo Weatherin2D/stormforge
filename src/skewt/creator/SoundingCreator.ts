@@ -313,7 +313,6 @@ export class SoundingCreator {
       if (k === "p" || k === "T" || k === "Td" || k === "d" || k === "s") {
         this.levels[i][k] = v;
       }
-      this.levels[i].Td = Math.min(this.levels[i].Td, this.levels[i].T);
       this.update();
       this.emit();
     });
@@ -637,9 +636,8 @@ export class SoundingCreator {
       Math.round(Tp(this.pos(e, this.stCanvas, ST_W, ST_H)[0], l.p) * 10) / 10;
     if (this.drag.k === "T") {
       l.T = T;
-      l.Td = Math.min(l.Td, T);
     } else {
-      l.Td = Math.min(T, l.T);
+      l.Td = T;
     }
     this.update(true);
     this.emit();

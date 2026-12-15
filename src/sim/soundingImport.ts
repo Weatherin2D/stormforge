@@ -2,7 +2,6 @@ import {
   SoundingLevel,
   TFromTheta,
   dewpointFromE,
-  esat,
   pressureAtZ,
   uvFromSpdDir,
 } from "./thermo";
@@ -173,7 +172,6 @@ export function parseSoundingText(
     } else {
       Td = Math.abs(tdC) < 200 ? tdC + 273.15 : tdC;
     }
-    if (Td > T) Td = T;
     if (!(p > 1000 && p < 120000)) p = pressureAtZ(Math.max(0, z), zTop);
     if (z < 0) continue;
 
@@ -254,13 +252,13 @@ function tryParseCm1(
   const p0 = pSfc * 100;
   const qv0 = qvSfc > 1 ? qvSfc / 1000 : qvSfc; // g/kg → kg/kg if needed
   const T0 = TFromTheta(thSfc, p0);
-  const e0 = Math.min(esat(T0) * 0.999, (qv0 * p0) / (0.622 + qv0));
+  const e0 = (qv0 * p0) / (0.622 + qv0);
   const Td0 = dewpointFromE(e0) + 273.15;
   levels.push({
     z: 0,
     p: p0,
     T: T0,
-    Td: Math.min(Td0, T0),
+    Td: Td0,
     u: sfc[3] ?? 0,
     v: sfc[4] ?? 0,
   });
@@ -274,8 +272,8 @@ function tryParseCm1(
     const v = r[4] ?? 0;
     const p = pressureAtZ(z, zTop);
     const T = TFromTheta(th, p);
-    const e = Math.min(esat(T) * 0.999, (qv * p) / (0.622 + Math.max(qv, 1e-9)));
-    const Td = Math.min(dewpointFromE(e) + 273.15, T);
+    const e = (qv * p) / (0.622 + Math.max(qv, 1e-9));
+    const Td = dewpointFromE(e) + 273.15;
     if (z < 0 || !Number.isFinite(T)) continue;
     levels.push({ z, p, T, Td, u, v });
   }

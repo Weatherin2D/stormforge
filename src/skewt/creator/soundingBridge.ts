@@ -20,7 +20,7 @@ export function toSoundingLevels(levels: CreatorLevel[]): SoundingLevel[] {
         z: l.z ?? 0,
         p: l.p * 100,
         T: l.T + K,
-        Td: Math.min(l.Td, l.T) + K,
+        Td: l.Td + K,
         u,
         v,
       };

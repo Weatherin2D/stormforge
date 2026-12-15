@@ -29,7 +29,7 @@ export function parseCreatorText(t: string): CreatorLevel[] {
       o.push({
         p: ps,
         T: ts * pi - K,
-        Td: Math.min(Tdw(ps, Math.max(qs, 0.01)), ts * pi - K),
+        Td: Tdw(ps, Math.max(qs, 0.01)),
         ...uv(rows[0]),
       });
     }
@@ -44,7 +44,7 @@ export function parseCreatorText(t: string): CreatorLevel[] {
       o.push({
         p,
         T,
-        Td: Math.min(Tdw(p, Math.max(r[2], 0.01)), T),
+        Td: Tdw(p, Math.max(r[2], 0.01)),
         ...uv(r),
       });
     });
@@ -56,7 +56,7 @@ export function parseCreatorText(t: string): CreatorLevel[] {
       return {
         p: a[0],
         T: a[1],
-        Td: Math.min(a[2], a[1]),
+        Td: a[2],
         d: a[3],
         s: a[4],
       };
@@ -88,7 +88,7 @@ export function tryParseStormforge(t: string): CreatorLevel[] | null {
     rows.push({
       p: pHpa,
       T: tC,
-      Td: Math.min(tdC, tC),
+      Td: tdC,
       d: dirOf(u, v),
       s: spdKt,
       z,
