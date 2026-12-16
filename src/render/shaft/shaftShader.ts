@@ -36,6 +36,8 @@ uniform vec3 uBoxMax;
 /** Metres per HTML storm-unit (≈ domain height / 14). */
 uniform float uUnit;
 uniform float uTime;
+/** Height (in scene units) the rain has fallen so far; moves streaks at the real fall speed. */
+uniform float uFall;
 uniform float uDens;
 uniform float uRain;
 uniform float uExp;
@@ -138,8 +140,8 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     float rainDetail = fine ? 1.0 - smoothstep(0.55, 2.2, gLod) : 0.0;
     if (rainDetail > 0.04) {
       float rx = pl.x + 0.12 * pl.y;
-      float cu = textureLod(uDet, vec3(rx * 0.2, pl.y * 0.012 + uTime * 0.006, pl.z * 0.2), max(gLod - 1.2, 0.0)).g;
-      float st = textureLod(uDet, vec3(rx * 0.31, pl.y * 0.028 + uTime * 0.03, pl.z * 0.31), max(gLod - 0.6, 0.0)).a;
+      float cu = textureLod(uDet, vec3(rx * 0.2, (pl.y + uFall) * 0.012, pl.z * 0.2), max(gLod - 1.2, 0.0)).g;
+      float st = textureLod(uDet, vec3(rx * 0.31, (pl.y + uFall) * 0.028, pl.z * 0.31), max(gLod - 0.6, 0.0)).a;
       float streak = (0.35 + 0.9 * smoothstep(0.28, 0.78, cu)) * (0.4 + 0.95 * st);
       r = rain * uRain * mix(0.72, streak, rainDetail) + mist;
     } else {

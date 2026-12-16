@@ -32,8 +32,8 @@ export function stepMicrophysics(
   const autoc = 0.001 * S.autocRate * pace;
   const qcrit = 0.0005 * S.qcrit;
   const accr = 1.15 * S.accrRate * pace;
-  // ~1 K/min under a rain shaft when the air is a few g/kg below saturation.
-  const evapRain = 0.028 * S.evapRain * pace;
+  // Scale on the Klemp–Wilhelmson evaporation rate (1 = standard).
+  const evapRain = S.evapRain * pace;
   const nxny = nx * ny;
   const latHeat = LV / CP;
   f.precipRate.fill(0);
@@ -76,9 +76,16 @@ export function stepMicrophysics(
           qr += ac;
         }
 
-        // Rain evaporation (unsaturated air)
+        // Rain evaporation (unsaturated air), Klemp–Wilhelmson bulk form: a shaft
+        // survives minutes under dry air, not seconds, and falls out of cloud base
+        // as rain instead of thinning away.
         if (qr > 0 && qv < qs) {
-          let ev = Math.min(qr, evapRain * (qs - qv) * dt);
+          const rq = Math.max(1e-9, rho * qr);
+          const vent = 1.6 + 124.9 * Math.pow(rq, 0.2046);
+          const rate =
+            ((1 - qv / qs) * vent * Math.pow(rq, 0.525)) /
+            (rho * (5.4e5 + 2.55e8 / (p0 * qs)));
+          let ev = Math.min(qr, qs - qv, rate * evapRain * dt);
           ev = saturatedEvapLimit(th, qv, ev, p0, ex);
           qr -= ev;
           qv += ev;
@@ -89,7 +96,6 @@ export function stepMicrophysics(
         f.qc[id] = Math.max(0, qc);
         f.qr[id] = Math.max(0, qr);
         f.theta[id] = th;
-        void rho;
       }
     }
   }

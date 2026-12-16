@@ -207,7 +207,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let autoc = 0.001;
   let qcrit = 0.0005;
   let accr = 1.15;
-  let evapRain = 0.028;
+  let evapRain = 1.0;
   let LV = 2.5e6;
   let CP = 1004.0;
   for (var k: i32 = 0; k < nz; k = k + 1) {
@@ -234,7 +234,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       r = r + ac;
     }
     if (r > 0.0 && q < qs) {
-      let ev = min(r, evapRain * (qs - q) * dt);
+      // Klemp-Wilhelmson bulk evaporation (matches Microphysics.ts).
+      let rhoK = rho0[k];
+      let rq = max(1e-9, rhoK * r);
+      let vent = 1.6 + 124.9 * pow(rq, 0.2046);
+      let evRate = ((1.0 - q / qs) * vent * pow(rq, 0.525)) / (rhoK * (5.4e5 + 2.55e8 / (p * qs)));
+      let ev = min(min(r, qs - q), evRate * evapRain * dt);
       r = r - ev;
       q = q + ev;
       th = th - (LV / CP) * ev * (th / max(T, 1.0));
@@ -244,20 +249,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     qr[idc] = max(0.0, r);
     theta[idc] = th;
   }
-  // Top-down multi-cell fall so flux lands in already-processed lower cells.
-  for (var kFall: i32 = nz - 1; kFall >= 0; kFall = kFall - 1) {
+  // Bottom-up multi-cell fall: flux lands in lower cells that were already
+  // processed, so a parcel falls once per step (top-down made it fall again in
+  // each cell it reached). No minimum fall: a slow shaft still has to move.
+  for (var kFall: i32 = 0; kFall < nz; kFall = kFall + 1) {
     let idc = i + nx * (j + ny * kFall);
     var r = max(0.0, qr[idc]);
     if (r < 1e-9) { continue; }
     let rho = rho0[kFall];
     let bulk = max(1e-6, rho * r);
     let vt = min(12.0, 14.0 * pow(bulk / 1e-3, 0.125));
-    let fall = vt * dt / max(par.dz, 1.0);
-    if (fall < 0.05) { continue; }
+    let fall = min(48.0, vt * dt / max(par.dz, 1.0));
     let kDest = f32(kFall) - fall;
     qr[idc] = 0.0;
-    if (kDest <= 0.0) {
-      // Remainder stays in the lowest cell so precipGround can accumulate it.
+    if (kFall == 0) {
+      // Lowest cell: rain leaves through the ground at vt/dz instead of piling up
+      // there forever. What is left is what precipGround reads as the surface rate.
+      qr[idc] = r * (1.0 - min(1.0, fall));
+    } else if (kDest <= 0.0) {
+      // Falls through to the ground this step: lands in the lowest cell.
       qr[i + nx * j] = qr[i + nx * j] + r;
     } else {
       let k0 = i32(floor(kDest));

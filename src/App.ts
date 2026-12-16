@@ -2526,6 +2526,13 @@ export class App {
     const wall = Math.min(0.05, Math.max(0, dtMs) / 1000);
     // A late pack lets the clouds keep drifting, but never while paused.
     this.renderer?.setVolumeExtrapolation(!this.paused);
+    // Streaks fall at the rain's own speed times the sim rate (capped so very
+    // high rates do not turn them into a blur); held still while paused.
+    this.renderer?.setRainFallSpeed(
+      this.paused
+        ? 0
+        : 9 * getAdvanced().rainFallVisual * Math.min(40, Math.max(1, this.simSpeed)),
+    );
     if (this.solver) {
       this.lightningWall = Math.min(0.3, this.lightningWall + wall);
     }

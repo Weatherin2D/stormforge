@@ -125,6 +125,10 @@ export class CloudRainRenderer {
   private timeSeconds = 0;
   private lastFrameMs = performance.now();
   private animateRain = true;
+  /** How fast the rain streaks fall on screen, m/s (0 holds them still). */
+  private rainFallMps = 9;
+  /** Height the streaks have fallen so far, in scene units. */
+  private rainFallUnits = 0;
 
   /** Match HTML demo defaults; applyAdvanced may raise these. */
   private resScale = 0.5;
@@ -242,6 +246,7 @@ export class CloudRainRenderer {
         uBoxMax: { value: this.boxMax },
         uUnit: { value: this.unit },
         uTime: { value: 0 },
+        uFall: { value: 0 },
         uDens: { value: this.dens },
         uRain: { value: this.rain },
         uExp: { value: this.exposure },
@@ -474,6 +479,15 @@ export class CloudRainRenderer {
     return !this.nextPending && this.volumeMix >= 0.3;
   }
 
+  /**
+   * Streak fall speed on screen in m/s. The app passes the rain's real fall
+   * speed times the sim rate, so the streaks keep pace with the falling rain
+   * in the volume, and 0 while paused.
+   */
+  setRainFallSpeed(mps: number): void {
+    this.rainFallMps = Math.max(0, mps);
+  }
+
   /** Off while paused: the picture must hold the true state, not run ahead of it. */
   setVolumeExtrapolation(on: boolean): void {
     this.volumeExtrapolate = on;
@@ -638,6 +652,7 @@ export class CloudRainRenderer {
     this.lastFrameMs = now;
     this.applyKeyboardMove();
     if (this.animateRain) this.timeSeconds += dt;
+    this.rainFallUnits += (this.rainFallMps * dt) / Math.max(this.unit, 1);
 
     {
       // Constant-speed fade (no ease): easing would slow the motion to a stop at
@@ -685,6 +700,7 @@ export class CloudRainRenderer {
     (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
     u.uB.value = this.basis;
     u.uTime.value = this.timeSeconds;
+    u.uFall.value = this.rainFallUnits;
     u.uDens.value = this.cloudsOn ? this.dens : 0;
     u.uRain.value = this.cloudsOn ? this.rain : 0;
     u.uExp.value = this.exposure;
