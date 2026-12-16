@@ -108,8 +108,9 @@ void dens(vec3 p, bool fine, out float c, out float r) {
 
   vec4 cur = textureLod(uTex, uv, 0.0);
   vec4 t = cur;
-  if (uVolumeMix < 0.999) {
-    t = mix(textureLod(uTexPrev, uv, 0.0), cur, clamp(uVolumeMix, 0.0, 1.0));
+  if (abs(uVolumeMix - 1.0) > 0.001) {
+    // Past 1 the motion between the two packs carries on (a late next pack).
+    t = max(mix(textureLod(uTexPrev, uv, 0.0), cur, clamp(uVolumeMix, 0.0, 1.6)), 0.0);
   }
   float cloud = clamp(max(t.r, t.g) * uFieldGain, 0.0, 1.0);
   float rain = clamp(t.b * uFieldGain, 0.0, 1.0);

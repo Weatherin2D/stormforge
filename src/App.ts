@@ -2524,6 +2524,8 @@ export class App {
     // One hitch must not dump a huge backlog onto the worker — that is what
     // made every resolution crawl after the speed catch-up change.
     const wall = Math.min(0.05, Math.max(0, dtMs) / 1000);
+    // A late pack lets the clouds keep drifting, but never while paused.
+    this.renderer?.setVolumeExtrapolation(!this.paused);
     if (this.solver) {
       this.lightningWall = Math.min(0.3, this.lightningWall + wall);
     }
@@ -2579,7 +2581,9 @@ export class App {
         this.showClouds &&
         !this.showRadar2d &&
         now - this.liveVolumeAsk >= volumeMs &&
-        (this.renderer?.volumeSettled() ?? true);
+        // Asked halfway through the current fade so the next pack is already
+        // waiting when it ends, instead of after the picture has stopped.
+        (this.renderer?.volumeWantsNext() ?? true);
       const map =
         this.showRadar2d &&
         this.radar2d &&

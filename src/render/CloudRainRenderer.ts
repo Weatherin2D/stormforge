@@ -20,6 +20,10 @@ import {
 } from "./shaft/boltTree";
 
 const FLASH_SLOTS = BOLT_SLOTS;
+/** Furthest the crossfade may run past the latest pack (1 = the pack itself). */
+const VOLUME_EXTRAP_MAX = 1.5;
+const VOLUME_FADE_MIN_MS = 90;
+const VOLUME_FADE_MAX_MS = 700;
 
 interface LiveBolt {
   i: number;
@@ -56,10 +60,23 @@ export class CloudRainRenderer {
   private volumeData: Uint8Array | null = null;
   private volumeDataPrev: Uint8Array | null = null;
   private volumeClear = false;
-  private lastVolumeMs = 0;
-  /** Wall ms between the last two volume packs — drives crossfade length. */
+  /** A pack that arrived mid-fade waits here (CPU only) and starts the instant the fade ends. */
+  private volumeDataNext: Uint8Array | null = null;
+  private nextPending = false;
+  private nextEmpty = false;
+  /**
+   * Crossfade length in ms. A small control loop keeps it just long enough that
+   * the next pack lands slightly before the fade ends, so motion never pauses.
+   */
   private volumeIntervalMs = 180;
-  /** 0 = showing prev pack, 1 = fully on the latest pack. */
+  /** Allow carrying the motion a little past the latest pack if the next one is late. */
+  private volumeExtrapolate = true;
+  /** The latest pack was forced, so there is no motion to carry on. */
+  private holdAtPack = true;
+  /**
+   * 0 = showing the previous pack, 1 = fully on the latest pack, up to
+   * VOLUME_EXTRAP_MAX while the next pack is late (motion keeps going).
+   */
   private volumeMix = 1;
   private warnedEmpty = false;
   private volNx = 0;
@@ -449,6 +466,19 @@ export class CloudRainRenderer {
     return this.volumeMix >= 0.995;
   }
 
+  /**
+   * Ask for the next pack about a third of the way through the current fade, so it is already
+   * waiting when the fade ends. Nothing is asked while one is already staged.
+   */
+  volumeWantsNext(): boolean {
+    return !this.nextPending && this.volumeMix >= 0.3;
+  }
+
+  /** Off while paused: the picture must hold the true state, not run ahead of it. */
+  setVolumeExtrapolation(on: boolean): void {
+    this.volumeExtrapolate = on;
+  }
+
   setGrid(grid: Grid3D): void {
     const height = Math.max(1, grid.zTop);
     const sx = Math.max(1, grid.xExtent);
@@ -474,6 +504,8 @@ export class CloudRainRenderer {
     const bytes = disp.nx * disp.ny * disp.nz * 4;
     this.volumeData = new Uint8Array(new ArrayBuffer(bytes));
     this.volumeDataPrev = new Uint8Array(new ArrayBuffer(bytes));
+    this.volumeDataNext = new Uint8Array(new ArrayBuffer(bytes));
+    this.nextPending = false;
     this.volNx = disp.nx;
     this.volNy = disp.ny;
     this.volNz = disp.nz;
@@ -492,7 +524,6 @@ export class CloudRainRenderer {
     this.presentMat.uniforms.uBoxMax.value = this.boxMax;
     this.presentMat.uniforms.uUnit.value = this.unit;
     this.volumeClear = false;
-    this.lastVolumeMs = 0;
     this.volumeIntervalMs = 180;
     this.volumeMix = 1;
     this.warnedEmpty = false;
@@ -517,45 +548,41 @@ export class CloudRainRenderer {
       return;
     }
     const empty = cloudMax < 1e-6 && rainMax < 1e-6;
-    const now = performance.now();
-    if (!force) {
-      if (empty && this.volumeClear) return;
-      // Wait out the crossfade so each pack blends in fully.
-      if (this.volumeMix < 0.995) return;
-      if (now - this.lastVolumeMs < 50) return;
-    }
-    if (this.lastVolumeMs > 0) {
-      this.volumeIntervalMs = Math.min(
-        450,
-        Math.max(90, now - this.lastVolumeMs),
-      );
-    }
-    this.lastVolumeMs = now;
-
-    // Current pack becomes the fade-from target; pack into the other buffer.
-    const prevData = this.volumeData;
-    const prevTex = this.volumeTex;
-    this.volumeData = this.volumeDataPrev;
-    this.volumeTex = this.volumeTexPrev;
-    this.volumeDataPrev = prevData;
-    this.volumeTexPrev = prevTex;
-
-    if (empty) {
-      this.volumeData.fill(0);
-      this.volumeClear = true;
-    } else {
-      pack(this.volumeData);
-      this.volumeClear = false;
-    }
-    this.volumeTex.needsUpdate = true;
-    this.presentMat.uniforms.uTex.value = this.volumeTex;
-    this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
     if (force) {
-      this.volumeMix = 1;
-      this.presentMat.uniforms.uVolumeMix.value = 1;
+      // Forced packs (reset, load, scrub) are a jump, not motion: show them as-is.
+      this.nextPending = false;
+      this.holdAtPack = true;
+      this.startFade(pack, empty, 1);
     } else {
-      this.volumeMix = 0;
-      this.presentMat.uniforms.uVolumeMix.value = 0;
+      this.holdAtPack = false;
+      if (empty && this.volumeClear && !this.nextPending) return;
+
+      // Control loop: aim for each pack to land with ~25% of the fade still to
+      // run. Landing earlier shortens the fade, later lengthens it, so the
+      // fade length settles on the real arrival rhythm and motion never stalls.
+      const fade = this.volumeFadeSec();
+      const remaining = Math.max(-0.15, Math.min(0.5, (1 - this.volumeMix) * fade));
+      const err = remaining - 0.25 * fade;
+      this.volumeIntervalMs = Math.min(
+        VOLUME_FADE_MAX_MS,
+        Math.max(VOLUME_FADE_MIN_MS, this.volumeIntervalMs - 350 * err),
+      );
+
+      if (this.volumeMix < 1) {
+        // Mid-fade: hold the pack (CPU only) and start it the moment this fade ends.
+        if (empty) {
+          this.nextEmpty = true;
+        } else {
+          pack(this.volumeDataNext!);
+          this.nextEmpty = false;
+        }
+        this.nextPending = true;
+        return;
+      }
+      // Settled, or already carrying motion past the last pack: start at once,
+      // skipping ahead by however long we were already past it.
+      const over = (this.volumeMix - 1) * fade;
+      this.startFade(pack, empty, Math.min(0.5, over / this.volumeFadeSec()));
     }
 
     if (!this.warnedEmpty && !empty) {
@@ -574,6 +601,37 @@ export class CloudRainRenderer {
     }
   }
 
+  private volumeFadeSec(): number {
+    return this.volumeIntervalMs / 1000;
+  }
+
+  /** The current pack becomes the fade-from; the new pack goes into the other buffer. */
+  private startFade(
+    fill: (out: Uint8Array) => void,
+    empty: boolean,
+    startMix: number,
+  ): void {
+    const prevData = this.volumeData!;
+    const prevTex = this.volumeTex!;
+    this.volumeData = this.volumeDataPrev;
+    this.volumeTex = this.volumeTexPrev;
+    this.volumeDataPrev = prevData;
+    this.volumeTexPrev = prevTex;
+
+    if (empty) {
+      this.volumeData!.fill(0);
+      this.volumeClear = true;
+    } else {
+      fill(this.volumeData!);
+      this.volumeClear = false;
+    }
+    this.volumeTex!.needsUpdate = true;
+    this.presentMat.uniforms.uTex.value = this.volumeTex;
+    this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
+    this.volumeMix = startMix;
+    this.presentMat.uniforms.uVolumeMix.value = startMix;
+  }
+
   render(): void {
     const now = performance.now();
     const dt = Math.min(0.1, Math.max(0, (now - this.lastFrameMs) / 1000));
@@ -581,13 +639,26 @@ export class CloudRainRenderer {
     this.applyKeyboardMove();
     if (this.animateRain) this.timeSeconds += dt;
 
-    if (this.volumeMix < 1) {
-      const fadeSec = Math.max(0.09, this.volumeIntervalMs / 1000);
-      // Smoothstep-ish ease so the morph eases in and out of each pack.
-      const linear = Math.min(1, this.volumeMix + dt / fadeSec);
-      this.volumeMix = linear;
-      const t = linear * linear * (3 - 2 * linear);
-      this.presentMat.uniforms.uVolumeMix.value = t;
+    {
+      // Constant-speed fade (no ease): easing would slow the motion to a stop at
+      // every pack. If the next pack is late the motion carries on a little past
+      // the last one instead of freezing.
+      const fadeSec = this.volumeFadeSec();
+      const maxMix =
+        this.volumeExtrapolate && !this.holdAtPack ? VOLUME_EXTRAP_MAX : 1;
+      this.volumeMix = Math.min(maxMix, this.volumeMix + dt / fadeSec);
+      if (this.volumeMix >= 1 && this.nextPending) {
+        // The staged pack takes over exactly as this fade ends, keeping the overshoot.
+        const over = (this.volumeMix - 1) * fadeSec;
+        this.nextPending = false;
+        const next = this.volumeDataNext!;
+        this.startFade(
+          (out) => out.set(next),
+          this.nextEmpty,
+          Math.min(0.5, over / this.volumeFadeSec()),
+        );
+      }
+      this.presentMat.uniforms.uVolumeMix.value = this.volumeMix;
     }
 
     this.camera.updateMatrixWorld(true);
