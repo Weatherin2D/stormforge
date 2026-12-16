@@ -69,10 +69,33 @@ export class WebGPUDevice {
       }
     }
     if (!adapter) return null;
+    const a = adapter.limits;
+    const requiredLimits: Record<string, number> = {};
+    // Packed kernels stay within the spec minimum of 8 storage buffers.
+    // Still take the adapter's buffer sizes so high-res grids are not
+    // rejected by the 128 MiB default.
+    if (a.maxStorageBuffersPerShaderStage >= 8) {
+      requiredLimits.maxStorageBuffersPerShaderStage = Math.min(
+        a.maxStorageBuffersPerShaderStage,
+        16,
+      );
+    }
+    if (a.maxBufferSize > 0) requiredLimits.maxBufferSize = a.maxBufferSize;
+    if (a.maxStorageBufferBindingSize > 0) {
+      requiredLimits.maxStorageBufferBindingSize = a.maxStorageBufferBindingSize;
+    }
     let device: GPUDevice;
     try {
-      device = await adapter.requestDevice();
+      device = await adapter.requestDevice({ requiredLimits });
     } catch {
+      try {
+        device = await adapter.requestDevice();
+      } catch {
+        return null;
+      }
+    }
+    if (device.limits.maxStorageBuffersPerShaderStage < 8) {
+      device.destroy();
       return null;
     }
     return new WebGPUDevice(adapter, device, device.queue);

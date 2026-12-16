@@ -7,7 +7,8 @@ const DEV_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
 app.commandLine.appendSwitch("force_high_performance_gpu");
 app.commandLine.appendSwitch("ignore-gpu-blocklist");
 app.commandLine.appendSwitch("enable-webgl");
-app.commandLine.appendSwitch("enable-features", "SharedArrayBuffer");
+app.commandLine.appendSwitch("enable-unsafe-webgpu");
+app.commandLine.appendSwitch("enable-features", "SharedArrayBuffer,WebGPU");
 
 function createWindow() {
   const win = new BrowserWindow({

@@ -26,7 +26,13 @@ import {
   type SectionImage,
   type SectionRequest,
 } from "./inspect";
-import { preferWebGpuSolver, WebGPUBackend } from "./WebGPUBackend";
+import {
+  preferHybridNestSolver,
+  preferWebGpuSolver,
+  WebGPUBackend,
+} from "./WebGPUBackend";
+import { HybridNestBackend } from "./HybridNestBackend";
+import { runBatch } from "./BatchRunner";
 
 /** Live physics: WebGPU on flat storm-scale, else CPU FluidSolver. */
 type LiveSolver = SimBackend;
@@ -61,9 +67,12 @@ interface ViewMsg {
 }
 
 function surfaceDth(s: SimBackend): number {
+  const gpu = s as SimBackend & { surfaceDth?: () => number };
+  if (typeof gpu.surfaceDth === "function") return gpu.surfaceDth();
   const g = s.grid;
   const f = s.fields;
   const n = g.nx * g.ny;
+  if (f.theta.length < n) return 0;
   let sum = 0;
   const th0 = f.theta0[0];
   for (let i = 0; i < n; i++) sum += f.theta[i] - th0;
@@ -216,6 +225,18 @@ async function buildSolver(
   opts: InitOptions,
   hydrostatic: HydrostaticMode = "auto",
 ): Promise<LiveSolver> {
+  if (preferHybridNestSolver(grid, hydrostatic, opts.surface ?? null)) {
+    try {
+      const hybrid = await HybridNestBackend.create(grid, sounding, opts);
+      if (hybrid.kind === "gpu") {
+        setVolumeDisplayCaps({ nx: 256, ny: 256, nz: 96 });
+        lastSolverKind = "gpu";
+        return hybrid;
+      }
+    } catch (err) {
+      console.warn("Hybrid nest init failed, falling back:", err);
+    }
+  }
   if (preferWebGpuSolver(grid, hydrostatic, opts.surface ?? null)) {
     try {
       const gpu = new WebGPUBackend();
@@ -223,6 +244,7 @@ async function buildSolver(
       if (gpu.available) {
         setVolumeDisplayCaps({ nx: 256, ny: 256, nz: 96 });
         gpu.rebuild(grid, sounding, opts);
+        await gpu.whenShadersReady();
         if (!gpu.available) {
           console.warn(
             "WebGPU rebuild failed, falling back to CPU:",
@@ -248,7 +270,67 @@ async function buildSolver(
 let handleChain = Promise.resolve();
 let handling = false;
 let lightningPaused = false;
+let batchCancel = false;
+let lastFieldSyncMs = 0;
+
+async function maybeSyncFields(force: boolean): Promise<void> {
+  if (!solver) return;
+  const syncable = solver as LiveSolver & { syncFields?: () => Promise<void> };
+  if (!syncable.syncFields) return;
+  const now = performance.now();
+  if (!force && now - lastFieldSyncMs < 450) return;
+  await syncable.syncFields();
+  lastFieldSyncMs = now;
+}
+
+async function runWorkerBatch(
+  durationSec: number,
+  outputIntervalSec: number,
+): Promise<void> {
+  if (!solver) return;
+  batchCancel = false;
+  const post = (message: unknown, transfer?: Transferable[]) => {
+    (self as unknown as { postMessage(message: unknown, transfer?: Transferable[]): void }).postMessage(
+      message,
+      transfer ?? [],
+    );
+  };
+  try {
+    const store = await runBatch(solver, {
+      durationSec,
+      outputIntervalSec,
+      shouldCancel: () => batchCancel,
+      onProgress: (p) => post({ type: "batchProgress", ...p }),
+    });
+    const frames = [];
+    const transfer: Transferable[] = [];
+    for (let i = 0; i < store.length; i++) {
+      const frame = store.get(i)!;
+      frames.push(frame);
+      transfer.push(frame.volume.buffer, frame.radar.buffer);
+    }
+    post(
+      {
+        type: "batchDone",
+        nx: store.nx,
+        ny: store.ny,
+        nz: store.nz,
+        frames,
+      },
+      transfer,
+    );
+  } catch (err) {
+    post({
+      type: batchCancel ? "batchCancelled" : "error",
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
 self.onmessage = (ev: MessageEvent) => {
+  if ((ev.data as { type?: string })?.type === "batchCancel") {
+    batchCancel = true;
+    return;
+  }
   handleChain = handleChain
     .then(async () => {
       handling = true;
@@ -261,6 +343,10 @@ self.onmessage = (ev: MessageEvent) => {
     .catch((err) => {
       handling = false;
       console.error("Stormforge worker message failed", err);
+      (self as unknown as { postMessage(message: unknown): void }).postMessage({
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
     });
 };
 
@@ -304,7 +390,13 @@ async function handleMessage(msg: unknown): Promise<void> {
     | { type: "followStorm"; on: boolean }
     | StepMsg
     | ViewMsg
-    | FlashMsg;
+    | FlashMsg
+    | {
+        type: "batch";
+        durationSec: number;
+        outputIntervalSec: number;
+      }
+    | { type: "batchCancel" };
 
   if (data.type === "rebuild") {
     try {
@@ -353,12 +445,15 @@ async function handleMessage(msg: unknown): Promise<void> {
     }
     return;
   }
+  const cpuEdit = solver as LiveSolver & { prepareCpuEdit?: () => Promise<void> };
   if (data.type === "reset") {
+    if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.reset(data.sounding, data.opts);
     publish({ volume: null, map: null, mapId: null, winds: null, strikes: [] });
     return;
   }
   if (data.type === "bubble") {
+    if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.respawnBubble({ bubbleStrength: data.strength });
     return;
   }
@@ -376,6 +471,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     return;
   }
   if (data.type === "synoptic") {
+    if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.setSynoptic(data.setup);
     return;
   }
@@ -384,11 +480,22 @@ async function handleMessage(msg: unknown): Promise<void> {
     return;
   }
   if (data.type === "followStorm") {
+    if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.setFollowStorm(!!data.on);
+    return;
+  }
+  if (data.type === "batchCancel") {
+    batchCancel = true;
+    return;
+  }
+  if (data.type === "batch") {
+    await runWorkerBatch(data.durationSec, data.outputIntervalSec);
     return;
   }
   if (data.type === "step") {
     try {
+      // One outer dt at the selected time rate. Solvers CFL-split inside step;
+      // do not batch repeated outer steps here to fake speed.
       if (data.dt > 1e-6) {
         const result = solver.step(data.dt) as void | Promise<void>;
         if (result && typeof (result as Promise<void>).then === "function") {
@@ -404,7 +511,9 @@ async function handleMessage(msg: unknown): Promise<void> {
         strikes: [],
         refreshStats: false,
       });
-      publishLightningMap();
+      const gpuish = solver as LiveSolver & { syncFields?: () => Promise<void> };
+      if (!gpuish.syncFields) publishLightningMap();
+      else if (performance.now() - lastFieldSyncMs < 450) publishLightningMap();
     } catch (err) {
       console.error("Stormforge step failed", err);
       publish({
@@ -460,9 +569,25 @@ async function handleMessage(msg: unknown): Promise<void> {
     const syncable = solver as LiveSolver & {
       syncDisplay?: () => Promise<void>;
       syncFields?: () => Promise<void>;
+      packGpuMap?: (id: MapProductId, out: Uint8Array) => Promise<boolean>;
+      packGpuGround?: (out: Uint8Array) => Promise<boolean>;
     };
     if (syncable.syncDisplay) await syncable.syncDisplay();
-    if (needFields && syncable.syncFields) await syncable.syncFields();
+
+    const inspect = !!data.probe || !!data.section;
+    const gpuMaps = !!syncable.packGpuMap;
+    const cpuMaps =
+      (!!data.map && data.map !== "refl" && data.map !== "ltg") ||
+      !!data.wantSwath ||
+      !!data.wantColdPool ||
+      !!(data.fieldMode && data.fieldMode !== "off") ||
+      !!data.wantVortex ||
+      inspect ||
+      data.winds;
+    if (needFields && syncable.syncFields) {
+      const nest = !!live.getNestInfo();
+      await maybeSyncFields(inspect || nest);
+    }
 
     live.prepareView();
     const shown = solver.displayGrid;
@@ -478,34 +603,50 @@ async function handleMessage(msg: unknown): Promise<void> {
     let map: Uint8Array | null = null;
     if (data.map) {
       map = new Uint8Array(mapped.nx * mapped.ny * 4);
-      solver.packMapProduct(data.map, map);
+      let packed = false;
+      if (data.map === "refl" && syncable.packGpuMap && mapped === solver.grid) {
+        packed = await syncable.packGpuMap("refl", map);
+      }
+      if (!packed) solver.packMapProduct(data.map, map);
     }
-    const winds = data.winds ? sampleSurfaceWinds(shown, shownFields) : null;
+    const fieldsFresh = !syncable.syncFields || performance.now() - lastFieldSyncMs < 500;
+    const winds =
+      data.winds && (fieldsFresh || !syncable.syncFields)
+        ? sampleSurfaceWinds(shown, shownFields)
+        : null;
     let swath: Uint8Array | null = null;
-    if (data.wantSwath) {
+    if (data.wantSwath && (fieldsFresh || !syncable.syncFields)) {
       swath = new Uint8Array(shown.nx * shown.ny * 4);
       packRainSwath(shown, shownFields, swath);
     }
     let coldPool: Uint8Array | null = null;
-    if (data.wantColdPool) {
+    if (data.wantColdPool && (fieldsFresh || !syncable.syncFields)) {
       coldPool = new Uint8Array(shown.nx * shown.ny * 4);
       packColdPoolMap(shown, shownFields, coldPool);
     }
     let field: Uint8Array | null = null;
     const fieldMode = data.fieldMode && data.fieldMode !== "off" ? data.fieldMode : null;
-    if (fieldMode) {
+    if (fieldMode && (fieldsFresh || !syncable.syncFields)) {
       const d = volumeDisplaySize(shown.nx, shown.ny, shown.nz);
       field = new Uint8Array(d.nx * d.ny * d.nz * 4);
       packFieldVolume(fieldMode, shown, shownFields, field);
     }
     let vortex: Float32Array | null = null;
-    if (data.wantVortex) {
+    if (data.wantVortex && (fieldsFresh || !syncable.syncFields)) {
       vortex = packVortexLevels(findVortexColumn(shown, shownFields));
     }
     let ground: Uint8Array | null = null;
     if (data.wantVolume || data.map || data.winds || data.wantSwath || data.wantColdPool) {
       ground = new Uint8Array(shown.nx * shown.ny * 4);
-      packGroundCover(shown, shownFields, ground, live.groundCoverOffset());
+      let packedGround = false;
+      if (syncable.packGpuGround && shown === solver.grid) {
+        packedGround = await syncable.packGpuGround(ground);
+      }
+      if (!packedGround && (fieldsFresh || !syncable.syncFields)) {
+        packGroundCover(shown, shownFields, ground, live.groundCoverOffset());
+      } else if (!packedGround) {
+        ground = null;
+      }
     }
     const probe = data.probe
       ? sampleColumn(mapped, mappedFields, data.probe.i, data.probe.j, solver.time)

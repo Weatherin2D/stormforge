@@ -43,7 +43,9 @@ async function benchGpu(
   const gpu = new WebGPUBackend();
   await gpu.whenReady();
   if (!gpu.available) {
+    const requireGpu = process.env.STORMFORGE_REQUIRE_WEBGPU === "1";
     console.log(`Benchmark ${label}: WebGPU unavailable — skipped`);
+    if (requireGpu) process.exit(10);
     return;
   }
   gpu.rebuild(g, defaultSounding(12000, Math.max(20, nz + 1)), {

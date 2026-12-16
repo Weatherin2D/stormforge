@@ -102,10 +102,22 @@ export class HybridNestBackend implements SimBackend {
 
     if (!needsNest) {
       gpu.rebuild(grid, sounding, opts);
+      await gpu.whenShadersReady();
+      if (!gpu.available) {
+        const cpu = new FluidSolver(grid);
+        cpu.rebuild(grid, sounding, opts);
+        return cpu;
+      }
       return gpu;
     }
 
     gpu.rebuild(grid, sounding, { ...opts, surface: surface ? { ...surface, nest: null } : null });
+    await gpu.whenShadersReady();
+    if (!gpu.available) {
+      const cpu = new FluidSolver(grid);
+      cpu.rebuild(grid, sounding, opts);
+      return cpu;
+    }
     const host = new FluidSolver(grid);
     host.rebuild(grid, sounding, opts);
     const hybrid = new HybridNestBackend(gpu, host);
@@ -188,6 +200,33 @@ export class HybridNestBackend implements SimBackend {
   async syncFields(): Promise<void> {
     await this.gpu.syncFields();
     this.host.ingestParentFields(this.gpu.fields);
+  }
+
+  async prepareCpuEdit(): Promise<void> {
+    await this.gpu.prepareCpuEdit();
+    this.host.ingestParentFields(this.gpu.fields);
+  }
+
+  async packGpuMap(id: MapProductId, out: Uint8Array): Promise<boolean> {
+    if (this.host.getNestRect()) return false;
+    return this.gpu.packGpuMap(id, out);
+  }
+
+  async packGpuGround(out: Uint8Array): Promise<boolean> {
+    if (this.host.getNestRect()) return false;
+    return this.gpu.packGpuGround(out);
+  }
+
+  surfaceDth(): number {
+    if (this.host.getNestRect()) {
+      const g = this.host.displayGrid;
+      const f = this.host.displayFields;
+      const n = g.nx * g.ny;
+      let sum = 0;
+      for (let i = 0; i < n; i++) sum += f.theta[i] - f.theta0[0];
+      return n ? sum / n : 0;
+    }
+    return this.gpu.surfaceDth();
   }
 
   respawnBubble(opts?: Partial<InitOptions>): void {

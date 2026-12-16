@@ -8,6 +8,7 @@ import type { DrawnFront, SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
 import type { OverlayField } from "../render/fields";
 import type { ColumnProbe, SectionImage, SectionRequest, ProbeRequest } from "./inspect";
+import { FrameStore } from "./FrameStore";
 
 export interface LiveState {
   type: "state";
@@ -89,6 +90,10 @@ export class LiveBridge {
     kind: "cpu" | "gpu",
     volumeCaps?: { nx: number; ny: number; nz: number },
   ) => void) | null = null;
+  onBatchProgress: ((p: { frac: number; t: number; frames: number; message: string }) => void) | null =
+    null;
+  onBatchDone: ((store: import("./FrameStore").FrameStore) => void) | null = null;
+  onBatchCancelled: (() => void) | null = null;
 
   constructor() {
     this.worker = this.open();
@@ -124,6 +129,30 @@ export class LiveBridge {
         this.onLightningMap?.(
           (ev.data as { candidates?: LightningCandidate[] }).candidates ?? [],
         );
+        return;
+      }
+      if (data?.type === "batchProgress") {
+        this.onBatchProgress?.(data as { frac: number; t: number; frames: number; message: string });
+        return;
+      }
+      if (data?.type === "batchDone") {
+        this.busy = false;
+        this.ready = true;
+        const payload = ev.data as {
+          nx: number;
+          ny: number;
+          nz: number;
+          frames: import("./FrameStore").RecordedFrame[];
+        };
+        const store = new FrameStore(payload.nx, payload.ny, payload.nz);
+        for (const frame of payload.frames) store.push(frame);
+        this.onBatchDone?.(store);
+        return;
+      }
+      if (data?.type === "batchCancelled") {
+        this.busy = false;
+        this.ready = true;
+        this.onBatchCancelled?.();
         return;
       }
       if (data?.type === "error") {
@@ -221,12 +250,26 @@ export class LiveBridge {
     this.worker.postMessage({ type: "followStorm", on });
   }
 
-  /** Advance physics only. The view is packed by `view` so this can return first. */
+  /**
+   * Advance physics by `dt` simulation seconds. Speed is applied on the UI
+   * thread as a time rate; the worker takes one outer step and CFL-splits.
+   */
   step(payload: { dt: number; wall?: number }): boolean {
     if (this.busy || !this.ready) return false;
     this.busy = true;
     this.worker.postMessage({ type: "step", ...payload });
     return true;
+  }
+
+  batch(payload: { durationSec: number; outputIntervalSec: number }): boolean {
+    if (this.busy || !this.ready) return false;
+    this.busy = true;
+    this.worker.postMessage({ type: "batch", ...payload });
+    return true;
+  }
+
+  cancelBatch(): void {
+    this.worker.postMessage({ type: "batchCancel" });
   }
 
   /** Roll display lightning on the wall clock. Does not advance the solver. */

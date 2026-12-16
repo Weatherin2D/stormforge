@@ -88,7 +88,7 @@ Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave coo
 - Defaults (~64×64×40, 12 km) target interactive CPU fluid + WebGL volume rendering.
 - High grids show a performance warning on the setup screen.
 - The time step is CFL-limited (Courant ~0.5) with no hard substep cap; simulated time may lag the frame on large grids instead of going unstable.
-- A WebGPU compute scaffold exists for experiments; the shipping solver is the CPU `FluidSolver`.
+- Live storm-scale runs use WebGPU when a device can bind the packed kernels. Hydrostatic domains, painted terrain, and machines without WebGPU stay on the CPU `FluidSolver`. Flat nested domains keep the parent on WebGPU and the child on CPU.
 - The browser build is installable as a lightweight PWA (shell caching only).
 
 ## Project layout

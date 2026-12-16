@@ -2,6 +2,7 @@ import {
   Grid3D,
   gridFromExtentAndResolution,
   perfWarning,
+  volumeDisplaySize,
 } from "../sim/Grid3D";
 import {
   BATCH_MEMORY_CAP_BYTES,
@@ -442,7 +443,7 @@ export class SetupScreen {
     this.root.querySelector("#sf-start")?.addEventListener("click", () => {
       const values = this.readValues();
       const grid = this.gridFromValues(values);
-      const stateBytes = grid.estimateBytes() * 4;
+      const stateBytes = grid.estimateBytes();
       const maxStateBytes = 2 * 1024 * 1024 * 1024;
       if (stateBytes > maxStateBytes) {
         this.warnEl.textContent =
@@ -455,10 +456,11 @@ export class SetupScreen {
           values.durationSec,
           values.outputIntervalSec,
         );
+        const disp = volumeDisplaySize(values.nx, values.ny, values.nz);
         const bytes = estimateBatchBytes(
-          values.nx,
-          values.ny,
-          values.nz,
+          disp.nx,
+          disp.ny,
+          disp.nz,
           frames,
         );
         if (bytes > BATCH_MEMORY_CAP_BYTES) {
@@ -873,7 +875,8 @@ export class SetupScreen {
     ) as HTMLElement | null;
     if (batchHint && v.runMode === "batch") {
       const frames = estimateFrameCount(v.durationSec, v.outputIntervalSec);
-      const bytes = estimateBatchBytes(v.nx, v.ny, v.nz, frames);
+      const disp = volumeDisplaySize(v.nx, v.ny, v.nz);
+      const bytes = estimateBatchBytes(disp.nx, disp.ny, disp.nz, frames);
       const mb = bytes / (1024 * 1024);
       const hydro = !!(
         this.root.querySelector("#sf-hydrostatic") as HTMLInputElement | null
@@ -891,7 +894,7 @@ export class SetupScreen {
     const perf = perfWarning(grid);
     if (perf) msgs.push(perf);
 
-    const stateBytes = grid.estimateBytes() * 4;
+    const stateBytes = grid.estimateBytes();
     const stateGB = stateBytes / (1024 * 1024 * 1024);
     const maxStateGB = 2;
     if (stateGB > maxStateGB) {
@@ -906,7 +909,8 @@ export class SetupScreen {
 
     if (v.runMode === "batch") {
       const frames = estimateFrameCount(v.durationSec, v.outputIntervalSec);
-      const bytes = estimateBatchBytes(v.nx, v.ny, v.nz, frames);
+      const disp = volumeDisplaySize(v.nx, v.ny, v.nz);
+      const bytes = estimateBatchBytes(disp.nx, disp.ny, disp.nz, frames);
       if (bytes > BATCH_MEMORY_CAP_BYTES) {
         msgs.push(
           `Batch strip ~${(bytes / (1024 * 1024)).toFixed(0)} MB exceeds the ${(BATCH_MEMORY_CAP_BYTES / (1024 * 1024)).toFixed(0)} MB cap. Increase “Output every”, shorten duration, or lower resolution.`,

@@ -114,8 +114,15 @@ export class Grid3D {
 
   /** Rough RAM estimate for main fields (bytes). */
   estimateBytes(): number {
-    // scalars + staggered winds + base arrays
-    return (this.n * 5 + this.nu + this.nv + this.nw + this.nz * 7) * 4;
+    // Hydrometeors, pressure, staggered winds, surface accumulators, base columns.
+    return (
+      this.n * 10 +
+      this.nu +
+      this.nv +
+      this.nw +
+      this.nx * this.ny * 7 +
+      this.nz * 7
+    ) * 4;
   }
 
   /** Cell-centered u from C-grid faces. */
@@ -212,10 +219,10 @@ export function copyFullVolumeToDisplay(
 export function perfWarning(grid: Grid3D): string | null {
   const cells = grid.cellCount();
   if (cells > 512 * 512 * 64) {
-    return `Very high resolution (${cells.toLocaleString()} cells). Expect heavy CPU load — try ≤128×128×48 for interactive rates.`;
+    return `Very high resolution (${cells.toLocaleString()} cells). Storm-scale WebGPU can hold this better than the CPU fallback; hydrostatic, nests, and painted terrain still run on CPU.`;
   }
   if (cells > 96 * 96 * 48) {
-    return `High resolution (${cells.toLocaleString()} cells). Simulation may run slowly on some machines.`;
+    return `High resolution (${cells.toLocaleString()} cells). Interactive rates depend on WebGPU storm-scale stepping and view packing.`;
   }
   return null;
 }

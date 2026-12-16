@@ -14,7 +14,7 @@ import type { SetupValues } from "../setup/SetupScreen";
 import type { MapProductId } from "./mapProducts";
 import type { AdvancedToggles, AdvancedValues } from "./AdvancedSettings";
 
-/** Wall-clock multipliers offered in the sim menu. */
+/** Simulation-time rates (sim seconds per wall second) offered in the live menu. */
 export const SIM_SPEEDS = [1, 5, 15, 40, 75, 100, 250, 1000, 5000] as const;
 export type SimSpeed = (typeof SIM_SPEEDS)[number];
 

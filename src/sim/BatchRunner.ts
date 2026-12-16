@@ -1,6 +1,7 @@
 import type { SimBackend } from "./SimBackend";
 import { FrameStore } from "./FrameStore";
 import { stableOuterDt } from "./FluidSolver";
+import { volumeDisplaySize } from "./Grid3D";
 
 /** Used only when a grid is not available yet. Runs use stableOuterDt. */
 export const BATCH_FIXED_DT = 1;
@@ -39,6 +40,7 @@ export interface BatchConfig {
 }
 
 function yieldToUi(): Promise<void> {
+  if (typeof requestAnimationFrame !== "function") return Promise.resolve();
   return new Promise((resolve) => {
     requestAnimationFrame(() => resolve());
   });
@@ -56,15 +58,24 @@ export async function runBatch(
   const every = Math.max(0.5, cfg.outputIntervalSec);
   const fixedDt = batchStepDt(solver, every, cfg.fixedDt);
   const shown = solver.displayGrid;
-  const { nx, ny, nz } = shown;
+  const disp = volumeDisplaySize(shown.nx, shown.ny, shown.nz);
   solver.setMapDomain?.(shown === solver.grid ? "parent" : "nest");
-  const store = new FrameStore(nx, ny, nz);
+  const store = new FrameStore(disp.nx, disp.ny, disp.nz);
+  const gpu = solver as SimBackend & {
+    syncDisplay?: () => Promise<void>;
+    packGpuMap?: (id: "refl", out: Uint8Array) => Promise<boolean>;
+  };
 
-  const capture = (): void => {
-    const volume = new Uint8Array(nx * ny * nz * 4);
-    const radar = new Uint8Array(nx * ny * 4);
+  const capture = async (): Promise<void> => {
+    if (gpu.syncDisplay) await gpu.syncDisplay();
+    const volume = new Uint8Array(disp.nx * disp.ny * disp.nz * 4);
+    const radar = new Uint8Array(shown.nx * shown.ny * 4);
     solver.packVolumeRGBA(volume);
-    solver.packMapProduct("refl", radar);
+    let packed = false;
+    if (gpu.packGpuMap && shown === solver.grid) {
+      packed = await gpu.packGpuMap("refl", radar);
+    }
+    if (!packed) solver.packMapProduct("refl", radar);
     store.push({
       t: solver.time,
       solarHour: solver.radiation.solarHour,
@@ -73,7 +84,7 @@ export async function runBatch(
     });
   };
 
-  capture();
+  await capture();
   let nextOut = every;
   cfg.onProgress?.({
     frac: 0,
@@ -90,10 +101,13 @@ export async function runBatch(
     const chunkDeadline = performance.now() + 20;
     while (performance.now() < chunkDeadline && solver.time < duration - 1e-6) {
       const remain = duration - solver.time;
-      solver.step(Math.min(fixedDt, remain));
+      const stepped = solver.step(Math.min(fixedDt, remain)) as void | Promise<void>;
+      if (stepped && typeof (stepped as Promise<void>).then === "function") {
+        await stepped;
+      }
 
       while (nextOut <= duration + 1e-6 && solver.time + 1e-6 >= nextOut) {
-        capture();
+        await capture();
         nextOut += every;
       }
     }
@@ -111,7 +125,7 @@ export async function runBatch(
   // Always keep a frame at the final time if the last interval missed it
   const last = store.last();
   if (!last || solver.time - last.t > 0.05) {
-    capture();
+    await capture();
   }
 
   cfg.onProgress?.({

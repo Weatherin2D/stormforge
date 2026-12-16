@@ -21,6 +21,9 @@ precision highp sampler3D;
 precision highp sampler2D;
 
 uniform sampler3D uTex;
+/** Previous packed volume; mixed with uTex via uVolumeMix for smooth updates. */
+uniform sampler3D uTexPrev;
+uniform float uVolumeMix;
 uniform sampler3D uDet;
 uniform sampler2D uBolt;
 uniform vec2 uRes;
@@ -103,7 +106,11 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   r = 0.0;
   if (any(lessThan(uv, vec3(0.0))) || any(greaterThan(uv, vec3(1.0)))) return;
 
-  vec4 t = textureLod(uTex, uv, 0.0);
+  vec4 cur = textureLod(uTex, uv, 0.0);
+  vec4 t = cur;
+  if (uVolumeMix < 0.999) {
+    t = mix(textureLod(uTexPrev, uv, 0.0), cur, clamp(uVolumeMix, 0.0, 1.0));
+  }
   float cloud = clamp(max(t.r, t.g) * uFieldGain, 0.0, 1.0);
   float rain = clamp(t.b * uFieldGain, 0.0, 1.0);
 

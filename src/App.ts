@@ -9,7 +9,8 @@ import {
   gridFromExtentAndResolution,
   setVolumeDisplayCaps,
 } from "./sim/Grid3D";
-import { FluidSolver, stableOuterDt } from "./sim/FluidSolver";
+import { stableOuterDt } from "./sim/FluidSolver";
+import { LiveMeta } from "./sim/LiveMeta";
 import type { LightningCandidate, LightningStrike } from "./sim/FluidSolver";
 import type { SimBackend } from "./sim/SimBackend";
 import { LiveBridge, LiveState } from "./sim/LiveBridge";
@@ -34,7 +35,6 @@ import { formatSolarClock, sunDirection } from "./sim/SurfaceRadiation";
 import { MAP_PRODUCTS, MapProductId, paintLegend } from "./sim/mapProducts";
 import { sampleSurfaceWinds } from "./sim/surfaceWinds";
 import { FrameStore } from "./sim/FrameStore";
-import { runBatch } from "./sim/BatchRunner";
 import { asSimSpeed, downloadSave, parseSave, StormforgeSave } from "./sim/SaveFile";
 import type { SimSpeed } from "./sim/SaveFile";
 import {
@@ -223,18 +223,21 @@ export class App {
             </div>
             <div class="sf-toolbar-cluster">
               <button type="button" id="btn-pause" title="Pause / resume simulation time (Space)">Pause</button>
-              <label class="sim-speed" title="Simulation speed">
+              <label
+                class="sim-speed"
+                title="How fast simulation time advances relative to the wall clock. The solver still takes CFL-safe substeps — this is a time rate, not a step count."
+              >
                 Speed
                 <select id="sim-speed">
-                  <option value="1">Realtime</option>
-                  <option value="5">5×</option>
-                  <option value="15">15×</option>
-                  <option value="40" selected>40×</option>
-                  <option value="75">75×</option>
-                  <option value="100">100×</option>
-                  <option value="250">250×</option>
-                  <option value="1000">1,000×</option>
-                  <option value="5000">5,000×</option>
+                  <option value="1">1× · realtime</option>
+                  <option value="5">5× · 5 s/s</option>
+                  <option value="15">15× · 15 s/s</option>
+                  <option value="40" selected>40× · 40 s/s</option>
+                  <option value="75">75× · 75 s/s</option>
+                  <option value="100">100× · 100 s/s</option>
+                  <option value="250">250× · 250 s/s</option>
+                  <option value="1000">1,000× · 1,000 s/s</option>
+                  <option value="5000">5,000× · 5,000 s/s</option>
                 </select>
               </label>
               <button type="button" id="btn-bubble">Bubble</button>
@@ -827,6 +830,7 @@ export class App {
 
     q("#btn-batch-cancel").addEventListener("click", () => {
       this.batchCancel = true;
+      this.live?.cancelBatch();
     });
 
     q("#btn-playback-play").addEventListener("click", () => {
@@ -1005,6 +1009,8 @@ export class App {
     const speedEl = q("#sim-speed") as HTMLSelectElement;
     speedEl.addEventListener("change", () => {
       this.simSpeed = asSimSpeed(Number(speedEl.value));
+      // Drop surplus catch-up from a faster rate so realtime does not jump.
+      this.liveDebt = Math.min(this.liveDebt, this.simSpeedDebtCap());
       if (this.simSpeed !== 1) {
         this.pendingStrikes.length = 0;
         this.renderer?.clearLightning();
@@ -1472,8 +1478,7 @@ export class App {
    * (WebGPU for flat storm-scale, CPU otherwise).
    */
   private async createSolver(grid: Grid3D): Promise<SimBackend> {
-    void grid;
-    return new FluidSolver(grid);
+    return new LiveMeta(grid);
   }
 
   /** Height of the 0 °C level above ground from the current sounding, in metres. */
@@ -1731,18 +1736,40 @@ export class App {
       "#batch-progress-meta",
     ) as HTMLElement | null;
 
+    const live = this.ensureLive();
+    const waitReady = async () => {
+      const start = performance.now();
+      while (!live.ready && !live.failed && !this.batchCancel) {
+        if (performance.now() - start > 20000) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    };
+    await waitReady();
+    if (this.batchCancel || live.failed || !live.ready) {
+      if (this.batchCancel) this.returnToMenu();
+      else if (status) status.textContent = "Batch failed.";
+      return;
+    }
+
     try {
-      const store = await runBatch(this.solver, {
-        durationSec: values.durationSec,
-        outputIntervalSec: values.outputIntervalSec,
-        shouldCancel: () => this.batchCancel,
-        onProgress: (p) => {
+      const store = await new Promise<FrameStore>((resolve, reject) => {
+        live.onBatchProgress = (p) => {
+          if (this.batchCancel) live.cancelBatch();
           if (status) status.textContent = p.message;
           if (bar) bar.style.width = `${(p.frac * 100).toFixed(1)}%`;
           if (meta) {
             meta.textContent = `${p.frames} frames · t=${p.t.toFixed(0)}s`;
           }
-        },
+        };
+        live.onBatchDone = (done) => resolve(done);
+        live.onBatchCancelled = () => reject(new Error("Batch cancelled"));
+        const prevError = live.onState;
+        const started = live.batch({
+          durationSec: values.durationSec,
+          outputIntervalSec: values.outputIntervalSec,
+        });
+        if (!started) reject(new Error("Batch worker busy"));
+        void prevError;
       });
       if (this.batchCancel) {
         this.returnToMenu();
@@ -2185,6 +2212,17 @@ export class App {
     return this.live;
   }
 
+  /** Wall-second backlog allowed for the current sim-time rate. */
+  private simSpeedDebtCap(): number {
+    const rate = Math.max(1, this.simSpeed);
+    // Keep at least ~150ms so realtime dispatches are large enough to
+    // amortize a GPU/CPU step without running faster than the selected rate.
+    return Math.min(
+      0.35,
+      Math.max(0.15, 0.05 + 0.3 * Math.min(1, (rate - 1) / 39)),
+    );
+  }
+
   private setSolverBadge(kind: "cpu" | "gpu"): void {
     const el = this.simScreen.querySelector("#solver-badge") as HTMLElement | null;
     if (!el) return;
@@ -2195,7 +2233,7 @@ export class App {
     } else {
       el.textContent = "CPU (fallback)";
       el.title =
-        "Live physics on CPU ? hydrostatic, nest, painted terrain, or no WebGPU";
+        "Live physics on CPU: hydrostatic, painted terrain, or no WebGPU";
       el.dataset.kind = "cpu";
     }
   }
@@ -2484,14 +2522,13 @@ export class App {
       return;
     }
 
-    // One hitch must not dump a huge backlog onto the worker ? that is what
+    // One hitch must not dump a huge backlog onto the worker — that is what
     // made every resolution crawl after the speed catch-up change.
     const wall = Math.min(0.05, Math.max(0, dtMs) / 1000);
     if (this.solver) {
       this.lightningWall = Math.min(0.3, this.lightningWall + wall);
     }
     if (this.solver && !this.paused) {
-      this.liveDebt += wall;
       const live = this.ensureLive();
       // Only replace a worker that actually died. A slow first rebuild is still working.
       if (
@@ -2504,8 +2541,6 @@ export class App {
         live.reboot();
         live.rebuild(this.livePayload);
       }
-      // Target rate is wall × speed, capped at one CFL-sized pass so a coarse
-      // domain covers minutes of weather without extra dynamics substeps.
       const g = this.solver.grid;
       const cells = (g.nx | 0) * (g.ny | 0) * (g.nz | 0);
       const minH = Math.min(g.dx, g.dy);
@@ -2516,7 +2551,18 @@ export class App {
         this.solver.hydrostatic === "on" ||
           (this.solver.hydrostatic === "auto" && minH > 4000),
       );
-      const simDt = Math.min(stable, this.liveDebt * this.simSpeed);
+      const rate = Math.max(1e-6, this.simSpeed);
+      // Speed is sim-seconds per wall-second. Short backlog at 1× keeps the
+      // average near realtime; high rates may bank more catch-up.
+      const maxDebt = this.simSpeedDebtCap();
+      this.liveDebt = Math.min(maxDebt, this.liveDebt + wall);
+      const owed = this.liveDebt * rate;
+      // One outer dt at the selected time rate. The solver CFL-splits inside
+      // step — do not batch N outer steps to fake speed. Chunk enough sim
+      // time to amortize a GPU/CPU dispatch without exceeding the rate.
+      const maxSimPerMsg = Math.min(120, Math.max(stable, rate * 0.35));
+      const minChunk = Math.min(maxSimPerMsg, Math.max(0.15, rate * 0.05));
+      const simDt = Math.min(owed, maxSimPerMsg);
       const now = performance.now();
       // Pack the 3D volume less often as the grid grows. Physics is a
       // separate message, so a pack never stretches a step.
@@ -2559,16 +2605,22 @@ export class App {
         this.radar2d.inspectGeneration() !== this.inspectSentGen;
       const viewDue =
         wantVolume || map !== null || windsDue || overlayDue || inspectDue;
-      const physicsDue = simDt >= 1e-4;
-      // The first picture goes out before a long step, so the storm is on
-      // screen while physics catches up. After that, pack once between steps.
+      // Wait for a useful time chunk (or a full backlog) so Speed stays a
+      // rate and tiny per-frame steps do not dominate GPU overhead.
+      const physicsDue =
+        simDt >= 1e-4 &&
+        (owed >= minChunk || this.liveDebt >= maxDebt * 0.98);
+      // Prefer physics while behind the selected rate — but never block the
+      // view while the worker is busy, or realtime can deadlock.
+      const catchingUp =
+        !live.busy && this.liveDebt > maxDebt * 0.6 && physicsDue;
       const pictureFirst =
         this.showClouds &&
         !this.showRadar2d &&
         !this.liveVolumeSeen &&
         this.liveLastKind !== "view";
       if (
-        (pictureFirst || viewDue) &&
+        (pictureFirst || (viewDue && !catchingUp)) &&
         (pictureFirst || this.liveLastKind === "step" || !physicsDue)
       ) {
         const packWinds =
@@ -2606,7 +2658,7 @@ export class App {
           }
         }
       } else if (physicsDue && live.step({ dt: simDt })) {
-        this.liveDebt = 0;
+        this.liveDebt = Math.max(0, this.liveDebt - simDt / rate);
         this.lightningWall = 0;
         this.liveLastKind = "step";
       }

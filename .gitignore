@@ -5,3 +5,4 @@ dist/
 Thumbs.db
 out/
 release/
+.smoke-gpu/

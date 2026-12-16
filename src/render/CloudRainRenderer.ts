@@ -52,9 +52,15 @@ export class CloudRainRenderer {
   readonly camera: THREE.PerspectiveCamera;
 
   private volumeTex: THREE.Data3DTexture | null = null;
+  private volumeTexPrev: THREE.Data3DTexture | null = null;
   private volumeData: Uint8Array | null = null;
+  private volumeDataPrev: Uint8Array | null = null;
   private volumeClear = false;
   private lastVolumeMs = 0;
+  /** Wall ms between the last two volume packs — drives crossfade length. */
+  private volumeIntervalMs = 180;
+  /** 0 = showing prev pack, 1 = fully on the latest pack. */
+  private volumeMix = 1;
   private warnedEmpty = false;
   private volNx = 0;
   private volNy = 0;
@@ -206,6 +212,8 @@ export class CloudRainRenderer {
       depthWrite: false,
       uniforms: {
         uTex: { value: fallback },
+        uTexPrev: { value: fallback },
+        uVolumeMix: { value: 1 },
         uDet: { value: this.detailTex },
         uBolt: { value: this.boltTex },
         uRes: { value: this.resVec },
@@ -436,8 +444,9 @@ export class CloudRainRenderer {
     this.resize();
   }
 
+  /** True once the latest volume pack has finished crossfading in. */
   volumeSettled(): boolean {
-    return true;
+    return this.volumeMix >= 0.995;
   }
 
   setGrid(grid: Grid3D): void {
@@ -456,25 +465,36 @@ export class CloudRainRenderer {
     this.boltWidthScale = boltResolutionScale(grid.dx, grid.dy);
     this.boltUnit = this.unit * this.boltWidthScale;
 
-    if (this.volumeTex) {
-      this.volumeTex.dispose();
-      this.volumeTex = null;
-    }
+    this.volumeTex?.dispose();
+    this.volumeTexPrev?.dispose();
+    this.volumeTex = null;
+    this.volumeTexPrev = null;
 
     const disp = volumeDisplaySize(grid.nx, grid.ny, grid.nz);
     const bytes = disp.nx * disp.ny * disp.nz * 4;
     this.volumeData = new Uint8Array(new ArrayBuffer(bytes));
+    this.volumeDataPrev = new Uint8Array(new ArrayBuffer(bytes));
     this.volNx = disp.nx;
     this.volNy = disp.ny;
     this.volNz = disp.nz;
     // Texture axes: X east, Y up (nz), Z south (ny) — matches packVolumeRGBA layout.
     this.volumeTex = this.makeVolumeTexture(this.volumeData, disp.nx, disp.nz, disp.ny);
+    this.volumeTexPrev = this.makeVolumeTexture(
+      this.volumeDataPrev,
+      disp.nx,
+      disp.nz,
+      disp.ny,
+    );
     this.presentMat.uniforms.uTex.value = this.volumeTex;
+    this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
+    this.presentMat.uniforms.uVolumeMix.value = 1;
     this.presentMat.uniforms.uBoxMin.value = this.boxMin;
     this.presentMat.uniforms.uBoxMax.value = this.boxMax;
     this.presentMat.uniforms.uUnit.value = this.unit;
     this.volumeClear = false;
     this.lastVolumeMs = 0;
+    this.volumeIntervalMs = 180;
+    this.volumeMix = 1;
     this.warnedEmpty = false;
     this.liveBolts.length = 0;
     this.uploadFlashes();
@@ -488,14 +508,38 @@ export class CloudRainRenderer {
     rainMax = 0,
     force = false,
   ): void {
-    if (!this.volumeData || !this.volumeTex) return;
+    if (
+      !this.volumeData ||
+      !this.volumeTex ||
+      !this.volumeDataPrev ||
+      !this.volumeTexPrev
+    ) {
+      return;
+    }
     const empty = cloudMax < 1e-6 && rainMax < 1e-6;
     const now = performance.now();
     if (!force) {
       if (empty && this.volumeClear) return;
+      // Wait out the crossfade so each pack blends in fully.
+      if (this.volumeMix < 0.995) return;
       if (now - this.lastVolumeMs < 50) return;
     }
+    if (this.lastVolumeMs > 0) {
+      this.volumeIntervalMs = Math.min(
+        450,
+        Math.max(90, now - this.lastVolumeMs),
+      );
+    }
     this.lastVolumeMs = now;
+
+    // Current pack becomes the fade-from target; pack into the other buffer.
+    const prevData = this.volumeData;
+    const prevTex = this.volumeTex;
+    this.volumeData = this.volumeDataPrev;
+    this.volumeTex = this.volumeTexPrev;
+    this.volumeDataPrev = prevData;
+    this.volumeTexPrev = prevTex;
+
     if (empty) {
       this.volumeData.fill(0);
       this.volumeClear = true;
@@ -504,6 +548,15 @@ export class CloudRainRenderer {
       this.volumeClear = false;
     }
     this.volumeTex.needsUpdate = true;
+    this.presentMat.uniforms.uTex.value = this.volumeTex;
+    this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
+    if (force) {
+      this.volumeMix = 1;
+      this.presentMat.uniforms.uVolumeMix.value = 1;
+    } else {
+      this.volumeMix = 0;
+      this.presentMat.uniforms.uVolumeMix.value = 0;
+    }
 
     if (!this.warnedEmpty && !empty) {
       let maxA = 0;
@@ -527,6 +580,15 @@ export class CloudRainRenderer {
     this.lastFrameMs = now;
     this.applyKeyboardMove();
     if (this.animateRain) this.timeSeconds += dt;
+
+    if (this.volumeMix < 1) {
+      const fadeSec = Math.max(0.09, this.volumeIntervalMs / 1000);
+      // Smoothstep-ish ease so the morph eases in and out of each pack.
+      const linear = Math.min(1, this.volumeMix + dt / fadeSec);
+      this.volumeMix = linear;
+      const t = linear * linear * (3 - 2 * linear);
+      this.presentMat.uniforms.uVolumeMix.value = t;
+    }
 
     this.camera.updateMatrixWorld(true);
     this.camRight.setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
@@ -805,8 +867,11 @@ export class CloudRainRenderer {
     this.unbindLook?.();
     this.unbindLook = null;
     this.volumeTex?.dispose();
+    this.volumeTexPrev?.dispose();
     this.volumeTex = null;
+    this.volumeTexPrev = null;
     this.volumeData = null;
+    this.volumeDataPrev = null;
     this.detailTex.dispose();
     this.boltTex.dispose();
     this.presentMesh.geometry.dispose();
