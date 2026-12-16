@@ -46,13 +46,7 @@ import {
   buildLandMask,
   reseedLandMask,
 } from "./SurfaceRadiation";
-import {
-  applyFrontalUpglide,
-  dampPhantomConvergence,
-  frontalUpglideAmplitude,
-  mixGridScale,
-  relaxStableDrafts,
-} from "./stepDynamics";
+import { mixGridScale } from "./stepDynamics";
 import { graupelFallSpeed, stepColdMicrophysics } from "./coldMicrophysics";
 import {
   bindColumnFloor,
@@ -174,12 +168,6 @@ export class FluidSolver implements SimBackend {
   private liftK: Float32Array = new Float32Array(0);
   /** Normalized distance to the nearest front. */
   private frontDist: Float32Array = new Float32Array(0);
-  /** Stability-limited frontal upglide, m/s. */
-  private upglideAmp: Float32Array = new Float32Array(0);
-  /** 1 where the column cannot support a deep draft. */
-  private columnStable: Uint8Array = new Uint8Array(0);
-  private upglideOn = false;
-  private dampStable = false;
   private landMask: Float32Array;
   private plumeCooldown: Float32Array;
   /** Recent flash rate, flashes per minute, decaying over ~5 minutes. */
@@ -293,10 +281,6 @@ export class FluidSolver implements SimBackend {
     this.qvEnv = new Float32Array(n);
     this.liftK = new Float32Array(g.nx * g.ny);
     this.frontDist = new Float32Array(g.nx * g.ny);
-    this.upglideAmp = new Float32Array(g.nx * g.ny);
-    this.columnStable = new Uint8Array(g.nx * g.ny);
-    this.upglideOn = false;
-    this.dampStable = false;
     this.landMask = buildLandMask(g.nx, g.ny);
     this.plumeCooldown = new Float32Array(g.nx * g.ny);
     this.flash = new Float32Array(g.nx * g.ny);
@@ -639,43 +623,11 @@ export class FluidSolver implements SimBackend {
         this.applyTerrainKinematics(h);
         this.project(h);
         this.applyTerrain(h);
-        if (this.upglideOn) {
-          applyFrontalUpglide(
-            this.grid,
-            this.fields.w,
-            this.upglideAmp,
-            this.openK,
-          );
-        }
-        if (this.dampStable) {
-          relaxStableDrafts(
-            this.grid,
-            this.fields.theta,
-            this.thetaEnv,
-            this.fields.w,
-            this.upglideAmp,
-            this.columnStable,
-            this.openK,
-            this.heightGrid,
-          );
-          dampPhantomConvergence(
-            this.grid,
-            this.fields,
-            this.thetaEnv,
-            this.upglideAmp,
-            this.columnStable,
-            this.openK,
-          );
-        }
-        // Widen a one-column draft before it lifts a one-column ribbon of cloud.
-        mixGridScale(
-          this.grid,
-          this.fields,
-          h,
-          this.thetaEnv,
-          this.qvEnv,
-          this.openK,
-        );
+        // SADE core: do not impose vertical drafts or post-projection wind
+        // corrections. Vertical motion must result from the momentum equation,
+        // buoyancy, pressure projection and resolved transport. The former
+        // frontal-upglide / stable-draft / grid-broadening corrections masked
+        // errors in those processes and could create non-physical circulation.
         this.advectScalars(h);
         applySmagorinsky(this.grid, this.fields, h, this.openK);
       }
@@ -890,10 +842,6 @@ export class FluidSolver implements SimBackend {
       }
       this.liftK.fill(0);
       this.frontDist.fill(1);
-      this.upglideAmp.fill(0);
-      this.columnStable.fill(0);
-      this.upglideOn = false;
-      this.dampStable = false;
       return;
     }
     fillSynopticEnvironment(
@@ -906,30 +854,11 @@ export class FluidSolver implements SimBackend {
       this.liftK,
       this.frontDist,
     );
-    frontalUpglideAmplitude(
-      this.grid,
-      f.theta0,
-      f.qv0,
-      this.thetaEnv,
-      this.qvEnv,
-      f.p0,
-      this.exner,
-      this.liftK,
-      this.frontDist,
-      this.upglideAmp,
-      this.columnStable,
-    );
-    let glide = false;
-    let damp = false;
-    const amp = this.upglideAmp;
-    const stable = this.columnStable;
-    for (let i = 0; i < amp.length; i++) {
-      if (amp[i] > 0) glide = true;
-      if (stable[i]) damp = true;
-      if (glide && damp) break;
-    }
-    this.upglideOn = glide;
-    this.dampStable = damp;
+    // Front geometry remains part of the balanced thermodynamic/synoptic
+    // environment. It no longer creates a prescribed vertical velocity:
+    // frontal ascent must emerge from the resolved momentum and pressure
+    // equations rather than being written directly into w.
+
   }
 
   /**
@@ -1156,7 +1085,7 @@ export class FluidSolver implements SimBackend {
     return c0 * (1 - fz) + c1 * fz;
   }
 
-  /** Flux-form MUSCL velocity advection on the C-grid. */
+  /** MUSCL velocity advection on the staggered C-grid. */
   private advectVelocity(dt: number): void {
     musclAdvectVelocity(
       this.grid,
@@ -1168,64 +1097,11 @@ export class FluidSolver implements SimBackend {
       this.openK,
       !this.nestChild,
     );
-    // Quiet air relaxes toward the hodograph. Stormy cells keep their winds.
-    const g = this.grid;
-    const f = this.fields;
-    const { nx, ny, nz, dz } = g;
-    const baseNudge = Math.min(0.2, 0.01 * dt);
-    const nxny = nx * ny;
-    const nu = nx + 1;
-    const th = f.theta;
-    const qc = f.qc;
-    const qr = f.qr;
-    const th0k = f.theta0;
-    for (let k = 0; k < nz; k++) {
-      const z = (k + 0.5) * dz;
-      const nudge = z < 1500 ? baseNudge * 0.15 : baseNudge;
-      const kBase = k * nxny;
-      const t0 = th0k[k];
-      const ku = k * nu * ny;
-      const kv = k * nx * (ny + 1);
-      for (let j = 0; j < ny; j++) {
-        const row = kBase + j * nx;
-        const ju = ku + j * nu;
-        for (let i = 0; i <= nx; i++) {
-          let storm = false;
-          if (i > 0) {
-            const c = row + i - 1;
-            const dth = th[c] - t0;
-            if (qc[c] + qr[c] > 1e-5 || dth > 0.6 || dth < -0.6) storm = true;
-          }
-          if (!storm && i < nx) {
-            const c = row + i;
-            const dth = th[c] - t0;
-            if (qc[c] + qr[c] > 1e-5 || dth > 0.6 || dth < -0.6) storm = true;
-          }
-          if (storm) continue;
-          const id = ju + i;
-          f.u[id] += (f.u0[k] - f.u[id]) * nudge;
-        }
-      }
-      for (let j = 0; j <= ny; j++) {
-        const jv = kv + j * nx;
-        for (let i = 0; i < nx; i++) {
-          let storm = false;
-          if (j > 0) {
-            const c = kBase + (j - 1) * nx + i;
-            const dth = th[c] - t0;
-            if (qc[c] + qr[c] > 1e-5 || dth > 0.6 || dth < -0.6) storm = true;
-          }
-          if (!storm && j < ny) {
-            const c = kBase + j * nx + i;
-            const dth = th[c] - t0;
-            if (qc[c] + qr[c] > 1e-5 || dth > 0.6 || dth < -0.6) storm = true;
-          }
-          if (storm) continue;
-          const id = jv + i;
-          f.v[id] += (f.v0[k] - f.v[id]) * nudge;
-        }
-      }
-    }
+    // No interior wind nudging is applied here. Relaxing quiet cells toward
+    // the initial hodograph is a momentum source unrelated to resolved
+    // pressure-gradient, Coriolis, friction or boundary forces. Lateral
+    // inflow is already prescribed by musclAdvectVelocity().
+
   }
 
   /** Flux-form MUSCL scalar advection (θ, qv, condensate). */
