@@ -12,9 +12,9 @@ export interface RadiationOptions {
   /** Local solar hour [0, 24). */
   solarHour: number;
   /**
-   * How many solar seconds advance per physics second.
-   * Radiation tendencies scale with this so day/night stays visible
-   * when the clock is compressed.
+   * How many solar seconds advance per physics second. The app uses 1 so the
+   * sun is locked 1:1 to sim time; Speed alone sets how fast a day passes.
+   * Radiation tendencies scale with this if a caller compresses the clock.
    */
   diurnalSpeed: number;
 }
@@ -25,7 +25,7 @@ export const DEFAULT_RADIATION: RadiationOptions = {
   latitudeDeg: -34,
   month: 11,
   solarHour: 15,
-  diurnalSpeed: 15,
+  diurnalSpeed: 1,
 };
 
 /** Optional terrain / cover used to shape the surface energy balance. */
@@ -189,9 +189,12 @@ export function buildLandMask(
 
 export function formatSolarClock(hour: number): string {
   const h = ((hour % 24) + 24) % 24;
-  const hh = Math.floor(h);
-  const mm = Math.floor((h - hh) * 60);
-  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  // Whole seconds since midnight (rounded once so 59.6 s doesn't read as 60).
+  const total = Math.min(86399, Math.floor(h * 3600 + 1e-6));
+  const hh = Math.floor(total / 3600);
+  const mm = Math.floor((total % 3600) / 60);
+  const ss = total % 60;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
 }
 
 export interface SolarStatus {
@@ -221,8 +224,7 @@ export function solarStatus(opts: RadiationOptions): SolarStatus {
  * partitioning into sensible vs latent. Heat starts at each column's open
  * terrain level so buried cells under hills stay inert.
  *
- * Tendencies are scaled by diurnalSpeed so a compressed sandbox day still
- * produces several K of surface warming / night cooling.
+ * Tendencies are scaled by diurnalSpeed (1 = real time, matching the sun).
  */
 export function applySurfaceRadiation(
   grid: Grid3D,

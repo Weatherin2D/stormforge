@@ -588,6 +588,14 @@ async function handleMessage(msg: unknown): Promise<void> {
       const nest = !!live.getNestInfo();
       await maybeSyncFields(inspect || nest);
     }
+    // Lightning is rolled from the CPU copy of the fields. On the GPU solver that
+    // copy only refreshes when something reads it, so a plain 3D view never sees
+    // charge build up. Refresh it (throttled) for lightning, then re-rank the storms.
+    if (syncable.syncFields && !lightningPaused && data.wantVolume) {
+      const before = lastFieldSyncMs;
+      await maybeSyncFields(false);
+      if (lastFieldSyncMs !== before) publishLightningMap();
+    }
 
     live.prepareView();
     const shown = solver.displayGrid;

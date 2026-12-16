@@ -31,7 +31,11 @@ import {
   edgeListLabel,
   soundingFeedMarkup,
 } from "./setup/SoundingFeedControls";
-import { formatSolarClock, sunDirection } from "./sim/SurfaceRadiation";
+import {
+  formatSolarClock,
+  sunDirection,
+  type RadiationOptions,
+} from "./sim/SurfaceRadiation";
 import { MAP_PRODUCTS, MapProductId, paintLegend } from "./sim/mapProducts";
 import { sampleSurfaceWinds } from "./sim/surfaceWinds";
 import { FrameStore } from "./sim/FrameStore";
@@ -333,7 +337,7 @@ export class App {
                   <label>
                     Hour
                     <input id="live-hour" type="range" min="0" max="23.75" step="0.25" value="15" />
-                    <span id="live-hour-val">15:00</span>
+                    <span id="live-hour-val">15:00:00</span>
                   </label>
                   <label>
                     Latitude
@@ -344,11 +348,6 @@ export class App {
                     Month
                     <input id="live-month" type="range" min="1" max="12" step="1" value="11" />
                     <span id="live-month-val">Nov</span>
-                  </label>
-                  <label>
-                    Day length
-                    <input id="live-daylen" type="range" min="1" max="10" step="1" value="3" />
-                    <span id="live-daylen-val">~3m</span>
                   </label>
                   <label class="pause-time-label">
                     <input id="live-pause" type="checkbox" />
@@ -385,7 +384,7 @@ export class App {
                 </select>
               </label>
             </div>
-            <button type="button" id="sun-clock" class="sun-clock" title="Open sun controls">15:00 · day</button>
+            <button type="button" id="sun-clock" class="sun-clock" title="Open sun controls">15:00:00 · day</button>
             <div class="sim-bottom-status" id="viewport-hint">
               <span id="look-hint">Drag to look · scroll to zoom</span>
               <span id="player-where">0.0 km E · 0.0 km N · 2 m</span>
@@ -1095,26 +1094,20 @@ export class App {
     const liveHour = q("#live-hour") as HTMLInputElement;
     const liveLat = q("#live-lat") as HTMLInputElement;
     const liveMonth = q("#live-month") as HTMLInputElement;
-    const liveDaylen = q("#live-daylen") as HTMLInputElement;
 
-    /** Map wall-clock day length (minutes) ? diurnalSpeed. */
-    const speedFromDayLen = (minutes: number) =>
-      Math.max(2, Math.round(45 / Math.max(1, minutes)));
-
-    const applyLiveSun = () => {
+    const applyLiveSun = (ev?: Event) => {
       if (!this.solver) return;
-      const dayMin = Number(liveDaylen.value);
-      const radiation = {
-        solarHour: Number(liveHour.value),
+      // The sun runs 1:1 with sim time (diurnalSpeed 1); Speed sets the rate.
+      const radiation: Partial<RadiationOptions> = {
         latitudeDeg: Number(liveLat.value),
         month: Number(liveMonth.value),
-        diurnalSpeed: speedFromDayLen(dayMin),
+        diurnalSpeed: 1,
       };
+      // Only the Hour slider may move the clock. Other sliders must not
+      // overwrite the sim's hour with the (slightly older) displayed one.
+      if (ev?.target === liveHour) radiation.solarHour = Number(liveHour.value);
       this.solver.setRadiation(radiation);
       this.live?.radiation(radiation);
-      (
-        this.simScreen.querySelector("#live-daylen-val") as HTMLElement
-      ).textContent = `~${dayMin}m`;
       this.syncSunUi(false);
     };
 
@@ -1130,7 +1123,6 @@ export class App {
     liveHour.addEventListener("input", applyLiveSun);
     liveLat.addEventListener("input", applyLiveSun);
     liveMonth.addEventListener("input", applyLiveSun);
-    liveDaylen.addEventListener("input", applyLiveSun);
 
     const advHost = this.simScreen.querySelector(
       "#advanced-settings-host",
@@ -1397,7 +1389,7 @@ export class App {
       latitudeDeg: values.latitudeDeg,
       month: values.month,
       solarHour: values.startHour,
-      diurnalSpeed: 15,
+      diurnalSpeed: 1,
     };
     this.solver.setRadiation(radiation);
     this.liveDebt = 0;
@@ -2264,8 +2256,15 @@ export class App {
 
   private consumeLive(st: LiveState): void {
     if (!this.solver || !this.renderer) return;
-    this.solver.time = st.time;
-    this.solver.setSolarHour(st.solarHour);
+    // Sim time and the sun are shown with the cloud picture they belong to.
+    // A step-only message can be several sim-seconds ahead of the volume the
+    // renderer still shows, so the clock waits for a frame that carries one.
+    const pictureExpected = this.showClouds && !this.showRadar2d;
+    const rewound = st.time < this.solver.time;
+    if (!pictureExpected || !!st.volume || rewound || !this.liveVolumeSeen) {
+      this.solver.time = st.time;
+      this.solver.setSolarHour(st.solarHour);
+    }
     this.renderer.setGroundFrameOffset(st.frameEast ?? 0, st.frameNorth ?? 0);
     const parent = this.solver.grid;
     this.liveStrikeGrid = st.nest
@@ -2612,8 +2611,17 @@ export class App {
         (owed >= minChunk || this.liveDebt >= maxDebt * 0.98);
       // Prefer physics while behind the selected rate — but never block the
       // view while the worker is busy, or realtime can deadlock.
+      // A solver that cannot hold the rate stays "behind" forever; without a
+      // guard the picture would starve while the sim (and sun) race ahead.
+      const pictureStarved =
+        this.showClouds &&
+        !this.showRadar2d &&
+        now - this.liveVolumeAsk >= Math.max(500, volumeMs * 4);
       const catchingUp =
-        !live.busy && this.liveDebt > maxDebt * 0.6 && physicsDue;
+        !live.busy &&
+        this.liveDebt > maxDebt * 0.6 &&
+        physicsDue &&
+        !pictureStarved;
       const pictureFirst =
         this.showClouds &&
         !this.showRadar2d &&

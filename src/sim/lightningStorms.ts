@@ -14,15 +14,13 @@ export interface StormLightningAssign {
 }
 
 /**
- * Storm flash rate from the lightning-product peak.
- * Weak electrified storms stay sparse; high product responses become continuous.
+ * Storm flash rate (flashes per minute) read straight off the "Lightning
+ * hotspots" product: the storm flashes as often as its hottest cell says.
+ * The product already is a rate in /min, so there is no separate curve.
  */
 export function stormFlashRate(productPeak: number): number {
   if (productPeak < 0.4) return 0;
-  const t = Math.min(1, productPeak / 30);
-  const base = 0.55 + 42 * Math.pow(t, 1.25);
-  const extreme = Math.max(0, productPeak - 30) * 1.4;
-  return Math.min(90, base + extreme);
+  return Math.min(90, productPeak);
 }
 
 /** Cluster electrified columns into storms and give each storm one flash rate. */
