@@ -129,8 +129,8 @@ export class Radar2DView {
   private upImage: ImageData | null = null;
   /** Display samples per grid cell. 1 keeps the view pixelated. */
   private detail = 2;
-  /** Polar PPI presentation of the current map image. */
-  private realisticRadar = false;
+  /** Polar PPI presentation of the current map image. On unless the viewer turns it off. */
+  private realisticRadar = true;
   private polarImage: ImageData | null = null;
   private captionProduct = "COLUMN-MAX REFLECTIVITY";
   private captionUnits = "dBZ";
@@ -446,7 +446,7 @@ export class Radar2DView {
               <span id="map2d-detail-val">2×</span>
             </label>
             <label class="map2d-realistic">
-              <input id="map2d-realistic" type="checkbox" />
+              <input id="map2d-realistic" type="checkbox" checked />
               Realistic radar display
             </label>
           </section>
@@ -665,6 +665,7 @@ export class Radar2DView {
     ) as HTMLInputElement;
     this.realisticRadar = this.readRealisticPref();
     realisticInput.checked = this.realisticRadar;
+    this.refreshCaption();
     realisticInput.addEventListener("change", () => {
       this.realisticRadar = realisticInput.checked;
       this.writeRealisticPref(this.realisticRadar);
@@ -1686,9 +1687,10 @@ export class Radar2DView {
 
   private readRealisticPref(): boolean {
     try {
-      return localStorage.getItem("stormforge.map2d.realisticRadar") === "1";
+      // Missing preference means the display starts on.
+      return localStorage.getItem("stormforge.map2d.realisticRadar") !== "0";
     } catch {
-      return false;
+      return true;
     }
   }
 
