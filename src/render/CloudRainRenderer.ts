@@ -7,8 +7,8 @@ import type { DrawnFront } from "../sim/synoptic";
 import type { VortexLevel } from "../sim/fieldPack";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
-import { createShapeNoise } from "./clouds/noiseTextures";
 import { shaftFragmentShader, shaftVertexShader } from "./shaft/shaftShader";
+import { createShaftDetail, ShaftBloom, ShaftLight } from "./shaft/shaftPasses";
 import {
   BETA_KM,
   BOLT_SEGS_PER_SLOT,
@@ -24,6 +24,10 @@ const FLASH_SLOTS = BOLT_SLOTS;
 const VOLUME_EXTRAP_MAX = 1.5;
 const VOLUME_FADE_MIN_MS = 90;
 const VOLUME_FADE_MAX_MS = 700;
+/** Bloom / glare strength. */
+const BLOOM = 0.3;
+/** Cloud base height (storm units) assumed until a pack shows a real one. */
+const DEFAULT_BASE = 1.35;
 
 interface LiveBolt {
   i: number;
@@ -46,7 +50,7 @@ interface LiveBolt {
 }
 
 /**
- * Fullscreen cloud & rain-shaft view (ported from Cloud & Rain Shaft Renderer11).
+ * Fullscreen cloud & rain-shaft view (ported from the Cloud & Rain Shaft Renderer demo).
  * Keeps the App-facing CloudRainRenderer API; overlay/particle methods are no-ops.
  */
 export class CloudRainRenderer {
@@ -129,6 +133,8 @@ export class CloudRainRenderer {
   private rainFallMps = 9;
   /** Height the streaks have fallen so far, in scene units. */
   private rainFallUnits = 0;
+  /** Phase of the close-up rain streaks, seconds. */
+  private streakPhase = 0;
 
   /** Match HTML demo defaults; applyAdvanced may raise these. */
   private resScale = 0.5;
@@ -152,6 +158,20 @@ export class CloudRainRenderer {
   private boltTex: THREE.DataTexture;
   private detailTex: THREE.Data3DTexture;
 
+  private readonly light: ShaftLight;
+  private readonly bloom = new ShaftBloom();
+  /** Light volumes of the latest and the previous pack; they swap with the packs. */
+  private lightVol = ShaftLight.createTarget();
+  private lightVolPrev = ShaftLight.createTarget();
+  private lightStale = true;
+  private lightPrevStale = true;
+  private readonly lightSun = new THREE.Vector3();
+  private lightSunMs = -Infinity;
+  private readonly lightSpan = new THREE.Vector3();
+  /** Main cloud base of the latest pack, storm units, and its eased display value. */
+  private baseTarget = DEFAULT_BASE;
+  private baseShown = DEFAULT_BASE;
+
   private tune = {
     gain: 1,
     sigmaLiquid: 0.012,
@@ -159,8 +179,8 @@ export class CloudRainRenderer {
     erosionLiquid: 1,
     erosionIce: 0.48,
     lodDistance: 28000,
-    /** Storm green hue (Renderer4 default). */
-    greenHue: 0.6,
+    /** Extra storm green, on top of the turquoise tint of deep shade. */
+    greenHue: 0,
   };
 
   private ro: ResizeObserver | null = null;
@@ -200,12 +220,9 @@ export class CloudRainRenderer {
     fallback.wrapS = fallback.wrapT = fallback.wrapR = THREE.ClampToEdgeWrapping;
     fallback.needsUpdate = true;
 
-    // Renderer3 detail noise: R Perlin-Worley, G/B/A Worley (mipmapped for gLod).
-    this.detailTex = createShapeNoise(48, 3);
-    this.detailTex.generateMipmaps = true;
-    this.detailTex.minFilter = THREE.LinearMipmapLinearFilter;
-    this.detailTex.magFilter = THREE.LinearFilter;
-    this.detailTex.needsUpdate = true;
+    const detail = createShaftDetail();
+    this.detailTex = detail.texture;
+    this.light = new ShaftLight(detail.erosion);
 
     this.boltTex = new THREE.DataTexture(
       this.boltPixels,
@@ -236,6 +253,8 @@ export class CloudRainRenderer {
         uTexPrev: { value: fallback },
         uVolumeMix: { value: 1 },
         uDet: { value: this.detailTex },
+        uLV: { value: this.lightVol.texture },
+        uLVPrev: { value: this.lightVolPrev.texture },
         uBolt: { value: this.boltTex },
         uRes: { value: this.resVec },
         uCam: { value: new THREE.Vector3() },
@@ -247,6 +266,11 @@ export class CloudRainRenderer {
         uUnit: { value: this.unit },
         uTime: { value: 0 },
         uFall: { value: 0 },
+        uStreak: { value: 0 },
+        uBase: { value: DEFAULT_BASE },
+        uWisp: { value: 1 },
+        uRag: { value: 0.5 },
+        uTurq: { value: 0.5 },
         uDens: { value: this.dens },
         uRain: { value: this.rain },
         uExp: { value: this.exposure },
@@ -294,6 +318,7 @@ export class CloudRainRenderer {
     const bh = Math.max(2, Math.floor(h * dpr));
     this.renderer.setPixelRatio(1);
     this.renderer.setSize(bw, bh, false);
+    this.bloom.setSize(bw, bh);
     const canvas = this.renderer.domElement;
     canvas.style.width = "100%";
     canvas.style.height = "100%";
@@ -540,6 +565,9 @@ export class CloudRainRenderer {
     this.presentMat.uniforms.uBoxMax.value = this.boxMax;
     this.presentMat.uniforms.uUnit.value = this.unit;
     this.volumeClear = false;
+    this.lightSpan.subVectors(this.boxMax, this.boxMin).divideScalar(this.unit);
+    this.lightStale = this.lightPrevStale = true;
+    this.baseTarget = this.baseShown = DEFAULT_BASE;
     this.volumeIntervalMs = 180;
     this.volumeMix = 1;
     this.warnedEmpty = false;
@@ -633,6 +661,11 @@ export class CloudRainRenderer {
     this.volumeTex = this.volumeTexPrev;
     this.volumeDataPrev = prevData;
     this.volumeTexPrev = prevTex;
+    const prevLight = this.lightVol;
+    this.lightVol = this.lightVolPrev;
+    this.lightVolPrev = prevLight;
+    this.lightPrevStale = this.lightStale;
+    this.lightStale = true;
 
     if (empty) {
       this.volumeData!.fill(0);
@@ -640,12 +673,85 @@ export class CloudRainRenderer {
     } else {
       fill(this.volumeData!);
       this.volumeClear = false;
+      this.baseTarget = this.findCloudBase(this.volumeData!) ?? this.baseTarget;
+      if (startMix >= 1) this.baseShown = this.baseTarget;
     }
     this.volumeTex!.needsUpdate = true;
     this.presentMat.uniforms.uTex.value = this.volumeTex;
     this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
+    this.presentMat.uniforms.uLV.value = this.lightVol.texture;
+    this.presentMat.uniforms.uLVPrev.value = this.lightVolPrev.texture;
     this.volumeMix = startMix;
     this.presentMat.uniforms.uVolumeMix.value = startMix;
+  }
+
+  /**
+   * Height of the main cloud base in storm units: the lowest level where the
+   * cloud cover jumps up, so stray scud does not count. Null when clear.
+   */
+  private findCloudBase(vol: Uint8Array): number | null {
+    const nx = this.volNx;
+    const nUp = this.volNz;
+    const nz = this.volNy;
+    const cloudy = 0.15 * 255 / this.presentMat.uniforms.uFieldGain.value;
+    const counts = new Uint32Array(nUp);
+    let most = 0;
+    for (let j = 0; j < nUp; j++) {
+      let n = 0;
+      for (let k = 0; k < nz; k += 4) {
+        let o = (k * nUp + j) * nx * 4;
+        for (let i = 0; i < nx; i += 2, o += 8) {
+          if (vol[o] > cloudy || vol[o + 1] > cloudy) n++;
+        }
+      }
+      counts[j] = n;
+      if (n > most) most = n;
+    }
+    if (most === 0) return null;
+    // Cover gained over two levels, the smear a flat base has in the packed volume.
+    const gain = (j: number) => counts[j] - (j > 1 ? counts[j - 2] : 0);
+    let sharpest = 0;
+    for (let j = 0; j < nUp; j++) sharpest = Math.max(sharpest, gain(j));
+    let j = 0;
+    while (gain(j) < sharpest * 0.4) j++;
+    return (Math.max(0, j - 0.5) / nUp) * this.lightSpan.y;
+  }
+
+  /** Re-bakes the light volumes whose pack, sun or look settings changed. */
+  private updateLight(): void {
+    const u = this.presentMat.uniforms;
+    // Below the horizon only the overhead cloud matters, and that ignores the sun.
+    // Fast sims move the sun every frame, so those re-bakes are spaced out.
+    const now = performance.now();
+    if (
+      this.sunDir.y > -0.1 &&
+      now - this.lightSunMs > 150 &&
+      this.lightSun.distanceToSquared(this.sunDir) > 4e-6
+    ) {
+      this.lightSunMs = now;
+      this.lightSun.copy(this.sunDir);
+      this.lightStale = this.lightPrevStale = true;
+    }
+    const bake = (target: THREE.WebGL3DRenderTarget, volume: THREE.Data3DTexture | null) => {
+      if (!volume) return;
+      this.light.bake(this.renderer, target, {
+        volume,
+        span: this.lightSpan,
+        sun: this.lightSun,
+        dens: this.dens,
+        rain: this.rain,
+        fieldGain: u.uFieldGain.value,
+      });
+    };
+    if (this.lightStale) {
+      bake(this.lightVol, this.volumeTex);
+      this.lightStale = false;
+    }
+    // The previous pack only shows while a fade is running.
+    if (this.lightPrevStale && this.volumeMix < 1) {
+      bake(this.lightVolPrev, this.volumeTexPrev);
+      this.lightPrevStale = false;
+    }
   }
 
   render(): void {
@@ -655,6 +761,9 @@ export class CloudRainRenderer {
     this.applyKeyboardMove();
     if (this.animateRain) this.timeSeconds += dt;
     this.rainFallUnits += (this.rainFallMps * dt) / Math.max(this.unit, 1);
+    // Drops right in front of the lens follow the rain's speed, capped so fast sims do not strobe.
+    this.streakPhase = (this.streakPhase + dt * Math.min(1.5, this.rainFallMps / 9)) % 1000;
+    this.baseShown += (this.baseTarget - this.baseShown) * (1 - Math.exp(-dt / 0.8));
 
     {
       // Constant-speed fade (no ease): easing would slow the motion to a stop at
@@ -703,6 +812,8 @@ export class CloudRainRenderer {
     u.uB.value = this.basis;
     u.uTime.value = this.timeSeconds;
     u.uFall.value = this.rainFallUnits;
+    u.uStreak.value = this.streakPhase;
+    u.uBase.value = this.baseShown;
     u.uDens.value = this.cloudsOn ? this.dens : 0;
     u.uRain.value = this.cloudsOn ? this.rain : 0;
     u.uExp.value = this.exposure;
@@ -713,9 +824,10 @@ export class CloudRainRenderer {
     u.uRes.value = this.resVec;
     this.uploadFlashes();
 
-    this.renderer.setRenderTarget(null);
-    this.renderer.clear();
+    this.updateLight();
+    this.renderer.setRenderTarget(this.bloom.scene);
     this.renderer.render(this.presentScene, this.presentCam);
+    this.bloom.present(this.renderer, BLOOM);
   }
 
   clearLightning(): void {
@@ -962,6 +1074,10 @@ export class CloudRainRenderer {
     this.volumeData = null;
     this.volumeDataPrev = null;
     this.detailTex.dispose();
+    this.light.dispose();
+    this.lightVol.dispose();
+    this.lightVolPrev.dispose();
+    this.bloom.dispose();
     this.boltTex.dispose();
     this.presentMesh.geometry.dispose();
     this.presentMat.dispose();
@@ -974,6 +1090,7 @@ export class CloudRainRenderer {
     // Map legacy tune knobs onto HTML dens/rain/exposure.
     this.dens = Math.max(0.4, Math.min(2, this.tune.gain * (this.tune.sigmaLiquid / 0.012)));
     this.rain = Math.max(0, Math.min(2, this.tune.sigmaRain / 0.0028));
+    this.lightStale = this.lightPrevStale = true;
     this.presentMat.uniforms.uDens.value = this.dens;
     this.presentMat.uniforms.uRain.value = this.rain;
     this.presentMat.uniforms.uExp.value = this.exposure;
@@ -1155,11 +1272,12 @@ export class CloudRainRenderer {
     );
     tex.format = THREE.RGBAFormat;
     tex.type = THREE.UnsignedByteType;
-    tex.minFilter = THREE.LinearFilter;
+    // Mips give the shader a coarse occupancy test for skipping empty air.
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
     tex.wrapS = tex.wrapT = tex.wrapR = THREE.ClampToEdgeWrapping;
     tex.unpackAlignment = 1;
-    tex.generateMipmaps = false;
+    tex.generateMipmaps = true;
     tex.flipY = false;
     if ("colorSpace" in tex) tex.colorSpace = THREE.NoColorSpace;
     tex.needsUpdate = true;
