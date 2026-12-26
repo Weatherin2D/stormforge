@@ -823,10 +823,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let ny = i32(par.ny);
   if (i >= nx || j >= ny) { return; }
   let s = i + j * nx;
-  let r = coverByte(rainAccum[s] / 40.0);
-  let g = coverByte(snowDepth[s] / 0.15);
-  let row = ny - 1 - j;
-  outMap[i + nx * row] = r | (g << 8u);
+  // Same scales and row order (south first) as packGroundCover on the CPU.
+  let r = coverByte(rainAccum[s] / 16.0);
+  let g = coverByte(snowDepth[s] / 0.1);
+  outMap[i + nx * j] = r | (g << 8u);
 }
 `;
 

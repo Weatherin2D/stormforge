@@ -29,7 +29,13 @@ const LIGHT_BOOST = 500;
 const ALOFT_AT = 10;
 /** Height of the viewer over the particle floor while aloft, m (half the drop box). */
 const ALOFT_REF = 13;
-const NRM = 5200;
+const NRM = 7200;
+/** Snowflakes, and the half-width / height (m) of the box they drift in. */
+const NSN = 7000;
+const SNR = 11;
+const SNH = 10;
+/** Every third raindrop falls in this wider ring (m), so heavy rain has depth behind the near drops. */
+const BOXF = 46;
 const HM = 700;
 const LM = 1800;
 const CM = 520;
@@ -78,6 +84,9 @@ export interface FxFrame {
   density: number;
   /** Rain drops, splashes and ripples on / off. */
   rainOn: boolean;
+  /** Snowflakes on / off, and the depth of snow lying here, m. */
+  snowOn: boolean;
+  snowLying: number;
   /** Hailstones on / off. */
   hailOn: boolean;
   /** Drop thickness multiplier. */
@@ -112,7 +121,7 @@ void main(){
   if(ch.z<.08)ch=mix(ch,ct,(.08-ch.z)/(ct.z-ch.z));
   if(ct.z<.08)ct=mix(ct,ch,(.08-ct.z)/(ch.z-ct.z));
   float k=uH*.5/uTN;vec2 ph=ch.xy/ch.z*k,pt=ct.xy/ct.z*k;
-  float zm=max(.5*(ch.z+ct.z),.1),wt=aP.w/zm*k,mn=vT<.5?1.3:2.3,wpx=max(wt,mn);vPx=wpx;vA*=mix(vT<.5?.4:.65,1.,clamp(wt/mn,0.,1.));
+  float zm=max(.5*(ch.z+ct.z),.1),wt=aP.w/zm*k,mn=vT<.5?1.3:(vT>2.5?1.7:2.3),wpx=max(wt,mn);vPx=wpx;vA*=mix(vT<.5?.4:.65,1.,clamp(wt/mn,0.,1.));
   vec2 d=ph-pt;float len=length(d);vec2 dn=len>1e-3?d/len:vec2(0.,-1.),nr=vec2(-dn.y,dn.x);
   vec2 pe=tail<.5?ph+dn*wpx*.5:pt-dn*wpx*.5;pe+=nr*side*wpx*.5;
   vLw=len/wpx;vDn=dn;vC=vec2(side*.5,tail<.5?-.5:vLw+.5);
@@ -129,6 +138,15 @@ float vn(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
 void main(){
   float s=vC.y,sc=clamp(s,0.,vLw);vec2 q=vec2(vC.x,s-sc);float d=length(q);
   if(vT<.5){float m=smoothstep(.5,.26,d);if(m<.01)discard;float t=clamp(s/max(vLw,.001),0.,1.);o=vec4(uLum*1.45+.04,m*vA*mix(1.,.22,t));return;}
+  if(vT>2.5){
+    // Snowflake: a soft tuft when small, a ragged six-armed clump once it is big enough to see.
+    float big=smoothstep(7.,20.,vPx),r=d*2.;float m=smoothstep(1.,.25,r);
+    if(big>.01){vec2 e=vec2(vC.x,(s-.5*vLw)/(1.+vLw))*2.;float a=atan(e.y,e.x)+vS.y,rr=length(e);
+      float arm=abs(mod(a,1.0472)-.5236);float w=rr*sin(arm);
+      float star=smoothstep(.13,.03,abs(rr*sin(.5236-arm)))*step(rr,.95)+smoothstep(.09,.0,abs(w-.16*(1.-rr)))*step(.25,rr)*step(rr,.8)*.6;
+      float tuft=smoothstep(.95,.2,rr+.55*(vn(vec3(e*3.2+vS.x*31.,vS.x*9.))-.4));
+      m=mix(m,clamp(star*.75+tuft*.6,0.,1.),big);}
+    if(m<.01)discard;o=vec4(uLum*1.9+.05,m*vA);return;}
   if(vT>1.5){float m=smoothstep(.5,.26,d);if(m<.01)discard;
     vec2 e=q*2.;float nz=sqrt(max(0.,1.-dot(e,e)));vec3 n=vec3(e,nz),Ld=normalize(vec3(-.35,.75,.55));
     float df=.42+.58*clamp(dot(n,Ld),0.,1.),sp=pow(clamp(dot(reflect(vec3(0.,0.,-1.),n),Ld),0.,1.),22.);
@@ -205,7 +223,7 @@ export class NearFieldFX {
     uLum: { value: new THREE.Vector3(0.3, 0.3, 0.3) },
   };
 
-  private readonly ibuf = new Float32Array((NRM + HM + LM + CM) * STR);
+  private readonly ibuf = new Float32Array((NRM + NSN + HM + LM + CM) * STR);
   private readonly rbuf = new Float32Array(RM * 4);
   private readonly sbuf = new Float32Array((HM + LM) * 4);
   private readonly stoneBuf: THREE.InstancedInterleavedBuffer;
@@ -230,7 +248,18 @@ export class NearFieldFX {
   private readonly litter: Litter[] = [];
   private readonly chips: Chip[] = [];
   private readonly rips: Ripple[] = [];
+  // Snowflakes: position, fall speed, size, sway phase.
+  private readonly sx = new Float32Array(NSN);
+  private readonly sy = new Float32Array(NSN);
+  private readonly sz = new Float32Array(NSN);
+  private readonly sv = new Float32Array(NSN);
+  private readonly sw = new Float32Array(NSN);
+  private readonly sp = new Float32Array(NSN);
+  private nsAct = 0;
+  private snowT = 0;
   private hailAcc = 0;
+  /** How far the rain sheets have swept along the wind, m. */
+  private sheetP = 0;
 
   constructor() {
     this.stoneBuf = new THREE.InstancedInterleavedBuffer(this.ibuf, STR, 1);
@@ -285,13 +314,25 @@ export class NearFieldFX {
 
   // ------------------------------------------------------------ particle spawn
   private newDrop(i: number, anyH: boolean): void {
-    this.rx[i] = (RND() * 2 - 1) * BOXR;
-    this.rz[i] = (RND() * 2 - 1) * BOXR;
+    const R = i % 3 === 0 ? BOXF : BOXR;
+    this.rx[i] = (RND() * 2 - 1) * R;
+    this.rz[i] = (RND() * 2 - 1) * R;
     this.ry[i] = anyH ? BOXH * RND() : BOXH * (0.88 + 0.12 * RND());
     this.rk[i] = 0.82 + 0.36 * RND();
     this.rv[i] = 0.82 + 0.36 * RND();
     this.rw[i] = 0.0032 + 0.0042 * RND();
     this.ra[i] = 0.45 + 0.55 * RND();
+  }
+
+  private newFlake(i: number, anyH: boolean): void {
+    this.sx[i] = (RND() * 2 - 1) * SNR;
+    this.sz[i] = (RND() * 2 - 1) * SNR;
+    this.sy[i] = anyH ? SNH * RND() : SNH * (0.94 + 0.06 * RND());
+    // Bigger clumps fall a little faster; most flakes are small.
+    const big = Math.pow(RND(), 2.2);
+    this.sw[i] = 0.008 + 0.016 * big;
+    this.sv[i] = 0.7 + 0.35 * RND() + 0.55 * big;
+    this.sp[i] = RND() * TAU;
   }
 
   private static hailSize(cm: number): number {
@@ -453,7 +494,7 @@ export class NearFieldFX {
     const want =
       !f.rainOn || lw.vis < 0.01 || rprox < 0.01
         ? 0
-        : Math.floor(Math.min(NRM, (50 + 5000 * Math.pow(lv, 1.3) + LIGHT_BOOST * ss(0.02, 0.12, lv) * (1 - ss(0.3, 0.6, lv))) * P_fx * rprox));
+        : Math.floor(Math.min(NRM, (50 + 5000 * Math.pow(lv, 1.3) + LIGHT_BOOST * ss(0.02, 0.12, lv) * (1 - ss(0.3, 0.6, lv))) * 1.38 * P_fx * rprox));
     if (want > this.nrAct) for (let i = this.nrAct; i < want; i++) this.newDrop(i, true);
     this.nrAct = want;
     const vtBase = 4.6 + 3.6 * Math.sqrt(lv);
@@ -466,7 +507,7 @@ export class NearFieldFX {
       const dz = rz[i];
       if (ry[i] < 0) {
         // Landing: a ripple and a few spray droplets close to the viewer.
-        if (!this.aloft && dx * dx + dz * dz < 110 && dt > 0) {
+        if (!this.aloft && f.snowLying < 0.01 && dx * dx + dz * dz < 110 && dt > 0) {
           if (RND() < 0.65) {
             if (this.rips.length >= RM) this.rips.shift();
             this.rips.push({ x: rx[i], z: rz[i], t: 0, life: 0.4 + 0.25 * RND(), rad: 0.1 + 0.16 * RND() * (0.5 + lv) });
@@ -483,10 +524,34 @@ export class NearFieldFX {
         this.newDrop(i, false);
         continue;
       }
-      if (dx > BOXR) rx[i] -= 2 * BOXR;
-      else if (dx < -BOXR) rx[i] += 2 * BOXR;
-      if (dz > BOXR) rz[i] -= 2 * BOXR;
-      else if (dz < -BOXR) rz[i] += 2 * BOXR;
+      const R = i % 3 === 0 ? BOXF : BOXR;
+      if (dx > R) rx[i] -= 2 * R;
+      else if (dx < -R) rx[i] += 2 * R;
+      if (dz > R) rz[i] -= 2 * R;
+      else if (dz < -R) rz[i] += 2 * R;
+    }
+
+    // ---------- snow ----------
+    const sn = clamp(lw.snow, 0, 1);
+    const wantS = !f.snowOn || sn < 0.012 ? 0 : Math.floor(Math.min(NSN, (150 + 7600 * Math.pow(sn, 1.05)) * P_fx * ss(0.01, 0.08, sn)));
+    for (let i = this.nsAct; i < wantS; i++) this.newFlake(i, true);
+    this.nsAct = wantS;
+    this.snowT = (this.snowT + dt) % 1e4;
+    const { sx, sy, sz } = this;
+    const sT = this.snowT;
+    // Flakes ride the wind completely, and eddies near the ground toss them about.
+    const eddy = 0.35 + 0.10 * Math.hypot(wx, wz);
+    for (let i = 0; i < wantS; i++) {
+      const ph = this.sp[i];
+      const ex = Math.sin(sT * 1.3 + ph + sz[i] * 0.35) + 0.5 * Math.sin(sT * 2.9 + ph * 3);
+      const ez = Math.cos(sT * 1.1 + ph * 2 + sx[i] * 0.35) + 0.5 * Math.cos(sT * 3.1 + ph);
+      sx[i] += (wx + eddy * ex) * dt - f.moveX;
+      sz[i] += (wz + eddy * ez) * dt - f.moveZ;
+      sy[i] += (-this.sv[i] + eddy * 0.45 * Math.sin(sT * 0.9 + sx[i] * 0.4 + ph)) * dt;
+      if (sy[i] < 0) this.newFlake(i, false);
+      else if (sy[i] > SNH) sy[i] = SNH;
+      if (Math.abs(sx[i]) > SNR) sx[i] = ((((sx[i] + SNR) % (2 * SNR)) + 2 * SNR) % (2 * SNR)) - SNR;
+      if (Math.abs(sz[i]) > SNR) sz[i] = ((((sz[i] + SNR) % (2 * SNR)) + 2 * SNR) % (2 * SNR)) - SNR;
     }
 
     // ---------- hail ----------
@@ -513,7 +578,7 @@ export class NearFieldFX {
         this.hail.splice(i, 1);
         if (h.rest === 1 && RND() < 0.9) {
           if (this.litter.length >= LM) this.litter.shift();
-          this.litter.push({ x: h.x, z: h.z, D: h.D, sd: h.sd, clr: h.clr, a0: h.a0 + h.w * h.t, t: 0, life: 20 + 40 * RND() });
+          this.litter.push({ x: h.x, z: h.z, D: h.D, sd: h.sd, clr: h.clr, a0: h.a0 + h.w * h.t, t: 0, life: 60 + 120 * RND() });
         }
       }
     }
@@ -558,9 +623,27 @@ export class NearFieldFX {
     const fadeA = op;
     const fadeH = fadeA * ss(0.02, 0.25, prox);
     const aR = (0.26 + 0.4 * lv) * fadeA * rprox;
+    // Gusts drive the rain in sheets: bands of dense and thin rain sweep past with the wind.
+    const wsp = Math.hypot(wx, wz);
+    const sheet = ss(3, 14, wsp) * ss(0.12, 0.45, lv);
+    const ux = wsp > 0.1 ? wx / wsp : 1;
+    const uz = wsp > 0.1 ? wz / wsp : 0;
+    this.sheetP = (this.sheetP + wsp * dt - (f.moveX * ux + f.moveZ * uz)) % 1e5;
     for (let i = 0; i < this.nrAct; i++) {
       const vy = -vtBase * rv[i];
-      put(rx[i], ry[i], rz[i], wx * rk[i], vy, wz * rk[i], this.rw[i] * (0.8 + 0.7 * lv) * f.rainSize, 0.085 * f.streak, aR * this.ra[i], 0);
+      const al = rx[i] * ux + rz[i] * uz - this.sheetP;
+      const ac = rz[i] * ux - rx[i] * uz;
+      const wv = 0.6 * Math.sin(al * 0.42 + 0.9 * Math.sin(ac * 0.23)) + 0.4 * Math.sin(al * 0.17 + ac * 0.09 + 2);
+      const band = 1 + sheet * 0.62 * wv;
+      put(rx[i], ry[i], rz[i], wx * rk[i], vy, wz * rk[i], this.rw[i] * (0.8 + 0.7 * lv) * f.rainSize, 0.085 * f.streak, aR * this.ra[i] * band, 0);
+    }
+    const wsx = wx;
+    const wsz = wz;
+    // While aloft the viewer sits in the middle of the box; on the ground the flakes land on it.
+    const lift = cy > 5 ? cyP - Math.min(cyP, SNH * 0.5) : 0;
+    for (let i = 0; i < this.nsAct; i++) {
+      const edge = 1 - ss(SNR * 0.7, SNR, Math.hypot(sx[i], sz[i]));
+      put(sx[i], sy[i] + lift, sz[i], wsx, -this.sv[i], wsz, this.sw[i], 0.0028 * f.streak, 0.92 * fadeA * Math.max(0.12, edge), 3, (i * 0.618) % 1, this.sp[i] + sT * (0.4 + (i % 5) * 0.2));
     }
     const hf = clamp(lw.hs * 5, 0, 1);
     let ns = 0;
@@ -616,6 +699,7 @@ export class NearFieldFX {
     stoneMesh.visible = n > 0;
 
     this.stats.drops = this.nrAct;
+    this.stats.flakes = this.nsAct;
     this.stats.hail = this.hail.length;
     this.stats.litter = this.litter.length;
     this.stats.chips = this.chips.length;

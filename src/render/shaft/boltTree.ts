@@ -27,7 +27,7 @@ export interface BoltTree {
   kindEdges: [number, number, number, number];
 }
 
-const MAX_SEGS = 100;
+const MAX_SEGS = 208;
 
 function mulberry32(seed: number): () => number {
   let a = seed | 0;
@@ -157,7 +157,7 @@ export function genBoltTree(
   } else if (kind === "ribbon") {
     chain(R, A, B, len * 0.16, 6, main, 0.28);
   } else {
-    // Level 7 is 128 segments and the slot only holds 100, which cut CGs off above the ground.
+    // Level 7 is 128 segments, which would leave no room for a CG's branches.
     chain(R, A, B, len * (ic ? 0.12 : 0.16), cg ? 6 : 7, main);
   }
   if (cg && main.length) {
@@ -211,7 +211,7 @@ export function genBoltTree(
           ? 3 + Math.floor(3 * s)
           : ic
             ? 4 + Math.floor(3 * s)
-            : 3 + Math.floor(4 * s);
+            : 5 + Math.floor(5 * s);
   const tips: P3[] = [];
   for (let k = 0; k < nb; k++) {
     const idx =
@@ -251,7 +251,7 @@ export function genBoltTree(
   }
 
   const edgeFork = segs.length;
-  const twigN = kind === "spider" ? 14 : sprite ? 6 : kind === "poscg" ? 4 : 8;
+  const twigN = kind === "spider" ? 18 : sprite ? 6 : kind === "poscg" ? 6 : 12;
   for (let k = 0; k < twigN; k++) {
     const P0 = main[1 + Math.floor(R() * Math.max(1, main.length - 2))] ?? A;
     const an = R() * 6.283;
@@ -386,5 +386,3 @@ export function strikeColor(s: number): [number, number, number] {
 export const BETA_KM: [number, number, number] = [0.0029, 0.0067, 0.0166];
 
 export const BOLT_SLOTS = 4;
-export const BOLT_SEGS_PER_SLOT = MAX_SEGS;
-export const BOLT_TEX_W = BOLT_SLOTS * BOLT_SEGS_PER_SLOT;

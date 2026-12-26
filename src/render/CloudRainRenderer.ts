@@ -21,13 +21,12 @@ import { shaftFragmentShader, shaftVertexShader } from "./shaft/shaftShader";
 import { createShaftDetail, ShaftBloom, ShaftLight } from "./shaft/shaftPasses";
 import {
   BETA_KM,
-  BOLT_SEGS_PER_SLOT,
   BOLT_SLOTS,
-  BOLT_TEX_W,
   genBoltTree,
   strikeColor,
   type BoltTree,
 } from "./shaft/boltTree";
+import { BoltMesh, detailBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
 
 const FLASH_SLOTS = BOLT_SLOTS;
 /** Furthest the crossfade may run past the latest pack (1 = the pack itself). */
@@ -64,6 +63,9 @@ export interface WeatherHud {
   particles: boolean;
   /** How much rain is falling on the viewer, 0..1 (what the drops and sound follow). */
   vis: number;
+  /** Falling snow at the viewer, 0..1, and the depth lying there, cm (10 = 10 or more). */
+  snow: number;
+  snowCm: number;
   /** Nearest rain on the ground when it is dry here, as a distance and a compass bearing. */
   nearRain: { km: number; deg: number } | null;
   /** Last thunder, with its age in seconds since the flash, or null. */
@@ -88,6 +90,10 @@ interface LiveBolt {
   course: LightningCourse;
   isCg: boolean;
   tree: BoltTree;
+  /** The finely crooked channels drawn on screen, made when the bolt first shows. */
+  detail?: BoltDetail;
+  /** Its own colour, picked once from its strength and the weather it strikes through. */
+  tint?: [number, number, number];
 }
 
 /**
@@ -105,6 +111,8 @@ export class CloudRainRenderer {
   private volumeData: Uint8Array | null = null;
   private volumeDataPrev: Uint8Array | null = null;
   private volumeClear = false;
+  /** Cloud base and top per column of the pack on screen; worked out when lightning first needs it. */
+  private columns: { base: Float32Array; top: Float32Array; nx: number; nz: number } | null = null;
   /** A pack that arrived mid-fade waits here (CPU only) and starts the instant the fade ends. */
   private volumeDataNext: Uint8Array | null = null;
   private nextPending = false;
@@ -198,15 +206,12 @@ export class CloudRainRenderer {
   private readonly flashBC = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
   private readonly flashFB = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
   private readonly flashLP = Array.from({ length: FLASH_SLOTS * 6 }, () => new THREE.Vector4());
-  private readonly flashBox = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector4());
-  private readonly flashNSeg = new Int32Array(FLASH_SLOTS);
-  private readonly flashOff = new Int32Array(FLASH_SLOTS);
-  private readonly boltPixels = new Float32Array(BOLT_TEX_W * 2 * 4);
-  private boltTex: THREE.DataTexture;
   private detailTex: THREE.Data3DTexture;
 
   private readonly light: ShaftLight;
   private readonly bloom = new ShaftBloom();
+  private readonly bolts = new BoltMesh(this.bloom.boltOcclusion);
+  private readonly boltShows: (BoltShow | null)[] = Array.from({ length: FLASH_SLOTS }, () => null);
   /** Light volumes of the latest and the previous pack; they swap with the packs. */
   private lightVol = ShaftLight.createTarget();
   private lightVolPrev = ShaftLight.createTarget();
@@ -243,6 +248,7 @@ export class CloudRainRenderer {
   private fxOn = true;
   /** Settings from the Precip (visual) group. */
   private precip = {
+    snow: true,
     rain: true,
     hail: true,
     wind: true,
@@ -299,7 +305,24 @@ export class CloudRainRenderer {
   private readonly camUp = new THREE.Vector3();
   private readonly camFwd = new THREE.Vector3();
   private readonly basis = new THREE.Matrix3();
+  /** Size of the cloud march, pixels. */
   private readonly resVec = new THREE.Vector2(1, 1);
+  /** Size of the finished picture, pixels. */
+  private readonly outVec = new THREE.Vector2(0, 0);
+  private temporal = true;
+  private coverTex: THREE.DataTexture | null = null;
+  private coverData = new Uint8Array(0);
+  private hailLay = new Float32Array(0);
+  private simHail = new Float32Array(0);
+  private hailClock = 0;
+  private roar = 0;
+  private roarMs = -Infinity;
+  private readonly noCover = (() => {
+    const t = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+    t.needsUpdate = true;
+    return t;
+  })();
+  private readonly camUnits = new THREE.Vector3();
 
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false });
@@ -330,24 +353,6 @@ export class CloudRainRenderer {
     this.detailTex = detail.texture;
     this.light = new ShaftLight(detail.erosion);
 
-    this.boltTex = new THREE.DataTexture(
-      this.boltPixels,
-      BOLT_TEX_W,
-      2,
-      THREE.RGBAFormat,
-      THREE.FloatType,
-    );
-    this.boltTex.minFilter = THREE.NearestFilter;
-    this.boltTex.magFilter = THREE.NearestFilter;
-    this.boltTex.wrapS = THREE.ClampToEdgeWrapping;
-    this.boltTex.wrapT = THREE.ClampToEdgeWrapping;
-    this.boltTex.flipY = false;
-    this.boltTex.needsUpdate = true;
-
-    for (let i = 0; i < FLASH_SLOTS; i++) {
-      this.flashOff[i] = i * BOLT_SEGS_PER_SLOT;
-    }
-
     this.presentMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: shaftVertexShader,
@@ -361,8 +366,14 @@ export class CloudRainRenderer {
         uDet: { value: this.detailTex },
         uLV: { value: this.lightVol.texture },
         uLVPrev: { value: this.lightVolPrev.texture },
-        uBolt: { value: this.boltTex },
         uRes: { value: this.resVec },
+        uJit: { value: this.bloom.jitter },
+        uDither: { value: 0 },
+        uMoonK: { value: 1 },
+        uBow: { value: 1 },
+        uFreeze: { value: 99 },
+        uCover: { value: this.noCover },
+        uMamma: { value: 1 },
         uCam: { value: new THREE.Vector3() },
         uSun: { value: this.sunDir.clone() },
         uMoon: { value: this.sunDir.clone().multiplyScalar(-1) },
@@ -391,13 +402,9 @@ export class CloudRainRenderer {
         uCirrus: { value: 1 },
         uDawn: { value: 0 },
         uFI: { value: this.flashFI },
-        uBW: { value: this.flashBW },
         uBC: { value: this.flashBC },
         uFB: { value: this.flashFB },
         uLP: { value: this.flashLP },
-        uBoltBox: { value: this.flashBox },
-        uNSeg: { value: this.flashNSeg },
-        uSegOff: { value: this.flashOff },
       },
     });
 
@@ -424,12 +431,19 @@ export class CloudRainRenderer {
   resize(): void {
     const w = Math.max(2, this.container.clientWidth | 0);
     const h = Math.max(2, this.container.clientHeight | 0);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2) * this.resScale;
+    const full = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = full * this.resScale;
     const bw = Math.max(2, Math.floor(w * dpr));
     const bh = Math.max(2, Math.floor(h * dpr));
+    // The clouds march at the reduced size; the finished picture is built up at screen resolution.
+    const od = Math.max(dpr, Math.min(full, 1.5));
+    const ow = Math.max(2, Math.floor(w * od));
+    const oh = Math.max(2, Math.floor(h * od));
     this.renderer.setPixelRatio(1);
-    this.renderer.setSize(bw, bh, false);
-    this.bloom.setSize(bw, bh);
+    if (this.outVec.x !== ow || this.outVec.y !== oh) this.renderer.setSize(ow, oh, false);
+    this.outVec.set(ow, oh);
+    this.bloom.setSize(bw, bh, ow, oh);
+    this.bolts.setSize(ow, oh);
     const canvas = this.renderer.domElement;
     canvas.style.width = "100%";
     canvas.style.height = "100%";
@@ -480,7 +494,18 @@ export class CloudRainRenderer {
   setSoundVolume(v: number): void {
     this.soundVol = clamp01(v);
   }
-  setFreezingLevel(_zAboveGround: number | null): void {}
+  /** Height of 0 deg C above the ground, m (null: nowhere). Decides where precipitation is snow. */
+  setFreezingLevel(zAboveGround: number | null): void {
+    const m = zAboveGround ?? 1e9;
+    if (m === this.lw.freezeM) return;
+    this.lw.freezeM = m;
+    this.presentMat.uniforms.uFreeze.value = this.freezeUnits();
+    this.lightStale = this.lightPrevStale = true;
+  }
+
+  private freezeUnits(): number {
+    return Math.min(99, this.lw.freezeM / Math.max(this.unit, 1));
+  }
   setRadarVisible(_on: boolean): void {}
   setWindsVisible(_on: boolean): void {}
   setGroundFrameOffset(_eastM: number, _northM: number): void {}
@@ -522,7 +547,83 @@ export class CloudRainRenderer {
     const j = Math.min(this.surfNy - 1, Math.max(0, Math.floor(yn * this.surfNy)));
     return this.groundY + Math.max(0, this.surfH[i + j * this.surfNx] ?? 0);
   }
-  updateGroundCover(_bytes: Uint8Array): void {}
+  /**
+   * What the simulation has left on the ground (nx x ny RGBA, south row first): R wetness, G snow
+   * depth (255 = 10 cm), B hail diameter, A hail frequency.
+   */
+  updateGroundCover(bytes: Uint8Array): void {
+    const nx = this.gridNx;
+    const ny = this.gridNy;
+    if (bytes.length < nx * ny * 4) return;
+    this.ensureCover();
+    const out = this.coverData;
+    for (let j = 0; j < ny; j++) {
+      const from = j * nx * 4;
+      const to = (ny - 1 - j) * nx * 4;
+      for (let i = 0; i < nx * 4; i += 4) {
+        out[to + i] = bytes[from + i];
+        out[to + i + 1] = bytes[from + i + 1];
+        this.simHail[(to + i) >> 2] = bytes[from + i + 3] / 255;
+      }
+    }
+    this.syncHailCover();
+  }
+
+  private ensureCover(): void {
+    const nx = this.gridNx;
+    const ny = this.gridNy;
+    if (this.coverTex && this.coverData.length === nx * ny * 4 && this.coverTex.image.width === nx) return;
+    this.coverTex?.dispose();
+    this.coverData = new Uint8Array(new ArrayBuffer(nx * ny * 4));
+    this.hailLay = new Float32Array(nx * ny);
+    this.simHail = new Float32Array(nx * ny);
+    const t = new THREE.DataTexture(this.coverData, nx, ny, THREE.RGBAFormat, THREE.UnsignedByteType);
+    t.minFilter = t.magFilter = THREE.LinearFilter;
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    t.needsUpdate = true;
+    this.coverTex = t;
+    this.presentMat.uniforms.uCover.value = t;
+  }
+
+  /** The GPU solver keeps no hail count, so stones reaching the ground in the pack are also added up here. */
+  private layHail(dt: number): void {
+    if (!this.volumeData || !this.coverTex || this.rainFallMps <= 0) return;
+    this.hailClock += dt * Math.min(60, this.rainFallMps / 9);
+    if (this.hailClock < 1.5) return;
+    const step = Math.min(60, this.hailClock);
+    this.hailClock = 0;
+    const nx = this.gridNx;
+    const ny = this.gridNy;
+    const melt = Math.exp(-step / 1500);
+    for (let l = 0; l < ny; l++) {
+      const pl = Math.min(this.volNy - 1, Math.floor(((l + 0.5) / ny) * this.volNy));
+      for (let i = 0; i < nx; i++) {
+        const pi = Math.min(this.volNx - 1, Math.floor(((i + 0.5) / nx) * this.volNx));
+        const a = this.volumeData[(pl * this.volNz * this.volNx + pi) * 4 + 3] / 255;
+        const o = l * nx + i;
+        const h = this.hailLay[o] * melt;
+        this.hailLay[o] = a > 0.03 ? h + (1 - h) * (1 - Math.exp(-step * a * 0.012)) : h;
+      }
+    }
+    this.syncHailCover();
+  }
+
+  private syncHailCover(): void {
+    for (let o = 0; o < this.hailLay.length; o++) {
+      this.coverData[o * 4 + 3] = Math.round(255 * Math.min(1, Math.max(this.hailLay[o], this.simHail[o] * 0.8)));
+    }
+    if (this.coverTex) this.coverTex.needsUpdate = true;
+  }
+
+  /** Snow lying where the viewer stands, m. */
+  private snowDepthHere(): number {
+    if (!this.coverTex) return 0;
+    const c = this.camera.position;
+    const i = Math.floor((c.x / this.spanX + 0.5) * this.gridNx);
+    const l = Math.floor((c.z / this.spanZ + 0.5) * this.gridNy);
+    if (i < 0 || l < 0 || i >= this.gridNx || l >= this.gridNy) return 0;
+    return (this.coverData[(l * this.gridNx + i) * 4 + 1] / 255) * 0.1;
+  }
   updateSwath(_pack: (out: Uint8Array) => void): void {}
   updateColdPool(_pack: (out: Uint8Array) => void): void {}
   updateFronts(_fronts: DrawnFront[]): void {}
@@ -677,6 +778,9 @@ export class CloudRainRenderer {
       turquoise?: number;
       bloom?: number;
       cloudGrain?: number;
+      moonlight?: number;
+      rainbow?: number;
+      mammatus?: number;
       fov?: number;
       moveSpeed?: number;
       hailMaxCm?: number;
@@ -691,9 +795,11 @@ export class CloudRainRenderer {
       enableSkyHaze?: boolean;
       enableRainParticles?: boolean;
       enableHailParticles?: boolean;
+      enableSnowParticles?: boolean;
       enablePrecipWind?: boolean;
       animateRain?: boolean;
       autoResolution?: boolean;
+      temporalSmooth?: boolean;
     },
   ): void {
     // HTML demo: exp 0.4–2.5, res 0.35–1, steps 40–160, rain 0–2.
@@ -727,6 +833,10 @@ export class CloudRainRenderer {
     if (s.turquoise != null) L.turq = s.turquoise;
     if (s.bloom != null) this.bloomAmt = s.bloom;
     if (s.cloudGrain != null) this.bloom.setSmooth(s.cloudGrain);
+    if (s.moonlight != null) this.presentMat.uniforms.uMoonK.value = s.moonlight;
+    if (s.rainbow != null) this.presentMat.uniforms.uBow.value = s.rainbow;
+    if (s.mammatus != null) this.presentMat.uniforms.uMamma.value = s.mammatus;
+    if (t?.temporalSmooth != null) this.temporal = t.temporalSmooth;
 
     // Camera: the field of view only changes when its setting does, so the mouse wheel is not undone.
     if (s.fov != null && s.fov !== this.fovSetting) {
@@ -739,6 +849,7 @@ export class CloudRainRenderer {
     // Rain and hail up close.
     const P = this.precip;
     if (t?.enableRainParticles != null) P.rain = t.enableRainParticles;
+    if (t?.enableSnowParticles != null) P.snow = t.enableSnowParticles;
     if (t?.enableHailParticles != null) P.hail = t.enableHailParticles;
     if (t?.enablePrecipWind != null) P.wind = t.enablePrecipWind;
     if (s.precipSpawn != null) P.density = s.precipSpawn;
@@ -790,6 +901,9 @@ export class CloudRainRenderer {
     this.spanY = height;
     this.gridNx = Math.max(1, grid.nx);
     this.gridNy = Math.max(1, grid.ny);
+    this.coverTex?.dispose();
+    this.coverTex = null;
+    this.presentMat.uniforms.uCover.value = this.noCover;
     this.wfU = null;
     this.wfV = null;
     this.wfCols = 0;
@@ -800,9 +914,11 @@ export class CloudRainRenderer {
     this.boxMin.set(-sx / 2, this.groundY, -sz / 2);
     this.boxMax.set(sx / 2, this.groundY + height, sz / 2);
     this.unit = height / 14;
+    this.presentMat.uniforms.uFreeze.value = this.freezeUnits();
     this.boltWidthScale = boltResolutionScale(grid.dx, grid.dy);
     this.boltUnit = this.unit * this.boltWidthScale;
     this.lw.setDomain(sx, sz, height);
+    this.bloom.cut();
     this.fx.clear();
     this.prevCamX = this.prevCamZ = this.prevCamY = NaN;
 
@@ -817,10 +933,12 @@ export class CloudRainRenderer {
     this.volumeDataPrev = new Uint8Array(new ArrayBuffer(bytes));
     this.volumeDataNext = new Uint8Array(new ArrayBuffer(bytes));
     this.nextPending = false;
+    this.columns = null;
     this.volNx = disp.nx;
     this.volNy = disp.ny;
     this.volNz = disp.nz;
     this.lw.setPack(this.volumeData, disp.nx, disp.nz, disp.ny);
+    this.ensureCover();
     // Texture axes: X east, Y up (nz), Z south (ny) — matches packVolumeRGBA layout.
     this.volumeTex = this.makeVolumeTexture(this.volumeData, disp.nx, disp.nz, disp.ny);
     this.volumeTexPrev = this.makeVolumeTexture(
@@ -948,6 +1066,7 @@ export class CloudRainRenderer {
       if (startMix >= 1) this.baseShown = this.baseTarget;
     }
     this.volumeTex!.needsUpdate = true;
+    this.columns = null;
     this.lw.setPack(this.volumeData, this.volNx, this.volNz, this.volNy);
     this.presentMat.uniforms.uTex.value = this.volumeTex;
     this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
@@ -966,6 +1085,7 @@ export class CloudRainRenderer {
     const nUp = this.volNz;
     const nz = this.volNy;
     const cloudy = 0.15 * 255 / this.presentMat.uniforms.uFieldGain.value;
+    const snowy = this.freezeUnits() < 1.5;
     const counts = new Uint32Array(nUp);
     let most = 0;
     for (let j = 0; j < nUp; j++) {
@@ -973,13 +1093,14 @@ export class CloudRainRenderer {
       for (let k = 0; k < nz; k += 4) {
         let o = (k * nUp + j) * nx * 4;
         for (let i = 0; i < nx; i += 2, o += 8) {
-          if (vol[o] > cloudy || vol[o + 1] > cloudy) n++;
+          // In freezing weather ice near the ground is falling snow, so only liquid marks the base.
+          if (vol[o] > cloudy || (!snowy && vol[o + 1] > cloudy)) n++;
         }
       }
       counts[j] = n;
       if (n > most) most = n;
     }
-    if (most === 0) return null;
+    if (most === 0) return snowy ? DEFAULT_BASE : null;
     // Cover gained over two levels, the smear a flat base has in the packed volume.
     const gain = (j: number) => counts[j] - (j > 1 ? counts[j - 2] : 0);
     let sharpest = 0;
@@ -1013,6 +1134,8 @@ export class CloudRainRenderer {
         dens: this.dens,
         rain: this.rain,
         fieldGain: u.uFieldGain.value,
+        freeze: u.uFreeze.value,
+        base: this.baseTarget,
       });
     };
     if (this.lightStale) {
@@ -1097,16 +1220,39 @@ export class CloudRainRenderer {
     u.uLtn.value = this.lightningOn ? 1 : 0;
     u.uTanHalfFov.value = Math.tan((this.camera.fov * Math.PI) / 360);
     u.uDawn.value = this.dawnShown;
-    u.uSteps.value = this.stepBudget | 0;
+    // Blended frames fill in between steps, so each one can take fewer.
+    u.uSteps.value = Math.max(36, Math.round(this.stepBudget * (this.temporal ? 0.75 : 1)));
     u.uUnit.value = this.unit;
     u.uRes.value = this.resVec;
+    this.bloom.nextFrame(this.temporal);
+    u.uDither.value = this.bloom.dither;
     this.uploadFlashes();
 
     this.updateLight();
     this.updateNearField(dt);
+    this.layHail(dt);
     this.renderer.setRenderTarget(this.bloom.scene);
     this.renderer.render(this.presentScene, this.presentCam);
-    this.bloom.present(this.renderer, this.bloomAmt);
+    let flash = 0;
+    if (this.lightningOn) for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i]);
+    this.bloom.accumulate(this.renderer, {
+      basis: this.basis,
+      cam: this.camUnits.copy(this.camera.position).divideScalar(Math.max(this.unit, 1)),
+      tanHalfFov: u.uTanHalfFov.value as number,
+      aspect: this.outVec.x / Math.max(1, this.outVec.y),
+      flash,
+      on: this.temporal,
+    });
+    if (flash > 0.01) {
+      this.bolts.draw(this.renderer, this.boltShows, {
+        pos: this.camera.position,
+        basis: this.basis,
+        tanHalfFov: u.uTanHalfFov.value as number,
+        w: this.outVec.x,
+        h: this.outVec.y,
+      });
+    } else this.bolts.active = false;
+    this.bloom.present(this.renderer, this.bloomAmt, this.bolts.active ? this.bolts.target.texture : null);
     this.drawNearField(dt);
   }
 
@@ -1179,6 +1325,7 @@ export class CloudRainRenderer {
     sm.rate += (raw.rate - sm.rate) * k;
     sm.vis += (raw.vis - sm.vis) * k;
     sm.hs += (raw.hs - sm.hs) * k;
+    sm.snow += (raw.snow - sm.snow) * k;
     sm.prox += (raw.prox - sm.prox) * k;
     sm.hail = raw.hail > 0 ? raw.hail : sm.hs > 0.02 ? sm.hail : 0;
     this.wx = sm;
@@ -1215,7 +1362,7 @@ export class CloudRainRenderer {
       const stride = speed > 4 ? 1.9 : 0.72;
       if (this.stepDist >= stride) {
         this.stepDist -= stride;
-        this.audio.step(visRate(this.wx.vis));
+        this.audio.step(visRate(this.wx.vis), this.snowDepthHere());
       }
     } else if (speed < 0.25) {
       this.stepDist = 0;
@@ -1237,6 +1384,7 @@ export class CloudRainRenderer {
         wind: wind.speed * (0.35 + 0.65 * Math.exp(-agl / 400)),
         pan: wind.speed > 0.5 ? pan : 0,
         air,
+        far: this.rainRoar(cam.x, cam.z) * air,
         vol: this.soundVol,
         walk: this.walkPace,
       };
@@ -1245,6 +1393,17 @@ export class CloudRainRenderer {
     this.prevCamX = cam.x;
     this.prevCamY = cam.y;
     this.prevCamZ = cam.z;
+  }
+
+  /** 0..1 roar of rain falling close by but not on the viewer: grows as a shaft walks toward them. */
+  private rainRoar(x: number, z: number): number {
+    const now = performance.now();
+    if (now - this.roarMs > 500) {
+      this.roarMs = now;
+      const r = this.lw.nearestRain(x, z, 0.16);
+      this.roar = r ? 1 - smooth(300, 6000, r.dist) : 0;
+    }
+    return this.roar * (1 - 0.7 * clamp01(this.wx.vis * 2));
   }
 
   /** Draws the near-field drops and stones over the finished picture. */
@@ -1271,8 +1430,8 @@ export class CloudRainRenderer {
     this.fxPrevZ = cam.z;
     // Fades out while flying fast: the streaks only make sense at walking speed.
     const opacity = 1 - smooth(14, 55, this.camSpeed);
-    const on = this.fxOn && this.cloudsOn && (this.precip.rain || this.precip.hail);
-    this.fxShown = on && opacity > 0.01 && this.wx.rr > 0.006;
+    const on = this.fxOn && this.cloudsOn && (this.precip.rain || this.precip.hail || this.precip.snow);
+    this.fxShown = on && opacity > 0.01 && (this.wx.rr > 0.006 || this.wx.snow > 0.01);
     const doHail = (Dcm: number, vin: number, ox: number, oz: number) => {
       if (!this.audio.on) return;
       const r = this.camRight;
@@ -1288,14 +1447,16 @@ export class CloudRainRenderer {
       up: this.camUp,
       fwd: this.camFwd,
       tanHalfFov: Math.tan((this.camera.fov * Math.PI) / 360),
-      viewH: this.resVec.y,
-      aspect: this.resVec.x / Math.max(1, this.resVec.y),
+      viewH: this.outVec.y,
+      aspect: this.outVec.x / Math.max(1, this.outVec.y),
       windX: Math.max(-28, Math.min(28, wind.x)),
       windZ: Math.max(-28, Math.min(28, wind.z)),
       wx: this.wx,
       density: on ? this.precip.density : 0,
       rainOn: this.precip.rain,
       hailOn: this.precip.hail,
+      snowOn: this.precip.snow,
+      snowLying: this.snowDepthHere(),
       rainSize: this.precip.rainSize,
       streak: this.precip.streak,
       opacity: opacity * this.precip.opacity,
@@ -1319,7 +1480,9 @@ export class CloudRainRenderer {
       speedMs: this.camSpeed,
       particles: this.fxShown,
       vis: this.wx.vis,
-      nearRain: this.wx.vis < 0.03 ? this.nearRainNow() : null,
+      snow: this.wx.snow,
+      snowCm: this.snowDepthHere() * 100,
+      nearRain: this.wx.vis < 0.03 && this.wx.snow < 0.04 ? this.nearRainNow() : null,
       thunder: th && this.thunderAtMs ? { ...th, age: (performance.now() - this.thunderAtMs) / 1000 } : null,
     };
   }
@@ -1362,9 +1525,12 @@ export class CloudRainRenderer {
     endZ?: number;
     /** 0..1: how powerful the flash is (colour, thickness, brightness). Chosen at random when left out. */
     strength?: number;
-  }): void {
-    if (!this.lightningOn) return;
+  }): boolean {
+    if (!this.lightningOn) return false;
 
+    const seat = this.seatInCloud(hit);
+    if (!seat) return false;
+    hit = seat;
     const kind = hit.kind;
     const polarity =
       hit.polarity ?? (kind === "negcg" || kind === "bead" ? -1 : 1);
@@ -1448,6 +1614,177 @@ export class CloudRainRenderer {
       this.liveBolts.splice(0, this.liveBolts.length - 12);
     }
     this.fireThunder(this.liveBolts[this.liveBolts.length - 1]);
+    return true;
+  }
+
+  /** Lowest and highest thick cloud of every column in the pack on screen, metres over the ground. */
+  private cloudColumns(): NonNullable<CloudRainRenderer["columns"]> | null {
+    const vol = this.volumeData;
+    if (!vol || this.volumeClear) return null;
+    if (this.columns) return this.columns;
+    const nx = this.volNx;
+    const nz = this.volNy;
+    const nUp = this.volNz;
+    const dy = this.spanY / Math.max(1, nUp);
+    const base = new Float32Array(nx * nz).fill(-1);
+    const top = new Float32Array(nx * nz);
+    // Thinner than this is worn away by the detail noise and does not show as cloud.
+    const thick = 125 / this.presentMat.uniforms.uFieldGain.value;
+    const snowy = this.freezeUnits() < 1.5;
+    for (let l = 0; l < nz; l++) {
+      for (let i = 0; i < nx; i++) {
+        const c = l * nx + i;
+        let run = 0;
+        for (let j = 0; j < nUp; j++) {
+          const o = ((l * nUp + j) * nx + i) * 4;
+          // Near freezing ground the ice channel is falling snow, not cloud.
+          const v = snowy && j * dy < 1500 ? vol[o] : Math.max(vol[o], vol[o + 1]);
+          if (v < thick) {
+            run = 0;
+            continue;
+          }
+          run++;
+          if (base[c] < 0 && run * dy >= 500) base[c] = (j + 1 - run) * dy;
+          if (base[c] >= 0) top[c] = (j + 1) * dy;
+        }
+      }
+    }
+    this.columns = { base, top, nx, nz };
+    return this.columns;
+  }
+
+  /** The nearest column to x, z with cloud at least `deep` metres thick on all sides, or null. */
+  private nearestCloud(x: number, z: number, deep: number, low = false): { x: number; z: number; base: number; top: number } | null {
+    const m = this.cloudColumns();
+    if (!m) return null;
+    const { base, top, nx, nz } = m;
+    const ok = (i: number, l: number): boolean => {
+      if (i < 0 || l < 0 || i >= nx || l >= nz) return false;
+      const c = l * nx + i;
+      return base[c] >= 0 && base[c] <= ceiling && top[c] - base[c] >= deep;
+    };
+    // Ground strikes leave from the storm's low base, not from under its spreading anvil.
+    let ceiling = Infinity;
+    if (low) {
+      let floor = Infinity;
+      for (let c = 0; c < base.length; c++) if (base[c] >= 0 && top[c] - base[c] >= deep) floor = Math.min(floor, base[c]);
+      ceiling = floor + 1500;
+    }
+    let best = Infinity;
+    let bi = -1;
+    let bl = -1;
+    for (let l = 0; l < nz; l++) {
+      for (let i = 0; i < nx; i++) {
+        if (!ok(i, l) || !ok(i - 1, l) || !ok(i + 1, l) || !ok(i, l - 1) || !ok(i, l + 1)) continue;
+        const dx = ((i + 0.5) / nx - 0.5) * this.spanX - x;
+        const dz = ((l + 0.5) / nz - 0.5) * this.spanZ - z;
+        const d = dx * dx + dz * dz;
+        if (d < best) {
+          best = d;
+          bi = i;
+          bl = l;
+        }
+      }
+    }
+    if (bi < 0) return null;
+    const cw = this.spanX / nx;
+    const cd = this.spanZ / nz;
+    const c = bl * nx + bi;
+    const px = ((bi + 0.5) / nx - 0.5) * this.spanX;
+    const pz = ((bl + 0.5) / nz - 0.5) * this.spanZ;
+    // Stay on the asked-for spot when it is inside this column, else take its near side.
+    return {
+      x: Math.max(px - cw * 0.45, Math.min(px + cw * 0.45, x)),
+      z: Math.max(pz - cd * 0.45, Math.min(pz + cd * 0.45, z)),
+      base: base[c],
+      top: top[c],
+    };
+  }
+
+  /** True where the pack on screen has thick cloud. World coordinates. */
+  private readonly inCloud = (x: number, y: number, z: number): boolean => {
+    const m = this.cloudColumns();
+    if (!m) return false;
+    const i = Math.floor((x / this.spanX + 0.5) * m.nx);
+    const l = Math.floor((z / this.spanZ + 0.5) * m.nz);
+    if (i < 0 || l < 0 || i >= m.nx || l >= m.nz) return false;
+    const c = l * m.nx + i;
+    const h = y - this.groundY;
+    return m.base[c] >= 0 && h >= m.base[c] - 150 && h <= m.top[c];
+  };
+
+  /** How far above the underside of the cloud a point lies, m (0 outside cloud). */
+  private readonly sunkInCloud = (x: number, y: number, z: number): number => {
+    const m = this.cloudColumns();
+    if (!m) return 0;
+    const i = Math.floor((x / this.spanX + 0.5) * m.nx);
+    const l = Math.floor((z / this.spanZ + 0.5) * m.nz);
+    if (i < 0 || l < 0 || i >= m.nx || l >= m.nz) return 0;
+    const c = l * m.nx + i;
+    const h = y - this.groundY;
+    return m.base[c] >= 0 && h <= m.top[c] ? Math.max(0, h - m.base[c]) : 0;
+  };
+
+  /**
+   * Every flash starts inside a storm cloud. The strike's place comes from the solver, a coarser and
+   * slightly newer picture than the cloud on screen, so its start is moved into the nearest deep
+   * cloud that is actually drawn: a few hundred metres above the base, where the cloud hides it and
+   * the channel comes out of the underside. Null when there is no such cloud: then nothing strikes.
+   */
+  private seatInCloud(hit: Parameters<CloudRainRenderer["addLightning"]>[0]): typeof hit | null {
+    // Ribbon lightning is a ground strike whenever the solver ends it at the ground.
+    const toGround = hit.kind === "ribbon" && (hit.endY ?? hit.y) - this.groundY < 600;
+    const cgLow = (isCgKind(hit.kind) || toGround) && hit.kind !== "anvil";
+    const from =
+      (cgLow ? this.nearestCloud(hit.x, hit.z, 1800, true) ?? this.nearestCloud(hit.x, hit.z, 900, true) : null) ??
+      this.nearestCloud(hit.x, hit.z, 1800) ??
+      this.nearestCloud(hit.x, hit.z, 900);
+    if (!from) return null;
+    const g = this.groundY;
+    const depth = from.top - from.base;
+    const sunk = from.base + Math.min(700, depth * 0.35);
+    const out = { ...hit, x: from.x, z: from.z };
+    const ex = hit.endX ?? hit.x;
+    const ez = hit.endZ ?? hit.z;
+    if (hit.kind === "sprite") {
+      out.endX = ex + from.x - hit.x;
+      out.endZ = ez + from.z - hit.z;
+      return out;
+    }
+    if (isCgKind(hit.kind) || toGround) {
+      const anvil = hit.kind === "anvil";
+      out.y = g + (anvil ? Math.max(sunk, Math.min(from.top - 400, hit.y - g)) : sunk);
+      // Down from the base, not off to one side; only an anvil bolt reaches far out.
+      let dx = ex - hit.x;
+      let dz = ez - hit.z;
+      const run = Math.hypot(dx, dz);
+      const most = (out.y - g) * (anvil ? 1.1 : 0.5);
+      if (run > most) {
+        dx *= most / run;
+        dz *= most / run;
+      }
+      out.endX = from.x + dx;
+      out.endZ = from.z + dz;
+      return out;
+    }
+    if (hit.kind === "ca") {
+      // Leaves the cloud into clear air, but always from inside it.
+      out.y = g + Math.max(sunk, Math.min(from.top - 500, hit.y - g));
+      out.endX = ex + from.x - hit.x;
+      out.endZ = ez + from.z - hit.z;
+      out.endY = hit.endY != null ? hit.endY + out.y - hit.y : hit.endY;
+      return out;
+    }
+    // Crawlers follow the underside, in-cloud flashes stay within: both ends belong to cloud.
+    const to = this.nearestCloud(ex + from.x - hit.x, ez + from.z - hit.z, 900) ?? from;
+    const crawl = hit.kind === "spider";
+    const seat = (c: typeof from, y: number): number =>
+      g + (crawl ? c.base + 60 : Math.max(c.base + 250, Math.min(c.top - 400, y - g)));
+    out.y = seat(from, hit.y);
+    out.endX = to.x;
+    out.endZ = to.z;
+    out.endY = seat(to, hit.endY ?? hit.y);
+    return out;
   }
 
   /**
@@ -1531,9 +1868,9 @@ export class CloudRainRenderer {
 
   /**
    * A test flash of one kind at the storm: at the near edge of the heaviest rain (where the channel
-   * is in the clear), or a few km ahead when it is dry. Strength 0..1, or left out for a random one.
+   * is in the clear), or a few km ahead when it is dry. False when there is no storm cloud to strike from. Strength 0..1, or left out for a random one.
    */
-  strikeNow(kind: LightningKind | "random", strength?: number): void {
+  strikeNow(kind: LightningKind | "random", strength?: number): boolean {
     const kinds: LightningKind[] = ["negcg", "poscg", "ic", "ca", "spider", "anvil", "ribbon", "bead", "sprite"];
     const k = kind === "random" ? kinds[Math.floor(Math.random() * kinds.length)] : kind;
     const core = this.lw.findCore();
@@ -1592,7 +1929,7 @@ export class CloudRainRenderer {
       hit = { i: 0, j: 0, kind: k, x: a.x, y: y0, z: a.z, endX: e.x, endY: Math.min(top, y0 + 500 + Math.random() * 2500), endZ: e.z };
     }
     hit.strength = strength;
-    this.addLightning(hit);
+    return this.addLightning(hit);
   }
 
   lightningMarks(): { i: number; j: number; alpha: number; kind: LightningKind }[] {
@@ -1607,45 +1944,49 @@ export class CloudRainRenderer {
     });
   }
 
+  /**
+   * Colour of a channel. Strong strokes burn hotter: blue-white to violet. Weak ones are cooler: pale
+   * gold. Heavy rain and hail around the strike add the pink-lilac of glowing hydrogen from the water.
+   */
+  private boltTint(b: LiveBolt): [number, number, number] {
+    const vary = Math.sin(b.seed * 12.9898) * 0.5;
+    const c = strikeColor(Math.min(1, Math.max(0, b.tree.strength + vary * 0.42)));
+    const w = this.lw.sample(b.endX, b.endZ);
+    const wet = Math.min(1, w.vis * 1.3 + w.hs * 0.5);
+    const lilac = wet * (0.35 + 0.35 * Math.abs(Math.sin(b.seed * 7.31)));
+    const air: [number, number, number] = [0.78, 0.80, 1];
+    return [0, 1, 2].map((i) => {
+      const base = c[i] * (0.62 + 0.38 * air[i]);
+      return base + ([1, 0.66, 0.97][i] - base) * lilac;
+    }) as [number, number, number];
+  }
+
   /** Push the strongest live bolts into the 4 shader flash slots. */
   private uploadFlashes(): void {
     const ranked = this.liveBolts
       .map((b) => {
-        const pulse = brightness(b.course, b.isCg, b.age * 1000).main * b.brightness;
-        return { b, pulse };
+        const br = brightness(b.course, b.isCg, b.age * 1000);
+        return { b, br, pulse: br.main * b.brightness };
       })
       .filter((x) => x.pulse > 0.02)
       .sort((a, b) => b.pulse - a.pulse);
 
-    this.boltPixels.fill(0);
     const cam = this.camera.position;
-    const tanH = Math.tan((this.camera.fov * Math.PI) / 360);
-
-    const project = (x: number, y: number, z: number): [number, number] | null => {
-      const vx = x - cam.x;
-      const vy = y - cam.y;
-      const vz = z - cam.z;
-      const depth = vx * this.camFwd.x + vy * this.camFwd.y + vz * this.camFwd.z;
-      if (depth < 0.5) return null;
-      const sx = (vx * this.camRight.x + vy * this.camRight.y + vz * this.camRight.z) / (depth * tanH);
-      const sy = (vx * this.camUp.x + vy * this.camUp.y + vz * this.camUp.z) / (depth * tanH);
-      return [sx, sy];
-    };
-
     for (let i = 0; i < FLASH_SLOTS; i++) {
       const slot = ranked[i];
-      this.flashOff[i] = i * BOLT_SEGS_PER_SLOT;
       if (!slot) {
         this.flashFI[i] = 0;
+        this.boltShows[i] = null;
         this.flashBW[i] = 1;
-        this.flashNSeg[i] = 0;
         this.flashBC[i].set(1, 1, 1);
         this.flashFB[i].set(0, 0, 0);
-        this.flashBox[i].set(1, 1, -1, -1);
         for (let k = 0; k < 6; k++) this.flashLP[i * 6 + k].set(0, 0, 0, 0);
         continue;
       }
-      const { b, pulse } = slot;
+      const { b, br, pulse } = slot;
+      // The channel grows out from its start while the leader runs; the return stroke then lights the
+      // whole main channel, while the side branches flare once and fade.
+      const sideK = br.main > 1e-3 ? Math.min(1, br.branch / br.main) : 1;
       const gain = 0.55 + 0.9 * b.tree.strength;
       this.flashFI[i] = pulse * gain;
       this.flashFB[i].set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2]);
@@ -1656,7 +1997,7 @@ export class CloudRainRenderer {
           ? ([1, 0.32, 0.42] as [number, number, number])
           : b.kind === "anvil"
             ? ([1, 0.92, 0.72] as [number, number, number])
-            : strikeColor(b.tree.strength);
+            : (b.tint ??= this.boltTint(b));
       this.flashBC[i].set(
         base[0] * Math.exp(-BETA_KM[0] * distKm),
         base[1] * Math.exp(-BETA_KM[1] * distKm),
@@ -1666,56 +2007,40 @@ export class CloudRainRenderer {
         Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) *
         (0.9 + 0.2 * b.tree.strength);
 
+      // A flash inside the cloud is mostly seen as the cloud itself lighting up.
+      const inside = b.isCg || b.kind === "sprite" ? 1 : 2.2;
       for (let k = 0; k < 6; k++) {
         const o = k * 4;
         this.flashLP[i * 6 + k].set(
           b.tree.lights[o],
           b.tree.lights[o + 1],
           b.tree.lights[o + 2],
-          b.tree.lights[o + 3],
+          b.tree.lights[o + 3] * inside,
         );
       }
 
-      let x0 = 1e9;
-      let y0 = 1e9;
-      let x1 = -1e9;
-      let y1 = -1e9;
-      let n = 0;
-      const off = this.flashOff[i];
-      for (const seg of b.tree.segs) {
-        if (n >= BOLT_SEGS_PER_SLOT) break;
-        const a = project(seg.ax, seg.ay, seg.az);
-        const c = project(seg.bx, seg.by, seg.bz);
-        const pix = (off + n) * 4;
-        const meta = (BOLT_TEX_W + off + n) * 4;
-        if (a && c) {
-          this.boltPixels[pix] = a[0];
-          this.boltPixels[pix + 1] = a[1];
-          this.boltPixels[pix + 2] = c[0];
-          this.boltPixels[pix + 3] = c[1];
-          this.boltPixels[meta] = seg.bright;
-          this.boltPixels[meta + 1] = seg.width;
-          x0 = Math.min(x0, a[0], c[0]);
-          y0 = Math.min(y0, a[1], c[1]);
-          x1 = Math.max(x1, a[0], c[0]);
-          y1 = Math.max(y1, a[1], c[1]);
-        }
-        n++;
-      }
-      this.flashNSeg[i] = n;
-      this.flashBox[i].set(x0 - 0.2, y0 - 0.2, x1 + 0.2, y1 + 0.2);
+      b.detail ??= detailBolt(
+        b.tree,
+        b.seed,
+        { cg: b.isCg, up: b.kind === "ca" || b.kind === "sprite", flat: b.kind === "spider" || b.kind === "ic" },
+        this.groundY,
+        this.inCloud,
+        this.sunkInCloud,
+      );
+      const show = (this.boltShows[i] ??= { detail: b.detail, fi: 0, reveal: 1, side: 1, hue: this.flashBC[i], cool: 0, width: 1 });
+      show.detail = b.detail;
+      show.fi = this.flashFI[i];
+      show.reveal = br.reveal;
+      show.side = Math.max(b.isCg ? 0.03 : 0.5, sideK);
+      show.width = this.flashBW[i];
+      show.cool = br.reveal < 1 ? 0 : 1 - smooth(0.12, 0.55, br.main);
     }
 
-    this.boltTex.needsUpdate = true;
     const u = this.presentMat.uniforms;
     u.uFI.value = this.flashFI;
-    u.uBW.value = this.flashBW;
     u.uBC.value = this.flashBC;
     u.uFB.value = this.flashFB;
     u.uLP.value = this.flashLP;
-    u.uBoltBox.value = this.flashBox;
-    u.uNSeg.value = this.flashNSeg;
-    u.uSegOff.value = this.flashOff;
     this.presentMat.uniformsNeedUpdate = true;
   }
 
@@ -1737,7 +2062,7 @@ export class CloudRainRenderer {
     this.lightVol.dispose();
     this.lightVolPrev.dispose();
     this.bloom.dispose();
-    this.boltTex.dispose();
+    this.bolts.dispose();
     this.presentMesh.geometry.dispose();
     this.presentMat.dispose();
     this.renderer.dispose();

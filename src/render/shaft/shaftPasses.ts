@@ -214,6 +214,7 @@ float cloudAt(vec3 p) {
   vec3 uv = p / uSpan;
   if (outside(uv)) return 0.0;
   vec4 t = textureLod(uTex, uv, 0.0);
+  t.g *= 1.0 - snowPart(t, p.y);
   return erode(max(t.r, t.g) * uFieldGain);
 }
 
@@ -221,9 +222,12 @@ float extinction(vec3 p) {
   vec3 uv = p / uSpan;
   if (outside(uv)) return 0.0;
   vec4 t = textureLod(uTex, uv, 0.0);
+  float sp = snowPart(t, p.y);
+  float snow = snowOf(t.g * sp);
+  t.g *= 1.0 - sp;
   float rain = rainOf(t.b, max(t.r, t.g) * uFieldGain);
   return erode(max(t.r, t.g) * uFieldGain) * SC * uDens * mix(1.0, 0.3, smoothstep(11.7, 12.1, p.y))
-    + rain * uRain * (0.6 + 0.45 * exp(-p.y * 1.5)) * SR;
+    + rain * uRain * (0.6 + 0.45 * exp(-p.y * 1.5)) * SR + snow * uRain * SR;
 }
 
 void main() {
@@ -253,6 +257,8 @@ export interface LightInputs {
   dens: number;
   rain: number;
   fieldGain: number;
+  freeze: number;
+  base: number;
 }
 
 /**
@@ -271,6 +277,8 @@ export class ShaftLight {
       uDens: { value: 1 },
       uRain: { value: 1 },
       uFieldGain: { value: 1 },
+      uFreeze: { value: 99 },
+      uBase: { value: 1.35 },
       uErode: { value: erosion },
       uLayer: { value: 0 },
     });
@@ -298,6 +306,8 @@ export class ShaftLight {
     u.uDens.value = l.dens;
     u.uRain.value = l.rain;
     u.uFieldGain.value = l.fieldGain;
+    u.uFreeze.value = l.freeze;
+    u.uBase.value = l.base;
     for (let k = 0; k < target.depth; k++) {
       u.uLayer.value = k;
       renderer.setRenderTarget(target, k);
@@ -332,6 +342,18 @@ void main() {
 }
 `;
 
+/** Shrinks the lightning picture for its glow. */
+const shrinkFragment = /* glsl */ `${bloomHead}
+void main() {
+  vec2 uv = gl_FragCoord.xy * uTexel;
+  vec3 s = vec3(0.0);
+  for (int j = 0; j < 4; j++) {
+    for (int i = 0; i < 4; i++) s += min(texture(uSrc, uv + (vec2(i, j) - 1.5) * 0.25 * uTexel).rgb, 6.0);
+  }
+  o = vec4(s / 16.0 * 0.40, 1.0);
+}
+`;
+
 const blurFragment = /* glsl */ `${bloomHead}
 uniform vec2 uDir;
 void main() {
@@ -351,10 +373,16 @@ const composeFragment = /* glsl */ `${bloomHead}
 uniform sampler2D uBloom;
 uniform float uAmount;
 uniform float uSmooth;
+uniform sampler2D uBolts;
+uniform float uBoltOn;
+uniform sampler2D uBoltGlow;
 void main() {
   vec2 uv = gl_FragCoord.xy * uTexel;
-  vec3 c = texture(uSrc, uv).rgb;
-  if (uSmooth > 0.001) {
+  vec4 c4 = texture(uSrc, uv);
+  vec3 c = c4.rgb;
+  // Only pixels without enough history still need the spatial filter.
+  float sm = uSmooth * (1.0 - smoothstep(3.0, 14.0, c4.a * 32.0));
+  if (sm > 0.001) {
     // The cloud march jitters each ray by a pixel pattern; on thin cloud that shows as a checker mesh
     // that reads as foil. Where a pixel differs only a little from its 3x3 neighbourhood the grain is
     // averaged away; real edges (bolts, rims, the horizon) differ a lot and stay sharp.
@@ -368,14 +396,167 @@ void main() {
     float d = max(dv.r, max(dv.g, dv.b));
     // Near-white pixels (lightning channels, bright rims) are left alone.
     float prot = smoothstep(0.88, 0.98, min(c.r, min(c.g, c.b)));
-    c = mix(c, m, uSmooth * (1.0 - smoothstep(0.08, 0.3, d)) * (1.0 - prot));
+    c = mix(c, m, sm * (1.0 - smoothstep(0.08, 0.3, d)) * (1.0 - prot));
   }
-  o = vec4(c + texture(uBloom, uv).rgb * uAmount, 1.0);
+  // Settled picture: a touch of local contrast, held inside the neighbours' range so nothing rings.
+  float sh = 0.45 * smoothstep(6.0, 20.0, c4.a * 32.0);
+  if (sh > 0.0) {
+    vec3 l = texture(uSrc, uv - vec2(uTexel.x, 0.0)).rgb;
+    vec3 r = texture(uSrc, uv + vec2(uTexel.x, 0.0)).rgb;
+    vec3 d = texture(uSrc, uv - vec2(0.0, uTexel.y)).rgb;
+    vec3 u = texture(uSrc, uv + vec2(0.0, uTexel.y)).rgb;
+    vec3 lo = min(c, min(min(l, r), min(d, u)));
+    vec3 hi = max(c, max(max(l, r), max(d, u)));
+    // Flat areas have nothing to sharpen; blend any leftover grain away there instead.
+    vec3 rg = hi - lo;
+    float edge = smoothstep(0.012, 0.045, max(rg.r, max(rg.g, rg.b)));
+    c = mix(0.2 * (c + l + r + d + u), c, edge);
+    sh *= edge;
+    c = clamp(c + (c - 0.25 * (l + r + d + u)) * sh, lo - 0.01, hi + 0.01);
+  }
+  vec3 glare = texture(uBloom, uv).rgb * uAmount;
+  if (uBoltOn > 0.5) {
+    // Film exposure: light adds up and burns out softly, so the core goes white while its edges
+    // keep their colour.
+    vec3 B = texture(uBolts, uv).rgb + texture(uBoltGlow, uv).rgb;
+    vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
+    c = pow(1.0 - (1.0 - lin) * exp(-B), vec3(1.0 / 2.2));
+  }
+  o = vec4(c + glare, 1.0);
 }
 `;
 
-function colorTarget(): THREE.WebGLRenderTarget {
+/**
+ * Temporal upscale. The march runs at a reduced resolution with its rays shifted by a different
+ * sub-pixel amount each frame. This pass keeps a full-resolution picture, moves it with the camera
+ * (using each pixel's distance) and blends the new rays in where they fell. Colours the new frame
+ * could not contain are pulled back into its local range, so nothing smears or ghosts.
+ */
+const resolveFragment = /* glsl */ `${bloomHead}
+uniform sampler2D uHist;
+uniform vec2 uLow;
+uniform vec2 uJit;
+uniform mat3 uB;
+uniform mat3 uPB;
+uniform vec2 uTan;
+uniform vec2 uPTan;
+/** Camera movement since the last frame, storm units. */
+uniform vec3 uMove;
+/** 1 = history may be used. */
+uniform float uKeep;
+/** 1 while lightning lights the scene: follow it at once. */
+uniform float uFlash;
+
+/** Catmull-Rom history lookup (5 taps): stays sharp while the camera moves. */
+vec4 histAt(vec2 uv) {
+  vec2 res = 1.0 / uTexel;
+  vec2 pos = uv * res;
+  vec2 c = floor(pos - 0.5) + 0.5;
+  vec2 f = pos - c;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 p0 = (c - 1.0) * uTexel;
+  vec2 p3 = (c + 2.0) * uTexel;
+  vec2 p12 = (c + w2 / w12) * uTexel;
+  vec4 s = texture(uHist, vec2(p12.x, p0.y)) * w12.x * w0.y
+    + texture(uHist, vec2(p0.x, p12.y)) * w0.x * w12.y
+    + texture(uHist, p12) * w12.x * w12.y
+    + texture(uHist, vec2(p3.x, p12.y)) * w3.x * w12.y
+    + texture(uHist, vec2(p12.x, p3.y)) * w12.x * w3.y;
+  float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return max(s / w, 0.0);
+}
+
+void main() {
+  vec2 suv = gl_FragCoord.xy * uTexel;
+  // Where this pixel sits among the new frame's rays.
+  vec2 q = suv * uLow - uJit;
+  ivec2 ic = ivec2(floor(q));
+  ivec2 hi = ivec2(uLow) - 1;
+  vec3 m1 = vec3(0.0);
+  vec3 m2 = vec3(0.0);
+  vec3 cs = vec3(0.0);
+  float ws = 0.0;
+  float wMax = 0.0;
+  float depth = 3e4;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      ivec2 at = ic + ivec2(i, j);
+      vec4 s = texelFetch(uSrc, clamp(at, ivec2(0), hi), 0);
+      vec2 d = vec2(at) + 0.5 - q;
+      float w = exp(-dot(d, d) * 2.6);
+      cs += s.rgb * w;
+      ws += w;
+      wMax = max(wMax, w);
+      m1 += s.rgb;
+      m2 += s.rgb * s.rgb;
+      if (i == 0 && j == 0) depth = s.a;
+    }
+  }
+  vec3 cur = cs / ws;
+  m1 /= 9.0;
+  vec3 sig = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
+
+  // Where was this point last frame?
+  vec3 dir = normalize(uB * vec3((suv * 2.0 - 1.0) * uTan, 1.0));
+  vec3 pv = (dir * depth + uMove) * uPB;
+  vec2 puv = pv.xy / max(pv.z, 1e-4) / uPTan * 0.5 + 0.5;
+  bool ok = uKeep > 0.5 && pv.z > 0.0 && all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)));
+  if (!ok) {
+    cur = mix(cur, m1, 0.9 * (1.0 - smoothstep(0.015, 0.06, max(sig.r, max(sig.g, sig.b)))));
+    o = vec4(cur, 1.0 / 32.0);
+    return;
+  }
+  float px = length((puv - suv) / uTexel);
+  vec4 h = px < 0.02 ? texelFetch(uHist, ivec2(gl_FragCoord.xy), 0) : histAt(puv);
+  float n = min(h.a * 32.0, 31.0);
+  // In flat areas (rain curtains, veils) anything that varies between neighbouring rays is march
+  // grain, so the local mean is the better sample; most of all while there is little history.
+  float flatK = 1.0 - smoothstep(0.015, 0.06, max(sig.r, max(sig.g, sig.b)));
+  cur = mix(cur, m1, flatK * mix(0.9, 0.45, smoothstep(2.0, 12.0, n)));
+  sig += flatK * 0.01;
+  // Local range of the new frame; looser while the view is still, so the average can settle.
+  float gam = mix(mix(1.1, 2.6, exp(-px * 1.5)), 0.8, uFlash);
+  vec3 lim = sig * gam + 0.004;
+  vec3 hc = clamp(h.rgb, m1 - lim, m1 + lim);
+  vec3 dv = abs(hc - h.rgb);
+  n *= 1.0 - 0.85 * smoothstep(0.02, 0.16, max(dv.r, max(dv.g, dv.b)));
+  float a = max(1.0 / (n + 1.0), mix(mix(0.055, 0.035, flatK), 0.28, uFlash));
+  a *= mix(1.0, mix(0.35, 1.0, wMax), smoothstep(1.0, 5.0, n));
+  o = vec4(mix(hc, cur, a), min(n + 1.0, 31.0) / 32.0);
+}
+`;
+
+/** What the resolve pass needs to know about this frame's camera. */
+export interface ResolveInputs {
+  basis: THREE.Matrix3;
+  /** Camera position in storm units. */
+  cam: THREE.Vector3;
+  tanHalfFov: number;
+  aspect: number;
+  flash: number;
+  /** False shows the plain frame (temporal smoothing off). */
+  on: boolean;
+}
+
+/** Radical inverse: an evenly spread sub-pixel sequence. */
+function halton(i: number, b: number): number {
+  let f = 1;
+  let r = 0;
+  for (let k = i; k > 0; k = Math.floor(k / b)) {
+    f /= b;
+    r += f * (k % b);
+  }
+  return r;
+}
+
+function colorTarget(type: THREE.TextureDataType = THREE.UnsignedByteType, count = 1): THREE.WebGLRenderTarget {
   return new THREE.WebGLRenderTarget(4, 4, {
+    type,
+    count,
     depthBuffer: false,
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
@@ -386,9 +567,37 @@ function colorTarget(): THREE.WebGLRenderTarget {
 /** Bloom / glare: bright rims, the sun and lightning bleed into a soft halo. */
 export class ShaftBloom {
   /** The full-size picture, before the glare is added. */
-  readonly scene = colorTarget();
+  readonly scene = colorTarget(THREE.HalfFloatType, 2);
+  /** Full-resolution history; the two swap every frame. */
+  private hist = colorTarget(THREE.HalfFloatType);
+  private histPrev = colorTarget(THREE.HalfFloatType);
+  private keep = false;
+  private frame = 0;
+  private flashHold = 0;
+  private readonly prevBasis = new THREE.Matrix3();
+  private readonly prevCam = new THREE.Vector3();
+  private readonly prevTan = new THREE.Vector2(1, 1);
+  /** This frame's sub-pixel ray offset, pixels of the march. */
+  readonly jitter = new THREE.Vector2();
+  dither = 0;
+  private readonly resolve = new Pass(resolveFragment, {
+    uSrc: { value: this.scene.texture },
+    uTexel: { value: new THREE.Vector2() },
+    uHist: { value: null },
+    uLow: { value: new THREE.Vector2(1, 1) },
+    uJit: { value: this.jitter },
+    uB: { value: new THREE.Matrix3() },
+    uPB: { value: this.prevBasis },
+    uTan: { value: new THREE.Vector2(1, 1) },
+    uPTan: { value: this.prevTan },
+    uMove: { value: new THREE.Vector3() },
+    uKeep: { value: 0 },
+    uFlash: { value: 0 },
+  });
   private readonly a = colorTarget();
-  private readonly b = colorTarget();
+  private readonly b = colorTarget(THREE.HalfFloatType);
+  private readonly g = colorTarget(THREE.HalfFloatType);
+  private readonly shrink = new Pass(shrinkFragment, { uSrc: { value: null }, uTexel: { value: new THREE.Vector2() } });
   private readonly bright = new Pass(brightFragment, {
     uSrc: { value: this.scene.texture },
     uTexel: { value: new THREE.Vector2() },
@@ -404,16 +613,75 @@ export class ShaftBloom {
     uTexel: { value: new THREE.Vector2() },
     uAmount: { value: 0 },
     uSmooth: { value: 0.85 },
+    uBolts: { value: null },
+    uBoltGlow: { value: this.g.texture },
+    uBoltOn: { value: 0 },
   });
 
-  setSize(w: number, h: number): void {
+  /** How much light gets through to each lightning slot, from the march. */
+  get boltOcclusion(): THREE.Texture {
+    return this.scene.textures[1];
+  }
+
+  /** w, h: size of the march; ow, oh: size of the finished picture. */
+  setSize(w: number, h: number, ow = w, oh = h): void {
     const qw = Math.max(1, w >> 2);
     const qh = Math.max(1, h >> 2);
     this.scene.setSize(w, h);
     this.a.setSize(qw, qh);
     this.b.setSize(qw, qh);
+    this.g.setSize(qw, qh);
+    this.shrink.uniforms.uTexel.value.set(1 / qw, 1 / qh);
     this.blur.uniforms.uTexel.value.set(1 / qw, 1 / qh);
-    this.compose.uniforms.uTexel.value.set(1 / w, 1 / h);
+    this.compose.uniforms.uTexel.value.set(1 / ow, 1 / oh);
+    this.resolve.uniforms.uTexel.value.set(1 / ow, 1 / oh);
+    this.resolve.uniforms.uLow.value.set(w, h);
+    if (this.hist.width !== ow || this.hist.height !== oh) {
+      this.hist.setSize(ow, oh);
+      this.histPrev.setSize(ow, oh);
+      this.keep = false;
+    }
+  }
+
+  /** Forget the accumulated picture (new grid, teleport). */
+  cut(): void {
+    this.keep = false;
+  }
+
+  /** Call before the march: picks this frame's ray offset. */
+  nextFrame(on: boolean): void {
+    this.frame = (this.frame + 1) % 4096;
+    if (on) {
+      const k = (this.frame % 32) + 1;
+      this.jitter.set(halton(k, 2) - 0.5, halton(k, 3) - 0.5);
+      this.dither = (this.frame * 0.61803399) % 1;
+    } else {
+      this.jitter.set(0, 0);
+      this.dither = 0;
+    }
+  }
+
+  /** Blends the new march into the full-resolution picture. */
+  accumulate(renderer: THREE.WebGLRenderer, r: ResolveInputs): void {
+    const u = this.resolve.uniforms;
+    // Keep following closely for a few frames after a flash, so no afterglow lingers.
+    this.flashHold = Math.max(r.flash > 0.02 ? 1 : 0, this.flashHold - 0.12);
+    const t = this.hist;
+    this.hist = this.histPrev;
+    this.histPrev = t;
+    u.uHist.value = this.histPrev.texture;
+    u.uB.value.copy(r.basis);
+    u.uTan.value.set(r.tanHalfFov * r.aspect, r.tanHalfFov);
+    u.uMove.value.copy(r.cam).sub(this.prevCam);
+    u.uKeep.value = this.keep && r.on && u.uMove.value.length() < 1 ? 1 : 0;
+    u.uFlash.value = this.flashHold;
+    renderer.setRenderTarget(this.hist);
+    this.resolve.draw(renderer);
+    this.compose.uniforms.uSrc.value = this.hist.texture;
+    this.prevBasis.copy(r.basis);
+    this.prevCam.copy(r.cam);
+    this.prevTan.copy(u.uTan.value);
+    this.keep = r.on;
   }
 
   /** 0..1: how much of the march's pixel grain is averaged away (0 = off). */
@@ -422,7 +690,7 @@ export class ShaftBloom {
   }
 
   /** Blurs the bright parts of the scene picture and draws both to the canvas. */
-  present(renderer: THREE.WebGLRenderer, amount: number): void {
+  present(renderer: THREE.WebGLRenderer, amount: number, bolts: THREE.Texture | null = null): void {
     renderer.setRenderTarget(this.a);
     this.bright.draw(renderer);
     this.blur.uniforms.uSrc.value = this.a.texture;
@@ -433,13 +701,31 @@ export class ShaftBloom {
     this.blur.uniforms.uDir.value.set(0, 1);
     renderer.setRenderTarget(this.a);
     this.blur.draw(renderer);
+    // A wide, faint glow of the lit air and lens around the lightning.
+    this.compose.uniforms.uBoltOn.value = bolts ? 1 : 0;
+    if (bolts) {
+      this.compose.uniforms.uBolts.value = bolts;
+      this.shrink.uniforms.uSrc.value = bolts;
+      renderer.setRenderTarget(this.g);
+      this.shrink.draw(renderer);
+      for (const step of [0.8, 1.7]) {
+        this.blur.uniforms.uSrc.value = this.g.texture;
+        this.blur.uniforms.uDir.value.set(step, 0);
+        renderer.setRenderTarget(this.b);
+        this.blur.draw(renderer);
+        this.blur.uniforms.uSrc.value = this.b.texture;
+        this.blur.uniforms.uDir.value.set(0, step);
+        renderer.setRenderTarget(this.g);
+        this.blur.draw(renderer);
+      }
+    }
     this.compose.uniforms.uAmount.value = amount * 1.6;
     renderer.setRenderTarget(null);
     this.compose.draw(renderer);
   }
 
   dispose(): void {
-    for (const t of [this.scene, this.a, this.b]) t.dispose();
-    for (const p of [this.bright, this.blur, this.compose]) p.dispose();
+    for (const t of [this.scene, this.a, this.b, this.g, this.hist, this.histPrev]) t.dispose();
+    for (const p of [this.resolve, this.shrink, this.bright, this.blur, this.compose]) p.dispose();
   }
 }

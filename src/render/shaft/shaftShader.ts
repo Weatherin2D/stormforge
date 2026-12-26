@@ -19,6 +19,22 @@
  * it shows where it falls out of the base.
  */
 export const RAIN_LOOK = /* glsl */ `
+/** Height of 0 deg C in storm units (large = never cold enough here). */
+uniform float uFreeze;
+/** Height of the main cloud base, storm units. */
+uniform float uBase;
+
+/** Share of the cold channel that is snow falling out of the cloud, not cloud itself. */
+float snowPart(vec4 t, float y) {
+  if (uFreeze > 8.0) return 0.0;
+  return smoothstep(uFreeze - 0.5, uFreeze - 0.05, y) * (1.0 - smoothstep(uBase - 0.1, uBase + 0.45, y))
+    * (1.0 - smoothstep(0.02, 0.10, t.r));
+}
+
+/** Extinction of falling snow in units of SR: moderate snow cuts visibility to about a kilometre. */
+float snowOf(float raw) {
+  return min(1.5 * pow(max(raw - 0.04, 0.0), 1.7), 1.6);
+}
 float rainOf(float raw, float cloud) {
   float q = max(raw - 0.05, 0.0);
   return min(1.36 * pow(q, 1.15), 1.4) * (1.0 - smoothstep(0.02, 0.3, cloud));
@@ -44,8 +60,19 @@ uniform sampler3D uDet;
 /** Light volume of each pack: R sun optical depth, G / B cloud overhead / at 45 deg (all sqrt-encoded). */
 uniform sampler3D uLV;
 uniform sampler3D uLVPrev;
-uniform sampler2D uBolt;
 uniform vec2 uRes;
+/** Sub-pixel offset of this frame's rays, pixels; the resolve pass knows it and builds a sharper picture from many. */
+uniform vec2 uJit;
+/** 0..1, changes every frame: moves the march's grain so it averages out. */
+uniform float uDither;
+/** Moonlight on clouds and land. */
+uniform float uMoonK;
+/** Rainbow strength. */
+uniform float uBow;
+/** Depth of mammatus pouches and waves on cloud undersides. */
+uniform float uMamma;
+/** What lies on the ground: R wetness, G snow depth (10 cm = 1), A hail cover. North edge at v = 0. */
+uniform sampler2D uCover;
 uniform vec3 uCam;
 uniform vec3 uSun;
 uniform vec3 uMoon;
@@ -70,8 +97,6 @@ uniform float uLtn;
 uniform float uFieldGain;
 uniform float uTanHalfFov;
 uniform int uSteps;
-/** Height of the main cloud base, storm units. */
-uniform float uBase;
 /** Shredded, wind-stretched cloud edges. */
 uniform float uWisp;
 /** Cloud base character: 0 silky ↔ 1 ragged. */
@@ -88,16 +113,14 @@ uniform float uCirrus;
 uniform float uDawn;
 /** Per-slot flash intensity. */
 uniform float uFI[4];
-uniform float uBW[4];
 uniform vec3 uBC[4];
 uniform vec3 uFB[4];
 /** 6 light samples × 4 slots (xyz + weight). */
 uniform vec4 uLP[24];
-uniform vec4 uBoltBox[4];
-uniform int uNSeg[4];
-uniform int uSegOff[4];
 
-out vec4 o;
+layout(location = 0) out vec4 o;
+/** Light that gets through to each lightning slot. */
+layout(location = 1) out vec4 oB;
 
 const float SC = 4.5;
 const float SR = 2.4;
@@ -108,6 +131,8 @@ float gLod = 0.0;
 float gB = 0.0;
 /** Erosion of the last cloud sample: 0 = puff core, 1 = crevice. */
 float gE = 0.5;
+/** Share of the precipitation of the last sample that is snow. */
+float gSn = 0.0;
 /** Density falls upward here: the surface is open to skylight. */
 float gUp = 0.0;
 
@@ -165,6 +190,10 @@ vec3 lightVol(vec3 uv) {
   return v * v * vec3(24.0, 12.0, 12.0);
 }
 
+vec3 span3() {
+  return uBoxMax - uBoxMin;
+}
+
 void dens(vec3 p, bool fine, out float c, out float r) {
   vec3 uv = (p - uBoxMin) / (uBoxMax - uBoxMin);
   c = 0.0;
@@ -173,11 +202,31 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   gUp = 0.0;
   if (any(lessThan(uv, vec3(0.0))) || any(greaterThan(uv, vec3(1.0)))) return;
 
-  vec4 t = pack(uv, 0.0);
+  vec3 pl = toLocal(p);
+  // Bend the lookup by a fraction of a sim cell: the grid's boxy outlines turn into natural ones.
+  // It fades out at the ground, where the drops around the viewer read the pack directly.
+  vec3 cellU = span3() / vec3(textureSize(uTex, 0));
+  vec3 wa = textureLod(uDet, pl * 0.083 + 0.17, 1.0).gba - 0.43;
+  if (fine) wa += 0.45 * textureLod(uDet, pl * 0.21 + 0.4, 1.0).bag - 0.19;
+  vec3 wuv = uv + wa * vec3(1.5, 0.8, 1.5) * min(cellU, vec3(1300.0, 500.0, 1300.0)) / span3() * smoothstep(0.3, 1.4, pl.y);
+  // Undersides: reading the cloud a little higher up under each pouch lets it sag there. Round
+  // mammatus lobes under the anvil, long wind-combed rolls along the low base.
+  if (uMamma > 0.01 && pl.y > 0.6) {
+    float hi = smoothstep(uBase + 1.8, uBase + 3.4, pl.y);
+    vec3 mq = mix(vec3(pl.x * 0.085 + pl.z * 0.05, 0.3, pl.z * 0.23 - pl.x * 0.06), vec3(pl.x * 0.29, 0.62, pl.z * 0.29), hi);
+    vec4 m = textureLod(uDet, mq, max(gLod - 3.0, 0.0));
+    float lobe = 1.0 - m.g;
+    lobe = 1.0 - lobe * lobe * 1.6 + (m.b - 0.5) * 0.25;
+    float amp = mix(0.24, 0.62, hi) * uMamma * smoothstep(0.6, 1.4, pl.y) * (1.0 - smoothstep(12.0, 13.0, pl.y));
+    wuv.y += (lobe - 0.35) * amp / span3().y * uUnit;
+  }
+  vec4 t = pack(clamp(wuv, 0.0, 1.0), 0.0);
+  float sp = snowPart(t, pl.y);
+  float snow = snowOf(t.g * sp);
+  t.g *= 1.0 - sp;
   float cloud = cloudOf(t);
   float rain = clamp(t.b * uFieldGain, 0.0, 1.0);
 
-  vec3 pl = toLocal(p);
   vec3 w = vec3(uTime * 0.06, 0.0, uTime * 0.02);
 
   if (cloud > 0.004) {
@@ -216,12 +265,18 @@ void dens(vec3 p, bool fine, out float c, out float r) {
       gB = e3 - e2;
       e2 = mix(e2, min(e2 * 1.25 + 0.06, 1.0), edge);
       e = e * 0.5 + e2 * 0.5;
-      gUp = clamp((cloud - cloudOf(pack(uv + vec3(0.0, 0.013, 0.0), 1.0))) * 5.0, -1.0, 1.0);
+      // Close to a cloud: one finer octave of cauliflower, gone before it could alias.
+      float nearK = 1.0 - smoothstep(0.2, 1.8, gLod);
+      if (nearK > 0.02) {
+        vec4 d4 = textureLod(uDet, qf * 4.9 + 0.37, gLod + 1.6);
+        e += (0.52 - (d4.g * 0.5 + d4.b * 0.32 + d4.a * 0.18)) * 0.42 * nearK;
+      }
+      gUp = clamp((cloud - cloudOf(pack(wuv + vec3(0.0, 0.013, 0.0), 1.0))) * 5.0, -1.0, 1.0);
     }
     e *= 0.95;
     // Ragged = heavy erosion, silky = barely any.
     e = mix(e, clamp(e * 1.45 + 0.18, 0.0, 1.0), rag * bz);
-    e = mix(e, e * 0.3, silk * bz);
+    e = mix(e, e * 0.48, silk * bz);
     gE = e;
     c = clamp((cloud * dn - e * 0.62) / max(1.0 - e * 0.62, 1e-3), 0.0, 1.0);
     // Sharper, rounder puffs.
@@ -249,6 +304,16 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     } else {
       r = rain * uRain * 0.6 + mist;
     }
+  }
+  gSn = 0.0;
+  if (snow > 0.004) {
+    // Snow hangs in soft veils that drift with the wind; no streaks, it falls too slowly.
+    float vx = pl.x + uLean.x * pl.y * 2.5 - w.x;
+    float vz = pl.z + uLean.y * pl.y * 2.5 - w.z;
+    float ve = fine ? textureLod(uDet, vec3(vx * 0.16, (pl.y + uFall * 0.15) * 0.05, vz * 0.16), max(gLod - 2.0, 0.0)).g : 0.5;
+    float sr = snow * uRain * (0.45 + 1.1 * ve);
+    gSn = sr / max(sr + r, 1e-4);
+    r += sr;
   }
 }
 
@@ -282,6 +347,14 @@ float ltau(vec3 p) {
   return tau;
 }
 
+/** Rainbow colour for the angle from the point opposite the sun, degrees (red outside, violet inside). */
+vec3 bowAt(float a) {
+  // Primary near 41.5, the fainter reversed secondary near 52, a brighter sky inside and a darker gap between.
+  vec3 p = exp(-pow((a - vec3(42.1, 41.3, 40.4)) / vec3(0.62, 0.55, 0.60), vec3(2.0)));
+  vec3 q = exp(-pow((a - vec3(50.6, 51.8, 53.2)) / vec3(1.0, 0.95, 1.0), vec3(2.0)));
+  return p * vec3(1.0, 0.82, 0.95) + 0.09 * q + vec3(0.10) * (1.0 - smoothstep(37.0, 41.0, a));
+}
+
 float sampleLod(float dist, float U) {
   // Pixel footprint grows with distance and field of view.
   return log2(max((max(dist, 0.2 * U) / U) * 2.0 * uTanHalfFov / uRes.y / 0.0154, 1.0));
@@ -308,15 +381,15 @@ vec3 horC(float e) {
   c = mix(c, vec3(0.10, 0.09, 0.17), smoothstep(-0.30, -0.15, e));
   c = mix(c, vec3(0.30, 0.17, 0.25), smoothstep(-0.15, -0.06, e));
   c = mix(c, vec3(0.90, 0.42, 0.22), smoothstep(-0.06, 0.0, e));
-  c = mix(c, vec3(0.95, 0.68, 0.45), smoothstep(0.0, 0.12, e));
-  c = mix(c, vec3(0.40, 0.52, 0.67), smoothstep(0.12, 0.5, e));
+  c = mix(c, vec3(0.80, 0.54, 0.29), smoothstep(0.0, 0.12, e));
+  c = mix(c, vec3(0.40, 0.52, 0.67), smoothstep(0.14, 0.42, e));
   return c * mix(vec3(1.0), vec3(1.0, 0.9, 1.04), uDawn * exp(-pow(e * 4.5, 2.0)));
 }
 
 vec3 sunTint(float e) {
   e = max(e, 0.0);
-  vec3 c = mix(vec3(1.0, 0.30, 0.09), vec3(1.0, 0.60, 0.32), smoothstep(0.0, 0.07, e));
-  c = mix(c, vec3(1.0, 0.83, 0.64), smoothstep(0.04, 0.18, e));
+  vec3 c = mix(vec3(1.0, 0.28, 0.08), vec3(1.0, 0.52, 0.22), smoothstep(0.0, 0.08, e));
+  c = mix(c, vec3(1.0, 0.80, 0.58), smoothstep(0.07, 0.27, e));
   c = mix(c, vec3(1.0, 0.96, 0.90), smoothstep(0.15, 0.45, e));
   return c * mix(vec3(1.0), vec3(1.0, 0.93, 0.97), uDawn * (1.0 - smoothstep(0.05, 0.3, e)));
 }
@@ -334,12 +407,17 @@ vec3 sunC() {
   return sunCol(uSun.y);
 }
 
+/** Daylight left in the sky for a sun elevation (sine): full by about 10 deg, gone 9 deg below. */
+float dayK(float e) {
+  return pow(smoothstep(-0.16, 0.18, e), 1.7);
+}
+
 vec3 ambC() {
   float e = uSun.y;
   float wH = mix(0.1, 0.5, smoothstep(0.0, 0.4, e));
   vec3 dayAmb = (zenC(e) * (1.0 - wH) + horC(e) * wH) * 0.85;
   // Night floor is near-black; twilight / day follow the demo gradients.
-  float day = pow(smoothstep(-0.02, 0.38, e), 2.4);
+  float day = dayK(e);
   float tw = exp(-pow(e * 4.5, 2.0));
   return mix(vec3(0.00025, 0.00035, 0.0007), dayAmb, day)
     + vec3(0.35, 0.14, 0.08) * tw * 0.02;
@@ -347,7 +425,7 @@ vec3 ambC() {
 
 vec3 sky(vec3 rd) {
   float es = uSun.y;
-  float day = pow(smoothstep(-0.02, 0.38, es), 2.4);
+  float day = dayK(es);
   float e = clamp(rd.y, 0.0, 1.0);
   // Day / twilight use the demo zenith–horizon; night stays Stormforge-dark.
   vec3 zDay = zenC(es);
@@ -356,10 +434,13 @@ vec3 sky(vec3 rd) {
   vec3 hNight = vec3(0.0012, 0.0014, 0.0028);
   vec3 z = mix(zNight, zDay, day);
   vec3 h = mix(hNight, hDay, day);
-  vec3 c = mix(h, z, pow(e, 0.34));
+  float km = pow(e, 0.34);
+  vec3 c = mix(h, z, km);
+  // Orange fading to blue passes through pale straw and green-grey, not pink.
+  c *= mix(vec3(1.0), vec3(0.88, 1.13, 0.94), 3.2 * km * (1.0 - km) * smoothstep(-0.02, 0.1, es) * (1.0 - smoothstep(0.3, 0.5, es)));
   float dSky = smoothstep(-0.2, 0.25, es);
   // Rayleigh/Mie: brighter toward the sun, darkest about 90 deg away.
-  c *= mix(1.0, mix(0.84, 1.2, pow(clamp(dot(rd, uSun) * 0.5 + 0.5, 0.0, 1.0), 2.0)), dSky)
+  c *= mix(1.0, mix(0.72, 1.25, pow(clamp(dot(rd, uSun) * 0.5 + 0.5, 0.0, 1.0), 2.0)), dSky)
     * mix(1.0, mix(0.45, 0.8, pow(1.0 - e, 3.0)), smoothstep(0.1, 0.45, es));
   float tw = exp(-pow(es * 4.5, 2.0));
   vec2 a = normalize(rd.xz + 1e-4);
@@ -367,7 +448,17 @@ vec3 sky(vec3 rd) {
   float sd0 = dot(a, sa);
   c += vec3(1.0, 0.42, 0.16) * tw * pow(max(sd0, 0.0), 3.0) * exp(-e * 5.0) * 1.2;
   c += vec3(0.50, 0.32, 0.48) * tw * pow(max(-sd0, 0.0), 2.0) * exp(-e * 4.0) * 0.5;
+  // Opposite the set sun: the Earth's blue-grey shadow with the pink Belt of Venus above it.
+  float ev = (1.0 - smoothstep(0.0, 0.05, es)) * smoothstep(-0.17, -0.03, es) * smoothstep(0.1, 0.9, -sd0);
+  if (ev > 0.0) {
+    float top = 0.02 + max(-es, 0.0) * 0.95;
+    float shd = 1.0 - smoothstep(top - 0.02, top + 0.05, e);
+    c = mix(c, c * vec3(0.55, 0.68, 0.92), shd * ev * 0.7);
+    c += vec3(0.085, 0.045, 0.05) * exp(-pow((e - top - 0.10) / 0.10, 2.0)) * ev;
+  }
   float s = max(dot(rd, uSun), 0.0);
+  // Aureole: forward-scattering haze makes the sky glow white-gold around the sun.
+  c += sunC() * (0.012 * exp(-(1.0 - s) * 90.0) + 0.02 * exp(-(1.0 - s) * 900.0)) * smoothstep(-0.03, 0.06, es);
   c += sunC() * (smoothstep(0.99985, 0.99995, s) * 0.15 + pow(s, 48.0) * 0.04 + pow(s, 5.0) * 0.004)
     * vis(uBoxMin.y);
   float mu = smoothstep(-0.02, 0.08, uMoon.y);
@@ -431,45 +522,41 @@ vec3 landAlbedo(vec2 q, float dist) {
   float h2 = hash(vec3(cell, 5.0));
   float h3 = hash(vec3(cell, 9.0));
   // Pasture to ripe crop, then bare / dry paddocks.
-  vec3 a = mix(vec3(0.17, 0.25, 0.07), vec3(0.30, 0.28, 0.10), smoothstep(0.35, 0.65, h1));
-  a = mix(a, vec3(0.30, 0.21, 0.11), smoothstep(0.78, 0.95, h2));
+  vec3 a = mix(vec3(0.115, 0.155, 0.055), vec3(0.23, 0.205, 0.095), smoothstep(0.35, 0.65, h1));
+  a = mix(a, vec3(0.20, 0.145, 0.085), smoothstep(0.78, 0.95, h2));
   a *= (0.85 + 0.3 * nz(vec3(q * 0.35, 3.0))) * (0.92 + 0.16 * h3);
   float rows = 0.5 + 0.5 * sin(dot(q, vec2(cos(h1 * 6.0), sin(h1 * 6.0))) * 42.0);
   a *= 1.0 - 0.08 * fo * rows * step(0.5, hash(vec3(cell, 13.0)));
   float tr = smoothstep(0.60, 0.78, nz(vec3(q * 1.6, 7.0)) * 0.6 + nz(vec3(q * 6.0, 8.0)) * 0.4);
   a = mix(a, vec3(0.045, 0.085, 0.035) * (0.7 + 0.6 * nz(vec3(q * 22.0, 2.0))), tr * (0.45 + 0.55 * fo));
   a *= 0.9 + 0.2 * mix(1.0, nz(vec3(q * 60.0, 4.0)), fo);
+  // Paddocks melt into one muted tone with distance.
+  a = mix(vec3(0.115, 0.125, 0.06), a, 0.18 + 0.82 * exp(-dist * 0.045));
   return mix(vec3(dot(a, vec3(0.33))), a, 0.84);
+}
+
+/** Grass, tussocks and bare soil near the viewer, from metres down to blades; each scale fades before it aliases. */
+vec3 nearGround(vec3 a, vec2 m, float dist, float slope) {
+  float foot = dist * 2.0 * uTanHalfFov / uRes.y / sqrt(max(slope, 0.004));
+  float k0 = 1.0 - smoothstep(4.0, 14.0, foot);
+  float k1 = 1.0 - smoothstep(0.5, 2.0, foot);
+  float k2 = 1.0 - smoothstep(0.08, 0.4, foot);
+  float k3 = 1.0 - smoothstep(0.02, 0.09, foot);
+  float n0 = nz(vec3(m * 0.045, 41.0)) - 0.5;
+  float n1 = k1 > 0.0 ? nz(vec3(m * 0.6, 42.0)) - 0.5 : 0.0;
+  float n2 = k2 > 0.0 ? nz(vec3(m * 3.7, 43.0)) - 0.5 : 0.0;
+  float n3 = k3 > 0.0 ? nz(vec3(m * vec2(23.0, 17.0), 44.0)) - 0.5 : 0.0;
+  float k15 = 1.0 - smoothstep(0.2, 0.9, foot);
+  if (k15 > 0.0) n1 = n1 * 0.7 + (nz(vec3(m * 1.5 + 9.0, 45.0)) - 0.5) * 0.5 * k15;
+  if (k3 > 0.0) n2 = n2 * 0.7 + (nz(vec3(m * 9.0, 46.0)) - 0.5) * 0.6;
+  // Dry straw in the open patches, darker green in the tussocks.
+  a = mix(a, vec3(0.235, 0.195, 0.10), clamp(n0 * k0 * 1.6 + n1 * k1 * 0.5, 0.0, 0.6));
+  return a * max(1.0 + 0.5 * n0 * k0 + 0.7 * n1 * k1 + 0.9 * n2 * k2 + 1.1 * n3 * k3, 0.15);
 }
 
 /** Water-laden shade filters red out: pull a colour toward turquoise by k. */
 vec3 turquoise(vec3 c, float k) {
   return mix(c, dot(c, vec3(0.3, 0.55, 0.15)) * vec3(0.68, 1.12, 0.98), k);
-}
-
-float dseg(vec2 uv, vec2 a, vec2 b) {
-  vec2 pa = uv - a;
-  vec2 ba = b - a;
-  return length(pa - ba * clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0));
-}
-
-vec2 boltG(vec2 uv, int slot) {
-  vec4 box = uBoltBox[slot];
-  if (uv.x < box.x || uv.y < box.y || uv.x > box.z || uv.y > box.w) return vec2(0.0);
-  vec2 g = vec2(0.0);
-  int n = uNSeg[slot];
-  int off = uSegOff[slot];
-  for (int i = 0; i < 100; i++) {
-    if (i >= n) break;
-    vec4 m = texelFetch(uBolt, ivec2(off + i, 1), 0);
-    if (m.x < 0.02) continue;
-    vec4 sg = texelFetch(uBolt, ivec2(off + i, 0), 0);
-    float d = dseg(uv, sg.xy, sg.zw);
-    float w = max(m.y * uBW[slot] * 0.0045, 0.9 * 2.0 / uRes.y);
-    g.x = max(g.x, m.x * exp(-d * d / (w * w)));
-    g.y = max(g.y, 0.55 * m.x * exp(-d * d / (w * w * 9.0)));
-  }
-  return g;
 }
 
 vec3 flashLightAt(vec3 p) {
@@ -478,11 +565,13 @@ vec3 flashLightAt(vec3 p) {
   for (int s = 0; s < 4; s++) {
     float FI = uFI[s] * uLtn;
     if (FI < 0.01) continue;
-    vec3 spec = mix(uBC[s], vec3(max(max(uBC[s].r, uBC[s].g), uBC[s].b)), 0.5);
+    vec3 spec = mix(uBC[s], vec3(max(max(uBC[s].r, uBC[s].g), uBC[s].b)), 0.3);
     for (int k = 0; k < 6; k++) {
       vec4 lp = uLP[s * 6 + k];
       float dd = length(p - lp.xyz) / U;
-      fl += spec * lp.w * FI * 6.5 / (1.0 + dd * dd * 0.5) * exp(-dd * SC * uDens * 0.08);
+      // Falls off steeply near the channel and lingers as a dim glow deep in the cloud.
+      fl += spec * vec3(0.84, 0.90, 1.08) * lp.w * FI * (2.3 / (1.0 + dd * dd * 1.4) * exp(-dd * SC * uDens * 0.13)
+        + 0.95 / (1.0 + dd * dd * 0.30) * exp(-dd * SC * uDens * 0.035));
     }
   }
   return fl;
@@ -491,7 +580,7 @@ vec3 flashLightAt(vec3 p) {
 void main() {
   float U = max(uUnit, 1.0);
   float G = clamp(uGreen, 0.0, 1.0);
-  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
+  vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
   vec3 rd = normalize(uB * vec3(uv * uTanHalfFov, 1.0) + 1e-5);
   vec3 ro = uCam;
 
@@ -513,7 +602,7 @@ void main() {
   for (int i = 0; i < 4; i++) {
     boltT[i] = 1.0;
     boltDepth[i] = 1e9;
-    if (uFI[i] * uLtn < 0.08) continue;
+    if (uFI[i] * uLtn < 0.02) continue;
     float td = dot(uFB[i] - ro, rd);
     if (td > 0.0) boltDepth[i] = td;
   }
@@ -528,7 +617,7 @@ void main() {
     vec3 gp = ro + rd * tg;
     vec3 gpl = toLocal(gp);
     float tgU = tg / U;
-    vec3 alb = landAlbedo(gpl.xz, tgU);
+    vec3 alb = nearGround(landAlbedo(gpl.xz, tgU), gp.xz, tg, -rd.y);
     vec3 guv = (gp - uBoxMin) / span;
     float inB = step(abs(guv.x - 0.5), 0.496) * step(abs(guv.z - 0.5), 0.496);
     guv.xz = clamp(guv.xz, 0.004, 0.996);
@@ -536,6 +625,36 @@ void main() {
     float wet = clamp(pack(vec3(guv.x, 0.004, guv.z), 0.0).b * uFieldGain * uRain * 1.8, 0.0, 1.0) * inB;
     float pond = smoothstep(0.80, 0.86, nz(vec3(gpl.xz * 0.22, 11.0))) * (1.0 - smoothstep(25.0, 60.0, tgU))
       * smoothstep(0.1, 0.5, wet);
+    vec4 cv = texture(uCover, guv.xz);
+    // Ground stays damp where rain has fallen.
+    wet = max(wet, 0.45 * smoothstep(0.03, 0.6, cv.r));
+    // Hail: single white stones up close, a white carpet further off.
+    float foot = tg * 2.0 * uTanHalfFov / uRes.y / sqrt(max(-rd.y, 0.004));
+    if (cv.a > 0.01) {
+      vec2 hq = gp.xz * 16.0;
+      vec2 hc = floor(hq);
+      vec2 hj = vec2(hash(vec3(hc, 3.0)), hash(vec3(hc, 4.0)));
+      float dot1 = step(hash(vec3(hc, 5.0)), cv.a * 0.85) * (1.0 - smoothstep(0.26, 0.40, length(fract(hq) - 0.3 - 0.4 * hj)));
+      float drift = smoothstep(0.25, 0.8, cv.a + 0.6 * (nz(vec3(gp.xz * 0.5, 51.0)) - 0.5));
+      float hl = mix(dot1, cv.a * 0.7, smoothstep(0.012, 0.05, foot));
+      hl = max(hl, drift * 0.8 * cv.a);
+      alb = mix(alb, vec3(0.66, 0.70, 0.75), clamp(hl, 0.0, 0.92));
+    }
+    // Snow: fills the hollows first, then everything; drifts and glints show up close.
+    float depth = cv.g * 0.1;
+    float cov = 0.0;
+    if (depth > 0.0004) {
+      float pn = mix(0.5 * nz(vec3(gp.xz * 0.32, 61.0)) + 0.3 * nz(vec3(gp.xz * 2.3, 62.0)) + 0.2 * nz(vec3(gp.xz * 0.02, 63.0)),
+        0.5, smoothstep(0.4, 3.0, foot));
+      cov = smoothstep(pn * 0.8, pn * 0.8 + 0.28, depth / 0.032);
+      float rip = nz(vec3(gp.x * 0.22 + gp.z * 0.1, gp.z * 0.95 - gp.x * 0.3, 64.0)) - 0.5;
+      float gran = foot < 0.05 ? (nz(vec3(gp.xz * 26.0, 65.0)) - 0.5) * (1.0 - smoothstep(0.01, 0.05, foot)) : 0.0;
+      vec3 sn = vec3(0.60, 0.635, 0.70) * (1.0 + 0.16 * rip * (1.0 - smoothstep(1.0, 6.0, foot)) + 0.12 * gran);
+      // Trees and hedges keep a dark, dusted look in the distance.
+      sn = mix(sn, alb * 1.6 + 0.10, smoothstep(0.06, 0.02, dot(alb, vec3(0.33))) * 0.55 * smoothstep(1.0, 6.0, foot));
+      alb = mix(alb, sn, cov);
+      wet *= 1.0 - cov;
+    }
     alb = mix(alb, alb * 0.5, wet);
     alb = mix(alb, vec3(0.02, 0.03, 0.04), pond);
     gLod = sampleLod(tg, U);
@@ -544,15 +663,37 @@ void main() {
     vec2 over = lightVol(vec3(guv.x, 0.0086, guv.z)).yz * SC * uDens * 1.4;
     float skyVis = mix(1.0, mix(exp(-over.x), exp(-over.y), 0.5), inB);
     vec3 ambG = turquoise(ambC() * 0.8 * (0.28 + 0.72 * skyVis), uTurq * tqSun * (1.0 - skyVis) * 0.6);
+    // Cloud soaks the blue out of the skylight but lets a good share of the sunlight through as soft grey
+    // light, so overcast land is flat and pale, and only a deep storm turns it dark.
+    float gl0 = dot(ambG, vec3(0.25, 0.6, 0.15));
+    ambG = mix(gl0 * vec3(0.96, 1.0, 1.06), ambG, 0.25 + 0.45 * skyVis);
+    ambG += mix(vec3(1.0), sunTint(uSun.y), 0.35) * sunInt(uSun.y) * max(uSun.y, 0.0) * 0.11 * inB * (1.0 - skyVis) / (1.0 + 0.30 * over.x);
+    // Light bouncing between snow and cloud brightens both.
+    ambG *= 1.0 + 0.45 * cov;
+    // Twilight still lights the land for a while after the sun has gone.
+    ambG += vec3(0.075, 0.075, 0.11) * smoothstep(-0.2, 0.0, uSun.y) * (1.0 - smoothstep(0.0, 0.15, uSun.y)) * (0.3 + 0.7 * skyVis);
     vec3 g = alb * (ambG + sunC() * max(uSun.y, 0.0) * sh * vis(groundY) * 0.18);
+    if (cov > 0.4 && foot < 0.03 && uSun.y > 0.02) {
+      // Sun glints on single crystals.
+      float gl = step(0.9965, hash(vec3(floor(gp.xz * 55.0), floor(dot(rd, vec3(40.0))))));
+      g += sunC() * gl * sh * cov * 0.09 * (1.0 - smoothstep(0.008, 0.03, foot));
+    }
     // Wet ground and water mirror the sky at grazing views.
     float fr = 0.02 + 0.98 * pow(1.0 - clamp(-rd.y, 0.0, 1.0), 5.0);
     float rfl = max(wet * 0.55, pond);
-    g = mix(g, sky(vec3(rd.x, -rd.y, rd.z)) * 0.9 * mix(0.28, 1.0, skyVis),
+    // Under the storm it is the grey cloud that is mirrored, not blue sky.
+    vec3 mir = sky(vec3(rd.x, -rd.y, rd.z));
+    mir = mix(vec3(dot(mir, vec3(0.25, 0.6, 0.15))) * vec3(0.95, 1.0, 1.06), mir, skyVis * skyVis);
+    g = mix(g, mir * 0.9 * mix(0.28, 1.0, skyVis),
       clamp(rfl * (0.15 + 1.3 * fr) + 0.04 * fr, 0.0, 1.0));
-    g += flashLightAt(gp + vec3(0.0, 0.35 * U, 0.0)) * 0.05;
-    float fogK = 0.012 * (0.4 + uHaze);
-    back = mix(g, sky(normalize(vec3(rd.x, 0.02, rd.z))), 1.0 - exp(-tgU * fogK));
+    g += alb * vec3(0.62, 0.74, 1.0) * uMoonK * 0.06 * (1.0 - smoothstep(-0.2, -0.06, uSun.y))
+      * smoothstep(0.0, 0.3, uMoon.y) * skyVis;
+    g += flashLightAt(gp + vec3(0.0, 0.35 * U, 0.0)) * mix(0.07, 0.2, cov);
+    float fogK = 0.018 * (0.4 + uHaze);
+    vec3 fogC = sky(normalize(vec3(rd.x, 0.02, rd.z)));
+    float under = (1.0 - skyVis) * exp(-tgU * 0.05);
+    fogC = mix(fogC, vec3(dot(fogC, vec3(0.25, 0.6, 0.15))) * vec3(0.40, 0.42, 0.45), under);
+    back = mix(g, fogC, 1.0 - exp(-tgU * fogK));
   } else {
     // No always-on hills — clear sky only.
     back = sky(rd);
@@ -568,20 +709,39 @@ void main() {
   float nr = 0.0;
   if (tf > tn && te > tn) {
     float dt = max((te - tn) / float(uSteps), 0.22 * U);
-    float t = tn + dt * (0.15 + 0.7 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))));
+    // The pattern itself moves every frame, so its shape averages out too. A ray that starts inside
+    // rain or cloud takes half steps from the first one, and must be offset by half steps as well.
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
+    float inside = 1.0;
+    if (tn <= 0.0) {
+      float c0, r0;
+      dens(ro + rd * dt * 0.25, false, c0, r0);
+      if (c0 * SC * uDens + r0 * SR > 0.05) inside = 0.5;
+    }
+    float t = tn + dt * inside * ign;
     vec3 S = sunC();
+    // Inside cloud, skylight has scattered many times and lost its blue: shade is slate grey, not blue.
     vec3 amb = ambC();
+    amb = mix(amb, dot(amb, vec3(0.25, 0.6, 0.15)) * vec3(0.94, 1.0, 1.09), 0.8);
+    // Moonlight: the moon is opposite the sun, soft and dim, only once the sky is dark.
+    float nightK = uMoonK * (1.0 - smoothstep(-0.2, -0.06, uSun.y)) * smoothstep(0.0, 0.15, uMoon.y);
+    float cm = dot(rd, uMoon);
+    vec3 moonL = vec3(0.62, 0.74, 1.0) * nightK * (0.024 + 0.12 * hg(cm, 0.55));
     float cs = dot(rd, uSun);
     float tauP = 0.0;
     vec2 tuP = vec2(0.0);
     // Sunlit air: light shafts between clouds, glow toward the sun.
-    vec3 airC = S * (hg(cs, 0.65) * 0.9 + 0.02) * 0.0022 * uHaze;
+    // Sunlit haze, less of it with a low sun so the cloud keeps its contrast against the glow.
+    vec3 airC = mix(0.55, 1.0, smoothstep(0.1, 0.4, uSun.y)) * S * (hg(cs, 0.65) * 0.9 + 0.02) * 0.0022 * uHaze;
     // A softer forward lobe (g 0.8, more back-scatter): a tight one reads as polished silver edges.
     float ph0 = mix(hg(cs, 0.8), hg(cs, -0.3), 0.3)
       * (1.0 + 1.5 * pow(max(cs, 0.0), 9.0) * (1.0 - smoothstep(0.0, 0.4, uSun.y)));
     float ph1 = mix(hg(cs, 0.4), hg(cs, -0.15), 0.25);
     float ph2 = mix(hg(cs, 0.2), hg(cs, -0.075), 0.25);
     float rph = hg(cs, 0.72) * 0.9 + 0.0239;
+    // Rainbow: only possible with the sun behind the viewer and lower than about 42 deg.
+    vec3 bow = vec3(0.0);
+    if (uBow > 0.01 && cs < -0.55 && uSun.y > -0.01) bow = bowAt(degrees(acos(clamp(-cs, -1.0, 1.0)))) * uBow * 0.14;
     // The last sample was empty, so a coarse look ahead is worth it.
     bool emp = true;
     float tPrev = -1.0;
@@ -634,6 +794,7 @@ void main() {
         ext = sc + sr;
       }
       float cre = gE;
+      float snw = gSn;
       float bmp = gB;
       float upv = gUp;
       float dts = dt * ((ext > 0.05 && T > 0.4) ? 0.5 : 1.0);
@@ -674,9 +835,13 @@ void main() {
           * mix(vec3(1.0), vec3(0.88, 1.03, 0.86), G * smoothstep(0.4, 3.5, tau))
           * mix(1.12, 0.7, cre)
           * (1.0 + rel * clamp(bmp, -0.3, 0.3))
-          * mix(vec3(1.0), vec3(0.8, 0.92, 1.18), smoothstep(1.5, 6.0, tau));
-        vec3 Lrn = (Sv * exp(-tau * 0.7) * rph * v + am * 0.9)
+          * mix(vec3(1.0), vec3(0.93, 0.98, 1.06), smoothstep(1.5, 6.0, tau));
+        Lcl += moonL * (0.12 + 0.88 * exp(-tuP.y * SC * uDens * 0.55)) * mix(1.15, 0.7, cre) * (1.0 + rel * clamp(bmp, -0.3, 0.3));
+        // Snow scatters light all ways and soaks up none of it: a white veil, not a grey curtain.
+        vec3 Lrn = (Sv * exp(-tau * 0.7) * mix(rph, 0.075 + 0.35 * hg(cs, 0.5), snw) * v + am * mix(0.9, 1.5, snw))
           * mix(vec3(1.0), vec3(0.86, 1.03, 0.87), G);
+        // Each sunlit drop sends its colour back, so the bow stands only in real, sunlit rain.
+        Lrn += (1.0 - snw) * Sv * bow * exp(-tau * 1.1) * v;
         // Patchy: drifting regions of the storm take the turquoise tint.
         vec3 pl = toLocal(p);
         float tq = 0.7 * uTurq * tqSun * clamp(smoothstep(0.8, 4.5, tau) * 0.85 + (sr / ext) * 0.7, 0.0, 1.0)
@@ -684,8 +849,9 @@ void main() {
         Lcl = turquoise(Lcl, tq);
         Lrn = turquoise(Lrn, tq * 0.9);
         float media = smoothstep(0.05, 0.2, c + r);
-        vec3 fl = flashLightAt(p) * media;
-        vec3 Ls = (sc * (Lcl + fl) + sr * 0.55 * (Lrn + fl * 0.6)) / ext;
+        // The flash models the cloud like any lamp inside it: billows glow, folds stay dark.
+        vec3 fl = flashLightAt(p) * media * mix(1.35, 0.30, smoothstep(0.15, 0.85, cre)) * (1.0 + 1.4 * clamp(bmp, -0.3, 0.3));
+        vec3 Ls = (sc * (Lcl + fl) + sr * mix(0.55, 0.95, snw) * (Lrn + fl * 0.6)) / ext;
         float a2 = 1.0 - exp(-ext * dtU);
         col += T * Ls * a2;
         float wg = T * a2;
@@ -732,23 +898,10 @@ void main() {
     c += rs * (vec3(0.85, 0.9, 1.0) * dot(ambC(), vec3(0.33)) * 0.8 + vec3(0.7, 0.75, 0.95) * min(flash, 1.0) * 0.5);
   }
 
-  // Stormforge bolt overlay: core and glow share the same colour.
-  for (int s = 0; s < 4; s++) {
-    float FI = uFI[s] * uLtn;
-    if (FI <= 0.15) continue;
-    float Tb = boltT[s] * boltT[s];
-    if (Tb < 0.004) continue;
-    vec2 bg = boltG(uv, s);
-    float fa = smoothstep(0.15, 0.7, FI);
-    float bri = clamp(max(max(uBC[s].r, uBC[s].g), uBC[s].b) * 1.25, 0.0, 1.0);
-    vec3 hue = uBC[s] / max(max(uBC[s].r, uBC[s].g), max(uBC[s].b, 1e-3));
-    vec3 bc = mix(hue, vec3(1.0), 0.72);
-    float core = clamp(bg.x * 1.15, 0.0, 1.0) * fa * bri * Tb;
-    float glow = clamp(bg.y, 0.0, 1.0) * fa * bri * Tb;
-    c = mix(c, bc, core);
-    c = mix(c, bc, glow * 0.55);
-  }
-
-  o = vec4(c, 1.0);
+  // The bolts themselves are drawn by the final pass at full resolution; it needs how much cloud hides each.
+  oB = vec4(boltT[0], boltT[1], boltT[2], boltT[3]);
+  // Alpha: distance of what this pixel mostly shows, storm units, so the resolve pass can follow it.
+  float zd = T < 0.6 && hw > 1e-4 ? tAv / U : (rd.y < -1e-4 ? tg / U : 3e4);
+  o = vec4(max(c, 0.0), clamp(zd, 0.0, 3e4));
 }
 `;
