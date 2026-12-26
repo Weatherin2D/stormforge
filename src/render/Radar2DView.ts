@@ -16,14 +16,14 @@ import type { DrawnFront } from "../sim/synoptic";
 import { traceContour } from "./map2d/contours";
 import { MapPane, type Cell, type MapShared, type MapStyle, type RadarStyle } from "./map2d/MapPane";
 import { MapSettings, readDisplay, type MapDisplay } from "./map2d/MapSettings";
-import { MAP_FONT, type LightningMark } from "./map2d/overlays";
+import { MAP_FONT, type LightningMark, type TornadoOverlay } from "./map2d/overlays";
 import { ProbePanel } from "./map2d/ProbePanel";
 import { isRadarProduct } from "./map2d/radarScan";
 import { SectionView } from "./map2d/SectionView";
 import { ViewBrowser, cleanUnits } from "./map2d/ViewBrowser";
 
 type Tool = "pan" | "probe" | "section";
-type Layer = "grid" | "contours" | "winds" | "showFronts" | "showLightning";
+type Layer = "grid" | "contours" | "winds" | "showFronts" | "showLightning" | "showTornadoes";
 type PaneCount = 1 | 2 | 4;
 
 interface GridInfo {
@@ -43,6 +43,7 @@ interface Prefs {
   contours: boolean;
   showFronts: boolean;
   showLightning: boolean;
+  showTornadoes: boolean;
 }
 
 const PREFS_KEY = "stormforge.map2d.view.v1";
@@ -117,6 +118,7 @@ export class Radar2DView {
       contours: this.prefs.contours,
       showFronts: this.prefs.showFronts,
       showLightning: this.prefs.showLightning,
+      showTornadoes: this.prefs.showTornadoes,
       south: false,
       pointer: null,
       pin: null,
@@ -126,6 +128,7 @@ export class Radar2DView {
       nestBox: null,
       inNest: false,
       lightning: [],
+      tornadoes: { tracks: [], now: [] },
       replay: null,
     };
     this.settings = new MapSettings(this.shared.display);
@@ -158,6 +161,7 @@ export class Radar2DView {
           <button type="button" data-layer="winds" title="Surface wind barbs in knots">Wind</button>
           <button type="button" data-layer="showFronts">Fronts</button>
           <button type="button" data-layer="showLightning">Lightning</button>
+          <button type="button" data-layer="showTornadoes" title="Tornadoes and their paths, coloured by EF class">Tornadoes</button>
           <button type="button" data-layer="grid">Grid</button>
         </div>
         <div class="seg hidden" id="map2d-domain" role="group" aria-label="Map area">
@@ -724,6 +728,14 @@ export class Radar2DView {
     this.schedule();
   }
 
+  setTornadoes(overlay: TornadoOverlay): void {
+    const old = this.shared.tornadoes;
+    this.shared.tornadoes = overlay;
+    if (!overlay.tracks.length && !overlay.now.length && !old.tracks.length && !old.now.length) return;
+    this.dirtyTop = true;
+    this.schedule();
+  }
+
   /** Painted water, north-up from row 0 at the south, for the shoreline. */
   setWater(water: ArrayLike<number> | null, nx: number, ny: number): void {
     this.shared.coast = [];
@@ -1003,6 +1015,7 @@ export class Radar2DView {
       contours: s.contours,
       showFronts: s.showFronts,
       showLightning: s.showLightning,
+      showTornadoes: s.showTornadoes,
     };
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
@@ -1051,6 +1064,7 @@ function loadPrefs(): Prefs {
     contours: false,
     showFronts: true,
     showLightning: true,
+    showTornadoes: true,
   };
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "null") as Partial<Prefs> | null;
@@ -1064,7 +1078,7 @@ function loadPrefs(): Prefs {
       saved.products?.forEach?.((id, i) => {
         if (i < 4 && MAP_PRODUCTS[id]) prefs.products[i] = id;
       });
-      for (const k of ["grid", "contours", "showFronts", "showLightning"] as const) {
+      for (const k of ["grid", "contours", "showFronts", "showLightning", "showTornadoes"] as const) {
         if (typeof saved[k] === "boolean") prefs[k] = saved[k];
       }
     }

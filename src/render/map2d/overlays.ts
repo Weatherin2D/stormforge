@@ -429,6 +429,74 @@ function addBarb(
   }
 }
 
+/** Colours of the enhanced Fujita classes, EF0 to EF5. */
+const EF_COLORS = ["#7fd4ff", "#6fe07a", "#ffe14d", "#ff9a3d", "#ff4d4d", "#ff5de0"];
+
+/** Tornado paths and where each tornado is, in map coordinates from the south-west. */
+export interface TornadoOverlay {
+  tracks: { t: number; x: number; y: number; ef: number }[][];
+  now: { x: number; y: number; ef: number; onGround: boolean }[];
+}
+
+/** Paths coloured by strength, with a marker on each tornado. `until` cuts them off for a replay, and labels stay left of `right`. */
+export function drawTornadoes(
+  ctx: CanvasRenderingContext2D,
+  toPx: (x: number, y: number) => [number, number],
+  overlay: TornadoOverlay,
+  until: number | null,
+  right: number,
+): void {
+  const marks = until === null ? [...overlay.now] : [];
+  ctx.save();
+  ctx.lineCap = "round";
+  for (const track of overlay.tracks) {
+    const pts = until === null ? track : track.filter((p) => p.t <= until);
+    if (!pts.length) continue;
+    const px = pts.map((p) => toPx(p.x, 1 - p.y));
+    for (const pass of [0, 1]) {
+      ctx.lineWidth = pass ? 2.5 : 5;
+      for (let n = 0; n < px.length; n++) {
+        const [ax, ay] = px[Math.max(0, n - 1)];
+        ctx.strokeStyle = pass ? EF_COLORS[Math.max(0, pts[n].ef)] : HALO;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(px[n][0], px[n][1]);
+        ctx.stroke();
+      }
+    }
+    // In a replay a tornado is on the ground while its path is still growing.
+    const last = pts[pts.length - 1];
+    if (until !== null && until - last.t < 60) marks.push({ ...last, onGround: true });
+  }
+  ctx.font = "600 12px Segoe UI, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  for (const m of marks) {
+    const [x, y] = toPx(m.x, 1 - m.y);
+    const s = m.onGround ? 8 : 6;
+    ctx.beginPath();
+    ctx.moveTo(x - s, y - s * 1.6);
+    ctx.lineTo(x + s, y - s * 1.6);
+    ctx.lineTo(x, y);
+    ctx.closePath();
+    ctx.strokeStyle = HALO;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    if (m.onGround) {
+      ctx.fillStyle = EF_COLORS[Math.max(0, m.ef)];
+      ctx.fill();
+    }
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    const label = m.onGround ? `EF${Math.max(0, m.ef)}` : "funnel";
+    const wide = ctx.measureText(label).width;
+    haloText(ctx, label, x + s + 5 + wide > right ? x - s - 5 - wide : x + s + 5, y - s);
+  }
+  ctx.restore();
+}
+
 /** Live flashes: bolt to ground, star in cloud, red sprite above. */
 export function drawLightning(
   ctx: CanvasRenderingContext2D,

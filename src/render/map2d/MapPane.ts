@@ -22,9 +22,11 @@ import {
   drawRadarRings,
   drawScaleBar,
   drawSectionLine,
+  drawTornadoes,
   drawWindBarbs,
   type LightningMark,
   type MapBox,
+  type TornadoOverlay,
 } from "./overlays";
 import { Palette, formatValue } from "./palette";
 import { RadarScan, isRadarProduct, needsEcho } from "./radarScan";
@@ -57,6 +59,7 @@ export interface MapShared {
   contours: boolean;
   showFronts: boolean;
   showLightning: boolean;
+  showTornadoes: boolean;
   /** Southern hemisphere: wind barb feathers swap sides. */
   south: boolean;
   /** Cells between the wind barbs that are drawn. */
@@ -71,6 +74,7 @@ export interface MapShared {
   nestBox: { x0: number; y0: number; x1: number; y1: number } | null;
   inNest: boolean;
   lightning: LightningMark[];
+  tornadoes: TornadoOverlay;
   /** Replay time in simulation seconds, or null for live. */
   replay: number | null;
 }
@@ -457,6 +461,14 @@ export class MapPane {
     ];
     if (s.showLightning && s.replay === null) {
       drawLightning(ctx, box, s.nx, s.ny, s.lightning);
+    }
+    if (s.showTornadoes) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(box.x, box.y, box.w, box.h);
+      ctx.clip();
+      drawTornadoes(ctx, (x, y) => this.parentPx(box, x, y), s.tornadoes, s.replay, Math.min(this.w, box.x + box.w));
+      ctx.restore();
     }
     if (s.secA) drawSectionLine(ctx, at(s.secA), s.secB ? at(s.secB) : null);
     if (s.pin) drawPin(ctx, ...at(s.pin));

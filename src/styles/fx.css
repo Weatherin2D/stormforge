@@ -15,6 +15,11 @@
   display: none;
 }
 
+.wx-hud--tornado {
+  flex-basis: 100%;
+  color: #ffb3a1;
+}
+
 .wx-hud--thunder {
   flex-basis: 100%;
   color: #f1dfa6;
