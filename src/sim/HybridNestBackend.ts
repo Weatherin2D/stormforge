@@ -92,7 +92,7 @@ export class HybridNestBackend implements SimBackend {
       return cpu;
     }
 
-    const gpu = new WebGPUBackend();
+    const gpu = WebGPUBackend.take();
     await gpu.whenReady();
     if (!gpu.available) {
       const cpu = new FluidSolver(grid);

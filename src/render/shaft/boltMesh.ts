@@ -481,6 +481,11 @@ export class BoltMesh {
     this.target.setSize(w, h);
   }
 
+  /** Starts building the shaders without waiting for them. */
+  compile(renderer: THREE.WebGLRenderer): Set<THREE.Material> {
+    return renderer.compile(this.scene, this.cam);
+  }
+
   draw(renderer: THREE.WebGLRenderer, shows: (BoltShow | null)[], c: BoltCamera): void {
     this.active = false;
     for (let i = 0; i < this.slots.length; i++) {

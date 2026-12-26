@@ -5,3 +5,14 @@
 @import "./styles/sim.css";
 @import "./styles/map2d.css";
 @import "./styles/fx.css";
+
+/* Shown over the 3D view while the graphics driver is still building the cloud shaders. */
+.sky-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 0.95rem;
+}

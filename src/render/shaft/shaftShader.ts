@@ -47,7 +47,15 @@ void main() {
 }
 `;
 
-export const shaftFragmentShader = /* glsl */ `
+/**
+ * Uniforms, noise, cloud density, light and sky, shared by the two passes below.
+ *
+ * The Windows shader compiler copies a function into every place that calls it and unrolls loops
+ * whose length it knows. As one shader this took over half a minute to build. So land and sky are
+ * a pass of their own, dens() and sky() have as few call sites as possible, and the loops around
+ * them take their length from a uniform (uN2..uN6, always 2..6).
+ */
+const shaftCommon = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
 precision highp sampler2D;
@@ -118,9 +126,12 @@ uniform vec3 uFB[4];
 /** 6 light samples × 4 slots (xyz + weight). */
 uniform vec4 uLP[24];
 
-layout(location = 0) out vec4 o;
-/** Light that gets through to each lightning slot. */
-layout(location = 1) out vec4 oB;
+/** Fixed loop lengths, as uniforms so the loops are not unrolled. */
+uniform int uN2;
+uniform int uN3;
+uniform int uN4;
+uniform int uN5;
+uniform int uN6;
 
 const float SC = 4.5;
 const float SR = 2.4;
@@ -322,7 +333,7 @@ float ltau(vec3 p) {
   float tau = 0.0;
   float t = 0.0;
   float U = max(uUnit, 1.0);
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < uN2; i++) {
     float s = 0.3 * pow(1.8, float(i)) * U;
     float c, r;
     dens(p + uSun * (t + 0.5 * s), false, c, r);
@@ -489,7 +500,7 @@ vec3 sky(vec3 rd) {
 float rainStreaks(vec2 fc, float amt) {
   float acc = 0.0;
   vec2 uv = fc / uRes.y;
-  for (int k = 0; k < 3; k++) {
+  for (int k = 0; k < uN3; k++) {
     float fk = float(k);
     // Far layers: finer, shorter streaks.
     vec2 sc = vec2(60.0 + 60.0 * fk, 3.5 + 2.0 * fk);
@@ -562,11 +573,11 @@ vec3 turquoise(vec3 c, float k) {
 vec3 flashLightAt(vec3 p) {
   vec3 fl = vec3(0.0);
   float U = max(uUnit, 1.0);
-  for (int s = 0; s < 4; s++) {
+  for (int s = 0; s < uN4; s++) {
     float FI = uFI[s] * uLtn;
     if (FI < 0.01) continue;
     vec3 spec = mix(uBC[s], vec3(max(max(uBC[s].r, uBC[s].g), uBC[s].b)), 0.3);
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < uN6; k++) {
       vec4 lp = uLP[s * 6 + k];
       float dd = length(p - lp.xyz) / U;
       // Falls off steeply near the channel and lingers as a dim glow deep in the cloud.
@@ -577,9 +588,17 @@ vec3 flashLightAt(vec3 p) {
   return fl;
 }
 
+`;
+
+/** Land and sky behind the clouds, at the size of the march and with the same rays. */
+export const shaftBackFragmentShader = /* glsl */ `${shaftCommon}
+/** Colour behind the clouds; alpha is the first step of the march (0.5 when it starts inside cloud or rain). */
+layout(location = 0) out vec4 o;
+/** Sky just above the horizon in this direction: the colour distant cloud fades to. */
+layout(location = 1) out vec4 oH;
+
 void main() {
   float U = max(uUnit, 1.0);
-  float G = clamp(uGreen, 0.0, 1.0);
   vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
   vec3 rd = normalize(uB * vec3(uv * uTanHalfFov, 1.0) + 1e-5);
   vec3 ro = uCam;
@@ -595,25 +614,24 @@ void main() {
   float groundY = uBoxMin.y;
   float tg = rd.y < -1e-4 ? (groundY - ro.y) / rd.y : 1e9;
 
-  gLod = sampleLod(tn, U);
-
-  float boltT[4];
-  float boltDepth[4];
-  for (int i = 0; i < 4; i++) {
-    boltT[i] = 1.0;
-    boltDepth[i] = 1e9;
-    if (uFI[i] * uLtn < 0.02) continue;
-    float td = dot(uFB[i] - ro, rd);
-    if (td > 0.0) boltDepth[i] = td;
-  }
-
   // Turquoise peaks with the sun 5-25 deg up.
   float tqSun = mix(0.4, 1.0, smoothstep(0.0, 0.1, uSun.y) * (1.0 - smoothstep(0.35, 0.7, uSun.y)))
     * smoothstep(-0.1, 0.08, uSun.y);
   vec3 span = uBoxMax - uBoxMin;
 
+  // Sky colours this pixel needs: the haze in front of the clouds, then the open sky, or for land
+  // its mirror image and the fog on the horizon.
+  bool land = rd.y < -1e-4;
+  vec3 skyC[3];
+  int nSky = land ? 3 : 2;
+  for (int i = 0; i < nSky; i++) {
+    vec3 d = i == 0 ? normalize(vec3(rd.x, 0.03, rd.z)) : (i == 1 ? vec3(rd.x, abs(rd.y), rd.z) : normalize(vec3(rd.x, 0.02, rd.z)));
+    if (i == 1 && !land) d = rd;
+    skyC[i] = sky(d);
+  }
+
   vec3 back;
-  if (rd.y < -1e-4) {
+  if (land) {
     vec3 gp = ro + rd * tg;
     vec3 gpl = toLocal(gp);
     float tgU = tg / U;
@@ -682,7 +700,7 @@ void main() {
     float fr = 0.02 + 0.98 * pow(1.0 - clamp(-rd.y, 0.0, 1.0), 5.0);
     float rfl = max(wet * 0.55, pond);
     // Under the storm it is the grey cloud that is mirrored, not blue sky.
-    vec3 mir = sky(vec3(rd.x, -rd.y, rd.z));
+    vec3 mir = skyC[1];
     mir = mix(vec3(dot(mir, vec3(0.25, 0.6, 0.15))) * vec3(0.95, 1.0, 1.06), mir, skyVis * skyVis);
     g = mix(g, mir * 0.9 * mix(0.28, 1.0, skyVis),
       clamp(rfl * (0.15 + 1.3 * fr) + 0.04 * fr, 0.0, 1.0));
@@ -690,14 +708,74 @@ void main() {
       * smoothstep(0.0, 0.3, uMoon.y) * skyVis;
     g += flashLightAt(gp + vec3(0.0, 0.35 * U, 0.0)) * mix(0.07, 0.2, cov);
     float fogK = 0.018 * (0.4 + uHaze);
-    vec3 fogC = sky(normalize(vec3(rd.x, 0.02, rd.z)));
+    vec3 fogC = skyC[2];
     float under = (1.0 - skyVis) * exp(-tgU * 0.05);
     fogC = mix(fogC, vec3(dot(fogC, vec3(0.25, 0.6, 0.15))) * vec3(0.40, 0.42, 0.45), under);
     back = mix(g, fogC, 1.0 - exp(-tgU * fogK));
   } else {
     // No always-on hills — clear sky only.
-    back = sky(rd);
+    back = skyC[1];
   }
+
+  float inside = 1.0;
+  float te = min(tf, tg);
+  if (tf > tn && te > tn && tn <= 0.0) {
+    gLod = land ? sampleLod(tg, U) : sampleLod(tn, U);
+    float dt = max((te - tn) / float(uSteps), 0.22 * U);
+    float c0, r0;
+    dens(ro + rd * dt * 0.25, false, c0, r0);
+    if (c0 * SC * uDens + r0 * SR > 0.05) inside = 0.5;
+  }
+  o = vec4(back, inside);
+  oH = vec4(skyC[0], 1.0);
+}
+`;
+
+/** The march through cloud and rain, over what the pass above drew. */
+export const shaftFragmentShader = /* glsl */ `${shaftCommon}
+uniform sampler2D uBack;
+uniform sampler2D uHazeSky;
+
+layout(location = 0) out vec4 o;
+/** Light that gets through to each lightning slot. */
+layout(location = 1) out vec4 oB;
+
+void main() {
+  float U = max(uUnit, 1.0);
+  float G = clamp(uGreen, 0.0, 1.0);
+  vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
+  vec3 rd = normalize(uB * vec3(uv * uTanHalfFov, 1.0) + 1e-5);
+  vec3 ro = uCam;
+
+  vec3 inv = 1.0 / rd;
+  vec3 t0 = (uBoxMin - ro) * inv;
+  vec3 t1 = (uBoxMax - ro) * inv;
+  vec3 mn = min(t0, t1);
+  vec3 mx = max(t0, t1);
+  float tn = max(max(mn.x, mn.y), max(mn.z, 0.0));
+  float tf = min(min(mx.x, mx.y), mx.z);
+
+  float groundY = uBoxMin.y;
+  float tg = rd.y < -1e-4 ? (groundY - ro.y) / rd.y : 1e9;
+
+  float boltT[4];
+  float boltDepth[4];
+  for (int i = 0; i < 4; i++) {
+    boltT[i] = 1.0;
+    boltDepth[i] = 1e9;
+    if (uFI[i] * uLtn < 0.02) continue;
+    float td = dot(uFB[i] - ro, rd);
+    if (td > 0.0) boltDepth[i] = td;
+  }
+
+  // Turquoise peaks with the sun 5-25 deg up.
+  float tqSun = mix(0.4, 1.0, smoothstep(0.0, 0.1, uSun.y) * (1.0 - smoothstep(0.35, 0.7, uSun.y)))
+    * smoothstep(-0.1, 0.08, uSun.y);
+  vec3 span = uBoxMax - uBoxMin;
+
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  vec4 bk = texelFetch(uBack, at, 0);
+  vec3 back = bk.rgb;
 
   vec3 col = vec3(0.0);
   float T = 1.0;
@@ -712,12 +790,7 @@ void main() {
     // The pattern itself moves every frame, so its shape averages out too. A ray that starts inside
     // rain or cloud takes half steps from the first one, and must be offset by half steps as well.
     float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
-    float inside = 1.0;
-    if (tn <= 0.0) {
-      float c0, r0;
-      dens(ro + rd * dt * 0.25, false, c0, r0);
-      if (c0 * SC * uDens + r0 * SR > 0.05) inside = 0.5;
-    }
+    float inside = bk.a;
     float t = tn + dt * inside * ign;
     vec3 S = sunC();
     // Inside cloud, skylight has scattered many times and lost its blue: shade is slate grey, not blue.
@@ -751,8 +824,8 @@ void main() {
     // Cloudy rays take half steps, so they get half as many again.
     int maxI = uSteps + uSteps / 2;
 
-    for (int i = 0; i < 240; i++) {
-      if (i >= maxI || t > te) break;
+    for (int i = 0; i < maxI; i++) {
+      if (t > te) break;
       vec3 p = ro + rd * t;
       for (int k = 0; k < 4; k++) {
         if (t < boltDepth[k]) boltT[k] = T;
@@ -769,29 +842,29 @@ void main() {
         continue;
       }
       gLod = sampleLod(t, U);
-      float c, r;
-      dens(p, true, c, r);
-      // Extinctions below are per storm unit.
-      float sc = c * SC * uDens;
-      float sr = r * SR;
-      float ext = sc + sr;
-      if (emp && ext > 0.12 && T > 0.85 && tPrev >= 0.0) {
-        // Entering a cloud: bisect back to where it starts, for crisp silhouettes.
-        float lo = tPrev;
-        float hi = t;
-        for (int k = 0; k < 3; k++) {
-          float m = 0.5 * (lo + hi);
-          float cm, rm;
-          dens(ro + rd * m, false, cm, rm);
-          if (cm * SC * uDens + rm * SR > 0.05) hi = m;
-          else lo = m;
-        }
-        t = hi;
-        p = ro + rd * t;
-        dens(p, true, c, r);
+      float c, r, sc, sr, ext;
+      float lo = tPrev;
+      float hi = t;
+      // First a full sample here. Where that enters a cloud: three coarse ones bisect back to where
+      // the cloud starts, for crisp silhouettes, and a last full one samples there.
+      for (int k = 0; k < uN5; k++) {
+        bool full = k == 0 || k == 4;
+        float m = 0.5 * (lo + hi);
+        dens(full ? p : ro + rd * m, full, c, r);
+        // Extinctions below are per storm unit.
         sc = c * SC * uDens;
         sr = r * SR;
         ext = sc + sr;
+        if (full) {
+          if (k > 0 || !(emp && ext > 0.12 && T > 0.85 && tPrev >= 0.0)) break;
+        } else {
+          if (ext > 0.05) hi = m;
+          else lo = m;
+          if (k == 3) {
+            t = hi;
+            p = ro + rd * t;
+          }
+        }
       }
       float cre = gE;
       float snw = gSn;
@@ -879,7 +952,7 @@ void main() {
   float tAv = hw > 1e-4 ? ht / hw : 0.0;
   float yAv = hw > 1e-4 ? hy / hw : 0.0;
   float hz = hw > 1e-4 ? 1.0 - exp(-uHaze * 0.035 * (tAv / U) * exp(-max(yAv, 0.0) / 2.2)) : 0.0;
-  col = mix(col, sky(normalize(vec3(rd.x, 0.03, rd.z))) * (1.0 - T), hz);
+  col = mix(col, texelFetch(uHazeSky, at, 0).rgb * (1.0 - T), hz);
   vec3 c = (col + back * T) * uExp;
   c = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14);
   c = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));

@@ -810,6 +810,34 @@ export class WebGPUBackend implements SimBackend {
   /** When true, step() also mirrors full fields to CPU (hybrid nest / debug). */
   fullReadback = false;
 
+  /** A solver whose programs were built before the run that will use it. */
+  private static spare: WebGPUBackend | null = null;
+
+  /** Starts building the programs of the next solver. Does not wait. */
+  static warm(): void {
+    if (WebGPUBackend.spare) return;
+    const s = new WebGPUBackend();
+    WebGPUBackend.spare = s;
+    void s.whenReady().then(() => {
+      if (!s.device) {
+        // Let the run itself try again.
+        if (WebGPUBackend.spare === s) WebGPUBackend.spare = null;
+        return;
+      }
+      void s.device.device.lost.then(() => {
+        if (WebGPUBackend.spare === s) WebGPUBackend.spare = null;
+      });
+      s.pipelinesBuilt ??= s.buildPipelines();
+    });
+  }
+
+  /** The solver warm() prepared, or a new one. */
+  static take(): WebGPUBackend {
+    const s = WebGPUBackend.spare;
+    WebGPUBackend.spare = null;
+    return s ?? new WebGPUBackend();
+  }
+
   constructor() {
     this.grid = { nx: 8, ny: 8, nz: 8, zTop: 2000, xExtent: 8000, yExtent: 8000, xyExtent: 8000, dx: 1000, dy: 1000, dz: 250, n: 512, nu: 576, nv: 576, nw: 576 } as unknown as Grid3D;
     this.fields = createFields(this.grid);
@@ -1896,14 +1924,28 @@ export class WebGPUBackend implements SimBackend {
       Math.max(1, Math.ceil(g.ny / TILE_Y)),
       1,
     );
+    // The ground cover goes with every picture; packed here it needs no trip of its own.
+    pass.setPipeline(this.pipe.get("groundCover")!);
+    pass.setBindGroup(1, this.cachedBG("groundCover", "groundCover", [b.rainAccum, b.snowDepth, b.mapBuf]));
+    pass.dispatchWorkgroups(
+      Math.max(1, Math.ceil(g.nx / TILE_X)),
+      Math.max(1, Math.ceil(g.ny / TILE_Y)),
+      1,
+    );
     pass.end();
 
+    const groundBytes = g.nx * g.ny * 4;
+    enc.copyBufferToBuffer(b.mapBuf, 0, b.groundReadback, 0, groundBytes);
     const packBytes = disp.nx * disp.ny * disp.nz * 4;
     enc.copyBufferToBuffer(b.packBuf, 0, b.packReadback, 0, packBytes);
     enc.copyBufferToBuffer(b.colStats, 0, b.statsReadback, 0, this.byteLen(g.nx * g.ny * 4));
     enc.copyBufferToBuffer(b.theta, 0, b.surfReadback, 0, this.byteLen(g.nx * g.ny));
     d.queue.submit([enc.finish()]);
-    await b.packReadback.mapAsync(GPUMapMode.READ);
+    await Promise.all(
+      [b.packReadback, b.statsReadback, b.surfReadback, b.groundReadback].map((buf) => buf.mapAsync(GPUMapMode.READ)),
+    );
+    this.groundCache = new Uint8Array(b.groundReadback.getMappedRange()).slice(0, groundBytes);
+    b.groundReadback.unmap();
     const packedView = new Uint8Array(b.packReadback.getMappedRange());
     this.packCache = packedView.slice(0, packBytes);
     this.packCacheNx = disp.nx;
@@ -1911,7 +1953,6 @@ export class WebGPUBackend implements SimBackend {
     this.packCacheNz = disp.nz;
     b.packReadback.unmap();
 
-    await b.statsReadback.mapAsync(GPUMapMode.READ);
     const colsView = new Float32Array(b.statsReadback.getMappedRange());
     const cols = colsView.slice(0);
     let cloudMax = 0;
@@ -1927,7 +1968,6 @@ export class WebGPUBackend implements SimBackend {
     this.statsCache = { cloudMax, rainMax, cloudMass };
     b.statsReadback.unmap();
 
-    await b.surfReadback.mapAsync(GPUMapMode.READ);
     const surf = new Float32Array(b.surfReadback.getMappedRange());
     let dTh = 0;
     const th0 = this.fields.theta0[0];
@@ -1975,6 +2015,10 @@ export class WebGPUBackend implements SimBackend {
 
   async packGpuGround(out: Uint8Array): Promise<boolean> {
     if (!this.b) return false;
+    if (!this.packDirty && this.groundCache) {
+      out.set(this.groundCache.subarray(0, Math.min(out.length, this.groundCache.length)));
+      return true;
+    }
     const g = this.grid;
     const b = this.b;
     const d = this.dev();
@@ -2035,37 +2079,40 @@ export class WebGPUBackend implements SimBackend {
     copy(b.precipRate, rb.precipRate, col);
     copy(b.snowDepth, rb.snowDepth, col);
     d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
+    const groundNow = this.radiation.enabled && this.stepCount > 0 ? this.readGround() : null;
 
+    // Ask for all of them at once: one at a time, each waits its turn behind the picture being drawn.
     const take = async (buf: GPUBuffer, dst: Float32Array, count: number) => {
       await buf.mapAsync(GPUMapMode.READ);
       dst.set(new Float32Array(buf.getMappedRange()).subarray(0, count));
       buf.unmap();
     };
-    await take(rb.theta, this.fields.theta, n);
-    await take(rb.qv, this.fields.qv, n);
-    await take(rb.qc, this.fields.qc, n);
-    await take(rb.qr, this.fields.qr, n);
-    await take(rb.p, this.fields.p, n);
-    await take(rb.qi, this.fields.qi, n);
-    await take(rb.qs, this.fields.qs, n);
-    await take(rb.qg, this.fields.qg, n);
-    await take(rb.qh, this.fields.qh, n);
-    await take(rb.ni, this.fields.ni, n);
-    await take(rb.u, this.fields.u, g.nu);
-    await take(rb.v, this.fields.v, g.nv);
-    await take(rb.w, this.fields.w, g.nw);
-    await take(rb.rainAccum, this.fields.rainAccum, col);
-    await take(rb.precipRate, this.fields.precipRate, col);
-    await take(rb.snowDepth, this.fields.snowDepth, col);
+    await Promise.all([
+      take(rb.theta, this.fields.theta, n),
+      take(rb.qv, this.fields.qv, n),
+      take(rb.qc, this.fields.qc, n),
+      take(rb.qr, this.fields.qr, n),
+      take(rb.p, this.fields.p, n),
+      take(rb.qi, this.fields.qi, n),
+      take(rb.qs, this.fields.qs, n),
+      take(rb.qg, this.fields.qg, n),
+      take(rb.qh, this.fields.qh, n),
+      take(rb.ni, this.fields.ni, n),
+      take(rb.u, this.fields.u, g.nu),
+      take(rb.v, this.fields.v, g.nv),
+      take(rb.w, this.fields.w, g.nw),
+      take(rb.rainAccum, this.fields.rainAccum, col),
+      take(rb.precipRate, this.fields.precipRate, col),
+      take(rb.snowDepth, this.fields.snowDepth, col),
+    ]);
     for (let j = 0; j < g.ny; j++) {
       for (let i = 0; i < g.nx; i++) {
         this.fields.w[g.wIdx(i, j, 0)] = 0;
         this.fields.w[g.wIdx(i, j, g.nz)] = 0;
       }
     }
-    if (this.radiation.enabled && this.stepCount > 0) {
-      const gr = await this.readGround();
+    if (groundNow) {
+      const gr = await groundNow;
       const o = GROUND_STRIDE;
       if (gr[0] > 1) {
         updateNearSurface(

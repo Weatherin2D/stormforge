@@ -241,7 +241,7 @@ async function buildSolver(
   }
   if (preferWebGpuSolver(grid, hydrostatic, opts.surface ?? null)) {
     try {
-      const gpu = new WebGPUBackend();
+      const gpu = WebGPUBackend.take();
       await gpu.whenReady();
       if (gpu.available) {
         setVolumeDisplayCaps({ nx: 256, ny: 256, nz: 96 });
@@ -331,6 +331,10 @@ async function runWorkerBatch(
 self.onmessage = (ev: MessageEvent) => {
   if ((ev.data as { type?: string })?.type === "batchCancel") {
     batchCancel = true;
+    return;
+  }
+  if ((ev.data as { type?: string })?.type === "warm") {
+    WebGPUBackend.warm();
     return;
   }
   handleChain = handleChain
@@ -574,8 +578,6 @@ async function handleMessage(msg: unknown): Promise<void> {
       packGpuMap?: (id: MapProductId, out: Uint8Array) => Promise<boolean>;
       packGpuGround?: (out: Uint8Array) => Promise<boolean>;
     };
-    if (syncable.syncDisplay) await syncable.syncDisplay();
-
     const inspect = !!data.probe || !!data.section;
     const gpuMaps = !!syncable.packGpuMap;
     const cpuMaps =
@@ -586,19 +588,19 @@ async function handleMessage(msg: unknown): Promise<void> {
       !!data.wantVortex ||
       inspect ||
       data.winds;
-    if (needFields && syncable.syncFields) {
-      const nest = !!live.getNestInfo();
-      // A map read from the CPU copy must show this moment, not the last refresh.
-      await maybeSyncFields(inspect || nest || (!!data.map && cpuMaps));
-    }
     // Lightning is rolled from the CPU copy of the fields. On the GPU solver that
     // copy only refreshes when something reads it, so a plain 3D view never sees
     // charge build up. Refresh it (throttled) for lightning, then re-rank the storms.
-    if (syncable.syncFields && !lightningPaused && data.wantVolume) {
-      const before = lastFieldSyncMs;
-      await maybeSyncFields(false);
-      if (lastFieldSyncMs !== before) publishLightningMap();
-    }
+    const forLightning = !!syncable.syncFields && !lightningPaused && data.wantVolume;
+    // A map read from the CPU copy must show this moment, not the last refresh.
+    const now = needFields && (inspect || !!live.getNestInfo() || (!!data.map && cpuMaps));
+    const before = lastFieldSyncMs;
+    // Both reads travel together, so the picture waits for the graphics card once.
+    await Promise.all([
+      syncable.syncDisplay?.(),
+      needFields || forLightning ? maybeSyncFields(now) : undefined,
+    ]);
+    if (forLightning && lastFieldSyncMs !== before) publishLightningMap();
 
     live.prepareView();
     const shown = solver.displayGrid;
