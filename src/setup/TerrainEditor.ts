@@ -2,6 +2,7 @@
  * Land and water map. Separate from the fronts map: one canvas, one brush,
  * a layer for what the brush changes, and a brush-size slider.
  */
+import { drawEditorGrid } from "./editorGrid";
 import {
   COVER_LAKE,
   COVER_OCEAN,
@@ -67,8 +68,7 @@ export class TerrainEditor {
     this.root = document.createElement("section");
     this.root.className = "terrain-editor";
     this.root.innerHTML = `
-      <h2>Land &amp; water</h2>
-      <p class="hint">Pick a layer, then drag on this map. Vegetation becomes trees once the run starts. Fronts stay on the map above.</p>
+      <p class="hint">Pick a layer, then drag on this map. Vegetation becomes trees once the run starts.</p>
       <div class="surface-block">
       <label class="surface-field">
         Layer
@@ -126,7 +126,7 @@ export class TerrainEditor {
         Follow storm
       </label>
       </div>
-      <canvas id="sf-terrain-canvas"></canvas>
+      <div class="terrain-map"><canvas id="sf-terrain-canvas"></canvas></div>
     `;
     this.canvas = this.root.querySelector("#sf-terrain-canvas") as HTMLCanvasElement;
     this.ctx = this.canvas.getContext("2d")!;
@@ -579,7 +579,7 @@ export class TerrainEditor {
 
   private draw(): void {
     const parentW = Math.max(1, this.canvas.parentElement?.clientWidth || 640);
-    const css = Math.round(Math.min(parentW, 720));
+    const css = Math.round(Math.min(parentW, Math.max(320, window.innerHeight - 140)));
     this.canvas.style.width = `${css}px`;
     this.canvas.style.height = `${css}px`;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -593,8 +593,9 @@ export class TerrainEditor {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, css, css);
     ctx.fillStyle =
-      getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#0a0f16";
+      getComputedStyle(document.documentElement).getPropertyValue("--map-ground").trim() || "#222428";
     ctx.fillRect(0, 0, css, css);
+    drawEditorGrid(ctx, css, css);
     this.paintCells(css, css);
     this.paintNest(css, css);
     this.paintBrush(css, css);
@@ -682,7 +683,7 @@ export class TerrainEditor {
 
   private paintCompass(w: number, h: number): void {
     this.ctx.fillStyle = "rgba(180, 196, 214, 0.8)";
-    this.ctx.font = "12px sans-serif";
+    this.ctx.font = "12px Hanken Grotesk, system-ui, sans-serif";
     this.ctx.fillText("N", w * 0.5 - 4, 16);
     this.ctx.fillText("S", w * 0.5 - 4, h - 8);
     this.ctx.fillText("W", 8, h * 0.5);

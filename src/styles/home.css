@@ -1,0 +1,66 @@
+/* Home: a real frame from the simulator above, the way in below. */
+#home-screen {
+  flex-direction: column;
+}
+
+.home-picture {
+  flex: 1 1 0;
+  min-height: 0;
+  background: url("/home-storm.jpg") 75% 60% / cover;
+}
+
+.home-content {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px 48px;
+  align-items: end;
+  padding: 36px clamp(20px, 5vw, 72px) 44px;
+}
+
+.home-content h1 {
+  font-size: clamp(44px, 7vw, 92px);
+  font-weight: 700;
+  line-height: 0.95;
+  letter-spacing: -0.045em;
+}
+
+.home-lede {
+  grid-row: 2;
+  max-width: 54ch;
+  color: var(--text-2);
+  font-size: 17px;
+}
+
+.home-actions {
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.home-launch {
+  min-height: 46px;
+  padding: 0 22px;
+  font-size: 16px;
+}
+
+.home-actions a {
+  color: var(--text-2);
+  text-underline-offset: 3px;
+}
+
+.home-actions a:hover {
+  color: var(--text);
+}
+
+@media (max-width: 800px) {
+  .home-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .home-actions {
+    grid-row: 3;
+    margin-top: 8px;
+  }
+}

@@ -1,0 +1,391 @@
+/* Sounding, front, and land editors. Used in setup and in the running sim. */
+
+/* Where a sounding goes */
+.sounding-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#sf-creator-host + .sounding-feed {
+  margin-top: 24px;
+}
+
+.sounding-feed-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.sounding-feed-label {
+  color: var(--text-2);
+}
+
+.edge-chip-row,
+.front-tools,
+.panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Sounding creator */
+.sc-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.sc-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.sc-bar label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.sc-bar select {
+  max-width: 100%;
+  color: var(--text);
+}
+
+.sf-toolbar-spacer {
+  flex: 1;
+}
+
+.sc-hint {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.sc-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(300px, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.sc-side {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+
+.sc-card {
+  min-width: 0;
+}
+
+.sc-root canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: var(--radius);
+  touch-action: none;
+}
+
+.sc-hz h2 {
+  margin-bottom: 6px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.sc-hz b {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 6px;
+  color: #fff;
+}
+
+.sc-hz p,
+.sc-also {
+  margin-top: 8px;
+}
+
+.sc-hz small {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.sc-param-table,
+.sc-table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-param-table th,
+.sc-param-table td,
+.sc-table-scroll th,
+.sc-table-scroll td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+}
+
+.sc-param-table th:first-child,
+.sc-table-scroll th:first-child,
+.sc-table-scroll td:first-child {
+  padding-left: 0;
+  text-align: left;
+}
+
+.sc-param-table th,
+.sc-table-scroll th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.sc-t0 { color: var(--text); }
+.sc-t1 { color: #7cc0f5; }
+.sc-t2 { color: #84d795; }
+.sc-t3 { color: #f6d35f; }
+.sc-t4 { color: #fbb165; }
+.sc-t5 { color: #fb8580; }
+.sc-t6 { color: #f792b6; }
+.sc-t7 { color: #c1adfb; }
+
+.sc-table-scroll {
+  max-height: 280px;
+  overflow: auto;
+}
+
+.sc-table-scroll th {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+}
+
+.sim-drawer .sc-table-scroll th {
+  background: var(--panel);
+}
+
+.sc-table-scroll input {
+  width: 64px;
+  min-height: 26px;
+  padding: 0 6px;
+  text-align: right;
+}
+
+.sc-table-scroll button {
+  min-height: 26px;
+  padding: 0 8px;
+}
+
+.sc-io-summary {
+  color: var(--text-2);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sc-io textarea {
+  width: 100%;
+  min-height: 120px;
+  margin-top: 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  resize: vertical;
+}
+
+.sc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* Fronts: the chart on the left, its controls on the right */
+.setup-fronts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-auto-rows: min-content;
+  gap: 12px 20px;
+  align-items: start;
+}
+
+.setup-fronts > * {
+  grid-column: 2;
+}
+
+.setup-fronts > .fronts-desc,
+.setup-fronts > .front-tools {
+  grid-column: 1;
+}
+
+.setup-fronts > .front-map {
+  grid-column: 1;
+  grid-row: 3 / span 40;
+  min-width: 0;
+}
+
+.setup-fronts.synoptic-compact {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.setup-fronts.synoptic-compact > *,
+.setup-fronts.synoptic-compact > .front-tools,
+.setup-fronts.synoptic-compact > .front-map {
+  grid-column: 1;
+  grid-row: auto;
+}
+
+#sf-front-canvas {
+  display: block;
+  border-radius: var(--radius);
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.front-marine {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.front-strength {
+  display: none;
+  grid-template-columns: 1fr auto;
+  color: var(--text-2);
+}
+
+.front-strength.visible {
+  display: grid;
+}
+
+.front-strength input {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.front-strength span {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.front-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.front-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.front-row:hover {
+  background: var(--raised);
+}
+
+.front-row.selected {
+  background: var(--raised-hover);
+}
+
+.front-swatch {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+}
+
+.fronts-apply-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* Land and water: brush controls beside the map */
+.terrain-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 12px 20px;
+  align-items: start;
+}
+
+.terrain-editor > .hint {
+  grid-column: 1 / -1;
+}
+
+.surface-block {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.terrain-map {
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+}
+
+#sf-terrain-canvas {
+  display: block;
+  border-radius: var(--radius);
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.surface-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  color: var(--text-2);
+}
+
+.surface-field > input[type="range"] {
+  order: 1;
+  flex: 1 0 100%;
+}
+
+.surface-field > input[type="checkbox"] {
+  order: 0;
+}
+
+.surface-field:has(> input[type="checkbox"]) {
+  justify-content: flex-start;
+}
+
+.surface-field > select,
+.surface-field > span:last-child {
+  color: var(--text);
+}
+
+@media (max-width: 1150px) {
+  .sc-main,
+  .synoptic,
+  .terrain-editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .setup-fronts > *,
+  .setup-fronts > .front-map,
+  .surface-block,
+  .terrain-map {
+    grid-column: 1;
+    grid-row: auto;
+  }
+}
