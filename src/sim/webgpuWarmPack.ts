@@ -10,7 +10,7 @@
 
 import { NU_CAP_FRAC, PR } from "./turbulence";
 
-const packedParams = /* wgsl */ `
+export const packedParams = /* wgsl */ `
 struct Params {
   nx: f32, ny: f32, nz: f32,
   dx: f32, dy: f32, dz: f32,
@@ -23,6 +23,9 @@ struct Params {
   kFloor: f32, coldPool: f32, nuH: f32, nuV: f32,
   _pad0: f32, _pad1: f32, _pad2: f32, _pad3: f32,
   autoc: f32, qcrit: f32, accr: f32, evapRain: f32, rainFall: f32,
+  swing: f32,
+  iceNuc: f32, iceAuto: f32, iceGate: f32, riming: f32,
+  snowAuto: f32, snowGate: f32, hail: f32, melting: f32,
 };
 @group(0) @binding(0) var<uniform> par: Params;
 `;
@@ -391,258 +394,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
-/**
- * Simplified cold microphysics on GPU: freeze, ice deposition, ice→snow,
- * snow→graupel, melting, and basic sedimentation. Enough for anvil / snow
- * curtains without a full Lin-scheme port.
- *
- * Bindings: colThermo, warm, cold (3 storage buffers).
- */
-export const coldMicroWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> colThermo: array<vec4<f32>>;
-@group(1) @binding(1) var<storage, read_write> warm: array<vec4<f32>>;
-@group(1) @binding(2) var<storage, read_write> cold: array<vec4<f32>>;
-
-fn esatLiq(T: f32) -> f32 {
-  let Tc = T - 273.15;
-  return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
-}
-fn esatIce(T: f32) -> f32 {
-  let Tc = T - 273.15;
-  if (Tc >= 0.0) { return esatLiq(T); }
-  return 611.21 * exp(22.587 * Tc / (Tc + 273.86));
-}
-fn mixr(e: f32, p: f32) -> f32 {
-  return 0.622 * e / max(1.0, p - e);
-}
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  if (i >= nx || j >= ny) { return; }
-  let dt = par.dt;
-  let LV = 2.5e6;
-  let LF = 3.34e5;
-  let LS = LV + LF;
-  let CP = 1004.0;
-  let T0 = 273.15;
-  // Top-down sedimentation so flux lands in already-processed lower cells.
-  for (var k: i32 = nz - 1; k >= 0; k = k - 1) {
-    let idc = i + nx * (j + ny * k);
-    var w = warm[idc];
-    var cld = cold[idc];
-    var th = w.x;
-    var q = max(0.0, w.y);
-    var c = max(0.0, w.z);
-    var r = max(0.0, w.w);
-    var ice = max(0.0, cld.x);
-    var snow = max(0.0, cld.y);
-    var graup = max(0.0, cld.z);
-    var hail = max(0.0, cld.w);
-    let thermo = colThermo[k];
-    let p = thermo.x;
-    let ex = thermo.y;
-    let T = th * ex;
-    let tc = T - T0;
-    let rho = max(0.1, thermo.z);
-
-    if (T < T0) {
-      // Homogeneous / immersion freeze of cloud water.
-      if (c > 1e-8 && tc < -5.0) {
-        let rate = select(0.05, 0.35, tc < -15.0) * dt;
-        let frz = min(c, c * rate);
-        c = c - frz;
-        ice = ice + frz;
-        th = th + (LF / CP) * frz * (th / max(T, 1.0));
-      }
-      // Rain freeze → graupel/hail.
-      if (r > 1e-8 && tc < -2.0) {
-        let rate = min(1.0, 0.12 * (-tc) * dt);
-        let frz = min(r, r * rate);
-        r = r - frz;
-        if (tc < -12.0 && r + frz > 1.5e-3) {
-          hail = hail + frz;
-        } else {
-          graup = graup + frz;
-        }
-        th = th + (LF / CP) * frz * (th / max(T, 1.0));
-      }
-      // Deposition growth of ice when supersaturated over ice.
-      let qsi = max(1e-6, mixr(esatIce(T), p));
-      if (q > qsi && (ice > 1e-9 || c > 1e-7 || tc < -10.0)) {
-        let excess = q - qsi;
-        let dep = min(excess, excess * min(1.0, 0.08 * dt) + select(0.0, 2e-7 * dt, ice < 1e-8 && tc < -8.0));
-        if (dep > 0.0) {
-          q = q - dep;
-          ice = ice + dep;
-          th = th + (LS / CP) * dep * (th / max(T, 1.0));
-        }
-      }
-      // Ice → snow autoconversion.
-      if (ice > 1.0e-3) {
-        let autoAmt = min(ice - 5e-4, 0.001 * dt * (ice - 1.0e-3));
-        if (autoAmt > 0.0) {
-          ice = ice - autoAmt;
-          snow = snow + autoAmt;
-        }
-      }
-      // Riming snow → graupel.
-      if (snow > 6.0e-4 && c > 1e-5) {
-        let conv = min(snow, 0.001 * dt * (snow - 3e-4));
-        snow = snow - conv;
-        graup = graup + conv;
-        let rim = min(c, conv * 0.35);
-        c = c - rim;
-        graup = graup + rim;
-        th = th + (LF / CP) * rim * (th / max(T, 1.0));
-      }
-    } else {
-      // Melting.
-      let meltRate = min(1.0, 0.25 * dt);
-      if (ice > 0.0) {
-        let m = ice * meltRate;
-        ice = ice - m;
-        c = c + m;
-        th = th - (LF / CP) * m * (th / max(T, 1.0));
-      }
-      if (snow > 0.0) {
-        let m = snow * meltRate;
-        snow = snow - m;
-        r = r + m;
-        th = th - (LF / CP) * m * (th / max(T, 1.0));
-      }
-      if (graup > 0.0) {
-        let m = graup * meltRate * 0.7;
-        graup = graup - m;
-        r = r + m;
-        th = th - (LF / CP) * m * (th / max(T, 1.0));
-      }
-      if (hail > 0.0) {
-        let m = hail * meltRate * 0.4;
-        hail = hail - m;
-        r = r + m;
-        th = th - (LF / CP) * m * (th / max(T, 1.0));
-      }
-    }
-
-    // Sedimentation (simple bulk fall speeds).
-    let dz = max(par.dz, 1.0);
-    if (k > 0) {
-      let below = i + nx * (j + ny * (k - 1));
-      var belowC = cold[below];
-      let thin = rho / max(0.1, colThermo[k - 1].z);
-      if (snow > 1e-9) {
-        let vt = min(2.5, 1.4 * pow(max(1e-6, rho * snow) / 1e-3, 0.1));
-        let flux = min(snow, snow * vt * dt / dz);
-        snow = snow - flux;
-        belowC.y = belowC.y + flux * thin;
-      }
-      if (graup > 1e-9) {
-        let vt = min(8.0, 4.0 * pow(max(1e-6, rho * graup) / 1e-3, 0.15));
-        let flux = min(graup, graup * vt * dt / dz);
-        graup = graup - flux;
-        belowC.z = belowC.z + flux * thin;
-      }
-      if (hail > 1e-9) {
-        let vt = min(25.0, 12.0 * pow(max(1e-6, rho * hail) / 1e-3, 0.18));
-        let flux = min(hail, hail * vt * dt / dz);
-        hail = hail - flux;
-        belowC.w = belowC.w + flux * thin;
-      }
-      if (ice > 1e-8) {
-        let vt = min(0.6, 0.35);
-        let flux = min(ice, ice * vt * dt / dz);
-        ice = ice - flux;
-        belowC.x = belowC.x + flux * thin;
-      }
-      cold[below] = belowC;
-    } else {
-      // Ice reaching the ground leaves the air instead of piling up in it.
-      snow = snow * (1.0 - min(1.0, 1.4 * dt / dz));
-      graup = graup * (1.0 - min(1.0, 4.0 * dt / dz));
-      hail = hail * (1.0 - min(1.0, 12.0 * dt / dz));
-    }
-
-    warm[idc] = vec4<f32>(th, max(0.0, q), max(0.0, c), max(0.0, r));
-    cold[idc] = vec4<f32>(max(0.0, ice), max(0.0, snow), max(0.0, graup), max(0.0, hail));
-  }
-}
-`;
-
-/** Semi-Lagrangian advection for cold hydrometeors (qi, qs, qg, qh). */
-export const advectColdWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> u: array<f32>;
-@group(1) @binding(1) var<storage, read> v: array<f32>;
-@group(1) @binding(2) var<storage, read> w: array<f32>;
-@group(1) @binding(3) var<storage, read> cold: array<vec4<f32>>;
-@group(1) @binding(4) var<storage, read_write> coldOut: array<vec4<f32>>;
-
-fn sampleCold(nx: i32, ny: i32, nz: i32, x: f32, y: f32, z: f32) -> vec4<f32> {
-  let xx = min(f32(nx) - 1.001, max(0.0, x));
-  let yy = min(f32(ny) - 1.001, max(0.0, y));
-  let zz = min(f32(nz) - 1.001, max(0.0, z));
-  let i0 = i32(xx);
-  let j0 = i32(yy);
-  let k0 = i32(zz);
-  let i1 = min(nx - 1, i0 + 1);
-  let j1 = min(ny - 1, j0 + 1);
-  let k1 = min(nz - 1, k0 + 1);
-  let fx = xx - f32(i0);
-  let fy = yy - f32(j0);
-  let fz = zz - f32(k0);
-  let nxny = nx * ny;
-  let c000 = cold[i0 + j0 * nx + k0 * nxny];
-  let c100 = cold[i1 + j0 * nx + k0 * nxny];
-  let c010 = cold[i0 + j1 * nx + k0 * nxny];
-  let c110 = cold[i1 + j1 * nx + k0 * nxny];
-  let c001 = cold[i0 + j0 * nx + k1 * nxny];
-  let c101 = cold[i1 + j0 * nx + k1 * nxny];
-  let c011 = cold[i0 + j1 * nx + k1 * nxny];
-  let c111 = cold[i1 + j1 * nx + k1 * nxny];
-  let c00 = c000 * (1.0 - fx) + c100 * fx;
-  let c10 = c010 * (1.0 - fx) + c110 * fx;
-  let c01 = c001 * (1.0 - fx) + c101 * fx;
-  let c11 = c011 * (1.0 - fx) + c111 * fx;
-  let c0 = c00 * (1.0 - fy) + c10 * fy;
-  let c1 = c01 * (1.0 - fy) + c11 * fy;
-  return c0 * (1.0 - fz) + c1 * fz;
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
-  let k = i32(id.z);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  if (i >= nx || j >= ny || k >= nz) { return; }
-  let cid = i + nx * (j + ny * k);
-  let nu = i32(par.nxPlus1);
-  let nv = i32(par.nyPlus1);
-  let uu = 0.5 * (u[i + nu * (j + ny * k)] + u[(i + 1) + nu * (j + ny * k)]);
-  let vv = 0.5 * (v[i + nx * (j + nv * k)] + v[i + nx * ((j + 1) + nv * k)]);
-  let ww = 0.5 * (w[i + nx * (j + ny * k)] + w[i + nx * (j + ny * (k + 1))]);
-  let x = f32(i) - uu * par.dt * par.invDx;
-  let y = f32(j) - vv * par.dt * par.invDy;
-  let z = f32(k) - ww * par.dt * par.invDz;
-  let xMax = f32(nx - 1);
-  let yMax = f32(ny - 1);
-  if (x < 0.0 || x > xMax || y < 0.0 || y > yMax) {
-    coldOut[cid] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-  } else {
-    let s = sampleCold(nx, ny, nz, x, y, z);
-    coldOut[cid] = vec4<f32>(max(0.0, s.x), max(0.0, s.y), max(0.0, s.z), max(0.0, s.w));
-  }
-}
-`;
-
 /** Column-wise cloud/rain maxima + mass into a small buffer (nx*ny of vec4). */
 export const columnStatsWgsl = /* wgsl */ `
 struct Params {
@@ -682,83 +433,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     mass = mass + cloud + qr[cid];
   }
   colOut[i + j * nx] = vec4<f32>(cloudMax, rainMax, mass, rainMax);
-}
-`;
-
-/** Packed scalar advection: u,v,w, warm, warmOut, colThermo (6 buffers). */
-export const advectScalarsPackedWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> u: array<f32>;
-@group(1) @binding(1) var<storage, read> v: array<f32>;
-@group(1) @binding(2) var<storage, read> w: array<f32>;
-@group(1) @binding(3) var<storage, read> warm: array<vec4<f32>>;
-@group(1) @binding(4) var<storage, read_write> warmOut: array<vec4<f32>>;
-@group(1) @binding(5) var<storage, read> colThermo: array<vec4<f32>>;
-
-fn sampleWarm(nx: i32, ny: i32, nz: i32, x: f32, y: f32, z: f32) -> vec4<f32> {
-  let xx = min(f32(nx) - 1.001, max(0.0, x));
-  let yy = min(f32(ny) - 1.001, max(0.0, y));
-  let zz = min(f32(nz) - 1.001, max(0.0, z));
-  let i0 = i32(xx);
-  let j0 = i32(yy);
-  let k0 = i32(zz);
-  let i1 = min(nx - 1, i0 + 1);
-  let j1 = min(ny - 1, j0 + 1);
-  let k1 = min(nz - 1, k0 + 1);
-  let fx = xx - f32(i0);
-  let fy = yy - f32(j0);
-  let fz = zz - f32(k0);
-  let nxny = nx * ny;
-  let c000 = warm[i0 + j0 * nx + k0 * nxny];
-  let c100 = warm[i1 + j0 * nx + k0 * nxny];
-  let c010 = warm[i0 + j1 * nx + k0 * nxny];
-  let c110 = warm[i1 + j1 * nx + k0 * nxny];
-  let c001 = warm[i0 + j0 * nx + k1 * nxny];
-  let c101 = warm[i1 + j0 * nx + k1 * nxny];
-  let c011 = warm[i0 + j1 * nx + k1 * nxny];
-  let c111 = warm[i1 + j1 * nx + k1 * nxny];
-  let c00 = c000 * (1.0 - fx) + c100 * fx;
-  let c10 = c010 * (1.0 - fx) + c110 * fx;
-  let c01 = c001 * (1.0 - fx) + c101 * fx;
-  let c11 = c011 * (1.0 - fx) + c111 * fx;
-  let c0 = c00 * (1.0 - fy) + c10 * fy;
-  let c1 = c01 * (1.0 - fy) + c11 * fy;
-  return c0 * (1.0 - fz) + c1 * fz;
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
-  let k = i32(id.z);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  if (i >= nx || j >= ny || k >= nz) { return; }
-  let cid = i + nx * (j + ny * k);
-  let nu = i32(par.nxPlus1);
-  let nv = i32(par.nyPlus1);
-  let uu = 0.5 * (u[i + nu * (j + ny * k)] + u[(i + 1) + nu * (j + ny * k)]);
-  let vv = 0.5 * (v[i + nx * (j + nv * k)] + v[i + nx * (j + 1 + nv * k)]);
-  let ww = 0.5 * (w[i + nx * (j + ny * k)] + w[i + nx * (j + ny * (k + 1))]);
-  let x = f32(i) - uu * par.dt * par.invDx;
-  let y = f32(j) - vv * par.dt * par.invDy;
-  let z = f32(k) - ww * par.dt * par.invDz;
-  let xMax = f32(nx - 1);
-  let yMax = f32(ny - 1);
-  var outv: vec4<f32>;
-  if (x < 0.0 || x > xMax || y < 0.0 || y > yMax) {
-    let th0 = colThermo[k].w;
-    let q0 = colThermo[k + i32(par.nz)].x;
-    outv = vec4<f32>(th0, max(0.0, q0), 0.0, 0.0);
-  } else {
-    outv = sampleWarm(nx, ny, nz, x, y, z);
-  }
-  let prev = warm[cid].x;
-  var d = outv.x - prev;
-  if (d > 3.0) { outv.x = prev + 3.0; }
-  else if (d < -3.0) { outv.x = prev - 3.0; }
-  warmOut[cid] = outv;
 }
 `;
 
@@ -878,7 +552,6 @@ ${packedParams}
 @group(1) @binding(4) var<storage, read> colThermo: array<vec4<f32>>;
 @group(1) @binding(5) var<storage, read> u0: array<f32>;
 @group(1) @binding(6) var<storage, read> v0: array<f32>;
-@group(1) @binding(7) var<storage, read> edgeUV: array<f32>;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -922,49 +595,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let damp = min(0.45, 0.06 * t * t * dt * sponge);
     w[i + nx * (j + ny * k)] = w[i + nx * (j + ny * k)] * (1.0 - damp);
     w[i + nx * (j + ny * (k + 1))] = w[i + nx * (j + ny * (k + 1))] * (1.0 - damp);
-    if (i == 0) {
-      let edgeAim = edgeUV[j + ny * k];
-      u[0 + nu * (j + ny * k)] = u[0 + nu * (j + ny * k)] + (edgeAim - u[0 + nu * (j + ny * k)]) * damp;
-    }
-    if (i == nx - 1) {
-      let edgeAim = edgeUV[ny * nz + j + ny * k];
-      u[nx + nu * (j + ny * k)] = u[nx + nu * (j + ny * k)] + (edgeAim - u[nx + nu * (j + ny * k)]) * damp;
-    }
-    if (j == 0) {
-      let edgeAim = edgeUV[2 * ny * nz + i + nx * k];
-      v[i + nx * (0 + nv * k)] = v[i + nx * (0 + nv * k)] + (edgeAim - v[i + nx * (0 + nv * k)]) * damp;
-    }
-    if (j == ny - 1) {
-      let edgeAim = edgeUV[2 * ny * nz + nx * nz + i + nx * k];
-      v[i + nx * (ny + nv * k)] = v[i + nx * (ny + nv * k)] + (edgeAim - v[i + nx * (ny + nv * k)]) * damp;
-    }
-  }
-}
-`;
-
-export const edgeInflowWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read_write> u: array<f32>;
-@group(1) @binding(1) var<storage, read_write> v: array<f32>;
-@group(1) @binding(2) var<storage, read> edgeUV: array<f32>;
-
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let a = i32(id.x);
-  let k = i32(id.z);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  if (k >= nz) { return; }
-  let nu = i32(par.nxPlus1);
-  let nv = i32(par.nyPlus1);
-  if (a < ny) {
-    u[0 + nu * (a + ny * k)] = edgeUV[a + ny * k];
-    u[nx + nu * (a + ny * k)] = edgeUV[ny * nz + a + ny * k];
-  }
-  if (a < nx) {
-    v[a + nx * (0 + nv * k)] = edgeUV[2 * ny * nz + a + nx * k];
-    v[a + nx * (ny + nv * k)] = edgeUV[2 * ny * nz + nx * nz + a + nx * k];
   }
 }
 `;

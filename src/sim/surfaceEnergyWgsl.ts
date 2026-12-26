@@ -9,6 +9,7 @@
  * ground that fits the current sun and air.
  */
 import type { Grid3D } from "./Grid3D";
+import { THERMAL_MAX_DX, THERMAL_SPREAD } from "./thermals";
 import {
   OCEAN_MIX_DEPTH,
   PBL_MAX_LEVELS,
@@ -29,6 +30,7 @@ export function packSurfaceUniforms(
   clearSkyCooling: number,
   frameU: number,
   frameV: number,
+  tick = 0,
 ): Float32Array {
   const u = new Float32Array(32);
   u.set([
@@ -39,6 +41,7 @@ export function packSurfaceUniforms(
     F.albLand, F.albWater, F.roughVeg, F.drag,
     F.mix, F.landWater ? 1 : 0, F.pace, frameU,
     frameV, effectiveSoil(0), effectiveVeg(0), clearSkyCooling / 86400,
+    tick,
   ]);
   return u;
 }
@@ -52,7 +55,7 @@ struct Surf {
   albLand: f32, albWater: f32, roughVeg: f32, drag: f32,
   mixAmt: f32, landWater: f32, pace: f32, frameU: f32,
   frameV: f32, soil0: f32, veg0: f32, clearRate: f32,
-  _p0: f32, _p1: f32, _p2: f32, _p3: f32,
+  tick: f32, _p1: f32, _p2: f32, _p3: f32,
 };
 @group(0) @binding(0) var<uniform> sp: Surf;
 `;
@@ -415,6 +418,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     ww.y = max(0.0, ww.y + fx.e * h / mass);
     warm[ij] = ww;
     ground[o + 5] = mixColumn(i, j, ij, fx, c, h);
+  }
+  // Thermals: same kick and random value as stirThermals() on the CPU.
+  let flux = ground[o + 4] / (colThermo[0].z * CP);
+  let zi = ground[o + 5];
+  if (flux > 0.005 && zi > 100.0 && sp.dxMin <= ${THERMAL_MAX_DX}.0) {
+    let wStar = pow(G / warm[ij].x * flux * zi, 1.0 / 3.0);
+    let kick = min(0.5, ${THERMAL_SPREAD} * flux / wStar * sqrt(min(1.0, sp.dt * wStar / zi)));
+    var r = (u32(i + 1) * 73856093u) ^ (u32(j + 1) * 19349663u) ^ (u32(sp.tick + 1.0) * 83492791u);
+    r = (r ^ (r >> 16u)) * 0x45d9f3bu;
+    r = (r ^ (r >> 16u)) * 0x45d9f3bu;
+    r = r ^ (r >> 16u);
+    let d = kick * (f32(r & 0xffffu) / 32768.0 - 1.0);
+    let top = max(1, i32(floor(0.5 * zi / sp.dz + 0.5)));
+    for (var k = 0; k < min(nz, top); k = k + 1) {
+      let id = ij + k * nx * ny;
+      warm[id] = warm[id] + vec4<f32>(d, 0.0, 0.0, 0.0);
+    }
   }
   let rate = sp.clearRate * sp.dt;
   if (rate > 0.0) {

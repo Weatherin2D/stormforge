@@ -6,7 +6,7 @@ import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { TFromTheta, qsat } from "./thermo";
 import { sampleSynoptic } from "./synoptic";
-import { edgeFaceWind, sampleBoundaryInflow } from "./boundarySoundings";
+import { sampleBoundaryInflow } from "./boundarySoundings";
 import { musclFace, clampIdx, sampleWind } from "./advection";
 
 /** Carry the face winds along the flow (semi-Lagrangian, see sampleWind). */
@@ -63,12 +63,11 @@ export function musclAdvectVelocity(
                   f.w[g.wIdx(i - 1, j, k + 1)] +
                   f.w[g.wIdx(i, j, k + 1)]);
 
-        // Edge faces take the sounding feeding that edge. Model feed
-        // already includes the synoptic wind; the manual feed does not.
         if (i === 0 || i === nx) {
           const yn = j / Math.max(1, ny - 1);
+          // openEdges() sets the real edge wind; carry the old value to it.
           const base = useEdgeSoundings
-            ? edgeFaceWind(i === 0 ? "west" : "east", yn, k).u
+            ? f.u[id]
             : f.u0[k] + sampleSynoptic(i === 0 ? 0 : 1, yn, (k + 0.5) * dz).du;
           tmpU[id] = base;
         } else {
@@ -121,7 +120,7 @@ export function musclAdvectVelocity(
         if (j === 0 || j === ny) {
           const xn = i / Math.max(1, nx - 1);
           const base = useEdgeSoundings
-            ? edgeFaceWind(j === 0 ? "south" : "north", xn, k).v
+            ? f.v[id]
             : f.v0[k] + sampleSynoptic(xn, j === 0 ? 0 : 1, (k + 0.5) * dz).dv;
           tmpV[id] = base;
         } else {
@@ -233,6 +232,10 @@ export function musclAdvectScalars(
     for (let k = 0; k < nz; k++) {
       const th0 = f.theta0[k];
       const qv0 = f.qv0[k];
+      // Air density at the faces below and above, relative to this level.
+      const rho = f.rho0[k];
+      const rD = (0.5 * (rho + f.rho0[Math.max(0, k - 1)])) / rho;
+      const rU = (0.5 * (rho + f.rho0[Math.min(nz - 1, k + 1)])) / rho;
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
           const id = i + j * nx + k * nxny;
@@ -278,7 +281,8 @@ export function musclAdvectScalars(
           const idUU = i + j * nx + kUU * nxny;
 
           // Advective form −u·∇φ (MUSCL face states) so residual divergence
-          // cannot source θ/qv. Condensate still uses flux form for positivity.
+          // cannot source θ/qv. Condensate uses flux form for positivity, and the
+          // fluxes carry air mass so its ratio does not thin as it rises.
           const uL = f.u[g.uIdx(i, j, k)];
           const uR = f.u[g.uIdx(i + 1, j, k)];
           const vB = f.v[g.vIdx(i, j, k)];
@@ -298,7 +302,7 @@ export function musclAdvectScalars(
             tend =
               -((uR * fxR - uL * fxL) / dx +
                 (vT * fyT - vB * fyB) / dy +
-                (wU * fzU - wD * fzD) / dz);
+                (rU * wU * fzU - rD * wD * fzD) / dz);
           } else {
             // −u·∇φ ≈ −[u(φR−φL)/dx + …]
             tend =

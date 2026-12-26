@@ -393,6 +393,13 @@ function spawnReplacement(): void {
   active2.centers.push(...sys.centers);
 }
 
+let patternShift = 0;
+
+/** Goes up by one each time the pattern has moved 1/128 of the map. */
+export function patternStep(): number {
+  return Math.floor(patternShift * 128);
+}
+
 export function advanceSynoptic(dt: number, domainWidthM: number): void {
   if (active.enabled === false) return;
   if (!active.move) return;
@@ -402,6 +409,7 @@ export function advanceSynoptic(dt: number, domainWidthM: number): void {
   const width = Math.max(1, domainWidthM);
   const dx = ((speedKmh * 1000) / 3600) * dt / width;
   if (Math.abs(dx) < 1e-12) return;
+  patternShift += dx;
   for (const front of active.fronts) {
     if (!front.enabled || front.points.length < 2) continue;
     for (const p of front.points) p.x += dx;
@@ -1469,13 +1477,8 @@ export function applySynopticFeatures(
     }
   }
 
-  // Steering wind (eastward) when the pattern is set to move — applied once
-  // at init so the air mass and the drawn polyline start together.
-  const steer =
-    active.move && active.moveSpeed
-      ? (Math.max(0, active.moveSpeed) * 1000) / 3600
-      : 0;
-
+  // The wind stays the sounding plus the pattern. Drawn systems move through it;
+  // their speed is not added to the air, which would carry storms off the map.
   for (let k = 0; k < nz; k++) {
     const z = (k + 0.5) * dz;
     for (let j = 0; j < ny; j++) {
@@ -1484,7 +1487,7 @@ export function applySynopticFeatures(
         const s0 = sampleSynoptic(Math.max(0, i - 1) / xDen, yn, z);
         const s1 = sampleSynoptic(Math.min(nx - 1, i) / xDen, yn, z);
         fields.u[grid.uIdx(i, j, k)] =
-          fields.u0[k] + 0.5 * (s0.du + s1.du) + steer;
+          fields.u0[k] + 0.5 * (s0.du + s1.du);
       }
     }
     for (let j = 0; j <= ny; j++) {

@@ -5,7 +5,8 @@
  * Updating an edge sounding changes only the air that later flows in
  * through that edge. With the synoptic-model feed on, each point on an
  * edge builds its sounding from that background plus the live pattern
- * (fronts, pressure centers, marine layer, jetstream).
+ * (fronts, pressure centers, marine layer, jetstream). An edge nobody has
+ * edited does the same, so the air entering matches the air already inside.
  */
 
 import {
@@ -17,7 +18,7 @@ import {
   qsat,
   thetaFromT,
 } from "./thermo";
-import { getActiveSynoptic, sampleSynoptic } from "./synoptic";
+import { getActiveSynoptic, patternStep, sampleSynoptic } from "./synoptic";
 
 export const DOMAIN_EDGES = ["west", "east", "south", "north"] as const;
 export type DomainEdge = (typeof DOMAIN_EDGES)[number];
@@ -117,13 +118,6 @@ function edgeCoord(edge: DomainEdge, along: number): { xn: number; yn: number } 
   return { xn: a, yn: 1 };
 }
 
-/** Steering added at init when the drawn systems translate east. */
-function steeringU(): number {
-  const setup = getActiveSynoptic();
-  if (!setup.move || !setup.moveSpeed) return 0;
-  return (Math.max(0, setup.moveSpeed) * 1000) / 3600;
-}
-
 /**
  * Sounding the synoptic model feeds at one point on an edge.
  * The edge sounding is the background; the live pattern sets the local
@@ -146,7 +140,7 @@ export function sampleSynopticModelSounding(
   return {
     theta,
     qv: Math.min(cap, Math.max(0, p.qv[kk] * syn.qScale)),
-    u: p.u[kk] + syn.du + steeringU(),
+    u: p.u[kk] + syn.du,
     v: p.v[kk] + syn.dv,
   };
 }
@@ -156,8 +150,30 @@ export function boundaryUsesSynopticModel(): boolean {
   return active.synopticModel;
 }
 
+/** Columns along each edge that track how the incoming air has changed. */
+export const EDGE_COLUMNS = 8;
+
+/** Change since the start at (column, level): index i + EDGE_COLUMNS * k. */
+export interface EdgeEvolution {
+  theta: Float32Array;
+  qv: Float32Array;
+  u: Float32Array;
+  v: Float32Array;
+}
+
+const TABLE = 256;
+
 class ActiveBoundaries {
   synopticModel = false;
+  /** Sounding the run started with. */
+  initial: SoundingLevel[] = [];
+  /** Edges that still carry that sounding. */
+  untouched: Record<DomainEdge, boolean> = { west: true, east: true, south: true, north: true };
+  evolution: Partial<Record<DomainEdge, EdgeEvolution>> = {};
+  /** Pattern values along each edge, filled on demand. */
+  table: Partial<Record<DomainEdge, Float32Array>> = {};
+  tableFor: unknown = null;
+  tableStep = -1;
   nz = 0;
   dz = 1;
   frameU = 0;
@@ -183,6 +199,8 @@ export function setActiveBoundarySoundings(
   nz: number,
   dz: number,
   fallback: SoundingLevel[],
+  /** Given when a running simulation gets new edge soundings. */
+  upstream?: { restart(edge: DomainEdge): void } | null,
 ): void {
   const src = setup ?? defaultBoundarySoundings(fallback);
   const next = new ActiveBoundaries();
@@ -191,12 +209,34 @@ export function setActiveBoundarySoundings(
   next.dz = dz;
   next.frameU = active.frameU;
   next.frameV = active.frameV;
+  next.initial = upstream ? active.initial : cloneLevels(fallback);
+  const old = active;
+  const started = JSON.stringify(next.initial);
+  const changed: DomainEdge[] = [];
   for (const edge of DOMAIN_EDGES) {
     const levels = src[edge]?.length ? src[edge] : fallback;
+    const text = JSON.stringify(levels);
+    next.untouched[edge] = text === started;
+    if (upstream && text === JSON.stringify(old.levels[edge])) {
+      next.evolution[edge] = old.evolution[edge];
+    } else {
+      changed.push(edge);
+    }
     next.levels[edge] = cloneLevels(levels);
     next.profiles[edge] = profileFromSounding(levels, nz, dz);
   }
   active = next;
+  if (upstream) for (const edge of changed) upstream.restart(edge);
+}
+
+export function edgeProfile(edge: DomainEdge): EdgeProfile {
+  return active.profiles[edge];
+}
+
+export function setBoundaryEvolution(edge: DomainEdge, change: EdgeEvolution | null): void {
+  if (change) active.evolution[edge] = change;
+  else delete active.evolution[edge];
+  active.table = {};
 }
 
 /** Galilean frame shift applied to inflow winds while follow-storm is on. */
@@ -215,29 +255,57 @@ export function getActiveBoundarySoundings(): BoundarySoundingSetup {
   };
 }
 
-function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
-  if (active.synopticModel) {
-    const fromModel = sampleSynopticModelSounding(edge, along, k);
-    if (fromModel) {
-      return {
-        theta: fromModel.theta,
-        qv: fromModel.qv,
-        u: fromModel.u + active.frameU,
-        v: fromModel.v + active.frameV,
-      };
-    }
-  }
-  const kk = Math.max(0, Math.min(active.nz - 1, k | 0));
+/** Sounding, pattern, and evolution at one table point. */
+function edgeState(edge: DomainEdge, along: number, k: number): BoundaryState {
   const p = active.profiles[edge];
-  if (!p.theta.length) {
-    return { theta: 300, qv: 0.01, u: 0, v: 0 };
+  let s: BoundaryState = { theta: p.theta[k], qv: p.qv[k], u: p.u[k], v: p.v[k] };
+  if (active.synopticModel || active.untouched[edge]) {
+    s = sampleSynopticModelSounding(edge, along, k) ?? s;
+  }
+  const e = active.evolution[edge];
+  if (e) {
+    const x = along * (EDGE_COLUMNS - 1);
+    const i = Math.min(EDGE_COLUMNS - 2, Math.floor(x));
+    const w = x - i;
+    const o = i + EDGE_COLUMNS * k;
+    s.theta += e.theta[o] * (1 - w) + e.theta[o + 1] * w;
+    s.qv = Math.max(0, s.qv + e.qv[o] * (1 - w) + e.qv[o + 1] * w);
+    s.u += e.u[o] * (1 - w) + e.u[o + 1] * w;
+    s.v += e.v[o] * (1 - w) + e.v[o + 1] * w;
+  }
+  return s;
+}
+
+function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
+  const kk = Math.max(0, Math.min(active.nz - 1, k | 0));
+  if (!active.profiles[edge].theta.length) return { theta: 300, qv: 0.01, u: 0, v: 0 };
+  const pattern = getActiveSynoptic();
+  if (active.tableFor !== pattern || active.tableStep !== patternStep()) {
+    active.table = {};
+    active.tableStep = patternStep();
+    active.tableFor = pattern;
+  }
+  const t = (active.table[edge] ??= new Float32Array(4 * (TABLE + 1) * active.nz).fill(NaN));
+  const n = Math.round(Math.max(0, Math.min(1, along)) * TABLE);
+  const o = 4 * (n + (TABLE + 1) * kk);
+  if (Number.isNaN(t[o])) {
+    const s = edgeState(edge, n / TABLE, kk);
+    t[o] = s.theta;
+    t[o + 1] = s.qv;
+    t[o + 2] = s.u;
+    t[o + 3] = s.v;
   }
   return {
-    theta: p.theta[kk],
-    qv: p.qv[kk],
-    u: p.u[kk] + active.frameU,
-    v: p.v[kk] + active.frameV,
+    theta: t[o],
+    qv: t[o + 1],
+    u: t[o + 2] + active.frameU,
+    v: t[o + 3] + active.frameV,
   };
+}
+
+/** Everything entering at one point on an edge. */
+export function edgeAir(edge: DomainEdge, along: number, k: number): BoundaryState {
+  return readEdge(edge, along, k);
 }
 
 /**

@@ -167,3 +167,24 @@ test and a weaker cold pool.
 Open: the wind around a drawn low or high fades with height faster than in
 nature, drawn systems do not deepen or fill by themselves, and terrain does not
 work together with the follow-storm frame.
+
+### Stage 6: Storms anywhere, and storms that last (done)
+
+- Air entering the map now has the same heating, moisture, and thermals as the
+  air inside. Before, fresh unheated air held storms back everywhere but the
+  downwind edge.
+- The storm-motion setting moves drawn fronts only. It no longer adds wind.
+- Storms leave the map freely; a storm near the edge matches the same storm on
+  a map twice as wide (`smoke-storm-exit`).
+- The GPU runs the full three-ice scheme of `coldMicrophysics.ts`.
+- GPU east-west wind transport read the north-south wind from the wrong row
+  above the ground. Fixed.
+- Heat, water, and ice use sharp mass-weighted transport on the GPU, and the
+  CPU weights rain and ice fluxes by air density in the vertical.
+- Rain weighs what it weighs in buoyancy; it counted 1.6 times before.
+- Rain is drawn where it falls out of the cloud, not over the cloud.
+- `smoke-storm-placement` checks that storms start in every quarter of the map.
+
+With the Weisman and Klemp (1982) sounding the updraft stays above 23 m/s for
+two hours. Open: hail on the ground counts as rain on the GPU, drawn highs and
+lows do not deepen or fill, and their winds fade too fast with height.
