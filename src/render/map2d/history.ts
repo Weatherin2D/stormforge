@@ -8,6 +8,8 @@ export interface MapFrame {
   /** Local solar hour. */
   hour: number;
   rgba: Uint8Array;
+  /** Reflectivity at the same moment, for velocity maps. */
+  echo?: Uint8Array;
   winds: SurfaceWindSample[];
   fronts: DrawnFront[];
 }
@@ -35,7 +37,7 @@ export class MapHistory {
     if (last && frame.time < last.time) this.clear();
     else if (last && frame.time - last.time < Math.max(1e-6, this.spacing)) return;
     this.frames.push(frame);
-    const cap = Math.max(8, Math.min(MAX_FRAMES, Math.floor(MAX_BYTES / frame.rgba.length)));
+    const cap = Math.max(8, Math.min(MAX_FRAMES, Math.floor(MAX_BYTES / (frame.rgba.length + (frame.echo?.length ?? 0)))));
     if (this.frames.length <= cap) return;
     const total = this.frames[this.frames.length - 1].time - this.frames[0].time;
     this.spacing = (total / this.frames.length) * 2;

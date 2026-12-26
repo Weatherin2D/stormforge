@@ -2,7 +2,6 @@
 import type { LightningKind } from "../../sim/FluidSolver";
 import type { SurfaceWindSample } from "../../sim/surfaceWinds";
 import { DrawnFront, FRONT_COLORS } from "../../sim/synoptic";
-import { radarRingStepKm } from "../realisticRadar";
 import { niceStep } from "./contours";
 
 /** The map rectangle on the canvas, after zoom and pan. */
@@ -100,6 +99,15 @@ export function drawGrid(
   ctx.restore();
 }
 
+function radarRingStepKm(rangeKm: number): number {
+  if (rangeKm <= 8) return 2;
+  if (rangeKm <= 20) return 5;
+  if (rangeKm <= 60) return 10;
+  if (rangeKm <= 160) return 25;
+  if (rangeKm <= 400) return 50;
+  return rangeKm <= 1200 ? 100 : 1000;
+}
+
 /** Range rings and spokes around the radar site in the middle of the map. */
 export function drawRadarRings(
   ctx: CanvasRenderingContext2D,
@@ -111,7 +119,7 @@ export function drawRadarRings(
   const pxX = box.w / extent.xKm;
   const pxY = box.h / extent.yKm;
   const maxKm = Math.hypot(extent.xKm, extent.yKm) / 2;
-  const step = radarRingStepKm(maxKm * 1000);
+  const step = radarRingStepKm(maxKm);
   ctx.save();
   ctx.lineWidth = 1;
   ctx.strokeStyle = "rgba(235, 240, 244, 0.22)";
@@ -141,7 +149,6 @@ export function drawRadarRings(
   ctx.restore();
 }
 
-/** Contours with a value on every line long enough to hold one. */
 /** A closed loop too small on screen to say anything. */
 function isSpeck(p: number[], box: MapBox): boolean {
   let x0 = 1, x1 = 0, y0 = 1, y1 = 0;
@@ -154,6 +161,7 @@ function isSpeck(p: number[], box: MapBox): boolean {
   return (x1 - x0) * box.w < 12 && (y1 - y0) * box.h < 12;
 }
 
+/** Contours with a value on every line long enough to hold one. */
 export function drawContours(
   ctx: CanvasRenderingContext2D,
   box: MapBox,
@@ -332,14 +340,15 @@ export function drawWindBarbs(
   ny: number,
   samples: SurfaceWindSample[],
   south: boolean,
+  scale: number,
+  stride: number,
 ): void {
   if (!samples.length) return;
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  // Skip samples that would overlap at this zoom.
-  const gridGap = sampleGap(samples) * Math.min(box.w / nx, box.h / ny);
-  const every = Math.max(1, Math.ceil(30 / Math.max(1, gridGap)));
+  // Samples kept for a replay can be closer together than the mesh asked for.
+  const every = Math.max(1, Math.round(stride / sampleGap(samples)));
   const rows = new Map<number, number>();
   const cols = new Map<number, number>();
   for (const s of samples) {
@@ -353,21 +362,23 @@ export function drawWindBarbs(
     const x = box.x + ((s.i + 0.5) / nx) * box.w;
     const y = box.y + ((ny - 0.5 - s.j) / ny) * box.h;
     if (x < -20 || y < -20 || x > size.w + 20 || y > size.h + 20) continue;
-    addBarb(paths, flags, x, y, s, south ? -1 : 1);
+    addBarb(paths, flags, x, y, s, south ? -1 : 1, scale);
   }
   ctx.strokeStyle = HALO;
-  ctx.lineWidth = 3.4;
+  const line = Math.max(0.8, 1.4 * Math.sqrt(scale));
+  ctx.lineWidth = line + 2;
   ctx.stroke(paths);
   ctx.stroke(flags);
   ctx.strokeStyle = INK;
   ctx.fillStyle = INK;
-  ctx.lineWidth = 1.4;
+  ctx.lineWidth = line;
   ctx.stroke(paths);
   ctx.fill(flags);
   ctx.restore();
 }
 
-function sampleGap(samples: SurfaceWindSample[]): number {
+/** Cells between neighbouring samples. */
+export function sampleGap(samples: SurfaceWindSample[]): number {
   const first = samples[0].i;
   let gap = Infinity;
   for (const s of samples) {
@@ -384,36 +395,37 @@ function addBarb(
   y: number,
   s: SurfaceWindSample,
   side: number,
+  k: number,
 ): void {
   let kt = Math.round((s.spd * 1.943844) / 5) * 5;
   if (kt < 5) {
-    paths.moveTo(x + 2.5, y);
-    paths.arc(x, y, 2.5, 0, Math.PI * 2);
+    paths.moveTo(x + 2.5 * k, y);
+    paths.arc(x, y, 2.5 * k, 0, Math.PI * 2);
     return;
   }
   // The staff points to where the wind comes from.
   const ux = -s.u / s.spd;
   const uy = s.v / s.spd;
-  const L = 22;
-  const fx = -uy * side;
-  const fy = ux * side;
+  const L = 22 * k;
+  const fx = -uy * side * k;
+  const fy = ux * side * k;
   paths.moveTo(x, y);
   paths.lineTo(x + ux * L, y + uy * L);
   let d = L;
-  for (; kt >= 50; kt -= 50, d -= 6) {
+  for (; kt >= 50; kt -= 50, d -= 6 * k) {
     flags.moveTo(x + ux * d, y + uy * d);
-    flags.lineTo(x + ux * (d - 2) + fx * 9, y + uy * (d - 2) + fy * 9);
-    flags.lineTo(x + ux * (d - 5), y + uy * (d - 5));
+    flags.lineTo(x + ux * (d - 2 * k) + fx * 9, y + uy * (d - 2 * k) + fy * 9);
+    flags.lineTo(x + ux * (d - 5 * k), y + uy * (d - 5 * k));
     flags.closePath();
   }
-  if (kt === 5 && d === L) d -= 4;
-  for (; kt >= 10; kt -= 10, d -= 4) {
+  if (kt === 5 && d === L) d -= 4 * k;
+  for (; kt >= 10; kt -= 10, d -= 4 * k) {
     paths.moveTo(x + ux * d, y + uy * d);
-    paths.lineTo(x + ux * (d + 3) + fx * 9, y + uy * (d + 3) + fy * 9);
+    paths.lineTo(x + ux * (d + 3 * k) + fx * 9, y + uy * (d + 3 * k) + fy * 9);
   }
   if (kt >= 5) {
     paths.moveTo(x + ux * d, y + uy * d);
-    paths.lineTo(x + ux * (d + 1.5) + fx * 5, y + uy * (d + 1.5) + fy * 5);
+    paths.lineTo(x + ux * (d + 1.5 * k) + fx * 5, y + uy * (d + 1.5 * k) + fy * 5);
   }
 }
 

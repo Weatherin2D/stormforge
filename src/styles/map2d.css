@@ -18,6 +18,10 @@
   padding: 8px 12px;
 }
 
+.map2d__tools button {
+  padding: 0 8px;
+}
+
 .map2d__tools .seg svg {
   display: block;
 }
@@ -239,6 +243,8 @@
 
 .map2d__cursor {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
   color: var(--text-2);
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -374,6 +380,7 @@
 
 .map-section h3,
 .map-probe h3,
+.map-settings h3,
 .map-about h3 {
   font-size: 15px;
   font-weight: 600;
@@ -411,13 +418,15 @@
 }
 
 .map-probe,
+.map-settings,
 .map-about {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.map-probe h4 {
+.map-probe h4,
+.map-settings h4 {
   font-size: 14px;
   font-weight: 600;
 }
@@ -505,4 +514,13 @@
   .map2d__panes[data-count="2"] {
     grid-template: repeat(2, minmax(0, 1fr)) / minmax(0, 1fr);
   }
+}
+
+.map-settings h4 {
+  margin-top: 8px;
+}
+
+.map-settings > button {
+  align-self: flex-start;
+  margin-top: 8px;
 }

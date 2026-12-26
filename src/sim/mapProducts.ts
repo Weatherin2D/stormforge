@@ -444,6 +444,7 @@ const LWP_STOPS: RgbaStop[] = [
 
 /** Pivotal-style VIL (kg/m²). */
 const VIL_STOPS: RgbaStop[] = [
+  [0, 22, 32, 48],
   [5, 106, 162, 106],
   [10, 232, 209, 134],
   [20, 226, 123, 18],

@@ -6,10 +6,10 @@ import {
 } from "../../sim/mapProducts";
 import type { SurfaceWindSample } from "../../sim/surfaceWinds";
 import type { DrawnFront } from "../../sim/synoptic";
-import { paintRealisticRadar } from "../realisticRadar";
 import { contourLevels, traceContour } from "./contours";
 import { paintCells, paintSmooth, smoothFactor } from "./fieldImage";
 import { MapHistory } from "./history";
+import type { MapDisplay } from "./MapSettings";
 import {
   drawCoast,
   drawContours,
@@ -27,8 +27,11 @@ import {
   type MapBox,
 } from "./overlays";
 import { Palette, formatValue } from "./palette";
+import { RadarScan, isRadarProduct, needsEcho } from "./radarScan";
 
-export type MapStyle = "smooth" | "cells" | "radar";
+export type MapStyle = "smooth" | "cells";
+/** Radar products can also be drawn as the gates a radar would record. */
+export type RadarStyle = MapStyle | "gates";
 
 export interface Cell {
   i: number;
@@ -47,6 +50,8 @@ export interface MapShared {
   centerX: number;
   centerY: number;
   style: MapStyle;
+  radarStyle: RadarStyle;
+  display: MapDisplay;
   grid: boolean;
   winds: boolean;
   contours: boolean;
@@ -54,6 +59,8 @@ export interface MapShared {
   showLightning: boolean;
   /** Southern hemisphere: wind barb feathers swap sides. */
   south: boolean;
+  /** Cells between the wind barbs that are drawn. */
+  barbStride: number;
   /** Pointer position in map coordinates, 0..1 from the west and north. */
   pointer: { x: number; y: number } | null;
   pin: Cell | null;
@@ -83,6 +90,8 @@ export class MapPane {
   product: MapProductId = "refl";
   /** Output interval this map was last filled for. -1 asks for a new one. */
   bucket = -1;
+  /** The same for the reflectivity behind a velocity map. */
+  echoBucket = -1;
   /** A map has arrived since the product or grid changed. */
   filled = false;
 
@@ -97,6 +106,13 @@ export class MapPane {
   private readonly image = document.createElement("canvas");
   private field = new Float32Array(1);
   private liveRgba: Uint8Array | null = null;
+  private liveTime = 0;
+  private liveEcho: Uint8Array | null = null;
+  /** Reflectivity under the velocity map that is shown. */
+  private echo: Float32Array | null = null;
+  private time = 0;
+  private scan: RadarScan | null = null;
+  private stale = false;
   private winds: SurfaceWindSample[] = [];
   private fronts: DrawnFront[] = [];
   private lines: { label: string; paths: number[][] }[] = [];
@@ -151,7 +167,10 @@ export class MapPane {
   forget(): void {
     this.filled = false;
     this.bucket = -1;
+    this.echoBucket = -1;
     this.liveRgba = null;
+    this.liveEcho = null;
+    this.echo = null;
     this.lines = [];
     this.history.clear();
   }
@@ -168,14 +187,40 @@ export class MapPane {
     if (rgba.length !== this.shared.nx * this.shared.ny * 4) return;
     this.filled = true;
     this.liveRgba = rgba;
-    if (record) this.history.add({ time, hour, rgba, winds, fronts });
+    this.liveTime = time;
+    if (record) {
+      this.history.add({ time, hour, rgba, echo: this.liveEcho ?? undefined, winds, fronts });
+    }
     if (this.shared.replay === null) this.showLive(winds, fronts);
+  }
+
+  /** Velocity drawn as gates also needs to know where the echoes are. */
+  wantsEcho(): boolean {
+    return this.gated() && needsEcho(this.product);
+  }
+
+  acceptEcho(rgba: Uint8Array): void {
+    if (rgba.length !== this.shared.nx * this.shared.ny * 4) return;
+    this.liveEcho = rgba;
+    if (this.shared.replay === null && this.liveRgba) {
+      this.load(this.liveRgba, this.liveEcho, this.liveTime);
+    }
+  }
+
+  private gated(): boolean {
+    return this.shared.radarStyle === "gates" && isRadarProduct(this.product);
+  }
+
+  private style(): MapStyle {
+    const s = this.shared;
+    if (!isRadarProduct(this.product)) return s.style;
+    return s.radarStyle === "cells" ? "cells" : "smooth";
   }
 
   showLive(winds: SurfaceWindSample[], fronts: DrawnFront[]): void {
     this.winds = winds;
     this.fronts = fronts;
-    if (this.liveRgba) this.load(this.liveRgba);
+    if (this.liveRgba) this.load(this.liveRgba, this.liveEcho, this.liveTime);
   }
 
   setLiveOverlays(winds: SurfaceWindSample[], fronts: DrawnFront[]): void {
@@ -189,7 +234,7 @@ export class MapPane {
     if (!frame) return;
     this.winds = frame.winds;
     this.fronts = frame.fronts;
-    this.load(frame.rgba);
+    this.load(frame.rgba, frame.echo ?? null, frame.time);
   }
 
   /** Scale position under a map point, matching what is painted there. */
@@ -203,11 +248,17 @@ export class MapPane {
     return t === null ? "—" : paletteFor(this.product).format(t);
   }
 
-  private load(rgba: Uint8Array): void {
+  private load(rgba: Uint8Array, echo: Uint8Array | null, time: number): void {
     const n = this.shared.nx * this.shared.ny;
     if (rgba.length !== n * 4) return;
     if (this.field.length !== n) this.field = new Float32Array(n);
     paletteFor(this.product).decode(rgba, this.field);
+    this.echo = null;
+    if (echo?.length === n * 4) {
+      this.echo = new Float32Array(n);
+      paletteFor("refl").decode(echo, this.echo);
+    }
+    this.time = time;
     this.traceLines();
     this.paintField();
   }
@@ -220,7 +271,7 @@ export class MapPane {
   }
 
   private styleKey(): string {
-    return this.shared.style;
+    return this.gated() ? `gates ${this.shared.display.clutter}` : this.style();
   }
 
   private traceLines(): void {
@@ -245,30 +296,59 @@ export class MapPane {
   }
 
   private paintField(): void {
-    const { nx, ny, style } = this.shared;
+    const { nx, ny } = this.shared;
+    const style = this.style();
     const palette = paletteFor(this.product);
     this.paintedStyle = this.styleKey();
+    if (this.gated()) {
+      this.stale = true;
+      return;
+    }
     const smooth = style === "smooth" && !palette.discrete;
     const f = style === "cells" || (style === "smooth" && palette.discrete) ? 1 : smoothFactor(nx, ny);
     this.image.width = nx * f;
     this.image.height = ny * f;
     const ctx = this.image.getContext("2d")!;
     const out = ctx.createImageData(nx * f, ny * f);
-    if (style === "radar") {
-      const flat = new Uint8ClampedArray(nx * ny * 4);
-      paintCells(this.field, palette, flat);
-      for (let i = 0; i < this.field.length; i++) {
-        if (this.field[i] < 0) flat.set([10, 16, 28, 255], i * 4);
-      }
-      paintRealisticRadar(flat, nx * f, ny * f, out.data, {
-        extentX: this.shared.extentX,
-        extentY: this.shared.extentY,
-        nx,
-        ny,
-      });
-    } else if (smooth) paintSmooth(this.field, nx, ny, palette, f, out.data);
+    if (smooth) paintSmooth(this.field, nx, ny, palette, f, out.data);
     else paintCells(this.field, palette, out.data);
     ctx.putImageData(out, 0, 0);
+  }
+
+  /** Gates are painted straight at screen resolution, so they stay sharp at any zoom. */
+  private drawGates(ctx: CanvasRenderingContext2D, box: MapBox): void {
+    const s = this.shared;
+    this.scan ??= new RadarScan();
+    this.scan.setArea(s.nx, s.ny, s.extentX, s.extentY);
+    if (this.stale) {
+      this.stale = false;
+      this.scan.sweep({
+        product: this.product,
+        palette: paletteFor(this.product),
+        field: this.field,
+        echo: this.echo ? { field: this.echo, palette: paletteFor("refl") } : null,
+        time: this.time,
+        clutter: s.display.clutter,
+      });
+    }
+    const d = this.dpr;
+    const x = Math.max(0, Math.floor(box.x * d));
+    const y = Math.max(0, Math.floor(box.y * d));
+    const w = Math.min(this.base.width, Math.ceil((box.x + box.w) * d)) - x;
+    const h = Math.min(this.base.height, Math.ceil((box.y + box.h) * d)) - y;
+    if (w < 1 || h < 1) return;
+    this.scan.paint(this.image.getContext("2d")!, {
+      x,
+      y,
+      w,
+      h,
+      mapX: box.x * d,
+      mapY: box.y * d,
+      mapW: box.w * d,
+      mapH: box.h * d,
+    });
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(this.image, x / d, y / d, w / d, h / d);
   }
 
   measure(): void {
@@ -322,8 +402,18 @@ export class MapPane {
     ctx.fillStyle = "#0b1016";
     ctx.fillRect(box.x, box.y, box.w, box.h);
     this.emptyEl.textContent = this.filled ? "" : "Waiting for the first map…";
-    if (this.filled) {
-      ctx.imageSmoothingEnabled = this.shared.style === "smooth" && !paletteFor(this.product).discrete;
+    // Without its echoes a velocity map would fill clear air.
+    if (this.filled && this.gated()) {
+      if (this.echo || !needsEcho(this.product)) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(box.x, box.y, box.w, box.h);
+        ctx.clip();
+        this.drawGates(ctx, box);
+        ctx.restore();
+      }
+    } else if (this.filled) {
+      ctx.imageSmoothingEnabled = this.style() === "smooth" && !paletteFor(this.product).discrete;
       ctx.drawImage(this.image, box.x, box.y, box.w, box.h);
     }
     ctx.save();
@@ -331,10 +421,10 @@ export class MapPane {
     ctx.rect(box.x, box.y, box.w, box.h);
     ctx.clip();
     if (s.coast.length) drawCoast(ctx, (x, y) => this.parentPx(box, x, y), s.coast);
-    if (s.style === "radar") drawRadarRings(ctx, box, extent);
+    if (s.display.rangeRings && isRadarProduct(this.product)) drawRadarRings(ctx, box, extent);
     else if (s.grid) drawGrid(ctx, box, size, extent);
     if (s.contours && this.lines.length) drawContours(ctx, box, size, this.lines);
-    if (s.winds) drawWindBarbs(ctx, box, size, s.nx, s.ny, this.winds, s.south);
+    if (s.winds) drawWindBarbs(ctx, box, size, s.nx, s.ny, this.winds, s.south, s.display.barbSize, s.barbStride);
     if (s.showFronts && this.fronts.length) {
       drawFronts(ctx, (x, y) => this.parentPx(box, x, y), this.fronts);
     }

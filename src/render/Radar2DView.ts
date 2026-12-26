@@ -14,9 +14,11 @@ import { formatSolarClock } from "../sim/SurfaceRadiation";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
 import { traceContour } from "./map2d/contours";
-import { MapPane, type Cell, type MapShared, type MapStyle } from "./map2d/MapPane";
+import { MapPane, type Cell, type MapShared, type MapStyle, type RadarStyle } from "./map2d/MapPane";
+import { MapSettings, readDisplay, type MapDisplay } from "./map2d/MapSettings";
 import { MAP_FONT, type LightningMark } from "./map2d/overlays";
 import { ProbePanel } from "./map2d/ProbePanel";
+import { isRadarProduct } from "./map2d/radarScan";
 import { SectionView } from "./map2d/SectionView";
 import { ViewBrowser, cleanUnits } from "./map2d/ViewBrowser";
 
@@ -35,6 +37,8 @@ interface Prefs {
   panes: PaneCount;
   products: MapProductId[];
   style: MapStyle;
+  radarStyle: RadarStyle;
+  display: MapDisplay;
   grid: boolean;
   contours: boolean;
   showFronts: boolean;
@@ -43,6 +47,10 @@ interface Prefs {
 
 const PREFS_KEY = "stormforge.map2d.view.v1";
 const MAX_ZOOM = 24;
+/** Most wind barbs along one side. More would slow down every update. */
+const MAX_BARBS = 80;
+/** Screen distance between barbs when the mesh follows the zoom. */
+const AUTO_BARB_PX = 34;
 /** Storm, fuel, rotation, and ground: what a forecaster keeps open together. */
 const DEFAULT_PRODUCTS: MapProductId[] = ["refl", "cape", "wmax", "tsfc"];
 
@@ -77,6 +85,8 @@ export class Radar2DView {
   private inspectGen = 0;
   private recordedOnly = false;
   private aboutOpen = false;
+  private settingsOpen = false;
+  private readonly settings: MapSettings;
   private time = 0;
   private hour = 0;
   private playTimer = 0;
@@ -99,6 +109,9 @@ export class Radar2DView {
       centerX: 0.5,
       centerY: 0.5,
       style: this.prefs.style,
+      radarStyle: this.prefs.radarStyle,
+      display: this.prefs.display,
+      barbStride: 1,
       grid: this.prefs.grid,
       winds: false,
       contours: this.prefs.contours,
@@ -115,6 +128,8 @@ export class Radar2DView {
       lightning: [],
       replay: null,
     };
+    this.settings = new MapSettings(this.shared.display);
+    this.settings.onChange = () => this.restyle();
     this.panes = [0, 1, 2, 3].map(() => new MapPane(this.shared));
     this.panes.forEach((p, i) => p.setProduct(this.prefs.products[i]));
 
@@ -134,9 +149,9 @@ export class Radar2DView {
           <button type="button" data-panes="4" title="Four maps">${paneIcon(4)}</button>
         </div>
         <div class="seg" role="group" aria-label="Map style">
+          <button type="button" data-style="gates" title="Range gates and beams, as a radar records them">Gates</button>
           <button type="button" data-style="smooth" title="Smooth between cells. Cell centres keep their exact value">Smooth</button>
           <button type="button" data-style="cells" title="Show each simulation cell">Cells</button>
-          <button type="button" data-style="radar" title="Radar sweep with beam gates and range rings">Radar</button>
         </div>
         <div class="map2d__layers" role="group" aria-label="Map layers">
           <button type="button" data-layer="contours">Contours</button>
@@ -150,7 +165,8 @@ export class Radar2DView {
           <button type="button" data-domain="nest">Nest</button>
         </div>
         <span class="map2d__cursor" id="map2d-cursor"></span>
-        <button type="button" id="map2d-about-btn" aria-expanded="false">About this view</button>
+        <button type="button" id="map2d-settings-btn" aria-expanded="false" title="Wind barb mesh and radar imagery">Map settings</button>
+        <button type="button" id="map2d-about-btn" aria-expanded="false" title="What this view shows and how it is worked out">About</button>
         <button type="button" id="map2d-save" title="Save the open maps as a PNG">Save image</button>
       </div>
       <div class="map2d__body">
@@ -175,7 +191,7 @@ export class Radar2DView {
     q("#map2d-panes").append(...this.panes.map((p) => p.root));
     q("#map2d-panes").after(this.section.root);
     this.sideEl = q(".map2d__side");
-    this.sideEl.append(this.probe.root);
+    this.sideEl.append(this.settings.root, this.probe.root);
     this.aboutEl = q("#map2d-about");
     this.clockEl = q("#map2d-clock");
     this.cursorEl = q("#map2d-cursor");
@@ -215,18 +231,25 @@ export class Radar2DView {
       if (d.tool) this.setTool(d.tool as Tool);
       else if (d.panes) this.setPanes(Number(d.panes) as PaneCount);
       else if (d.style) {
-        this.shared.style = d.style as MapStyle;
+        if (isRadarProduct(this.getProduct())) this.shared.radarStyle = d.style as RadarStyle;
+        else this.shared.style = d.style as MapStyle;
         this.restyle();
       } else if (d.layer) this.toggleLayer(d.layer as Layer);
       else if (d.domain) this.useDomain(d.domain as "parent" | "nest");
       else if (btn.id === "map2d-about-btn") {
         this.aboutOpen = !this.aboutOpen;
+        this.settingsOpen = false;
+        this.syncSide();
+      } else if (btn.id === "map2d-settings-btn") {
+        this.settingsOpen = !this.settingsOpen;
+        this.aboutOpen = false;
         this.syncSide();
       } else if (btn.id === "map2d-save") this.saveImage();
       else if (btn.id === "map2d-browse") this.toggleBrowser();
     });
     this.root.querySelector(".map2d__side-close")!.addEventListener("click", () => {
       this.aboutOpen = false;
+      this.settingsOpen = false;
       if (this.shared.pin) {
         this.shared.pin = null;
         this.inspectGen++;
@@ -365,6 +388,7 @@ export class Radar2DView {
     this.applyPanes();
     this.browser.setCurrent(this.getProduct());
     this.renderAbout();
+    this.syncButtons();
     this.syncTimeline();
     this.onProductChange?.(this.getProduct());
   }
@@ -387,6 +411,7 @@ export class Radar2DView {
       if (this.shared.replay !== null) this.goLive();
     }
     this.browser.setCurrent(next);
+    this.syncButtons();
     this.syncTimeline();
   }
 
@@ -405,10 +430,19 @@ export class Radar2DView {
    */
   nextMap(bucket: number): MapProductId | null {
     // The stalest map first, so a slow machine still fills all four in turn.
-    const due = this.visiblePanes()
-      .filter((p) => p.bucket !== bucket)
-      .sort((a, b) => a.bucket - b.bucket);
-    return due.length ? due[0].product : null;
+    let next: MapProductId | null = null;
+    let oldest = Infinity;
+    const offer = (id: MapProductId, have: number) => {
+      if (have === bucket || have >= oldest) return;
+      oldest = have;
+      next = id;
+    };
+    for (const p of this.visiblePanes()) {
+      // Echoes first: a velocity map shows nothing without them.
+      if (p.wantsEcho()) offer("refl", p.echoBucket);
+      offer(p.product, p.bucket);
+    }
+    return next;
   }
 
   acceptMap(id: MapProductId, rgba: Uint8Array, bucket: number, time: number, hour: number): void {
@@ -416,6 +450,10 @@ export class Radar2DView {
     this.time = time;
     this.hour = hour;
     for (const p of this.visiblePanes()) {
+      if (id === "refl" && p.wantsEcho() && p.echoBucket !== bucket) {
+        p.echoBucket = bucket;
+        p.acceptEcho(rgba);
+      }
       if (p.product !== id || p.bucket === bucket) continue;
       p.bucket = bucket;
       p.accept(rgba, time, hour, this.winds, this.fronts, !this.recordedOnly);
@@ -561,9 +599,11 @@ export class Radar2DView {
         b.setAttribute("aria-pressed", String(on(b.dataset)));
       }
     };
+    const radar = isRadarProduct(this.getProduct());
     set("[data-tool]", (d) => d.tool === this.tool);
     set("[data-panes]", (d) => Number(d.panes) === this.visiblePanes().length);
-    set("[data-style]", (d) => d.style === this.shared.style);
+    set("[data-style]", (d) => d.style === (radar ? this.shared.radarStyle : this.shared.style));
+    this.root.querySelector("[data-style='gates']")!.classList.toggle("hidden", !radar);
     set("[data-layer]", (d) => this.shared[d.layer as Layer]);
     set("[data-domain]", (d) => d.domain === this.domain);
     for (const b of this.root.querySelectorAll<HTMLButtonElement>(
@@ -606,6 +646,7 @@ export class Radar2DView {
   }
 
   private flush(): void {
+    if (this.dirtyBase) this.spaceBarbs();
     const cell = this.pointerCell();
     for (const p of this.visiblePanes()) {
       if (this.dirtyBase) p.drawBase();
@@ -643,6 +684,21 @@ export class Radar2DView {
     this.shared.winds = on;
     this.syncButtons();
     this.redraw();
+  }
+
+  /** Cells between wind samples the simulation should send. */
+  windStride(): number {
+    return this.shared.barbStride;
+  }
+
+  private spaceBarbs(): void {
+    const s = this.shared;
+    const box = this.panes[0].box();
+    const finest = Math.max(1, Math.ceil(Math.max(s.nx, s.ny) / MAX_BARBS));
+    const px = Math.max(0.01, Math.min(box.w / s.nx, box.h / s.ny));
+    const auto = Math.max(finest, Math.ceil((AUTO_BARB_PX * s.display.barbSize) / px));
+    s.barbStride = s.display.barbCells ? Math.max(finest, s.display.barbCells) : auto;
+    this.settings.describe(s.extentX / s.nx / 1000, finest, auto);
   }
 
   updateWinds(samples: SurfaceWindSample[]): void {
@@ -851,7 +907,11 @@ export class Radar2DView {
     const pin = !!this.shared.pin;
     this.probe.show(pin);
     this.aboutEl.classList.toggle("hidden", !this.aboutOpen);
-    this.sideEl.classList.toggle("hidden", !pin && !this.aboutOpen);
+    this.sideEl.classList.toggle("hidden", !pin && !this.aboutOpen && !this.settingsOpen);
+    this.settings.show(this.settingsOpen);
+    const gear = this.root.querySelector("#map2d-settings-btn")!;
+    gear.classList.toggle("active", this.settingsOpen);
+    gear.setAttribute("aria-expanded", String(this.settingsOpen));
     const btn = this.root.querySelector("#map2d-about-btn")!;
     btn.classList.toggle("active", this.aboutOpen);
     btn.setAttribute("aria-expanded", String(this.aboutOpen));
@@ -937,6 +997,8 @@ export class Radar2DView {
       panes: this.count,
       products: this.panes.map((p) => p.product),
       style: s.style,
+      radarStyle: s.radarStyle,
+      display: s.display,
       grid: s.grid,
       contours: s.contours,
       showFronts: s.showFronts,
@@ -983,6 +1045,8 @@ function loadPrefs(): Prefs {
     panes: 1,
     products: [...DEFAULT_PRODUCTS],
     style: "smooth",
+    radarStyle: "gates",
+    display: readDisplay(null),
     grid: true,
     contours: false,
     showFronts: true,
@@ -992,16 +1056,17 @@ function loadPrefs(): Prefs {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "null") as Partial<Prefs> | null;
     if (saved) {
       if (saved.panes === 2 || saved.panes === 4) prefs.panes = saved.panes;
-      if (saved.style === "cells" || saved.style === "radar") prefs.style = saved.style;
+      if (saved.style === "cells") prefs.style = "cells";
+      if (saved.radarStyle === "smooth" || saved.radarStyle === "cells") {
+        prefs.radarStyle = saved.radarStyle;
+      }
+      prefs.display = readDisplay(saved.display);
       saved.products?.forEach?.((id, i) => {
         if (i < 4 && MAP_PRODUCTS[id]) prefs.products[i] = id;
       });
       for (const k of ["grid", "contours", "showFronts", "showLightning"] as const) {
         if (typeof saved[k] === "boolean") prefs[k] = saved[k];
       }
-    } else if (localStorage.getItem("stormforge.map2d.realisticRadar") === "1") {
-      // The old "Realistic radar display" switch.
-      prefs.style = "radar";
     }
   } catch {
     /* Unreadable settings fall back to the defaults. */

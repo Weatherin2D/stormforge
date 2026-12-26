@@ -159,6 +159,7 @@ export class App {
   private liveVolumeAsk = 0;
   /** Last time we asked the worker for surface winds (ms). */
   private liveWindsAsk = 0;
+  private liveWindStride = 0;
   /** Last time swath, cold pool, field, and vortex were packed (ms). */
   private liveOverlayAsk = 0;
   /** Wall seconds owed to lightning since the last flash roll. */
@@ -1665,7 +1666,8 @@ export class App {
     this.syncFreezingLevel();
     this.radar2d = new Radar2DView(this.viewport);
     this.radar2d.setGrid(grid.nx, grid.ny, grid.xExtent, grid.yExtent);
-    this.radar2d.setProduct(this.mapProduct);
+    // The maps remember what was open last time.
+    this.mapProduct = this.radar2d.getProduct();
     this.radar2d.setOnProductChange((id) => {
       this.mapProduct = id;
       if (this.sessionMode === "playback") {
@@ -2150,6 +2152,8 @@ export class App {
     const samples = sampleSurfaceWinds(
       this.solver.grid,
       this.solver.fields,
+      undefined,
+      this.showRadar2d ? this.radar2d?.windStride() : undefined,
     );
     if (this.showRadar2d && this.radar2d) {
       this.radar2d.updateWinds(samples);
@@ -2698,6 +2702,7 @@ export class App {
             wantVolume: wantVolume || pictureFirst,
             map,
             winds: packWinds,
+            windStride: this.showRadar2d ? this.radar2d?.windStride() : undefined,
             wantSwath: packOverlay && this.showSwath,
             wantColdPool: packOverlay && this.showColdPool,
             fieldMode:
@@ -2710,7 +2715,10 @@ export class App {
         ) {
           this.liveLastKind = "view";
           if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
-          if (packWinds) this.liveWindsAsk = now;
+          if (packWinds) {
+            this.liveWindsAsk = now;
+            this.liveWindStride = this.radar2d?.windStride() ?? 0;
+          }
           if (packOverlay) this.liveOverlayAsk = now;
           if (inspectDue && this.radar2d) {
             this.inspectSentGen = this.radar2d.inspectGeneration();
@@ -2730,22 +2738,27 @@ export class App {
     ) {
       // A map picked while paused still has to be drawn from the held state.
       const map = this.radar2d.nextMap(this.outputBucket(this.solver.time));
+      const windStride = this.radar2d.windStride();
+      // The barb mesh can change while paused too.
+      const winds = this.showSurfaceWinds && windStride !== this.liveWindStride;
       const inspectDue =
         this.radar2d.inspectGeneration() !== this.inspectSentGen;
       const probe = inspectDue ? this.radar2d.probeRequest() : null;
       const section = inspectDue ? this.radar2d.sectionRequest() : null;
       if (
-        (map || probe || section) &&
+        (map || winds || probe || section) &&
         this.ensureLive().view({
           wantVolume: false,
           map,
-          winds: false,
+          winds,
+          windStride,
           probe,
           section,
           mapDomain: this.radar2d.mapDomain(),
         })
       ) {
         this.inspectSentGen = this.radar2d.inspectGeneration();
+        if (winds) this.liveWindStride = windStride;
         this.liveLastKind = "view";
       }
     }
