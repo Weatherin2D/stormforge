@@ -18,18 +18,19 @@ import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { CP, LV, RV, esatFast, mixingRatio } from "./thermo";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
+import { sediment } from "./sediment";
 
 export const LF = 3.34e5;
 export const LS = LV + LF;
 const T0 = 273.15;
-const T_HOMOGENEOUS = 235.15;
+export const T_HOMOGENEOUS = 235.15;
 const CW = 4187;
 
-const NUCLEATION_START = -5;
-const MAX_NUCLEATED = 250e3;
-const CRYSTAL_MASS = 1e-12;
-const MAX_CRYSTAL_MASS = 9.4e-10;
-const RHO_I = 900;
+export const NUCLEATION_START = -5;
+export const MAX_NUCLEATED = 250e3;
+export const CRYSTAL_MASS = 1e-12;
+export const MAX_CRYSTAL_MASS = 9.4e-10;
+export const RHO_I = 900;
 const DROPLET_MASS = (Math.PI / 6) * 1000 * 20e-6 ** 3;
 
 /** Rime splinters per kg of rimed water (Hallett & Mossop). */
@@ -38,52 +39,52 @@ function splintering(tc: number): number {
   return tc >= -3 || tc <= -8 ? 0 : tc > -5 ? (-3 - tc) / 2 : (tc + 8) / 3;
 }
 
-const KA = 2.43e-2;
-const PSI = 2.26e-5;
-const NU = 1.51e-5;
-const SC = 0.6;
+export const KA = 2.43e-2;
+export const PSI = 2.26e-5;
+export const NU = 1.51e-5;
+export const SC = 0.6;
 
 export const N0S = 3e6;
 export const RHO_S = 100;
-const C_S = 152.93 * 0.01 ** 0.75;
-const D_S = 0.25;
-const GAMMA_3D = 2.5493;
-const GAMMA_4D = 8.285;
-const GAMMA_5D2 = 1.8712;
+export const C_S = 152.93 * 0.01 ** 0.75;
+export const D_S = 0.25;
+export const GAMMA_3D = 2.5493;
+export const GAMMA_4D = 8.285;
+export const GAMMA_5D2 = 1.8712;
 /**
  * Ice above this mixing ratio aggregates into snow (Lin / Rutledge ~1 g/kg).
  * Hail and graupel follow from a strong updraft, not a lowered gate.
  */
-const ICE_AUTOCONVERSION_THRESHOLD = 1.0e-3;
+export const ICE_AUTOCONVERSION_THRESHOLD = 1.0e-3;
 /** Excess ice converted per second. */
-const ICE_AUTOCONVERSION_RATE = 0.001;
+export const ICE_AUTOCONVERSION_RATE = 0.001;
 
 export const N0G = 4e4;
 export const RHO_G = 400;
-const CD = 0.6;
+export const CD = 0.6;
 export const N0R = 8e6;
 export const RHO_W = 1000;
-const BIGG_B = 100;
-const BIGG_A = 0.66;
-const GAMMA_45 = 11.6317;
-const GAMMA_35 = 3.3234;
-const GAMMA_275 = 1.6084;
+export const BIGG_B = 100;
+export const BIGG_A = 0.66;
+export const GAMMA_45 = 11.6317;
+export const GAMMA_35 = 3.3234;
+export const GAMMA_275 = 1.6084;
 /**
  * Rimed snow above this mixing ratio becomes graupel (classic ~0.6 g/kg).
  */
-const SNOW_TO_GRAUPEL_THRESHOLD = 6.0e-4;
-const SNOW_TO_GRAUPEL_RATE = 0.001;
+export const SNOW_TO_GRAUPEL_THRESHOLD = 6.0e-4;
+export const SNOW_TO_GRAUPEL_RATE = 0.001;
 
 export const N0H = 4e4;
 export const RHO_H = 900;
 const CI = 2106;
 /** Graupel in wet growth turns into hail on this time scale, s (Lin / MeteoLAB). */
-const HAIL_CONVERSION_TIME = 60;
+export const HAIL_CONVERSION_TIME = 60;
 /**
  * Graupel mixing ratio above which a strong updraft can recycle embryos into
  * hail even when the bulk wet-growth test is dry (unresolved lofting cycles).
  */
-const HAIL_RECYCLE_GRAUPEL = 1.5e-3;
+export const HAIL_RECYCLE_GRAUPEL = 1.5e-3;
 const HAIL_SAMPLE_VOLUME = 10;
 
 /** Saturation mixing ratio over ice. `tc` in °C, `p` in Pa. */
@@ -110,7 +111,7 @@ export function crystalSize(qi: number, n: number, rho: number): number {
   return Math.cbrt((6 * rho * qi) / (Math.PI * RHO_I * n));
 }
 
-const KOENIG_A1 = [
+export const KOENIG_A1 = [
   0.7939e-7, 0.7841e-6, 0.3369e-5, 0.4336e-5, 0.5285e-5, 0.3728e-5,
   0.1852e-5, 0.2991e-6, 0.4248e-6, 0.7434e-6, 0.1812e-5, 0.4394e-5,
   0.9145e-5, 0.1725e-4, 0.3348e-4, 0.1725e-4, 0.9175e-5, 0.4412e-5,
@@ -118,7 +119,7 @@ const KOENIG_A1 = [
   0.8573e-6, 0.7868e-6, 0.7192e-6, 0.6513e-6, 0.5956e-6, 0.5333e-6,
   0.4834e-6,
 ];
-const KOENIG_A2 = [
+export const KOENIG_A2 = [
   0.4006, 0.4831, 0.532, 0.5307, 0.5319, 0.5249, 0.4888, 0.3894, 0.4047,
   0.4318, 0.4771, 0.5183, 0.5463, 0.5651, 0.5813, 0.5655, 0.5478, 0.5203,
   0.4906, 0.4447, 0.4126, 0.396, 0.4149, 0.432, 0.4506, 0.4483, 0.446,
@@ -713,64 +714,7 @@ function saturationAdjustMixed(
 }
 
 /** Fall speed of a cloud-ice crystal, m/s (small, so a constant is enough). */
-const ICE_FALL_SPEED = 0.15;
-
-/**
- * Move one species down one substep. Returns nothing; surface loss goes to
- * `accum` in mm liquid equivalent.
- */
-function sediment(
-  grid: Grid3D,
-  f: SimFields,
-  field: Float32Array,
-  scratch: Float32Array,
-  dt: number,
-  accum: Float32Array | null,
-  speed: (value: number, rho: number, i: number, j: number, k: number) => number,
-  onGround?: (ij: number, q: number, rho: number, mm: number) => void,
-): void {
-  const { nx, ny, nz, dz } = grid;
-  const nxny = nx * ny;
-  scratch.fill(0);
-  for (let k = 0; k < nz; k++) {
-    const rho = f.rho0[k];
-    const kBase = k * nxny;
-    for (let j = 0; j < ny; j++) {
-      const jBase = kBase + j * nx;
-      for (let i = 0; i < nx; i++) {
-        const id = jBase + i;
-        const remain = field[id];
-        if (remain <= 0) continue;
-        const cells = Math.min(
-          48,
-          (speed(remain, rho, i, j, k) * dt) / Math.max(dz, 1),
-        );
-        if (cells <= 0) {
-          scratch[id] += remain;
-          continue;
-        }
-        const kDest = k - cells;
-        if (kDest <= 0) {
-          if (accum) {
-            const mm = remain * rho * dz;
-            const ij = i + j * nx;
-            accum[ij] += mm;
-            if (dt > 0) f.precipRate[ij] += (mm / dt) * 3600;
-            onGround?.(ij, remain, rho, mm);
-          }
-          continue;
-        }
-        const k0 = Math.floor(kDest);
-        const k1 = Math.min(nz - 1, k0 + 1);
-        const fz = kDest - k0;
-        const ij = i + j * nx;
-        scratch[ij + k0 * nxny] += remain * (1 - fz);
-        if (k1 !== k0) scratch[ij + k1 * nxny] += remain * fz;
-      }
-    }
-  }
-  field.set(scratch);
-}
+export const ICE_FALL_SPEED = 0.15;
 
 /** Extra crystals made by rime splintering and shattering raindrops. */
 function secondaryIce(
@@ -967,10 +911,10 @@ export function stepColdMicrophysics(
     dt,
     f.hailAccum,
     (q, rho) => hailFallSpeed(q, rho),
-    (ij, q, rho) => {
+    (ij, q, rho, _mm, share) => {
       const dMm = hailMaxDiameter(q, rho) * 1000;
       if (dMm > f.hailDiam[ij]) f.hailDiam[ij] = Math.min(150, dMm);
-      const stones = hailConcentration(q, rho) * grid.dz;
+      const stones = hailConcentration(q, rho) * grid.dz * share;
       if (stones > 0) f.hailCount[ij] += stones;
     },
   );

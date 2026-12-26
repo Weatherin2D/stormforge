@@ -1,0 +1,26 @@
+/* Weather read-out, thunder line and sound controls for the near-field rain, hail and thunder layer. */
+
+.sim-status {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  max-width: calc(100% - 24px);
+}
+
+.wx-hud {
+  color: var(--text);
+}
+
+.wx-hud:empty,
+.wx-hud[hidden] {
+  display: none;
+}
+
+.wx-hud--thunder {
+  flex-basis: 100%;
+  color: #f1dfa6;
+}
+
+.sim-layers__field input[type="range"] {
+  width: 100%;
+  accent-color: currentColor;
+}

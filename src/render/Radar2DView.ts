@@ -1,680 +1,346 @@
+import { MAP_PRODUCTS, MapProductId } from "../sim/mapProducts";
 import {
-  MAP_PRODUCTS,
-  MapProductId,
-  MapProductMeta,
-  paintLegend,
-} from "../sim/mapProducts";
-import {
-  CatalogView,
   VIEW_LEVEL_LABELS,
   VIEW_PROVENANCE_LABELS,
-  catalogStats,
   liveViewsByProduct,
-  searchCatalog,
 } from "../sim/viewCatalog";
-import { upsampleRgba } from "./upsampleRgba";
-import {
-  paintRealisticRadar,
-  radarRingStepKm,
-} from "./realisticRadar";
-import {
-  SurfaceWindSample,
-  windSpeedScale,
-} from "../sim/surfaceWinds";
-import { DrawnFront, FRONT_COLORS } from "../sim/synoptic";
-import type { LightningKind } from "../sim/FluidSolver";
 import type {
   ColumnProbe,
   ProbeRequest,
   SectionImage,
   SectionRequest,
-  SectionVariable,
 } from "../sim/inspect";
-import {
-  drawHodograph,
-  drawSkewT,
-  readCreatorCss,
-} from "../skewt/creator/creatorDraw";
-import { calcDiagnostics } from "../skewt/creator/creatorPhysics";
-import type { CreatorLevel } from "../skewt/creator/types";
-import { spdDirFromUv } from "../sim/thermo";
+import { formatSolarClock } from "../sim/SurfaceRadiation";
+import type { SurfaceWindSample } from "../sim/surfaceWinds";
+import type { DrawnFront } from "../sim/synoptic";
+import { traceContour } from "./map2d/contours";
+import { MapPane, type Cell, type MapShared, type MapStyle, type RadarStyle } from "./map2d/MapPane";
+import { MapSettings, readDisplay, type MapDisplay } from "./map2d/MapSettings";
+import { MAP_FONT, type LightningMark } from "./map2d/overlays";
+import { ProbePanel } from "./map2d/ProbePanel";
+import { isRadarProduct } from "./map2d/radarScan";
+import { SectionView } from "./map2d/SectionView";
+import { ViewBrowser, cleanUnits } from "./map2d/ViewBrowser";
 
-/** Instrument chrome colours — read from shared CSS tokens with fallbacks. */
-function instrumentColors(): {
-  bg: string;
-  bar: string;
-  grid: string;
-  gridStrong: string;
-  label: string;
-  text: string;
-} {
-  const s = getComputedStyle(document.documentElement);
-  const g = (n: string, fb: string) => s.getPropertyValue(n).trim() || fb;
-  return {
-    bg: g("--instrument-bg", "#0c1118"),
-    bar: g("--instrument-bar", "#0c1118"),
-    grid: g("--instrument-grid", "rgba(160,190,200,.12)"),
-    gridStrong: g("--instrument-grid-strong", "rgba(160,190,200,.24)"),
-    label: g("--instrument-label", "#8fa0b0"),
-    text: g("--text", "#e8eef6"),
-  };
+type Tool = "pan" | "probe" | "section";
+type Layer = "grid" | "contours" | "winds" | "showFronts" | "showLightning";
+type PaneCount = 1 | 2 | 4;
+
+interface GridInfo {
+  nx: number;
+  ny: number;
+  xExtent: number;
+  yExtent: number;
 }
 
-/** Fresh token snapshot for canvas draws. */
-const INST = {
-  get bg() {
-    return instrumentColors().bg;
-  },
-  get bar() {
-    return instrumentColors().bar;
-  },
-  get grid() {
-    return instrumentColors().grid;
-  },
-  get gridStrong() {
-    return instrumentColors().gridStrong;
-  },
-  get label() {
-    return instrumentColors().label;
-  },
-  get text() {
-    return instrumentColors().text;
-  },
-};
+interface Prefs {
+  panes: PaneCount;
+  products: MapProductId[];
+  style: MapStyle;
+  radarStyle: RadarStyle;
+  display: MapDisplay;
+  grid: boolean;
+  contours: boolean;
+  showFronts: boolean;
+  showLightning: boolean;
+}
+
+const PREFS_KEY = "stormforge.map2d.view.v1";
+const MAX_ZOOM = 24;
+/** Most wind barbs along one side. More would slow down every update. */
+const MAX_BARBS = 80;
+/** Screen distance between barbs when the mesh follows the zoom. */
+const AUTO_BARB_PX = 34;
+/** Storm, fuel, rotation, and ground: what a forecaster keeps open together. */
+const DEFAULT_PRODUCTS: MapProductId[] = ["refl", "cape", "wmax", "tsfc"];
 
 /**
- * Flat top-down map display — MeteoLAB instrument shell over the 3D view
- * (ibar + screen + side panel, Pivotal/RadarScope palettes, Cartesian grid / cursor readout).
+ * 2D maps: one, two, or four linked views of the same moment, with a list of
+ * every product, column probe, cross-section, and a replay of the run so far.
  */
 export class Radar2DView {
   readonly root: HTMLElement;
-  private canvas: HTMLCanvasElement;
-  private ctx: CanvasRenderingContext2D;
-  private titleEl: HTMLElement;
-  private unitsEl: HTMLElement;
-  private provenanceEl: HTMLElement;
-  private fieldProductEl: HTMLElement;
-  private fieldUnitsEl: HTMLElement;
-  private fieldLayerEl: HTMLElement;
-  private captionEl: HTMLElement;
-  private readoutEl: HTMLElement;
-  private legendBar: HTMLElement;
-  private legendTicks: HTMLElement;
-  private tabsEl: HTMLElement;
-  private pinnedEl: HTMLElement;
-  private searchInput: HTMLInputElement;
-  private searchResultsEl: HTMLElement;
-  private searchDetailEl: HTMLElement | null = null;
-  private aboutEl: HTMLElement;
-  private aboutBodyEl: HTMLElement;
-  private image: ImageData | null = null;
-  private nx = 0;
-  private ny = 0;
-  /** Domain width / depth in meters (for km grid + scale bar). */
-  private extentX = 50_000;
-  private extentY = 50_000;
-  private product: MapProductId = "refl";
+  private readonly shared: MapShared;
+  private readonly panes: MapPane[];
+  private readonly browser = new ViewBrowser();
+  private readonly section = new SectionView();
+  private readonly probe = new ProbePanel();
+  private readonly prefs = loadPrefs();
+  private readonly live = liveViewsByProduct();
+  private readonly aboutEl: HTMLElement;
+  private readonly sideEl: HTMLElement;
+  private readonly clockEl: HTMLElement;
+  private readonly cursorEl: HTMLElement;
+  private readonly scrub: HTMLInputElement;
+  private readonly playBtn: HTMLButtonElement;
+  private readonly liveBtn: HTMLButtonElement;
+  private count: PaneCount;
+  private active = 0;
+  private tool: Tool = "pan";
+  private domain: "parent" | "nest" = "parent";
+  private parentGrid: GridInfo = { nx: 1, ny: 1, xExtent: 1, yExtent: 1 };
+  private nestGridInfo: GridInfo | null = null;
+  private winds: SurfaceWindSample[] = [];
+  private fronts: DrawnFront[] = [];
+  private inspectGen = 0;
+  private recordedOnly = false;
+  private aboutOpen = false;
+  private settingsOpen = false;
+  private readonly settings: MapSettings;
+  private time = 0;
+  private hour = 0;
+  private playTimer = 0;
+  private frame = 0;
+  private dirtyBase = false;
+  private dirtyTop = false;
+  private readonly ro: ResizeObserver;
   private onProductChange: ((id: MapProductId) => void) | null = null;
   private onClose: (() => void) | null = null;
-  private ro: ResizeObserver | null = null;
-  /** When true, only reflectivity is available (batch review recordings). */
-  private recordedOnly = false;
-  private windsVisible = false;
-  private windSamples: SurfaceWindSample[] = [];
-  /** Fronts drawn on the map (normalized 0..1 map coordinates). */
-  private fronts: DrawnFront[] = [];
-  private lightning: { i: number; j: number; alpha: number; kind: LightningKind }[] = [];
-  private blitCanvas: HTMLCanvasElement | null = null;
-  private blitCtx: CanvasRenderingContext2D | null = null;
-  private upImage: ImageData | null = null;
-  /** Display samples per grid cell. 1 keeps the view pixelated. */
-  private detail = 2;
-  /** Polar PPI presentation of the current map image. */
-  private realisticRadar = false;
-  private polarImage: ImageData | null = null;
-  private captionProduct = "COLUMN-MAX REFLECTIVITY";
-  private captionUnits = "dBZ";
-  private onDetailChange: ((scale: number) => void) | null = null;
-  private detailVal: HTMLElement | null = null;
-  /** Zoom factor applied to the map image. */
-  private zoom = 1;
-  /** Pan offset in canvas display pixels. */
-  private panX = 0;
-  private panY = 0;
-  private isPanning = false;
-  private lastPointerX = 0;
-  private lastPointerY = 0;
-  private pointerMoved = false;
-  /** Cursor over the map in grid indices, or null when off-screen. */
-  private hover: { i: number; j: number } | null = null;
-  private pinned: Set<MapProductId> = new Set();
-  /** Live catalog entry for each implemented product, used for provenance. */
-  private readonly liveViews = liveViewsByProduct();
-  private searchHits: CatalogView[] = [];
-  private searchActive = -1;
-  private onDocPointerDown: ((e: PointerEvent) => void) | null = null;
-  private onKeyDown: ((e: KeyboardEvent) => void) | null = null;
-  private tool: "pan" | "probe" | "section" = "pan";
-  private domain: "parent" | "nest" = "parent";
-  private nestBox: { x0: number; y0: number; x1: number; y1: number } | null = null;
-  private parentGrid = { nx: 1, ny: 1, xExtent: 1, yExtent: 1 };
-  private nestGridInfo: { nx: number; ny: number; xExtent: number; yExtent: number } | null = null;
-  private pin: { i: number; j: number } | null = null;
-  private secA: { i: number; j: number } | null = null;
-  private secB: { i: number; j: number } | null = null;
-  private sectionVar: SectionVariable = "refl";
-  private inspectGen = 0;
-  private seriesKey = "";
-  private series: { t: number; dbz: number; w: number; rain: number }[] = [];
-  private columnEl!: HTMLElement;
-  private columnStats!: HTMLElement;
-  private skewCanvas!: HTMLCanvasElement;
-  private hodoCanvas!: HTMLCanvasElement;
-  private sparkCanvas!: HTMLCanvasElement;
-  private sectionStrip!: HTMLElement;
-  private sectionLenEl!: HTMLElement;
-  private curtainCanvas!: HTMLCanvasElement;
-
-  private static readonly PIN_KEY = "stormforge.map2d.pins.v3";
-  /** Older pin stores are discarded so the view starts with no stars. */
-  private static readonly LEGACY_PIN_KEYS = [
-    "stormforge.map2d.pins.v1",
-    "stormforge.map2d.pins.v2",
-  ];
-  /** Products pinned by default; everything else starts hidden. */
-  private static readonly DEFAULT_PINNED: MapProductId[] = [
-    "refl",
-    "cape",
-    "mucape",
-    "shear06",
-    "tsfc",
-    "td",
-    "rh",
-    "vis",
-    "ctop",
-    "snowaccum",
-    "hailaccum",
-    "hailsize",
-  ];
-
-  private static readonly PRODUCT_ORDER: MapProductId[] = [
-    "refl",
-    "refl1k",
-    "echotop",
-    "vil",
-    "precip",
-    "paccum",
-    "snowaccum",
-    "hailaccum",
-    "preciptype",
-    "graupel",
-    "snowice",
-    "hailsize",
-    "doppler",
-    "ltg",
-    "cape",
-    "cin",
-    "cape03",
-    "lcl",
-    "lfc",
-    "el",
-    "frz",
-    "pwat",
-    "tsfc",
-    "elev",
-    "slope",
-    "aspect",
-    "orog",
-    "sst",
-    "coast",
-    "wkind",
-    "soilm",
-    "vegc",
-    "albedo",
-    "rough",
-    "td",
-    "rh",
-    "thetae",
-    "t500",
-    "t700",
-    "t850",
-    "t925",
-    "td500",
-    "td700",
-    "td850",
-    "td925",
-    "psfc",
-    "mslp",
-    "wspd",
-    "wdir",
-    "w850",
-    "w3k",
-    "wmax",
-    "shear01",
-    "shear03",
-    "shear06",
-    "conv",
-    "div",
-    "vort",
-    "mconv",
-    "uh25",
-    "scp",
-    "stp",
-    "ehi",
-    "ship",
-    "mburst",
-    "cfr",
-    "clwc",
-    "lwp",
-    "ctop",
-    "cbase",
-    "vis",
-    "ir",
-    "mlcape",
-    "mucape",
-    "li",
-    "showalter",
-    "kindex",
-    "totaltotals",
-    "lapse700500",
-    "lapse03",
-    "wbz",
-    "convtemp",
-    "dcape",
-    "capeshear",
-    "dptdep",
-    "qsfc",
-    "mixratio",
-    "mflux",
-    "dryint",
-    "blrh",
-    "wetbulb",
-    "evappot",
-    "cice",
-    "iwp",
-    "cttemp",
-    "cdepth",
-    "overshoot",
-    "ctdiv",
-    "downdraft",
-    "w925",
-    "w700",
-    "w500",
-    "w300",
-    "w200",
-    "omega",
-    "shear08",
-    "srh01",
-    "srh03",
-    "srw",
-    "brn",
-    "llj",
-    "ulj",
-    "ucomp",
-    "vcomp",
-    "virga",
-    "vildensity",
-    "hydrometeor",
-    "rainrate",
-    "snowrate",
-    "z500",
-    "thickness",
-    "tropopause",
-    "vortadv",
-    "coldpool",
-    "pgrad",
-    "tgrad",
-    "tdgrad",
-    "theta",
-    "tv",
-    "density",
-    "n2",
-    "tempadv",
-    "absvort",
-    "bunkers",
-    "charge",
-    "chargepos",
-    "chargeneg",
-    "hailconc",
-    "anvil",
-    "optdepth",
-    "solarinc",
-    "olr",
-    "gustpot",
-    "stormmot",
-    "lpi",
-    "cfl",
-    "horyort",
-    "dryline",
-    "gustfront",
-    "cipot",
-    "precipeff",
-    "fallspd",
-    "thundel",
-    "energybal",
-    "staticstab",
-    "efield",
-    "seabreeze",
-    "outflow",
-    "boundary",
-    "hailrate",
-    "evapcool",
-    "runoff",
-    "dropSize",
-    "derecho",
-    "bowecho",
-    "stormmode",
-    "frontogen",
-    "pv",
-    "et",
-    "masserr",
-  ];
+  private onWinds: ((on: boolean) => void) | null = null;
 
   constructor(host: HTMLElement) {
+    this.count = this.prefs.panes;
+    this.shared = {
+      nx: 1,
+      ny: 1,
+      extentX: 50_000,
+      extentY: 50_000,
+      zoom: 1,
+      centerX: 0.5,
+      centerY: 0.5,
+      style: this.prefs.style,
+      radarStyle: this.prefs.radarStyle,
+      display: this.prefs.display,
+      barbStride: 1,
+      grid: this.prefs.grid,
+      winds: false,
+      contours: this.prefs.contours,
+      showFronts: this.prefs.showFronts,
+      showLightning: this.prefs.showLightning,
+      south: false,
+      pointer: null,
+      pin: null,
+      secA: null,
+      secB: null,
+      coast: [],
+      nestBox: null,
+      inNest: false,
+      lightning: [],
+      replay: null,
+    };
+    this.settings = new MapSettings(this.shared.display);
+    this.settings.onChange = () => this.restyle();
+    this.panes = [0, 1, 2, 3].map(() => new MapPane(this.shared));
+    this.panes.forEach((p, i) => p.setProduct(this.prefs.products[i]));
+
     this.root = document.createElement("div");
-    this.root.className = "radar2d-panel instrument-overlay hidden";
-    this.root.dataset.theme = "dark";
+    this.root.className = "map2d hidden";
     this.root.innerHTML = `
-      <header class="ibar">
-        <span class="ibar__name">STORMFORGE · MAPS 2D</span>
-        <span class="ibar__sep"></span>
-        <div class="ibar__tools" role="group" aria-label="Map tool">
-          <button type="button" class="btn tool-btn active" data-tool="pan">Pan</button>
-          <button type="button" class="btn tool-btn" data-tool="probe" title="Click a cell for its sounding">Probe</button>
-          <button type="button" class="btn tool-btn" data-tool="section" title="Click two cells for a vertical slice">Section</button>
-          <button type="button" class="btn" id="map2d-clear" title="Clear the probe and the cross-section">Clear</button>
+      <div class="map2d__tools" role="toolbar" aria-label="Map tools">
+        <button type="button" class="map2d__browse" id="map2d-browse" aria-expanded="false">Views</button>
+        <div class="seg" role="group" aria-label="Pointer tool">
+          <button type="button" class="tool-btn active" data-tool="pan" title="Drag to move, scroll to zoom, double-click to fit">Move</button>
+          <button type="button" class="tool-btn" data-tool="probe" title="Click a point for its sounding">Probe</button>
+          <button type="button" class="tool-btn" data-tool="section" title="Click two points for a vertical slice">Cross-section</button>
         </div>
-        <div class="ibar__tools hidden" id="map2d-domain" role="group" aria-label="Map domain">
-          <button type="button" class="btn domain-btn active" data-domain="parent">Parent</button>
-          <button type="button" class="btn domain-btn" data-domain="nest">Nest</button>
+        <div class="seg" role="group" aria-label="Number of maps">
+          <button type="button" data-panes="1" title="One map">${paneIcon(1)}</button>
+          <button type="button" data-panes="2" title="Two maps">${paneIcon(2)}</button>
+          <button type="button" data-panes="4" title="Four maps">${paneIcon(4)}</button>
         </div>
-        <span class="ibar__fields">
-          <span>PRODUCT <b id="map2d-field-product">Column-max reflectivity</b></span>
-          <span>UNITS <b id="map2d-field-units">dBZ</b></span>
-          <span>LAYER <b id="map2d-field-layer">—</b></span>
-        </span>
-        <button type="button" class="btn ibar__snap" title="Save the map screen as a PNG">Snapshot</button>
-        <button type="button" class="btn ibar__close" title="Back to 3D (Esc)">Close <span class="kbd">Esc</span></button>
-      </header>
-      <div class="instrument__body">
-        <div class="instrument__screen radar2d-canvas-wrap">
-          <canvas id="radar2d-canvas"></canvas>
-          <div class="map2d-section hidden" id="map2d-section">
-            <div class="map2d-section-bar">
-              <span id="map2d-section-len">0 km</span>
-              <button type="button" class="btn sec-var active" data-sec="refl">Refl</button>
-              <button type="button" class="btn sec-var" data-sec="thetae">θe</button>
-              <button type="button" class="btn sec-var" data-sec="w">w</button>
-            </div>
-            <canvas id="map2d-curtain"></canvas>
-          </div>
-          <div class="screen-caption" id="map2d-caption">
-            <span>COLUMN-MAX REFLECTIVITY</span>
-            <span>CARTESIAN · N ↑</span>
-          </div>
-          <div class="map2d-compass" aria-hidden="true">
-            <span class="n">N</span>
-            <span class="e">E</span>
-            <span class="s">S</span>
-            <span class="w">W</span>
+        <div class="seg" role="group" aria-label="Map style">
+          <button type="button" data-style="gates" title="Range gates and beams, as a radar records them">Gates</button>
+          <button type="button" data-style="smooth" title="Smooth between cells. Cell centres keep their exact value">Smooth</button>
+          <button type="button" data-style="cells" title="Show each simulation cell">Cells</button>
+        </div>
+        <div class="map2d__layers" role="group" aria-label="Map layers">
+          <button type="button" data-layer="contours">Contours</button>
+          <button type="button" data-layer="winds" title="Surface wind barbs in knots">Wind</button>
+          <button type="button" data-layer="showFronts">Fronts</button>
+          <button type="button" data-layer="showLightning">Lightning</button>
+          <button type="button" data-layer="grid">Grid</button>
+        </div>
+        <div class="seg hidden" id="map2d-domain" role="group" aria-label="Map area">
+          <button type="button" class="active" data-domain="parent">Whole area</button>
+          <button type="button" data-domain="nest">Nest</button>
+        </div>
+        <span class="map2d__cursor" id="map2d-cursor"></span>
+        <button type="button" id="map2d-settings-btn" aria-expanded="false" title="Wind barb mesh and radar imagery">Map settings</button>
+        <button type="button" id="map2d-about-btn" aria-expanded="false" title="What this view shows and how it is worked out">About</button>
+        <button type="button" id="map2d-save" title="Save the open maps as a PNG">Save image</button>
+      </div>
+      <div class="map2d__body">
+        <div class="map2d__main">
+          <div class="map2d__panes" id="map2d-panes"></div>
+          <div class="map2d__time">
+            <button type="button" class="icon-btn" id="map2d-play" aria-label="Play the replay">${PLAY}</button>
+            <input id="map2d-scrub" type="range" min="0" max="0" value="0" step="1" aria-label="Replay time" />
+            <output class="map2d__clock" id="map2d-clock"></output>
+            <button type="button" id="map2d-live" class="map2d__live on">Live</button>
           </div>
         </div>
-        <aside class="instrument__side">
-          <section class="psec">
-            <h3 class="psec__title">Product</h3>
-            <div class="map2d-search">
-              <input id="map2d-search" type="search" placeholder="Search views…" autocomplete="off" spellcheck="false" aria-label="Search 2D views" aria-controls="map2d-search-results" aria-expanded="false" />
-              <div class="map2d-results hidden" id="map2d-search-results" role="listbox" aria-label="2D view catalog"></div>
-            </div>
-            <div class="map2d-pinned" id="map2d-pinned" style="display:none"></div>
-            <div class="map2d-tabs" id="map2d-tabs"></div>
-            <div class="stat map2d-product-stat">
-              <span class="radar2d-title">Column-max reflectivity</span>
-              <span class="unit radar2d-units">dBZ</span>
-            </div>
-            <span class="map2d-provenance" id="map2d-provenance"></span>
-          </section>
-          <section class="psec">
-            <h3 class="psec__title">Scale</h3>
-            <div class="colorbar">
-              <div class="colorbar__bar radar-legend-bar"></div>
-              <div class="colorbar__ticks radar-legend-ticks"><span>5</span><span>30</span><span>50</span><span>70</span></div>
-            </div>
-            <label class="map2d-detail">
-              View detail
-              <input id="map2d-detail" type="range" min="1" max="4" step="1" value="2" />
-              <span id="map2d-detail-val">2×</span>
-            </label>
-            <label class="map2d-realistic">
-              <input id="map2d-realistic" type="checkbox" />
-              Realistic radar display
-            </label>
-          </section>
-          <section class="psec">
-            <h3 class="psec__title">Cursor</h3>
-            <dl class="kv" id="map2d-readout"></dl>
-          </section>
-          <section class="psec map2d-column hidden" id="map2d-column">
-            <h3 class="psec__title">Column</h3>
-            <p class="map2d-column-hint">Numbers match the maps. The chart uses the sounding editor’s parcel.</p>
-            <dl class="kv" id="map2d-column-stats"></dl>
-            <canvas id="map2d-skewt" class="map2d-chart"></canvas>
-            <canvas id="map2d-hodo" class="map2d-chart"></canvas>
-            <canvas id="map2d-spark" class="map2d-spark"></canvas>
-          </section>
-          <details class="map2d-about group" id="map2d-about" open>
-            <summary><span class="group__title">About this view</span></summary>
-            <div class="map2d-about-body group__body" id="map2d-about-body"></div>
-          </details>
+        <aside class="map2d__side hidden" aria-label="Details">
+          <button type="button" class="icon-btn map2d__side-close" aria-label="Close details">×</button>
+          <section class="map-about hidden" id="map2d-about"></section>
         </aside>
       </div>
     `;
     host.appendChild(this.root);
-    this.canvas = this.root.querySelector("#radar2d-canvas") as HTMLCanvasElement;
-    this.ctx = this.canvas.getContext("2d", { alpha: false })!;
-    this.ctx.imageSmoothingEnabled = false;
-    this.canvas.addEventListener("wheel", (e) => this.onCanvasWheel(e), {
-      passive: false,
-    });
-    this.canvas.addEventListener("pointerdown", (e) => this.onCanvasPointerDown(e));
-    this.canvas.addEventListener("pointermove", (e) => this.onCanvasPointerMove(e));
-    this.canvas.addEventListener("pointerup", (e) => this.onCanvasPointerUp(e));
-    this.canvas.addEventListener("pointerleave", (e) => {
-      this.onCanvasPointerUp(e, true);
-      this.hover = null;
-      this.renderReadout();
-      this.draw();
-    });
-    this.canvas.addEventListener("pointercancel", (e) => this.onCanvasPointerUp(e));
-    this.titleEl = this.root.querySelector(".radar2d-title") as HTMLElement;
-    this.unitsEl = this.root.querySelector(".radar2d-units") as HTMLElement;
-    this.fieldProductEl = this.root.querySelector(
-      "#map2d-field-product",
-    ) as HTMLElement;
-    this.fieldUnitsEl = this.root.querySelector(
-      "#map2d-field-units",
-    ) as HTMLElement;
-    this.fieldLayerEl = this.root.querySelector(
-      "#map2d-field-layer",
-    ) as HTMLElement;
-    this.captionEl = this.root.querySelector("#map2d-caption") as HTMLElement;
-    this.readoutEl = this.root.querySelector("#map2d-readout") as HTMLElement;
-    this.provenanceEl = this.root.querySelector(
-      "#map2d-provenance",
-    ) as HTMLElement;
-    this.legendBar = this.root.querySelector(
-      ".radar-legend-bar",
-    ) as HTMLElement;
-    this.legendTicks = this.root.querySelector(
-      ".radar-legend-ticks",
-    ) as HTMLElement;
-    this.tabsEl = this.root.querySelector("#map2d-tabs") as HTMLElement;
-    this.pinnedEl = this.root.querySelector("#map2d-pinned") as HTMLElement;
-    this.searchInput = this.root.querySelector("#map2d-search") as HTMLInputElement;
-    this.searchResultsEl = this.root.querySelector(
-      "#map2d-search-results",
-    ) as HTMLElement;
-    this.aboutEl = this.root.querySelector("#map2d-about") as HTMLElement;
-    this.aboutBodyEl = this.root.querySelector(
-      "#map2d-about-body",
-    ) as HTMLElement;
-    this.columnEl = this.root.querySelector("#map2d-column") as HTMLElement;
-    this.columnStats = this.root.querySelector("#map2d-column-stats") as HTMLElement;
-    this.skewCanvas = this.root.querySelector("#map2d-skewt") as HTMLCanvasElement;
-    this.hodoCanvas = this.root.querySelector("#map2d-hodo") as HTMLCanvasElement;
-    this.sparkCanvas = this.root.querySelector("#map2d-spark") as HTMLCanvasElement;
-    this.sectionStrip = this.root.querySelector("#map2d-section") as HTMLElement;
-    this.sectionLenEl = this.root.querySelector("#map2d-section-len") as HTMLElement;
-    this.curtainCanvas = this.root.querySelector("#map2d-curtain") as HTMLCanvasElement;
-    this.root.querySelector(".ibar__tools")?.addEventListener("click", (e) => {
-      const btn = (e.target as HTMLElement).closest("button");
-      if (!btn || (btn as HTMLButtonElement).disabled) return;
-      const tool = btn.getAttribute("data-tool");
-      if (tool === "pan" || tool === "probe" || tool === "section") {
-        this.setTool(tool);
-      }
-      if (btn.id === "map2d-clear") this.clearInspect();
-    });
-    this.root.querySelector("#map2d-domain")?.addEventListener("click", (e) => {
-      const btn = (e.target as HTMLElement).closest("button[data-domain]");
-      if (!btn) return;
-      const domain = btn.getAttribute("data-domain");
-      if (domain !== "parent" && domain !== "nest") return;
-      this.useDomain(domain);
-    });
-    this.sectionStrip.addEventListener("click", (e) => {
-      const btn = (e.target as HTMLElement).closest("button[data-sec]");
-      if (!btn) return;
-      const variable = btn.getAttribute("data-sec");
-      if (variable !== "refl" && variable !== "thetae" && variable !== "w") return;
-      if (variable === this.sectionVar) return;
-      this.sectionVar = variable;
+    const q = <T extends HTMLElement>(s: string) => this.root.querySelector(s) as T;
+    q(".map2d__body").prepend(this.browser.root);
+    q("#map2d-panes").append(...this.panes.map((p) => p.root));
+    q("#map2d-panes").after(this.section.root);
+    this.sideEl = q(".map2d__side");
+    this.sideEl.append(this.settings.root, this.probe.root);
+    this.aboutEl = q("#map2d-about");
+    this.clockEl = q("#map2d-clock");
+    this.cursorEl = q("#map2d-cursor");
+    this.scrub = q<HTMLInputElement>("#map2d-scrub");
+    this.playBtn = q<HTMLButtonElement>("#map2d-play");
+    this.liveBtn = q<HTMLButtonElement>("#map2d-live");
+
+    this.bindToolbar();
+    this.panes.forEach((p, i) => this.bindPane(p, i));
+    this.browser.onPick = (id) => this.chooseProduct(id);
+    this.section.onVariable = () => {
       this.inspectGen++;
-      for (const el of this.sectionStrip.querySelectorAll(".sec-var")) {
-        el.classList.toggle("active", el.getAttribute("data-sec") === variable);
-      }
-    });
-    this.loadPins();
-    this.buildTabs();
-    this.renderReadout();
-
-    const stats = catalogStats();
-    this.searchInput.placeholder =
-      `Search ${stats.total} views — ${stats.live} live, ${stats.planned} planned…`;
-
-    this.searchInput.addEventListener("focus", () => this.openSearch());
-    this.searchInput.addEventListener("input", () => {
-      this.openSearch();
-      this.renderSearch();
-    });
-    this.searchInput.addEventListener("keydown", (e) =>
-      this.onSearchKeyDown(e),
-    );
-    this.searchResultsEl.addEventListener("click", (e) =>
-      this.onSearchClick(e),
-    );
-    this.searchResultsEl.addEventListener("pointerover", (e) => {
-      const row = (e.target as HTMLElement).closest(
-        ".map2d-result",
-      ) as HTMLElement | null;
-      if (!row) return;
-      const idx = Number(row.dataset.index);
-      if (!Number.isFinite(idx) || idx === this.searchActive) return;
-      this.setSearchActive(idx, false);
-    });
-
-    this.onDocPointerDown = (e: PointerEvent) => {
-      const t = e.target as Node | null;
-      if (!t) return;
-      if (this.searchInput.contains(t) || this.searchResultsEl.contains(t)) {
-        return;
-      }
-      this.closeSearch();
     };
-    document.addEventListener("pointerdown", this.onDocPointerDown);
-
-    this.onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (this.root.classList.contains("hidden")) return;
-      if (!this.searchResultsEl.classList.contains("hidden")) {
-        this.closeSearch();
-        this.searchInput.blur();
-        e.preventDefault();
-        return;
-      }
-      e.preventDefault();
-      this.onClose?.();
+    this.section.onClose = () => {
+      this.shared.secA = null;
+      this.shared.secB = null;
+      this.section.show(false);
+      this.inspectGen++;
+      this.redraw();
     };
     window.addEventListener("keydown", this.onKeyDown);
-
-    this.root.querySelector(".ibar__close")!.addEventListener("click", () => {
-      this.onClose?.();
-    });
-    this.root.querySelector(".ibar__snap")!.addEventListener("click", () => {
-      this.snapshot();
-    });
-
-    this.tabsEl.addEventListener("click", (e) => {
-      const pin = (e.target as HTMLElement).closest(".map2d-pin") as HTMLElement | null;
-      if (pin) {
-        const btn = pin.closest("button[data-product]") as HTMLButtonElement | null;
-        if (!btn) return;
-        const id = btn.dataset.product as MapProductId;
-        this.togglePin(id);
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      const btn = (e.target as HTMLElement).closest(
-        "button[data-product]",
-      ) as HTMLButtonElement | null;
-      if (!btn || btn.disabled) return;
-      const id = btn.dataset.product as MapProductId;
-      this.setProduct(id);
-      this.onProductChange?.(id);
-    });
-
-    this.pinnedEl.addEventListener("click", (e) => {
-      const btn = (e.target as HTMLElement).closest(
-        ".map2d-pinned-btn",
-      ) as HTMLButtonElement | null;
-      if (!btn) return;
-      const id = btn.dataset.product as MapProductId;
-      if (!id) return;
-      this.setProduct(id);
-      this.onProductChange?.(id);
-    });
-
-    this.applyMeta(MAP_PRODUCTS.refl);
-
-    this.detailVal = this.root.querySelector("#map2d-detail-val");
-    const detailInput = this.root.querySelector(
-      "#map2d-detail",
-    ) as HTMLInputElement;
-    detailInput.addEventListener("input", () => {
-      const next = Math.max(1, Math.min(4, Number(detailInput.value) || 1));
-      this.detail = next;
-      if (this.detailVal) this.detailVal.textContent = `${next}×`;
-      this.canvas.style.imageRendering = this.detail <= 1 ? "pixelated" : "auto";
-      this.draw();
-      this.onDetailChange?.(next);
-    });
-
-    const realisticInput = this.root.querySelector(
-      "#map2d-realistic",
-    ) as HTMLInputElement;
-    this.realisticRadar = this.readRealisticPref();
-    realisticInput.checked = this.realisticRadar;
-    realisticInput.addEventListener("change", () => {
-      this.realisticRadar = realisticInput.checked;
-      this.writeRealisticPref(this.realisticRadar);
-      this.refreshCaption();
-      this.draw();
-    });
-
     this.ro = new ResizeObserver(() => this.layout());
-    this.ro.observe(this.root.querySelector(".instrument__screen") as HTMLElement);
+    this.ro.observe(q("#map2d-panes"));
+    this.ro.observe(this.section.root);
+    this.syncButtons();
+    this.applyPanes();
+    this.renderAbout();
   }
+
+  // -- Wiring ------------------------------------------------------------------
+
+  private bindToolbar(): void {
+    this.root.querySelector(".map2d__tools")!.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest("button");
+      if (!btn || btn.disabled) return;
+      const d = btn.dataset;
+      if (d.tool) this.setTool(d.tool as Tool);
+      else if (d.panes) this.setPanes(Number(d.panes) as PaneCount);
+      else if (d.style) {
+        if (isRadarProduct(this.getProduct())) this.shared.radarStyle = d.style as RadarStyle;
+        else this.shared.style = d.style as MapStyle;
+        this.restyle();
+      } else if (d.layer) this.toggleLayer(d.layer as Layer);
+      else if (d.domain) this.useDomain(d.domain as "parent" | "nest");
+      else if (btn.id === "map2d-about-btn") {
+        this.aboutOpen = !this.aboutOpen;
+        this.settingsOpen = false;
+        this.syncSide();
+      } else if (btn.id === "map2d-settings-btn") {
+        this.settingsOpen = !this.settingsOpen;
+        this.aboutOpen = false;
+        this.syncSide();
+      } else if (btn.id === "map2d-save") this.saveImage();
+      else if (btn.id === "map2d-browse") this.toggleBrowser();
+    });
+    this.root.querySelector(".map2d__side-close")!.addEventListener("click", () => {
+      this.aboutOpen = false;
+      this.settingsOpen = false;
+      if (this.shared.pin) {
+        this.shared.pin = null;
+        this.inspectGen++;
+      }
+      this.syncSide();
+      this.redraw();
+    });
+    this.scrub.addEventListener("input", () => {
+      // Stopping redraws the timeline, which moves the handle back.
+      const index = Number(this.scrub.value);
+      this.stopPlay();
+      this.seek(index);
+    });
+    this.playBtn.addEventListener("click", () => {
+      if (this.playTimer) this.stopPlay();
+      else this.startPlay();
+    });
+    this.liveBtn.addEventListener("click", () => this.goLive());
+  }
+
+  private bindPane(pane: MapPane, index: number): void {
+    const el = pane.view;
+    let from: { x: number; y: number } | null = null;
+    let moved = false;
+    pane.root.addEventListener("pointerdown", () => this.setActive(index), true);
+    pane.root.querySelector(".map-pane__title")!.addEventListener("click", () => {
+      this.toggleBrowser(true);
+      this.browser.focusSearch();
+    });
+    el.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const step = Math.min(1.5, Math.exp(Math.abs(e.deltaY) * 0.0016));
+      this.zoomAt(pane, e.clientX, e.clientY, e.deltaY < 0 ? step : 1 / step);
+    }, { passive: false });
+    el.addEventListener("dblclick", () => {
+      if (this.tool !== "pan") return;
+      this.shared.zoom = 1;
+      this.shared.centerX = 0.5;
+      this.shared.centerY = 0.5;
+      this.redraw();
+    });
+    el.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      from = { x: e.clientX, y: e.clientY };
+      moved = false;
+      el.setPointerCapture(e.pointerId);
+    });
+    el.addEventListener("pointermove", (e) => {
+      this.shared.pointer = pane.locate(e.clientX, e.clientY);
+      if (from) {
+        const dx = e.clientX - from.x;
+        const dy = e.clientY - from.y;
+        if (moved || Math.hypot(dx, dy) > 3) {
+          moved = true;
+          const box = pane.box();
+          // Start from where the map really is, not from a centre past its edge.
+          const r = el.getBoundingClientRect();
+          this.shared.centerX = (r.width / 2 - box.x - dx) / box.w;
+          this.shared.centerY = (r.height / 2 - box.y - dy) / box.h;
+          from = { x: e.clientX, y: e.clientY };
+          this.dirtyBase = true;
+        }
+      }
+      this.dirtyTop = true;
+      this.schedule();
+    });
+    const end = (e: PointerEvent) => {
+      const click = from && !moved && e.type === "pointerup";
+      from = null;
+      if (!click) return;
+      this.shared.pointer = pane.locate(e.clientX, e.clientY);
+      const cell = this.pointerCell();
+      if (cell) this.placePoint(cell);
+    };
+    el.addEventListener("pointerup", end);
+    el.addEventListener("pointercancel", end);
+    el.addEventListener("pointerleave", () => {
+      this.shared.pointer = null;
+      this.dirtyTop = true;
+      this.schedule();
+    });
+  }
+
+  private readonly onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key !== "Escape" || e.defaultPrevented) return;
+    if (this.root.classList.contains("hidden")) return;
+    e.preventDefault();
+    if (this.browser.clearSearch()) return;
+    if (this.root.classList.contains("browsing")) this.toggleBrowser(false);
+    else this.onClose?.();
+  };
 
   setOnProductChange(cb: (id: MapProductId) => void): void {
     this.onProductChange = cb;
@@ -684,590 +350,414 @@ export class Radar2DView {
     this.onClose = cb;
   }
 
-  setOnDetailChange(cb: (scale: number) => void): void {
-    this.onDetailChange = cb;
+  /** The Wind button. The app owns that setting because the 3D view shares it. */
+  setOnWindsToggle(cb: (on: boolean) => void): void {
+    this.onWinds = cb;
   }
 
-  getDetail(): number {
-    return this.detail;
+  // -- Views shown ---------------------------------------------------------------
+
+  private visiblePanes(): MapPane[] {
+    return this.panes.slice(0, this.recordedOnly ? 1 : this.count);
   }
 
-  private openSearch(): void {
-    this.renderSearch();
-    this.searchResultsEl.classList.remove("hidden");
-    this.searchInput.setAttribute("aria-expanded", "true");
+  private setPanes(count: PaneCount): void {
+    this.count = count;
+    if (this.active >= count) this.setActive(0);
+    this.applyPanes();
+    this.syncButtons();
+    this.savePrefs();
+    // A map that was closed may be behind the replay or the live picture.
+    for (const p of this.visiblePanes()) this.showMoment(p);
+    this.layout();
   }
 
-  private closeSearch(): void {
-    this.searchResultsEl.classList.add("hidden");
-    this.searchInput.setAttribute("aria-expanded", "false");
-    this.searchActive = -1;
-    this.searchDetailEl = null;
+  private applyPanes(): void {
+    const n = this.visiblePanes().length;
+    const host = this.root.querySelector("#map2d-panes") as HTMLElement;
+    host.dataset.count = String(n);
+    this.panes.forEach((p, i) => {
+      p.root.classList.toggle("hidden", i >= n);
+      p.root.classList.toggle("active", n > 1 && i === this.active);
+    });
   }
 
-  private renderSearch(): void {
-    if (!this.searchResultsEl) return;
-    this.searchHits = searchCatalog(this.searchInput.value);
-    const stats = catalogStats();
-    const q = this.searchInput.value.trim();
-    this.searchResultsEl.innerHTML = "";
-
-    const head = document.createElement("div");
-    head.className = "map2d-search-head";
-    head.textContent = q
-      ? `${this.searchHits.length} match${this.searchHits.length === 1 ? "" : "es"} for “${q}” · ${stats.live} live / ${stats.planned} planned in the catalog`
-      : `Showing ${this.searchHits.length} of ${stats.total} views · ${stats.live} live, ${stats.planned} planned — type to narrow`;
-    this.searchResultsEl.appendChild(head);
-
-    const list = document.createElement("div");
-    list.className = "map2d-result-list";
-    if (this.searchHits.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "map2d-search-empty";
-      empty.textContent =
-        "No catalog view matches. Try CAPE, shear, cloud base, reflectivity, satellite, or vorticity.";
-      list.appendChild(empty);
-    } else {
-      this.searchHits.forEach((view, index) => {
-        list.appendChild(this.buildSearchRow(view, index));
-      });
-    }
-    this.searchResultsEl.appendChild(list);
-
-    const detail = document.createElement("div");
-    detail.className = "map2d-search-detail";
-    this.searchDetailEl = detail;
-    this.searchResultsEl.appendChild(detail);
-    this.searchActive = -1;
-    if (this.searchHits.length > 0) this.setSearchActive(0, false);
-  }
-
-  private buildSearchRow(view: CatalogView, index: number): HTMLElement {
-    const row = document.createElement("div");
-    row.className = "map2d-result";
-    row.dataset.index = String(index);
-    row.dataset.viewId = view.id;
-    row.setAttribute("role", "option");
-    row.setAttribute("aria-selected", "false");
-    const blocked =
-      !!view.productId && this.recordedOnly && view.productId !== "refl";
-    if (blocked) row.classList.add("blocked");
-
-    const top = document.createElement("div");
-    top.className = "map2d-result-top";
-    const label = document.createElement("span");
-    label.className = "map2d-result-label";
-    label.textContent = view.label;
-    top.appendChild(label);
-
-    const actions = document.createElement("span");
-    actions.className = "map2d-result-actions";
-    if (view.productId) {
-      const isPinned = this.pinned.has(view.productId);
-      const pin = document.createElement("button");
-      pin.type = "button";
-      pin.className = "map2d-result-pin";
-      pin.dataset.pinProduct = view.productId;
-      pin.title = isPinned ? "Unpin from top bar" : "Pin to top bar";
-      pin.setAttribute(
-        "aria-label",
-        `${isPinned ? "Unpin" : "Pin"} ${view.label} ${isPinned ? "from" : "to"} the top bar`,
-      );
-      pin.setAttribute("aria-pressed", String(isPinned));
-      pin.textContent = isPinned ? "★" : "☆";
-      if (blocked) {
-        pin.disabled = true;
-        pin.title = "Only reflectivity is recorded in batch review";
-      }
-      actions.appendChild(pin);
-    }
-    top.appendChild(actions);
-    row.appendChild(top);
-
-    const badges = document.createElement("span");
-    badges.className = "map2d-result-badges";
-    badges.appendChild(
-      this.badge(
-        VIEW_PROVENANCE_LABELS[view.provenance],
-        `prov-${view.provenance}`,
-      ),
-    );
-    badges.appendChild(this.badge(view.level, "level"));
-    badges.appendChild(this.badge(view.units, "units"));
-    if (blocked) badges.appendChild(this.badge("Reflectivity only", "blocked"));
-    else if (view.productId) badges.appendChild(this.badge("Live", "live"));
-    else badges.appendChild(this.badge("Planned", "planned"));
-    row.appendChild(badges);
-
-    if (blocked) {
-      row.title = "Batch review recordings contain reflectivity only.";
-    } else if (!view.productId) {
-      row.title =
-        "Catalogued but not plotted until its inputs and formula are implemented and tested.";
-    }
-    return row;
-  }
-
-  private badge(text: string, cls: string): HTMLElement {
-    const el = document.createElement("span");
-    el.className = `map2d-badge ${cls}`;
-    el.textContent = text;
-    return el;
-  }
-
-  private setSearchActive(index: number, scroll: boolean): void {
-    this.searchActive = index;
-    for (const row of this.searchResultsEl.querySelectorAll(".map2d-result")) {
-      const el = row as HTMLElement;
-      const on = Number(el.dataset.index) === index;
-      el.classList.toggle("active", on);
-      el.setAttribute("aria-selected", String(on));
-      if (on && scroll) el.scrollIntoView({ block: "nearest" });
-    }
-    const view = this.searchHits[index];
-    if (view && this.searchDetailEl) {
-      this.renderViewDetail(view, this.searchDetailEl);
-    }
-  }
-
-  private renderViewDetail(view: CatalogView, host: HTMLElement): void {
-    host.innerHTML = "";
-
-    const title = document.createElement("div");
-    title.className = "map2d-detail-title";
-    title.textContent = view.label;
-    host.appendChild(title);
-
-    const meta = document.createElement("div");
-    meta.className = "map2d-detail-meta";
-    meta.textContent =
-      `${VIEW_PROVENANCE_LABELS[view.provenance]} · ` +
-      `${VIEW_LEVEL_LABELS[view.levelKind]} · ${view.level} · ${view.units}`;
-    host.appendChild(meta);
-
-    const status = document.createElement("div");
-    status.className = "map2d-detail-status";
-    if (view.productId) {
-      status.classList.add("live");
-      status.textContent = `Live map product: ${MAP_PRODUCTS[view.productId].title}.`;
-    } else {
-      status.classList.add("planned");
-      status.textContent =
-        "Planned — not plotted. It stays searchable until its inputs, formula and assumptions are implemented and tested.";
-    }
-    host.appendChild(status);
-
-    this.appendDetailLine(
-      host,
-      "Definition",
-      view.definition ?? "No definition recorded.",
-    );
-    this.appendDetailLine(
-      host,
-      "Formula",
-      view.formula ??
-        (view.provenance === "derived"
-          ? "Not implemented — no formula is evaluated for this view."
-          : "Not applicable."),
-    );
-    if (view.parcelType) {
-      this.appendDetailLine(host, "Parcel", view.parcelType);
-    }
-    this.appendDetailLine(
-      host,
-      "Assumptions",
-      view.assumptions ?? "None documented.",
-    );
-    this.appendDetailLine(
-      host,
-      "Layer",
-      `${view.level} (${VIEW_LEVEL_LABELS[view.levelKind]})`,
-    );
-  }
-
-  private appendDetailLine(
-    host: HTMLElement,
-    key: string,
-    value: string,
-  ): void {
-    const line = document.createElement("div");
-    line.className = "map2d-detail-line";
-    const k = document.createElement("span");
-    k.className = "map2d-detail-key";
-    k.textContent = key;
-    const v = document.createElement("span");
-    v.className = "map2d-detail-value";
-    v.textContent = value;
-    line.append(k, v);
-    host.appendChild(line);
-  }
-
-  private onSearchKeyDown(e: KeyboardEvent): void {
-    if (e.key === "Escape") {
-      this.closeSearch();
-      this.searchInput.blur();
-      return;
-    }
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      if (this.searchResultsEl.classList.contains("hidden")) this.openSearch();
-      if (this.searchHits.length === 0) return;
-      e.preventDefault();
-      const step = e.key === "ArrowDown" ? 1 : -1;
-      const next =
-        this.searchActive < 0
-          ? 0
-          : (this.searchActive + step + this.searchHits.length) %
-            this.searchHits.length;
-      this.setSearchActive(next, true);
-      return;
-    }
-    if (e.key !== "Enter") return;
-    const view = this.searchHits[this.searchActive];
-    if (!view) return;
-    e.preventDefault();
-    if (!view.productId) return;
-    if (this.recordedOnly && view.productId !== "refl") return;
-    this.chooseProduct(view.productId);
-  }
-
-  private onSearchClick(e: MouseEvent): void {
-    const target = e.target as HTMLElement;
-    const pin = target.closest(".map2d-result-pin") as HTMLButtonElement | null;
-    if (pin) {
-      e.preventDefault();
-      e.stopPropagation();
-      const id = pin.dataset.pinProduct as MapProductId | undefined;
-      if (id) this.togglePin(id);
-      return;
-    }
-    const row = target.closest(".map2d-result") as HTMLElement | null;
-    if (!row) return;
-    const index = Number(row.dataset.index);
-    if (!Number.isFinite(index)) return;
-    const view = this.searchHits[index];
-    if (!view) return;
-    if (!view.productId) {
-      this.setSearchActive(index, true);
-      return;
-    }
-    if (this.recordedOnly && view.productId !== "refl") return;
-    this.chooseProduct(view.productId);
+  private setActive(index: number): void {
+    if (index === this.active) return;
+    this.active = index;
+    this.applyPanes();
+    this.browser.setCurrent(this.getProduct());
+    this.renderAbout();
+    this.syncButtons();
+    this.syncTimeline();
+    this.onProductChange?.(this.getProduct());
   }
 
   private chooseProduct(id: MapProductId): void {
     this.setProduct(id);
+    this.toggleBrowser(false);
     this.onProductChange?.(id);
-    this.searchInput.value = "";
-    this.closeSearch();
-    this.searchInput.blur();
-  }
-
-  private buildTabs(): void {
-    this.tabsEl.innerHTML = "";
-    for (const id of Radar2DView.PRODUCT_ORDER) {
-      const meta = (MAP_PRODUCTS as Record<string, MapProductMeta>)[id];
-      if (!meta || !this.pinned.has(id)) continue;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.dataset.product = id;
-      btn.className = "pinned";
-      btn.innerHTML = `<span>${meta.title}</span><span class="map2d-pin" title="Unpin from top bar" aria-label="Unpin ${meta.title} from top bar">★</span>`;
-      this.tabsEl.appendChild(btn);
-    }
-  }
-
-  private loadPins(): void {
-    try {
-      if (typeof localStorage === "undefined") return;
-      for (const key of Radar2DView.LEGACY_PIN_KEYS) {
-        localStorage.removeItem(key);
-      }
-      const raw = localStorage.getItem(Radar2DView.PIN_KEY);
-      if (!raw) {
-        // Seed defaults on a fresh start; everything else stays hidden.
-        for (const id of Radar2DView.DEFAULT_PINNED) {
-          if (MAP_PRODUCTS[id]) this.pinned.add(id);
-        }
-        return;
-      }
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return;
-      this.pinned.clear();
-      for (const value of parsed) {
-        if (typeof value !== "string") continue;
-        const id = value as MapProductId;
-        if (MAP_PRODUCTS[id]) this.pinned.add(id);
-      }
-      // Saved bars predate snow and hail accumulation. Add them once.
-      const added = Radar2DView.PIN_KEY + ".snowhail";
-      if (!localStorage.getItem(added)) {
-        let changed = false;
-        for (const id of ["snowaccum", "hailaccum", "hailsize"] as const) {
-          if (MAP_PRODUCTS[id] && !this.pinned.has(id)) {
-            this.pinned.add(id);
-            changed = true;
-          }
-        }
-        localStorage.setItem(added, "1");
-        if (changed) this.savePins();
-      }
-    } catch {
-      /* Storage may be unavailable (private mode / tests); pins stay ephemeral. */
-    }
-  }
-
-  private savePins(): void {
-    try {
-      if (typeof localStorage === "undefined") return;
-      localStorage.setItem(
-        Radar2DView.PIN_KEY,
-        JSON.stringify(Array.from(this.pinned)),
-      );
-    } catch {
-      /* Ignore quota/security errors. */
-    }
-  }
-
-  private togglePin(id: MapProductId): void {
-    if (!MAP_PRODUCTS[id]) return;
-    if (this.recordedOnly && id !== "refl") return;
-    if (this.pinned.has(id)) this.pinned.delete(id);
-    else this.pinned.add(id);
-    this.savePins();
-    this.buildTabs();
-    this.refreshPins();
-    this.refreshSearchPin(id);
-  }
-
-  private refreshTabPins(): void {
-    for (const btn of this.tabsEl.querySelectorAll("button[data-product]")) {
-      const id = btn.getAttribute("data-product") as MapProductId;
-      const isPinned = this.pinned.has(id);
-      btn.classList.toggle("pinned", isPinned);
-      const star = btn.querySelector(".map2d-pin");
-      if (star) {
-        star.textContent = isPinned ? "★" : "☆";
-        star.setAttribute("aria-pressed", String(isPinned));
-      }
-    }
-  }
-
-  private refreshSearchPin(id: MapProductId): void {
-    const isPinned = this.pinned.has(id);
-    this.searchResultsEl
-      .querySelectorAll(`.map2d-result-pin[data-pin-product="${id}"]`)
-      .forEach((el) => {
-        el.classList.toggle("pinned", isPinned);
-        el.setAttribute("aria-pressed", String(isPinned));
-        el.textContent = isPinned ? "★" : "☆";
-      });
-  }
-
-  private refreshPins(): void {
-    this.pinnedEl.innerHTML = "";
-    for (const id of this.pinned) {
-      const mp = MAP_PRODUCTS[id as MapProductId];
-      if (!mp) continue;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "map2d-pinned-btn";
-      btn.dataset.product = id;
-      btn.textContent = mp.title;
-      btn.title = `Show ${mp.title}`;
-      btn.classList.toggle("active", id === this.product);
-      this.pinnedEl.appendChild(btn);
-    }
-    this.refreshTabPins();
-    this.pinnedEl.style.display = this.pinned.size ? "flex" : "none";
-    this.applyRecordedOnly();
   }
 
   setProduct(id: MapProductId): void {
     const next = this.recordedOnly && id !== "refl" ? "refl" : id;
+    const pane = this.panes[this.active];
     if (!MAP_PRODUCTS[next]) return;
-    this.product = next;
-    this.applyMeta(MAP_PRODUCTS[next]);
-    for (const el of this.tabsEl.querySelectorAll("button[data-product]")) {
-      el.classList.toggle(
-        "active",
-        el.getAttribute("data-product") === next,
-      );
+    if (pane.product !== next) {
+      pane.setProduct(next);
+      if (!this.recordedOnly) this.savePrefs();
+      this.renderAbout();
+      this.redraw();
+      if (this.shared.replay !== null) this.goLive();
     }
-    for (const el of this.pinnedEl.querySelectorAll(".map2d-pinned-btn")) {
-      el.classList.toggle(
-        "active",
-        el.getAttribute("data-product") === next,
-      );
-    }
+    this.browser.setCurrent(next);
+    this.syncButtons();
+    this.syncTimeline();
   }
 
   getProduct(): MapProductId {
-    return this.product;
+    return this.panes[this.active].product;
   }
 
-  /** Batch review: lock Maps 2D to recorded reflectivity only. */
+  /** 3D radar plane sharpness, unchanged from the map's default. */
+  getDetail(): number {
+    return 2;
+  }
+
+  /**
+   * Next product to ask the simulation for, one per message. Open maps take
+   * turns, so four maps cost no more per message than one.
+   */
+  nextMap(bucket: number): MapProductId | null {
+    // The stalest map first, so a slow machine still fills all four in turn.
+    let next: MapProductId | null = null;
+    let oldest = Infinity;
+    const offer = (id: MapProductId, have: number) => {
+      if (have === bucket || have >= oldest) return;
+      oldest = have;
+      next = id;
+    };
+    for (const p of this.visiblePanes()) {
+      // Echoes first: a velocity map shows nothing without them.
+      if (p.wantsEcho()) offer("refl", p.echoBucket);
+      offer(p.product, p.bucket);
+    }
+    return next;
+  }
+
+  acceptMap(id: MapProductId, rgba: Uint8Array, bucket: number, time: number, hour: number): void {
+    if (rgba.length !== this.shared.nx * this.shared.ny * 4) return;
+    this.time = time;
+    this.hour = hour;
+    for (const p of this.visiblePanes()) {
+      if (id === "refl" && p.wantsEcho() && p.echoBucket !== bucket) {
+        p.echoBucket = bucket;
+        p.acceptEcho(rgba);
+      }
+      if (p.product !== id || p.bucket === bucket) continue;
+      p.bucket = bucket;
+      p.accept(rgba, time, hour, this.winds, this.fronts, !this.recordedOnly);
+    }
+    this.syncTimeline();
+    this.dirtyBase = true;
+    this.schedule();
+  }
+
+  /** Fill the open map directly, for recorded runs. */
+  update(pack: (out: Uint8Array) => void, time = this.time, hour = this.hour): void {
+    const out = new Uint8Array(this.shared.nx * this.shared.ny * 4);
+    pack(out);
+    this.time = time;
+    this.hour = hour;
+    this.panes[0].accept(out, time, hour, this.winds, this.fronts, false);
+    this.syncTimeline();
+    this.dirtyBase = true;
+    this.schedule();
+  }
+
+  /** Batch review: recordings hold reflectivity only. */
   setRecordedOnly(on: boolean): void {
+    if (on === this.recordedOnly) return;
     this.recordedOnly = on;
-    this.applyRecordedOnly();
-    if (!this.searchResultsEl.classList.contains("hidden")) this.renderSearch();
+    this.browser.setRecordedOnly(on);
+    this.root.classList.toggle("recorded", on);
     if (on) {
       this.setTool("pan");
       this.clearInspect();
+      this.setActive(0);
+      this.goLive();
       this.setProduct("refl");
     }
+    this.applyPanes();
+    this.syncButtons();
+    this.layout();
   }
 
-  /** Bumps when the pin, section, or curtain variable changes. */
-  inspectGeneration(): number {
-    return this.inspectGen;
+  // -- Replay ------------------------------------------------------------------------
+
+  private frames() {
+    return this.panes[this.active].history.frames;
   }
 
-  probeRequest(): ProbeRequest | null {
-    if (this.recordedOnly || !this.pin) return null;
-    return { i: this.pin.i, j: this.pin.j };
+  private seek(index: number): void {
+    const frames = this.frames();
+    if (!frames.length) return;
+    const i = Math.max(0, Math.min(frames.length - 1, index));
+    this.shared.replay = frames[i].time;
+    for (const p of this.visiblePanes()) p.showAt(frames[i].time);
+    this.syncTimeline();
+    this.redraw();
   }
 
-  sectionRequest(): SectionRequest | null {
-    if (this.recordedOnly || !this.secA || !this.secB) return null;
-    return {
-      i0: this.secA.i,
-      j0: this.secA.j,
-      i1: this.secB.i,
-      j1: this.secB.j,
-      variable: this.sectionVar,
+  private startPlay(): void {
+    if (this.frames().length < 2) return;
+    let i =
+      this.shared.replay === null || Number(this.scrub.value) >= this.frames().length - 1
+        ? 0
+        : Number(this.scrub.value);
+    this.seek(i);
+    let hold = 0;
+    this.playTimer = window.setInterval(() => {
+      const last = this.frames().length - 1;
+      i = Math.min(Number(this.scrub.value), last);
+      // Pause on the newest map before starting over.
+      if (i >= last && hold++ < 6) return;
+      hold = 0;
+      this.seek(i >= last ? 0 : i + 1);
+    }, 140);
+    this.syncTimeline();
+  }
+
+  private stopPlay(): void {
+    if (this.playTimer) window.clearInterval(this.playTimer);
+    this.playTimer = 0;
+    this.syncTimeline();
+  }
+
+  private goLive(): void {
+    this.stopPlay();
+    this.shared.replay = null;
+    for (const p of this.visiblePanes()) this.showMoment(p);
+    this.syncTimeline();
+    this.redraw();
+  }
+
+  private showMoment(p: MapPane): void {
+    if (this.shared.replay === null) p.showLive(this.winds, this.fronts);
+    else p.showAt(this.shared.replay);
+  }
+
+  private syncTimeline(): void {
+    const frames = this.frames();
+    const replay = this.shared.replay;
+    let shown = frames.length - 1;
+    if (replay !== null) {
+      shown = 0;
+      frames.forEach((f, i) => {
+        if (f.time <= replay + 1e-6) shown = i;
+      });
+    }
+    this.scrub.max = String(Math.max(0, frames.length - 1));
+    this.scrub.value = String(Math.max(0, shown));
+    this.scrub.disabled = frames.length < 2;
+    this.scrub.style.setProperty(
+      "--fill",
+      `${frames.length > 1 ? (shown / (frames.length - 1)) * 100 : 100}%`,
+    );
+    this.playBtn.disabled = frames.length < 2;
+    this.playBtn.innerHTML = this.playTimer ? PAUSE : PLAY;
+    this.playBtn.setAttribute("aria-label", this.playTimer ? "Pause the replay" : "Play the replay");
+    this.liveBtn.classList.toggle("on", replay === null);
+    const frame = replay === null ? null : frames[shown];
+    const time = frame?.time ?? this.time;
+    const hour = frame?.hour ?? this.hour;
+    this.clockEl.textContent = `${formatElapsed(time)} in, ${formatSolarClock(hour).slice(0, 5)} local`;
+  }
+
+  // -- Layers and layout -------------------------------------------------------------
+
+  private toggleLayer(layer: Layer): void {
+    if (layer === "winds") {
+      this.onWinds?.(!this.shared.winds);
+      return;
+    }
+    this.shared[layer] = !this.shared[layer];
+    this.restyle();
+  }
+
+  private restyle(): void {
+    for (const p of this.visiblePanes()) p.restyle();
+    this.syncButtons();
+    this.savePrefs();
+    this.redraw();
+  }
+
+  private syncButtons(): void {
+    const set = (sel: string, on: (d: DOMStringMap) => boolean) => {
+      for (const b of this.root.querySelectorAll<HTMLElement>(`.map2d__tools ${sel}`)) {
+        b.classList.toggle("active", on(b.dataset));
+        b.setAttribute("aria-pressed", String(on(b.dataset)));
+      }
     };
-  }
-
-  setProbe(sample: ColumnProbe): void {
-    if (!this.pin || sample.i !== this.pin.i || sample.j !== this.pin.j) return;
-    this.columnEl.classList.remove("hidden");
-    this.renderColumnStats(sample);
-    this.pushSeries(sample);
-    this.renderProbeCharts(sample);
-  }
-
-  setSection(image: SectionImage): void {
-    if (image.variable !== this.sectionVar) return;
-    if (!this.secA || !this.secB) return;
-    this.sectionStrip.classList.remove("hidden");
-    this.sectionLenEl.textContent = `${image.lengthKm.toFixed(1)} km`;
-    const canvas = this.curtainCanvas;
-    canvas.width = Math.max(1, image.width);
-    canvas.height = Math.max(1, image.nz);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const copy = new Uint8ClampedArray(image.rgba);
-    ctx.putImageData(new ImageData(copy, image.width, image.nz), 0, 0);
-  }
-
-  private applyRecordedOnly(): void {
-    for (const btn of this.tabsEl.querySelectorAll("button[data-product]")) {
-      const id = btn.getAttribute("data-product");
-      const allowed = !this.recordedOnly || id === "refl";
-      (btn as HTMLButtonElement).disabled = !allowed;
-      (btn as HTMLButtonElement).title = allowed
-        ? ""
-        : "Not recorded in batch review (reflectivity only)";
+    const radar = isRadarProduct(this.getProduct());
+    set("[data-tool]", (d) => d.tool === this.tool);
+    set("[data-panes]", (d) => Number(d.panes) === this.visiblePanes().length);
+    set("[data-style]", (d) => d.style === (radar ? this.shared.radarStyle : this.shared.style));
+    this.root.querySelector("[data-style='gates']")!.classList.toggle("hidden", !radar);
+    set("[data-layer]", (d) => this.shared[d.layer as Layer]);
+    set("[data-domain]", (d) => d.domain === this.domain);
+    for (const b of this.root.querySelectorAll<HTMLButtonElement>(
+      "[data-tool='probe'],[data-tool='section'],[data-panes='2'],[data-panes='4'],[data-layer='winds']",
+    )) {
+      b.disabled = this.recordedOnly;
     }
-    for (const btn of this.pinnedEl.querySelectorAll(".map2d-pinned-btn")) {
-      const id = btn.getAttribute("data-product");
-      const allowed = !this.recordedOnly || id === "refl";
-      (btn as HTMLButtonElement).disabled = !allowed;
-      (btn as HTMLButtonElement).title = allowed
-        ? `Show ${btn.textContent ?? ""}`
-        : "Not recorded in batch review (reflectivity only)";
-    }
-    for (const btn of this.root.querySelectorAll(".tool-btn")) {
-      const tool = btn.getAttribute("data-tool");
-      const lock = this.recordedOnly && tool !== "pan";
-      (btn as HTMLButtonElement).disabled = lock;
-      if (lock) btn.setAttribute("title", "Available in live runs");
-      else if (tool === "probe") btn.setAttribute("title", "Click a cell for its sounding");
-      else if (tool === "section") btn.setAttribute("title", "Click two cells for a vertical slice");
-      else btn.removeAttribute("title");
-    }
-  }
-
-  private applyMeta(meta: MapProductMeta): void {
-    this.titleEl.textContent = meta.title;
-    this.unitsEl.textContent = meta.units;
-    this.fieldProductEl.textContent = meta.title;
-    this.fieldUnitsEl.textContent = meta.units;
-    paintLegend(this.legendBar, this.legendTicks, meta);
-
-    const view = this.liveViews.get(meta.id);
-    const layer = view
-      ? `${VIEW_PROVENANCE_LABELS[view.provenance]} · ${VIEW_LEVEL_LABELS[view.levelKind]}`
-      : "—";
-    this.provenanceEl.textContent = view
-      ? `${VIEW_PROVENANCE_LABELS[view.provenance]} · ${VIEW_LEVEL_LABELS[view.levelKind]}`
-      : "";
-    this.provenanceEl.title = view?.level ? `Layer: ${view.level}` : "";
-    this.fieldLayerEl.textContent = layer;
-
-    this.captionProduct = meta.title.toUpperCase();
-    this.captionUnits = meta.units;
-    this.refreshCaption();
-
-    const summary = this.aboutEl.querySelector(".group__title") as HTMLElement;
-    if (view) {
-      summary.textContent =
-        `About — ${VIEW_PROVENANCE_LABELS[view.provenance]} · ` +
-        `${view.units} · ${view.level}`;
-      this.renderViewDetail(view, this.aboutBodyEl);
-    } else {
-      summary.textContent = "About this view";
-      this.aboutBodyEl.innerHTML = "";
-      this.appendDetailLine(
-        this.aboutBodyEl,
-        "Status",
-        "No catalog entry is registered for this map product.",
-      );
-    }
-    this.renderReadout();
   }
 
   setVisible(on: boolean): void {
+    const was = !this.root.classList.contains("hidden");
     this.root.classList.toggle("hidden", !on);
-    if (on) this.layout();
+    if (on && !was) this.layout();
+    if (!on) this.stopPlay();
   }
+
+  private layout(): void {
+    if (this.root.classList.contains("hidden")) return;
+    for (const p of this.visiblePanes()) {
+      p.measure();
+      p.restyle();
+    }
+    this.section.draw();
+    this.dirtyBase = true;
+    // Drawn now, not next frame: resizing a canvas clears it.
+    this.flush();
+  }
+
+  private redraw(): void {
+    this.dirtyBase = true;
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.frame || this.root.classList.contains("hidden")) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.flush();
+    });
+  }
+
+  private flush(): void {
+    if (this.dirtyBase) this.spaceBarbs();
+    const cell = this.pointerCell();
+    for (const p of this.visiblePanes()) {
+      if (this.dirtyBase) p.drawBase();
+      p.drawTop(cell);
+    }
+    this.dirtyBase = false;
+    this.dirtyTop = false;
+    const at = this.shared.pointer;
+    this.cursorEl.textContent = at
+      ? `${((at.x * this.shared.extentX) / 1000).toFixed(1)} km E, ` +
+        `${(((1 - at.y) * this.shared.extentY) / 1000).toFixed(1)} km N`
+      : "";
+  }
+
+  private zoomAt(pane: MapPane, clientX: number, clientY: number, factor: number): void {
+    const s = this.shared;
+    const next = Math.min(MAX_ZOOM, Math.max(1, s.zoom * factor));
+    if (next === s.zoom) return;
+    const r = pane.view.getBoundingClientRect();
+    const before = pane.box();
+    // The point under the cursor stays under the cursor.
+    const u = (clientX - r.left - before.x) / before.w;
+    const v = (clientY - r.top - before.y) / before.h;
+    const scale = next / s.zoom;
+    s.zoom = next;
+    s.centerX = u + (r.width / 2 - (clientX - r.left)) / (before.w * scale);
+    s.centerY = v + (r.height / 2 - (clientY - r.top)) / (before.h * scale);
+    this.redraw();
+  }
+
+  // -- Overlays from the simulation -----------------------------------------------------
 
   setWindsVisible(on: boolean): void {
-    this.windsVisible = on;
-    this.draw();
+    if (this.shared.winds === on) return;
+    this.shared.winds = on;
+    this.syncButtons();
+    this.redraw();
   }
 
-  /** Overlay surface wind arrows (north-up, same as mapPix). */
+  /** Cells between wind samples the simulation should send. */
+  windStride(): number {
+    return this.shared.barbStride;
+  }
+
+  private spaceBarbs(): void {
+    const s = this.shared;
+    const box = this.panes[0].box();
+    const finest = Math.max(1, Math.ceil(Math.max(s.nx, s.ny) / MAX_BARBS));
+    const px = Math.max(0.01, Math.min(box.w / s.nx, box.h / s.ny));
+    const auto = Math.max(finest, Math.ceil((AUTO_BARB_PX * s.display.barbSize) / px));
+    s.barbStride = s.display.barbCells ? Math.max(finest, s.display.barbCells) : auto;
+    this.settings.describe(s.extentX / s.nx / 1000, finest, auto);
+  }
+
   updateWinds(samples: SurfaceWindSample[]): void {
-    this.windSamples = samples;
-    this.draw();
+    this.winds = samples;
+    this.pushOverlays();
   }
 
-  /** Show the drawn fronts on the map so the pattern is visible while running. */
   setFronts(fronts: DrawnFront[]): void {
     this.fronts = fronts.filter((f) => f.enabled && f.points.length >= 2);
-    if (!this.root.classList.contains("hidden")) this.draw();
+    this.pushOverlays();
   }
+
+  private pushOverlays(): void {
+    for (const p of this.panes) p.setLiveOverlays(this.winds, this.fronts);
+    this.redraw();
+  }
+
+  setLightning(marks: LightningMark[]): void {
+    const idle = !marks.length && !this.shared.lightning.length;
+    this.shared.lightning = marks;
+    if (idle) return;
+    this.dirtyTop = true;
+    this.schedule();
+  }
+
+  /** Painted water, north-up from row 0 at the south, for the shoreline. */
+  setWater(water: ArrayLike<number> | null, nx: number, ny: number): void {
+    this.shared.coast = [];
+    if (water && water.length === nx * ny) {
+      const flipped = new Float32Array(nx * ny);
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) flipped[i + (ny - 1 - j) * nx] = water[i + j * nx];
+      }
+      this.shared.coast = traceContour(flipped, nx, ny, 0.5);
+    }
+    this.redraw();
+  }
+
+  setLatitude(deg: number): void {
+    const south = deg < 0;
+    if (south === this.shared.south) return;
+    this.shared.south = south;
+    this.redraw();
+  }
+
+  setDepth(zTop: number): void {
+    this.section.setDepth(zTop);
+  }
+
+  // -- Areas ---------------------------------------------------------------------------
 
   /** Parent map, plus the nest rectangle when a run has one. */
   setDomains(
-    parent: { nx: number; ny: number; xExtent: number; yExtent: number },
-    nest: {
-      nx: number;
-      ny: number;
-      xExtent: number;
-      yExtent: number;
-      x0: number;
-      y0: number;
-      x1: number;
-      y1: number;
-    } | null,
+    parent: GridInfo,
+    nest: (GridInfo & { x0: number; y0: number; x1: number; y1: number }) | null,
   ): void {
     this.parentGrid = parent;
-    this.nestGridInfo = nest
-      ? { nx: nest.nx, ny: nest.ny, xExtent: nest.xExtent, yExtent: nest.yExtent }
-      : null;
-    this.nestBox = nest ? { x0: nest.x0, y0: nest.y0, x1: nest.x1, y1: nest.y1 } : null;
+    this.nestGridInfo = nest;
+    this.shared.nestBox = nest ? { x0: nest.x0, y0: nest.y0, x1: nest.x1, y1: nest.y1 } : null;
     this.root.querySelector("#map2d-domain")?.classList.toggle("hidden", !nest);
     this.useDomain(this.domain === "nest" && nest ? "nest" : "parent");
   }
@@ -1283,984 +773,303 @@ export class Radar2DView {
   private useDomain(domain: "parent" | "nest"): void {
     const nest = domain === "nest" ? this.nestGridInfo : null;
     const g = nest ?? this.parentGrid;
-    this.domain = nest ? "nest" : "parent";
-    this.clearInspect();
-    this.setGrid(g.nx, g.ny, g.xExtent, g.yExtent);
-    for (const btn of this.root.querySelectorAll("#map2d-domain button")) {
-      btn.classList.toggle("active", btn.getAttribute("data-domain") === this.domain);
-    }
+    const next = nest ? "nest" : "parent";
+    const s = this.shared;
+    const same =
+      next === this.domain &&
+      g.nx === s.nx &&
+      g.ny === s.ny &&
+      g.xExtent === s.extentX &&
+      g.yExtent === s.extentY;
+    this.domain = next;
+    s.inNest = !!nest;
+    // A moving nest reports its position with every step. That is not a new map.
+    if (!same) this.setGrid(g.nx, g.ny, g.xExtent, g.yExtent);
+    else this.redraw();
+    this.syncButtons();
   }
 
   setGrid(nx: number, ny: number, extentX = 50_000, extentY = 50_000): void {
-    this.nx = Math.max(1, nx);
-    this.ny = Math.max(1, ny);
-    this.extentX = Math.max(1, extentX);
-    this.extentY = Math.max(1, extentY);
-    this.image = new ImageData(this.nx, this.ny);
-    this.windSamples = [];
-    this.hover = null;
+    const s = this.shared;
+    s.nx = Math.max(1, nx);
+    s.ny = Math.max(1, ny);
+    s.extentX = Math.max(1, extentX);
+    s.extentY = Math.max(1, extentY);
+    s.zoom = 1;
+    s.centerX = 0.5;
+    s.centerY = 0.5;
+    s.replay = null;
+    s.pointer = null;
+    this.winds = [];
+    this.stopPlay();
+    this.clearInspect();
+    for (const p of this.panes) p.forget();
+    this.syncTimeline();
     this.layout();
-    this.renderReadout();
   }
 
-  /** Pack callback fills RGBA nx*ny; then we blit scaled. */
-  update(pack: (out: Uint8Array) => void): void {
-    if (!this.image || this.nx < 1) return;
-    pack(this.image.data as unknown as Uint8Array);
-    this.draw();
-    this.renderReadout();
+  /** The run started over: old maps no longer belong to it. */
+  restart(): void {
+    this.shared.replay = null;
+    this.stopPlay();
+    for (const p of this.panes) p.forget();
+    this.syncTimeline();
+    this.redraw();
   }
 
-  private layout(): void {
-    if (this.root.classList.contains("hidden")) return;
-    const wrap = this.root.querySelector(
-      ".instrument__screen",
-    ) as HTMLElement;
-    const w = Math.max(1, wrap.clientWidth);
-    const h = Math.max(1, wrap.clientHeight);
-    if (h < 40) return;
-    if (this.nx < 1 || this.ny < 1) return;
+  // -- Probe and cross-section ---------------------------------------------------------
 
-    // Fill the instrument screen (MeteoLAB: canvas inset 0 in overlay).
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.style.width = `${w}px`;
-    this.canvas.style.height = `${h}px`;
-    this.canvas.width = Math.max(1, Math.floor(w * dpr));
-    this.canvas.height = Math.max(1, Math.floor(h * dpr));
-    this.canvas.style.imageRendering = this.detail <= 1 ? "pixelated" : "auto";
-    this.draw();
-  }
-
-  private onCanvasWheel(e: WheelEvent): void {
-    e.preventDefault();
-    const rect = this.canvas.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const delta = -e.deltaY;
-    const factor = delta > 0 ? 1.1 : delta < 0 ? 1 / 1.1 : 1;
-    let next = Math.min(4, Math.max(0.5, this.zoom * factor));
-    if (next === this.zoom) return;
-    // Keep the point under the cursor stable: adjust pan so cursor maps to same image point.
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
-    const beforeX = (mx - cx - this.panX) / this.zoom;
-    const beforeY = (my - cy - this.panY) / this.zoom;
-    this.zoom = next;
-    this.panX = mx - cx - beforeX * this.zoom;
-    this.panY = my - cy - beforeY * this.zoom;
-    this.draw();
-  }
-
-  private onCanvasPointerDown(e: PointerEvent): void {
-    if (e.button !== 0) return;
-    this.isPanning = true;
-    this.pointerMoved = false;
-    this.lastPointerX = e.clientX;
-    this.lastPointerY = e.clientY;
-    this.canvas.setPointerCapture(e.pointerId);
-  }
-
-  private onCanvasPointerMove(e: PointerEvent): void {
-    this.updateHover(e.clientX, e.clientY);
-    if (this.isPanning) {
-      const dx = e.clientX - this.lastPointerX;
-      const dy = e.clientY - this.lastPointerY;
-      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) this.pointerMoved = true;
-      this.lastPointerX = e.clientX;
-      this.lastPointerY = e.clientY;
-      this.panX += dx;
-      this.panY += dy;
-    }
-    this.draw();
-    this.renderReadout();
-  }
-
-  private onCanvasPointerUp(e?: PointerEvent, fromLeave = false): void {
-    const click = this.isPanning && !this.pointerMoved && !fromLeave && !!e;
-    this.isPanning = false;
-    if (e) {
-      try {
-        this.canvas.releasePointerCapture(e.pointerId);
-      } catch {
-        /* already released */
-      }
-    }
-    if (click && e) {
-      this.updateHover(e.clientX, e.clientY);
-      if (this.hover) this.placeToolPoint(this.hover);
-    }
-  }
-
-  private blitTarget(w: number, h: number): CanvasRenderingContext2D {
-    if (
-      !this.blitCanvas ||
-      !this.blitCtx ||
-      this.blitCanvas.width !== w ||
-      this.blitCanvas.height !== h
-    ) {
-      this.blitCanvas = document.createElement("canvas");
-      this.blitCanvas.width = w;
-      this.blitCanvas.height = h;
-      this.blitCtx = this.blitCanvas.getContext("2d");
-    }
-    return this.blitCtx!;
-  }
-
-  /** Map image rectangle in canvas pixels (after zoom/pan). */
-  private mapFrame(): {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  } | null {
-    if (!this.image || this.nx < 1 || this.ny < 1) return null;
-    const f = this.detail;
-    const tw = this.nx * f;
-    const th = this.ny * f;
-    const cw = this.canvas.width;
-    const ch = this.canvas.height;
-    const fit = Math.min(cw / Math.max(1, tw), ch / Math.max(1, th));
-    const dw = tw * fit * this.zoom;
-    const dh = th * fit * this.zoom;
-    const maxPanX = Math.max(0, (dw - cw) / 2);
-    const maxPanY = Math.max(0, (dh - ch) / 2);
-    this.panX = Math.max(-maxPanX, Math.min(maxPanX, this.panX));
-    this.panY = Math.max(-maxPanY, Math.min(maxPanY, this.panY));
+  private pointerCell(): Cell | null {
+    const at = this.shared.pointer;
+    if (!at) return null;
+    const { nx, ny } = this.shared;
     return {
-      x: cw / 2 + this.panX - dw / 2,
-      y: ch / 2 + this.panY - dh / 2,
-      w: dw,
-      h: dh,
+      i: Math.min(nx - 1, Math.floor(at.x * nx)),
+      j: Math.min(ny - 1, Math.floor((1 - at.y) * ny)),
     };
   }
 
-  private draw(): void {
-    if (!this.image) return;
-    const f = this.detail;
-    const tw = this.nx * f;
-    const th = this.ny * f;
-    const tctx = this.blitTarget(tw, th);
-    if (this.realisticRadar) {
-      if (!this.polarImage || this.polarImage.width !== tw || this.polarImage.height !== th) {
-        this.polarImage = new ImageData(tw, th);
-      }
-      paintRealisticRadar(this.image.data, tw, th, this.polarImage.data, {
-        extentX: this.extentX,
-        extentY: this.extentY,
-        nx: this.nx,
-        ny: this.ny,
-      });
-      tctx.putImageData(this.polarImage, 0, 0);
-    } else if (f <= 1) {
-      tctx.putImageData(this.image, 0, 0);
-    } else {
-      if (!this.upImage || this.upImage.width !== tw || this.upImage.height !== th) {
-        this.upImage = new ImageData(tw, th);
-      }
-      upsampleRgba(this.image.data, this.nx, this.ny, f, this.upImage.data);
-      tctx.putImageData(this.upImage, 0, 0);
-    }
-
-    const cw = this.canvas.width;
-    const ch = this.canvas.height;
-    this.ctx.fillStyle = INST.bg;
-    this.ctx.fillRect(0, 0, cw, ch);
-    // Discrete radar LUTs — never bilinear-filter in RGB (false fringe colors).
-    this.ctx.imageSmoothingEnabled = false;
-
-    const box = this.mapFrame();
-    if (!box) return;
-    this.ctx.drawImage(this.blitCanvas!, box.x, box.y, box.w, box.h);
-
-    this.ctx.save();
-    this.ctx.beginPath();
-    this.ctx.rect(box.x, box.y, box.w, box.h);
-    this.ctx.clip();
-    if (this.windsVisible && this.windSamples.length > 0) {
-      this.drawWindArrows(box);
-    }
-    if (this.fronts.length > 0) this.drawFronts(box);
-    if (this.lightning.length > 0) this.drawLightning(box);
-    if (this.realisticRadar) this.drawRadarRings(box);
-    else this.drawGrid(box);
-    this.drawInspect(box);
-    this.ctx.restore();
-
-    this.ctx.strokeStyle = INST.gridStrong;
-    this.ctx.lineWidth = 1;
-    this.ctx.strokeRect(box.x + 0.5, box.y + 0.5, box.w - 1, box.h - 1);
-    this.drawScaleBar(box);
-    this.drawHoverMark(box);
-  }
-
-  /** Front lines from the front editor, drawn on top of the map. */
-  private drawFronts(box: { x: number; y: number; w: number; h: number }): void {
-    const ctx = this.ctx;
-    const scale = Math.min(box.w, box.h);
-    ctx.save();
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    for (const front of this.fronts) {
-      const color = FRONT_COLORS[front.kind] ?? "#ffffff";
-      ctx.strokeStyle = "rgba(6, 12, 22, 0.85)";
-      ctx.lineWidth = Math.max(3, scale * 0.006);
-      this.strokeFront(front, box);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = Math.max(1.5, scale * 0.0035);
-      this.strokeFront(front, box);
-    }
-    ctx.restore();
-  }
-
-  private strokeFront(
-    front: DrawnFront,
-    box: { x: number; y: number; w: number; h: number },
-  ): void {
-    const ctx = this.ctx;
-    ctx.beginPath();
-    front.points.forEach((p, i) => {
-      const x = box.x + p.x * box.w;
-      const y = box.y + (1 - p.y) * box.h;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-  }
-
-  /** Small bolt icons for live flashes. North is up, same as the map. */
-  setLightning(marks: { i: number; j: number; alpha: number; kind: LightningKind }[]): void {
-    this.lightning = marks;
-    if (!this.root.classList.contains("hidden")) this.draw();
-  }
-
-  private drawLightning(box: {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  }): void {
-    const { nx, ny } = this;
-    const ctx = this.ctx;
-    for (const m of this.lightning) {
-      const cx = box.x + ((m.i + 0.5) / nx) * box.w;
-      const cy = box.y + ((ny - 1 - m.j + 0.5) / ny) * box.h;
-      const s = Math.max(7, (Math.min(box.w, box.h) / ny) * 0.55);
-      const a = Math.max(0, Math.min(1, m.alpha));
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.scale(s / 10, s / 10);
-      if (m.kind === "sprite") {
-        ctx.beginPath();
-        ctx.moveTo(0, 8);
-        ctx.lineTo(0, -2);
-        ctx.moveTo(-3.5, -6);
-        ctx.lineTo(0, -2);
-        ctx.lineTo(3.5, -7);
-        ctx.strokeStyle = `rgba(255, 72, 96, ${a})`;
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-      } else if (m.kind === "ic" || m.kind === "ribbon" || m.kind === "ca") {
-        ctx.beginPath();
-        for (let n = 0; n < 8; n++) {
-          const r = n % 2 === 0 ? 8 : 3.2;
-          const a2 = (n / 8) * Math.PI * 2 - Math.PI / 2;
-          const x = Math.cos(a2) * r;
-          const y = Math.sin(a2) * r;
-          if (n === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.closePath();
-        ctx.fillStyle = `rgba(212, 236, 255, ${a * 0.9})`;
-        ctx.strokeStyle = `rgba(60, 96, 140, ${a * 0.8})`;
-        ctx.lineWidth = 1.1;
-        ctx.fill();
-        ctx.stroke();
-      } else if (m.kind === "spider") {
-        ctx.beginPath();
-        ctx.moveTo(-8, -1);
-        ctx.lineTo(-4, 2);
-        ctx.lineTo(-1, -2);
-        ctx.lineTo(3, 1.5);
-        ctx.lineTo(8, -1);
-        ctx.strokeStyle = `rgba(210, 226, 255, ${a})`;
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(-3, 2);
-        ctx.lineTo(-4.5, 5);
-        ctx.moveTo(2, 1.5);
-        ctx.lineTo(4, 5);
-        ctx.strokeStyle = `rgba(180, 200, 240, ${a * 0.85})`;
-        ctx.lineWidth = 1.1;
-        ctx.stroke();
-      } else if (m.kind === "poscg" || m.kind === "anvil") {
-        ctx.beginPath();
-        ctx.moveTo(0, -9);
-        ctx.lineTo(-5, -1);
-        ctx.lineTo(0.8, -1.4);
-        ctx.lineTo(-1.8, 9);
-        ctx.lineTo(5.2, 0.2);
-        ctx.lineTo(-0.6, 0.6);
-        ctx.closePath();
-        ctx.fillStyle = `rgba(255, 150, 72, ${a})`;
-        ctx.strokeStyle = `rgba(90, 24, 8, ${a * 0.85})`;
-        ctx.lineWidth = 1.4;
-        ctx.fill();
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.moveTo(0, -9);
-        ctx.lineTo(-4.2, -1.2);
-        ctx.lineTo(0.6, -1.6);
-        ctx.lineTo(-1.4, 9);
-        ctx.lineTo(4.4, 0.4);
-        ctx.lineTo(-0.4, 0.8);
-        ctx.closePath();
-        ctx.fillStyle = `rgba(255, 236, 160, ${a})`;
-        ctx.strokeStyle = `rgba(40, 30, 8, ${a * 0.85})`;
-        ctx.lineWidth = 1.2;
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  }
-
-  private drawWindArrows(box: {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  }): void {
-    const { nx, ny } = this;
-    const spdScale = windSpeedScale(this.windSamples);
-    const cell = Math.min(box.w / nx, box.h / ny);
-    const maxLen = cell * 2.2;
-
-    this.ctx.save();
-    this.ctx.lineCap = "round";
-    this.ctx.lineJoin = "round";
-    this.ctx.strokeStyle = "rgba(255, 224, 138, 0.92)";
-    this.ctx.fillStyle = "rgba(255, 224, 138, 0.92)";
-
-    for (const s of this.windSamples) {
-      // North-up: row 0 = j = ny-1
-      const cx = box.x + ((s.i + 0.5) / nx) * box.w;
-      const cy = box.y + ((ny - 1 - s.j + 0.5) / ny) * box.h;
-      const len =
-        maxLen * (0.3 + 0.7 * Math.min(1, s.spd / Math.max(1e-3, spdScale)));
-      const ang = Math.atan2(-s.v, s.u); // +u east (+x), +v north (−y)
-      const x2 = cx + Math.cos(ang) * len;
-      const y2 = cy + Math.sin(ang) * len;
-      const head = Math.max(4, len * 0.38);
-      const ah = ang + Math.PI;
-
-      this.ctx.lineWidth = Math.max(1.25, cell * 0.12);
-      this.ctx.beginPath();
-      this.ctx.moveTo(cx, cy);
-      this.ctx.lineTo(x2, y2);
-      this.ctx.stroke();
-
-      this.ctx.beginPath();
-      this.ctx.moveTo(x2, y2);
-      this.ctx.lineTo(
-        x2 + Math.cos(ah + 0.4) * head,
-        y2 + Math.sin(ah + 0.4) * head,
-      );
-      this.ctx.lineTo(
-        x2 + Math.cos(ah - 0.4) * head,
-        y2 + Math.sin(ah - 0.4) * head,
-      );
-      this.ctx.closePath();
-      this.ctx.fill();
-    }
-    this.ctx.restore();
-  }
-
-  private refreshCaption(): void {
-    const mode = this.realisticRadar ? "POLAR PPI" : "CARTESIAN";
-    this.captionEl.innerHTML =
-      `<span>${this.captionProduct}</span>` +
-      `<span>${mode} · N ↑ · ${this.captionUnits}</span>`;
-  }
-
-  private readRealisticPref(): boolean {
-    try {
-      return localStorage.getItem("stormforge.map2d.realisticRadar") === "1";
-    } catch {
-      return false;
-    }
-  }
-
-  private writeRealisticPref(on: boolean): void {
-    try {
-      localStorage.setItem("stormforge.map2d.realisticRadar", on ? "1" : "0");
-    } catch {
-      /* private mode */
-    }
-  }
-
-  /** Range rings, azimuth spokes, and the radar site for the polar PPI. */
-  private drawRadarRings(box: { x: number; y: number; w: number; h: number }): void {
-    const ctx = this.ctx;
-    const cx = box.x + box.w * 0.5;
-    const cy = box.y + box.h * 0.5;
-    const pxPerMx = box.w / this.extentX;
-    const pxPerMy = box.h / this.extentY;
-    const maxRange = 0.5 * Math.hypot(this.extentX, this.extentY);
-    const stepKm = radarRingStepKm(maxRange);
-
-    ctx.save();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = INST.gridStrong;
-    ctx.font = '11px "IBM Plex Mono", "Cascadia Mono", ui-monospace, monospace';
-    ctx.fillStyle = INST.label;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "bottom";
-
-    for (let km = stepKm; km * 1000 <= maxRange + 1; km += stepKm) {
-      const rx = km * 1000 * pxPerMx;
-      const ry = km * 1000 * pxPerMy;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-      const lx = cx + rx * 0.72;
-      const ly = cy - ry * 0.72;
-      if (lx > box.x + 8 && lx < box.x + box.w - 28 && ly > box.y + 16) {
-        ctx.fillText(`${km}`, lx, ly);
-      }
-    }
-
-    ctx.strokeStyle = INST.grid;
-    for (let deg = 0; deg < 360; deg += 30) {
-      const rad = (deg * Math.PI) / 180;
-      const ex = cx + Math.sin(rad) * maxRange * pxPerMx;
-      const ey = cy - Math.cos(rad) * maxRange * pxPerMy;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(ex, ey);
-      ctx.stroke();
-    }
-
-    ctx.strokeStyle = INST.text;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 4, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(cx - 7, cy);
-    ctx.lineTo(cx + 7, cy);
-    ctx.moveTo(cx, cy - 7);
-    ctx.lineTo(cx, cy + 7);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  /** Cartesian km grid over the domain (MeteoLAB instrument colours). */
-  private drawGrid(box: { x: number; y: number; w: number; h: number }): void {
-    const ctx = this.ctx;
-    const kmX = this.extentX / 1000;
-    const kmY = this.extentY / 1000;
-    const stepKm = pickGridStep(Math.max(kmX, kmY));
-    const pxPerKmX = box.w / kmX;
-    const pxPerKmY = box.h / kmY;
-
-    ctx.lineWidth = 1;
-    ctx.font = '11px "IBM Plex Mono", "Cascadia Mono", ui-monospace, monospace';
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    for (let km = stepKm; km < kmX - 1e-6; km += stepKm) {
-      const x = box.x + km * pxPerKmX;
-      const major = Math.abs(km % (stepKm * 2)) < 1e-6;
-      ctx.strokeStyle = major ? INST.gridStrong : INST.grid;
-      ctx.beginPath();
-      ctx.moveTo(x, box.y);
-      ctx.lineTo(x, box.y + box.h);
-      ctx.stroke();
-    }
-    for (let km = stepKm; km < kmY - 1e-6; km += stepKm) {
-      const y = box.y + box.h - km * pxPerKmY;
-      const major = Math.abs(km % (stepKm * 2)) < 1e-6;
-      ctx.strokeStyle = major ? INST.gridStrong : INST.grid;
-      ctx.beginPath();
-      ctx.moveTo(box.x, y);
-      ctx.lineTo(box.x + box.w, y);
-      ctx.stroke();
-    }
-
-    // Tick labels along the south and west edges.
-    ctx.lineWidth = 3;
-    ctx.lineJoin = "round";
-    ctx.strokeStyle = INST.bg;
-    ctx.fillStyle = INST.label;
-    const labelEvery = stepKm * pxPerKmX < 36 ? 2 : 1;
-    for (let n = labelEvery, km = stepKm * n; km < kmX - 0.5; n += labelEvery, km = stepKm * n) {
-      const x = box.x + km * pxPerKmX;
-      const text = `${km}`;
-      ctx.strokeText(text, x, box.y + box.h - 12);
-      ctx.fillText(text, x, box.y + box.h - 12);
-    }
-    for (let n = labelEvery, km = stepKm * n; km < kmY - 0.5; n += labelEvery, km = stepKm * n) {
-      const y = box.y + box.h - km * pxPerKmY;
-      const text = `${km}`;
-      ctx.strokeText(text, box.x + 14, y);
-      ctx.fillText(text, box.x + 14, y);
-    }
-    ctx.textAlign = "start";
-    ctx.textBaseline = "alphabetic";
-  }
-
-  private drawScaleBar(box: {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  }): void {
-    const ctx = this.ctx;
-    const kmX = this.extentX / 1000;
-    const pxPerKm = box.w / kmX;
-    const stepKm = pickGridStep(kmX);
-    const barKm = Math.max(stepKm, pickNiceKm(kmX * 0.22));
-    const barLen = barKm * pxPerKm;
-    const bx = box.x + 14;
-    const by = box.y + box.h - 22;
-    ctx.save();
-    ctx.strokeStyle = "rgba(11, 16, 19, 0.85)";
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx + barLen, by);
-    ctx.stroke();
-    ctx.strokeStyle = INST.text;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx + barLen, by);
-    ctx.moveTo(bx, by - 4);
-    ctx.lineTo(bx, by + 4);
-    ctx.moveTo(bx + barLen, by - 4);
-    ctx.lineTo(bx + barLen, by + 4);
-    ctx.stroke();
-    ctx.fillStyle = INST.text;
-    ctx.font = '11px "IBM Plex Mono", "Cascadia Mono", ui-monospace, monospace';
-    ctx.fillText(`${barKm} km`, bx, by - 8);
-    ctx.restore();
-  }
-
-  private drawHoverMark(box: {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-  }): void {
-    if (!this.hover) return;
-    const { i, j } = this.hover;
-    const cx = box.x + ((i + 0.5) / this.nx) * box.w;
-    const cy = box.y + ((this.ny - 1 - j + 0.5) / this.ny) * box.h;
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.strokeStyle = "#2f7d86";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(cx - 7, cy);
-    ctx.lineTo(cx + 7, cy);
-    ctx.moveTo(cx, cy - 7);
-    ctx.lineTo(cx, cy + 7);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  private setTool(tool: "pan" | "probe" | "section"): void {
+  private setTool(tool: Tool): void {
     this.tool = tool;
-    for (const btn of this.root.querySelectorAll(".tool-btn")) {
-      btn.classList.toggle("active", btn.getAttribute("data-tool") === tool);
+    this.root.dataset.tool = tool;
+    this.syncButtons();
+  }
+
+  private placePoint(cell: Cell): void {
+    if (this.recordedOnly || this.tool === "pan") return;
+    const s = this.shared;
+    if (this.tool === "probe") {
+      s.pin = cell;
+      this.syncSide();
+    } else if (!s.secA || s.secB) {
+      s.secA = cell;
+      s.secB = null;
+      this.section.show(false);
+    } else {
+      s.secB = cell;
+      this.section.show(true);
+      this.section.draw();
     }
+    this.inspectGen++;
+    this.redraw();
   }
 
   private clearInspect(): void {
-    this.pin = null;
-    this.secA = null;
-    this.secB = null;
-    this.series = [];
-    this.seriesKey = "";
-    this.columnEl?.classList.add("hidden");
-    this.sectionStrip?.classList.add("hidden");
+    this.shared.pin = null;
+    this.shared.secA = null;
+    this.shared.secB = null;
+    this.section.show(false);
+    this.syncSide();
     this.inspectGen++;
-    this.draw();
   }
 
-  private placeToolPoint(cell: { i: number; j: number }): void {
-    if (this.recordedOnly || this.tool === "pan") return;
-    if (this.tool === "probe") {
-      if (!this.pin || this.pin.i !== cell.i || this.pin.j !== cell.j) {
-        this.series = [];
-        this.seriesKey = "";
-      }
-      this.pin = { i: cell.i, j: cell.j };
-      this.columnEl.classList.remove("hidden");
-    } else if (!this.secA || this.secB) {
-      this.secA = { i: cell.i, j: cell.j };
-      this.secB = null;
-      this.sectionStrip.classList.add("hidden");
-    } else {
-      this.secB = { i: cell.i, j: cell.j };
-      this.sectionStrip.classList.remove("hidden");
-    }
-    this.inspectGen++;
-    this.draw();
+  /** Bumps when the pin, section, or section variable changes. */
+  inspectGeneration(): number {
+    return this.inspectGen;
   }
 
-  private cellPoint(
-    box: { x: number; y: number; w: number; h: number },
-    i: number,
-    j: number,
-  ): { x: number; y: number } {
+  probeRequest(): ProbeRequest | null {
+    return this.recordedOnly ? null : this.shared.pin;
+  }
+
+  sectionRequest(): SectionRequest | null {
+    const { secA, secB } = this.shared;
+    if (this.recordedOnly || !secA || !secB) return null;
     return {
-      x: box.x + ((i + 0.5) / this.nx) * box.w,
-      y: box.y + ((this.ny - 1 - j + 0.5) / this.ny) * box.h,
+      i0: secA.i,
+      j0: secA.j,
+      i1: secB.i,
+      j1: secB.j,
+      variable: this.section.variable,
     };
   }
 
-  private drawInspect(box: { x: number; y: number; w: number; h: number }): void {
-    const ctx = this.ctx;
-    ctx.save();
-    if (this.nestBox && this.domain === "parent") {
-      const b = this.nestBox;
-      const x = box.x + Math.min(b.x0, b.x1) * box.w;
-      const y = box.y + (1 - Math.max(b.y0, b.y1)) * box.h;
-      const w = Math.abs(b.x1 - b.x0) * box.w;
-      const h = Math.abs(b.y1 - b.y0) * box.h;
-      ctx.strokeStyle = "#f4e2a8";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(x, y, w, h);
-    }
-    if (this.secA) {
-      const a = this.cellPoint(box, this.secA.i, this.secA.j);
-      ctx.lineCap = "round";
-      if (this.secB) {
-        const b = this.cellPoint(box, this.secB.i, this.secB.j);
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.strokeStyle = "rgba(6, 12, 22, 0.85)";
-        ctx.lineWidth = 4;
-        ctx.stroke();
-        ctx.strokeStyle = "#f4f7fb";
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        this.drawInspectDot(b.x, b.y);
-      }
-      this.drawInspectDot(a.x, a.y);
-    }
-    if (this.pin) {
-      const p = this.cellPoint(box, this.pin.i, this.pin.j);
-      ctx.strokeStyle = "#071018";
-      ctx.lineWidth = 4;
-      ctx.strokeRect(p.x - 8, p.y - 8, 16, 16);
-      ctx.strokeStyle = "#e8b84a";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(p.x - 8, p.y - 8, 16, 16);
-    }
-    ctx.restore();
+  setProbe(sample: ColumnProbe): void {
+    const pin = this.shared.pin;
+    if (!pin || sample.i !== pin.i || sample.j !== pin.j) return;
+    this.probe.set(sample, this.shared.south);
   }
 
-  private drawInspectDot(x: number, y: number): void {
-    const ctx = this.ctx;
-    ctx.beginPath();
-    ctx.arc(x, y, 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#f4f7fb";
-    ctx.fill();
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = "#071018";
-    ctx.stroke();
+  setSection(image: SectionImage): void {
+    if (image.variable !== this.section.variable || !this.shared.secB) return;
+    this.section.set(image);
   }
 
-  private renderColumnStats(sample: ColumnProbe): void {
-    const ix = sample.indices;
-    const n = (v: number, d = 0) => (Number.isFinite(v) ? v.toFixed(d) : "—");
-    const rows: [string, string][] = [
-      ["E", `${sample.xKm.toFixed(1)} km`],
-      ["N", `${sample.yKm.toFixed(1)} km`],
-      ["CAPE", `${n(ix.sbcape)} J/kg`],
-      ["CIN", `${n(ix.sbcin)} J/kg`],
-      ["LCL", `${n(ix.sblcl)} m`],
-      ["SCP", n(ix.scp, 2)],
-      ["STP", n(ix.stp, 2)],
-      ["EHI", n(ix.ehi, 2)],
-      ["SHIP", n(ix.ship, 2)],
-      ["Microburst", n(ix.mburst, 2)],
+  // -- Side panels ---------------------------------------------------------------------
+
+  private toggleBrowser(open = !this.root.classList.contains("browsing")): void {
+    // Only narrow screens hide the list; on wide ones it is always there.
+    this.root.classList.toggle("browsing", open);
+    this.root.querySelector("#map2d-browse")!.setAttribute("aria-expanded", String(open));
+  }
+
+  private syncSide(): void {
+    const pin = !!this.shared.pin;
+    this.probe.show(pin);
+    this.aboutEl.classList.toggle("hidden", !this.aboutOpen);
+    this.sideEl.classList.toggle("hidden", !pin && !this.aboutOpen && !this.settingsOpen);
+    this.settings.show(this.settingsOpen);
+    const gear = this.root.querySelector("#map2d-settings-btn")!;
+    gear.classList.toggle("active", this.settingsOpen);
+    gear.setAttribute("aria-expanded", String(this.settingsOpen));
+    const btn = this.root.querySelector("#map2d-about-btn")!;
+    btn.classList.toggle("active", this.aboutOpen);
+    btn.setAttribute("aria-expanded", String(this.aboutOpen));
+  }
+
+  private renderAbout(): void {
+    const id = this.getProduct();
+    const meta = MAP_PRODUCTS[id];
+    const view = this.live.get(id);
+    this.aboutEl.replaceChildren();
+    const add = (tag: string, text: string, cls = "") => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      if (cls) el.className = cls;
+      this.aboutEl.append(el);
+    };
+    add("h3", meta.title);
+    if (!view) return;
+    add("p", view.definition ?? "");
+    const rows: [string, string | undefined][] = [
+      ["Units", cleanUnits(meta.units) || undefined],
+      ["Source", VIEW_PROVENANCE_LABELS[view.provenance]],
+      ["Level", `${VIEW_LEVEL_LABELS[view.levelKind]}, ${view.level}`],
+      ["Formula", view.formula],
+      ["Parcel", view.parcelType],
+      ["Limits", view.assumptions],
     ];
-    this.columnStats.innerHTML = rows
-      .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
-      .join("");
+    for (const [k, v] of rows) {
+      if (!v) continue;
+      add("h4", k);
+      add("p", v, k === "Formula" ? "formula" : "");
+    }
   }
 
-  private pushSeries(sample: ColumnProbe): void {
-    const key = `${sample.i},${sample.j}`;
-    if (key !== this.seriesKey) {
-      this.series = [];
-      this.seriesKey = key;
-    }
-    const last = this.series[this.series.length - 1];
-    if (last && last.t === sample.t) {
-      this.drawSparks();
-      return;
-    }
-    this.series.push({
-      t: sample.t,
-      dbz: sample.dbz,
-      w: sample.w,
-      rain: sample.rain,
-    });
-    if (this.series.length > 60) this.series.shift();
-    this.drawSparks();
-  }
+  // -- Saving --------------------------------------------------------------------------
 
-  private drawSparks(): void {
-    const c = this.sparkCanvas;
-    if (!c) return;
+  /** PNG of the open maps with their titles, scales, and time. */
+  private saveImage(): void {
+    this.flush();
+    const host = this.root.querySelector("#map2d-panes") as HTMLElement;
+    const r = host.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(80, c.clientWidth || 280);
-    const h = 84;
-    c.width = Math.floor(w * dpr);
-    c.height = Math.floor(h * dpr);
-    c.style.height = `${h}px`;
-    const x = c.getContext("2d");
-    if (!x) return;
-    x.setTransform(dpr, 0, 0, dpr, 0, 0);
-    x.clearRect(0, 0, w, h);
-    const rows: { label: string; color: string; pick: (s: { t: number; dbz: number; w: number; rain: number }) => number }[] = [
-      { label: "dBZ", color: "#e27b12", pick: (s) => s.dbz },
-      { label: "w", color: "#7eb6ff", pick: (s) => s.w },
-      { label: "rain", color: "#3dbe7a", pick: (s) => s.rain },
-    ];
-    const rowH = h / rows.length;
-    rows.forEach((row, ri) => {
-      const vals = this.series.map(row.pick);
-      const lo = Math.min(0, ...vals, 0);
-      const hi = Math.max(1e-3, ...vals, 0);
-      const y0 = ri * rowH;
-      x.strokeStyle = row.color;
-      x.lineWidth = 1.5;
-      x.beginPath();
-      vals.forEach((v, i) => {
-        const px = vals.length < 2 ? 4 : (i / (vals.length - 1)) * (w - 36);
-        const py = y0 + rowH - 4 - ((v - lo) / (hi - lo)) * (rowH - 8);
-        if (i === 0) x.moveTo(px, py);
-        else x.lineTo(px, py);
-      });
-      if (vals.length) x.stroke();
-      x.fillStyle = "#8fa0b0";
-      x.font = "10px ui-sans-serif, system-ui, sans-serif";
-      x.fillText(row.label, w - 32, y0 + 12);
-    });
-  }
-
-  private renderProbeCharts(sample: ColumnProbe): void {
-    const nz = sample.nz;
-    if (nz < 2) return;
-    const step = Math.max(1, Math.ceil(nz / 32));
-    const levels: CreatorLevel[] = [];
-    for (let k = 0; k < nz; k += step) levels.push(this.creatorLevel(sample, k));
-    if ((nz - 1) % step !== 0) levels.push(this.creatorLevel(sample, nz - 1));
-    const usable = levels.filter((l) => Number.isFinite(l.p) && l.p > 1);
-    if (usable.length < 2) return;
-    let diagnostics;
-    try {
-      diagnostics = calcDiagnostics(usable, "N");
-    } catch {
-      return;
-    }
-    const css = readCreatorCss(this.root);
-    drawSkewT(this.skewCanvas, usable, diagnostics, "SB", css, { markers: false });
-    const maxKt = Math.max(20, ...usable.map((l) => l.s));
-    const hR = Math.max(40, Math.ceil(maxKt / 20) * 20);
-    drawHodograph(this.hodoCanvas, usable, diagnostics, hR, css, { markers: false });
-  }
-
-  private creatorLevel(sample: ColumnProbe, k: number): CreatorLevel {
-    const o = k * 6;
-    const lv = sample.levels;
-    const wind = spdDirFromUv(lv[o + 4] || 0, lv[o + 5] || 0);
-    const t = lv[o + 2];
-    const td = Math.min(t, lv[o + 3]);
-    // Probe winds are m/s; CreatorLevel u/v/s are knots for the hodograph.
-    const kt = 1.943844;
-    return {
-      z: lv[o],
-      p: lv[o + 1],
-      T: t,
-      Td: td,
-      d: wind.dir,
-      s: wind.spd * kt,
-      u: (lv[o + 4] || 0) * kt,
-      v: (lv[o + 5] || 0) * kt,
-    };
-  }
-
-  private updateHover(clientX: number, clientY: number): void {
-    const box = this.mapFrame();
-    if (!box || this.nx < 1 || this.ny < 1) {
-      this.hover = null;
-      return;
-    }
-    const rect = this.canvas.getBoundingClientRect();
-    const sx = ((clientX - rect.left) / Math.max(1e-6, rect.width)) * this.canvas.width;
-    const sy = ((clientY - rect.top) / Math.max(1e-6, rect.height)) * this.canvas.height;
-    if (sx < box.x || sy < box.y || sx > box.x + box.w || sy > box.y + box.h) {
-      this.hover = null;
-      return;
-    }
-    const u = (sx - box.x) / box.w;
-    const v = (sy - box.y) / box.h;
-    const i = Math.min(this.nx - 1, Math.max(0, Math.floor(u * this.nx)));
-    const j = Math.min(
-      this.ny - 1,
-      Math.max(0, Math.floor((1 - v) * this.ny)),
-    );
-    this.hover = { i, j };
-  }
-
-  private renderReadout(): void {
-    if (!this.readoutEl) return;
-    const rows: [string, string][] = [];
-    if (!this.hover || !this.image) {
-      rows.push(["cursor", "off the screen"]);
-    } else {
-      const { i, j } = this.hover;
-      const xKm = ((i + 0.5) / this.nx) * (this.extentX / 1000);
-      const yKm = ((j + 0.5) / this.ny) * (this.extentY / 1000);
-      const meta = MAP_PRODUCTS[this.product];
-      const o = (i + (this.ny - 1 - j) * this.nx) * 4;
-      const r = this.image.data[o];
-      const g = this.image.data[o + 1];
-      const b = this.image.data[o + 2];
-      const sample = approxValueFromRgb(meta, r, g, b);
-      rows.push(["E", `${xKm.toFixed(1)} km`]);
-      rows.push(["N", `${yKm.toFixed(1)} km`]);
-      rows.push(["cell", `${i}, ${j}`]);
-      rows.push([
-        meta.title.split(" (")[0] ?? meta.title,
-        sample ?? "—",
-      ]);
-    }
-    this.readoutEl.innerHTML = rows
-      .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
-      .join("");
-  }
-
-  private snapshot(): void {
     const out = document.createElement("canvas");
-    out.width = this.canvas.width;
-    out.height = this.canvas.height;
+    out.width = Math.round(r.width * dpr);
+    out.height = Math.round(r.height * dpr);
     const ctx = out.getContext("2d");
     if (!ctx) return;
-    ctx.fillStyle = INST.bg;
-    ctx.fillRect(0, 0, out.width, out.height);
-    ctx.drawImage(this.canvas, 0, 0);
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = "#131416";
+    ctx.fillRect(0, 0, r.width, r.height);
+    const stamp = this.clockEl.textContent ?? "";
+    for (const p of this.visiblePanes()) {
+      const b = p.view.getBoundingClientRect();
+      const x = b.left - r.left;
+      const y = b.top - r.top;
+      const top = p.root.getBoundingClientRect().top - r.top;
+      p.composite(ctx, x, y, b.width, b.height);
+      const meta = MAP_PRODUCTS[p.product];
+      ctx.fillStyle = "#f3f5f6";
+      ctx.font = `600 14px ${MAP_FONT}`;
+      const units = cleanUnits(meta.units);
+      ctx.fillText(`${meta.title}${units ? ` (${units})` : ""}`, x + 16, top + 25);
+      ctx.font = `500 12px ${MAP_FONT}`;
+      ctx.fillStyle = "#b4bcc1";
+      ctx.textAlign = "right";
+      ctx.fillText(stamp, x + b.width - 16, top + 25);
+      p.drawLegend(ctx, x + 16, y + b.height + 10, b.width - 32);
+      ctx.textAlign = "left";
+    }
     out.toBlob((blob) => {
       if (!blob) return;
       const a = document.createElement("a");
-      const now = new Date();
-      const two = (n: number) => String(n).padStart(2, "0");
       a.href = URL.createObjectURL(blob);
-      a.download = `stormforge-maps2d-${two(now.getHours())}-${two(now.getMinutes())}-${two(now.getSeconds())}.png`;
+      a.download = `stormforge-${this.visiblePanes().map((p) => p.product).join("-")}-${Math.round(this.shared.replay ?? this.time)}s.png`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
     }, "image/png");
   }
 
+  private savePrefs(): void {
+    const s = this.shared;
+    const prefs: Prefs = {
+      panes: this.count,
+      products: this.panes.map((p) => p.product),
+      style: s.style,
+      radarStyle: s.radarStyle,
+      display: s.display,
+      grid: s.grid,
+      contours: s.contours,
+      showFronts: s.showFronts,
+      showLightning: s.showLightning,
+    };
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      /* Private mode: the layout lasts for this visit. */
+    }
+  }
+
   dispose(): void {
-    this.ro?.disconnect();
-    this.ro = null;
-    if (this.onDocPointerDown) {
-      document.removeEventListener("pointerdown", this.onDocPointerDown);
-      this.onDocPointerDown = null;
-    }
-    if (this.onKeyDown) {
-      window.removeEventListener("keydown", this.onKeyDown);
-      this.onKeyDown = null;
-    }
+    this.stopPlay();
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.ro.disconnect();
+    window.removeEventListener("keydown", this.onKeyDown);
     this.root.remove();
   }
 }
 
-/** Nice km spacing for grid / scale (1, 2, 5 × 10^n). */
-function pickGridStep(domainKm: number): number {
-  const target = domainKm / 8;
-  const exp = Math.pow(10, Math.floor(Math.log10(Math.max(1e-3, target))));
-  for (const m of [1, 2, 5, 10]) {
-    if (m * exp >= target * 0.7) return m * exp;
-  }
-  return 10 * exp;
+const PLAY =
+  '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>';
+const PAUSE =
+  '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg>';
+
+function paneIcon(n: number): string {
+  const split =
+    n === 1 ? "" : n === 2 ? '<path d="M8 2.5v11"/>' : '<path d="M8 2.5v11M2.5 8h11"/>';
+  return `<svg class="line" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/>${split}</svg><span class="sr-only">${n}</span>`;
 }
 
-function pickNiceKm(raw: number): number {
-  const exp = Math.pow(10, Math.floor(Math.log10(Math.max(1e-3, raw))));
-  for (const m of [1, 2, 5, 10]) {
-    if (m * exp >= raw * 0.85) return m * exp;
-  }
-  return 10 * exp;
+/** 1:05:09 or 5:09 since the run began. */
+export function formatElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const two = (n: number) => String(n).padStart(2, "0");
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h ? `${h}:${two(m)}:${two(s % 60)}` : `${m}:${two(s % 60)}`;
 }
 
-/** Rough value under the cursor from the legend gradient (display only). */
-function approxValueFromRgb(
-  meta: MapProductMeta,
-  r: number,
-  g: number,
-  b: number,
-): string | null {
-  // Near map background → no data / empty.
-  if (r <= 18 && g <= 24 && b <= 36) return "no data";
-  const scale = meta.scale;
-  if (!scale) return `#${hex2(r)}${hex2(g)}${hex2(b)}`;
-  const css = meta.legendCss;
-  const stops = parseLegendStops(css);
-  if (stops.length < 2) return null;
-  let best = 0;
-  let bestD = Infinity;
-  for (let i = 0; i < stops.length; i++) {
-    const s = stops[i];
-    const d =
-      (s.r - r) * (s.r - r) + (s.g - g) * (s.g - g) + (s.b - b) * (s.b - b);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
+function loadPrefs(): Prefs {
+  const prefs: Prefs = {
+    panes: 1,
+    products: [...DEFAULT_PRODUCTS],
+    style: "smooth",
+    radarStyle: "gates",
+    display: readDisplay(null),
+    grid: true,
+    contours: false,
+    showFronts: true,
+    showLightning: true,
+  };
+  try {
+    const saved = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "null") as Partial<Prefs> | null;
+    if (saved) {
+      if (saved.panes === 2 || saved.panes === 4) prefs.panes = saved.panes;
+      if (saved.style === "cells") prefs.style = "cells";
+      if (saved.radarStyle === "smooth" || saved.radarStyle === "cells") {
+        prefs.radarStyle = saved.radarStyle;
+      }
+      prefs.display = readDisplay(saved.display);
+      saved.products?.forEach?.((id, i) => {
+        if (i < 4 && MAP_PRODUCTS[id]) prefs.products[i] = id;
+      });
+      for (const k of ["grid", "contours", "showFronts", "showLightning"] as const) {
+        if (typeof saved[k] === "boolean") prefs[k] = saved[k];
+      }
     }
+  } catch {
+    /* Unreadable settings fall back to the defaults. */
   }
-  const t = stops[best].t;
-  const value = scale.min + t * (scale.max - scale.min);
-  const units = meta.units;
-  if (units === "dBZ" || units === "J/kg" || units === "%") {
-    return `${Math.round(value)} ${units}`;
-  }
-  if (units === "m/s" || units === "kg/m²" || units === "mm/h") {
-    return `${value.toFixed(1)} ${units}`;
-  }
-  if (units === "km") return `${value.toFixed(1)} ${units}`;
-  if (units === "°C" || units === "K") return `${value.toFixed(1)} ${units}`;
-  return `${value.toFixed(1)} ${units}`;
-}
-
-function hex2(n: number): string {
-  return Math.max(0, Math.min(255, n | 0)).toString(16).padStart(2, "0");
-}
-
-function parseLegendStops(
-  css: string,
-): { t: number; r: number; g: number; b: number }[] {
-  const out: { t: number; r: number; g: number; b: number }[] = [];
-  const re = /#([0-9a-fA-F]{6})\s+([\d.]+)%/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(css))) {
-    const hex = m[1];
-    out.push({
-      t: Number(m[2]) / 100,
-      r: parseInt(hex.slice(0, 2), 16),
-      g: parseInt(hex.slice(2, 4), 16),
-      b: parseInt(hex.slice(4, 6), 16),
-    });
-  }
-  return out;
+  return prefs;
 }

@@ -35,6 +35,12 @@ export interface SimFields {
   snowAccum: Float32Array;
   /** Physical snow depth from snow sedimentation, metres (nx·ny). */
   snowDepth: Float32Array;
+  /** 2 m temperature (K) and 10 m wind over the ground (m/s), once running. */
+  t2m?: Float32Array;
+  wind10?: Float32Array;
+  /** Surface sensible and latent heat flux, upward (W/m²), once running. */
+  shf?: Float32Array;
+  lhf?: Float32Array;
   /** Surface hail accumulation, mm liquid equivalent (nx·ny). */
   hailAccum: Float32Array;
   /** Hailstones that have reached the ground, per square metre (nx·ny). */
@@ -58,6 +64,41 @@ export interface SimFields {
   /** Base-state u/v wind (1D, nz). */
   u0: Float32Array;
   v0: Float32Array;
+  /**
+   * Geostrophically balanced reference wind (same layout as u / v): the
+   * initial hodograph plus painted highs, lows and fronts. Coriolis acts on
+   * the departure from it, so the large-scale flow stays put instead of
+   * rotating as one. Captured lazily when absent.
+   */
+  uBal?: Float32Array;
+  vBal?: Float32Array;
+}
+
+/** Snapshot the current wind as the balanced reference wind. */
+export function captureBalancedWind(f: SimFields): void {
+  if (f.uBal && f.uBal.length === f.u.length) f.uBal.set(f.u);
+  else f.uBal = Float32Array.from(f.u);
+  if (f.vBal && f.vBal.length === f.v.length) f.vBal.set(f.v);
+  else f.vBal = Float32Array.from(f.v);
+}
+
+/** Make sure a balanced reference wind exists and matches the grid. */
+export function ensureBalancedWind(f: SimFields): void {
+  if (
+    !f.uBal ||
+    !f.vBal ||
+    f.uBal.length !== f.u.length ||
+    f.vBal.length !== f.v.length
+  ) {
+    captureBalancedWind(f);
+  }
+}
+
+/** Shift the balanced reference wind by a uniform (du, dv). */
+export function shiftBalancedWind(f: SimFields, du: number, dv: number): void {
+  ensureBalancedWind(f);
+  if (du !== 0) for (let i = 0; i < f.uBal!.length; i++) f.uBal![i] += du;
+  if (dv !== 0) for (let i = 0; i < f.vBal!.length; i++) f.vBal![i] += dv;
 }
 
 export function createFields(grid: Grid3D): SimFields {
@@ -242,9 +283,16 @@ export function initFromSounding(
   fields.w.fill(0);
 
   applySynopticFeatures(grid, fields, opts.synoptic);
+  // The wind painted so far is the balanced large-scale flow; the bubble
+  // below only adds a small w kick.
+  captureBalancedWind(fields);
   fields.rainAccum.fill(0);
   fields.snowAccum.fill(0);
   fields.snowDepth.fill(0);
+  fields.t2m = undefined;
+  fields.wind10 = undefined;
+  fields.shf = undefined;
+  fields.lhf = undefined;
   fields.hailAccum.fill(0);
   fields.hailCount.fill(0);
   fields.hailDiam.fill(0);

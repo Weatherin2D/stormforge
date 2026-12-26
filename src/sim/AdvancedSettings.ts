@@ -61,6 +61,13 @@ export interface AdvancedValues {
   dropletSize: number;
   fogStrength: number;
   groundBrightness: number;
+  /** Bloom / glare around bright cloud and lightning. */
+  bloom: number;
+  cloudGrain: number;
+  /** Camera field of view, degrees (the mouse wheel changes it too). */
+  fov: number;
+  /** Multiplier on walking / flying speed. */
+  moveSpeed: number;
 
   // —— Clouds (volumetric look) ——
   sigmaIce: number;
@@ -79,6 +86,12 @@ export interface AdvancedValues {
   cloudSoftness: number;
   anvilOpacity: number;
   rainShaftOpacity: number;
+  /** High, thin cirrus layer. */
+  cirrus: number;
+  /** Cloud base: 0 silky, 1 ragged. */
+  raggedBase: number;
+  /** Turquoise tint in the deep shade of a storm. */
+  turquoise: number;
 
   // —— Fluid / velocity ——
   vorticityBoost: number;
@@ -111,6 +124,8 @@ export interface AdvancedValues {
   rainSize: number;
   snowSize: number;
   precipStreak: number;
+  /** Largest hailstone shown, cm (the sim's hail amount scales stones up to this). */
+  hailMaxCm: number;
 
   // —— Microphysics (warm + cold rates) ——
   condRate: number;
@@ -197,6 +212,8 @@ export interface AdvancedToggles {
   enableDepthOcclusion: boolean;
   enableSoftParticles: boolean;
   enableSkyHaze: boolean;
+  /** Lower the render resolution when the frame rate drops (the cloud resolution is then the most it uses). */
+  autoResolution: boolean;
 
   // Clouds
   enableMammatus: boolean;
@@ -223,6 +240,8 @@ export interface AdvancedToggles {
   enableHailParticles: boolean;
   enablePrecipWind: boolean;
   enableVirga: boolean;
+  /** Rain streaks and drops keep falling. Off holds them still. */
+  animateRain: boolean;
 
   // Microphysics
   enableWarmRain: boolean;
@@ -299,7 +318,7 @@ export const CATEGORY_LABELS: Record<SettingCategory, string> = {
 export const SETTING_DEFS: SettingDef[] = [
   // Display
   { id: "exposure", category: "display", label: "Exposure", min: 0.4, max: 2.5, step: 0.05, default: 1.18, decimals: 2 },
-  { id: "hazeDensity", category: "display", label: "Haze density", min: 0, max: 8e-5, step: 1e-6, default: 1.8e-5, decimals: 6 },
+  { id: "hazeDensity", category: "display", label: "Haze density (unused)", min: 0, max: 8e-5, step: 1e-6, default: 1.8e-5, decimals: 6 },
   { id: "ambientStrength", category: "display", label: "Ambient light", min: 0.2, max: 2, step: 0.05, default: 1.15, decimals: 2 },
   { id: "ambientAtten", category: "display", label: "Ambient atten", min: 0.2, max: 2.5, step: 0.05, default: 0.9, decimals: 2 },
   { id: "powder", category: "display", label: "Powder sugar", min: 0, max: 2, step: 0.05, default: 0.75, decimals: 2 },
@@ -312,10 +331,14 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "cloudStepFloor", category: "display", label: "Cloud step floor", min: 96, max: 224, step: 8, default: 128, decimals: 0 },
   { id: "cloudTaaMix", category: "display", label: "Cloud TAA mix", min: 0, max: 1, step: 0.05, default: 0.62, decimals: 2 },
   { id: "shadowProbes", category: "display", label: "Shadow probes (unused)", min: 0, max: 2, step: 1, default: 0, decimals: 0 },
-  { id: "dropletOpacity", category: "display", label: "Droplet opacity", min: 0.1, max: 2, step: 0.05, default: 1, decimals: 2 },
-  { id: "dropletSize", category: "display", label: "Droplet size", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
-  { id: "fogStrength", category: "display", label: "Fog strength", min: 0, max: 2, step: 0.05, default: 1, decimals: 2 },
+  { id: "dropletOpacity", category: "display", label: "Rain and hail opacity", min: 0.1, max: 2, step: 0.05, default: 1, decimals: 2 },
+  { id: "dropletSize", category: "display", label: "Droplet size (unused)", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
+  { id: "fogStrength", category: "display", label: "Horizon haze", min: 0, max: 3, step: 0.05, default: 1, decimals: 2 },
   { id: "groundBrightness", category: "display", label: "Ground bright", min: 0.4, max: 1.8, step: 0.05, default: 1, decimals: 2 },
+  { id: "bloom", category: "display", label: "Bloom / glare", min: 0, max: 1, step: 0.05, default: 0.3, decimals: 2 },
+  { id: "cloudGrain", category: "display", label: "Smooth cloud grain", min: 0, max: 1, step: 0.05, default: 0.85, decimals: 2 },
+  { id: "fov", category: "display", label: "Field of view", min: 18, max: 80, step: 1, default: 68, unit: "°", decimals: 0 },
+  { id: "moveSpeed", category: "display", label: "Move speed ×", min: 0.1, max: 5, step: 0.05, default: 1, decimals: 2 },
 
   // Clouds
   { id: "sigmaIce", category: "clouds", label: "Ice extinction", min: 0.00005, max: 0.004, step: 0.00005, default: 0.0018, decimals: 5 },
@@ -331,9 +354,12 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "multiScatterA", category: "clouds", label: "Multi-scatter A (unused)", min: 0.1, max: 1, step: 0.05, default: 0.5, decimals: 2 },
   { id: "multiScatterB", category: "clouds", label: "Multi-scatter B (unused)", min: 0.1, max: 1, step: 0.05, default: 0.5, decimals: 2 },
   { id: "multiScatterC", category: "clouds", label: "Multi-scatter C (unused)", min: 0.1, max: 1, step: 0.05, default: 0.5, decimals: 2 },
-  { id: "cloudSoftness", category: "clouds", label: "Cloud softness", min: 0.4, max: 2, step: 0.05, default: 1, decimals: 2 },
+  { id: "cloudSoftness", category: "clouds", label: "Wispy cloud edges", min: 0, max: 1.5, step: 0.05, default: 1, decimals: 2 },
   { id: "anvilOpacity", category: "clouds", label: "Anvil opacity", min: 0.3, max: 2, step: 0.05, default: 1, decimals: 2 },
   { id: "rainShaftOpacity", category: "clouds", label: "Rain shaft opacity", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
+  { id: "cirrus", category: "clouds", label: "Cirrus / high cloud", min: 0, max: 1.5, step: 0.05, default: 1, decimals: 2 },
+  { id: "raggedBase", category: "clouds", label: "Cloud base: silky ↔ ragged", min: 0, max: 1, step: 0.05, default: 0.5, decimals: 2 },
+  { id: "turquoise", category: "clouds", label: "Turquoise storm tint", min: 0, max: 1, step: 0.05, default: 0.5, decimals: 2 },
 
   // Fluid
   { id: "vorticityBoost", category: "fluid", label: "Vorticity", min: 0, max: 5, step: 0.1, default: 0, decimals: 1 },
@@ -353,14 +379,15 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "advectionSharpness", category: "fluid", label: "Advection sharp", min: 0.5, max: 1.5, step: 0.05, default: 1, decimals: 2 },
 
   // Precip visual
-  { id: "precipSpawn", category: "precip", label: "Spawn rate", min: 0.2, max: 3, step: 0.05, default: 1, decimals: 2 },
+  { id: "precipSpawn", category: "precip", label: "Particle density", min: 0.2, max: 3, step: 0.05, default: 1, decimals: 2 },
   { id: "rainFallVisual", category: "precip", label: "Rain fall speed", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "snowFallVisual", category: "precip", label: "Snow fall speed", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
-  { id: "precipWindDrag", category: "precip", label: "Wind drag", min: 0.2, max: 2, step: 0.05, default: 1, decimals: 2 },
+  { id: "precipWindDrag", category: "precip", label: "Wind lean", min: 0.2, max: 2, step: 0.05, default: 1, decimals: 2 },
   { id: "meltDepth", category: "precip", label: "Melt depth", min: 100, max: 2000, step: 50, default: 600, unit: "m", decimals: 0 },
   { id: "rainSize", category: "precip", label: "Rain size", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "snowSize", category: "precip", label: "Snow size", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "precipStreak", category: "precip", label: "Streak length", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
+  { id: "hailMaxCm", category: "precip", label: "Max hail size", min: 1, max: 8, step: 0.5, default: 5, unit: " cm", decimals: 1 },
   // Microphysics
   { id: "condRate", category: "microphysics", label: "Condensation", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "autocRate", category: "microphysics", label: "Autoconversion", min: 0.2, max: 3, step: 0.05, default: 1, decimals: 2 },
@@ -433,14 +460,15 @@ export const SETTING_DEFS: SettingDef[] = [
 
 export const TOGGLE_DEFS: ToggleDef[] = [
   // Display
-  { id: "enableFog", category: "display", label: "Atmospheric fog", default: true },
+  { id: "enableFog", category: "display", label: "Atmospheric fog (unused)", default: true },
   { id: "enableShadowProbes", category: "display", label: "Cloud shadow probes (unused)", default: false, hint: "Lighting is baked into LightVolume; probes are not sampled." },
   { id: "enablePowder", category: "display", label: "Powder-sugar edges", default: true },
   { id: "enableGroundFlash", category: "display", label: "Ground CG flash", default: true },
   { id: "enableCloudTAA", category: "display", label: "Cloud temporal AA", default: true },
   { id: "enableDepthOcclusion", category: "display", label: "Depth occlusion", default: true },
   { id: "enableSoftParticles", category: "display", label: "Soft precip particles", default: true },
-  { id: "enableSkyHaze", category: "display", label: "Sky haze", default: true },
+  { id: "enableSkyHaze", category: "display", label: "Horizon haze", default: true },
+  { id: "autoResolution", category: "display", label: "Auto resolution", default: false, hint: "Drops the render resolution when the frame rate falls and raises it again, never above Cloud resolution." },
 
   // Clouds
   { id: "enableMammatus", category: "clouds", label: "Mammatus pouches", default: true },
@@ -458,9 +486,10 @@ export const TOGGLE_DEFS: ToggleDef[] = [
 
   // Precip
   { id: "enableRainParticles", category: "precip", label: "Rain particles", default: true },
-  { id: "enableSnowParticles", category: "precip", label: "Snow particles", default: true },
+  { id: "enableSnowParticles", category: "precip", label: "Snow particles (unused)", default: true },
   { id: "enableHailParticles", category: "precip", label: "Hail particles", default: true },
-  { id: "enablePrecipWind", category: "precip", label: "Precip wind drift", default: true },
+  { id: "enablePrecipWind", category: "precip", label: "Wind leans the rain", default: true },
+  { id: "animateRain", category: "precip", label: "Animate rain", default: true },
   { id: "enableVirga", category: "precip", label: "Virga / melt trail", default: true },
 
   // Microphysics

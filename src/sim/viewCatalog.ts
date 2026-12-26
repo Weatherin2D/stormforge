@@ -406,12 +406,12 @@ export const VIEW_CATALOG: CatalogView[] = [
   }),
 
   // ── 3. Temperature and thermodynamics ──────────────────────────────────────
-  V(S3, "thermodynamics", "t2m", "2 m air temperature", "simulated", "surface (lowest level)", "surface", "°C", {
+  V(S3, "thermodynamics", "t2m", "2 m air temperature", "derived", "2 m", "surface", "°C", {
     productId: "tsfc",
     core: true,
-    definition: "Temperature of the lowest model level from potential temperature.",
-    formula: "T = θ·(p/p₀)^(R/cp)",
-    assumptions: "Lowest model level is used in place of a true 2 m diagnostic.",
+    definition: "Air temperature 2 m above the ground.",
+    formula: "θ(2 m) = θ₁ + H/(ρ·cp·κ·u*)·[ln(z₁/2) − ψh(z₁/L) + ψh(2/L)]",
+    assumptions: "Follows the surface-layer profile down from the lowest model level. With radiation off it shows the lowest level.",
     aliases: "temperature surface",
   }),
   V(S3, "thermodynamics", "t1000", "Temperature at 1000 hPa", "simulated", "1000 hPa", "pressure", "°C", {
@@ -489,12 +489,12 @@ export const VIEW_CATALOG: CatalogView[] = [
   }),
 
   // ── 4. Wind, shear and storm organisation ──────────────────────────────────
-  V(S4, "wind", "wspd", "Surface wind speed", "simulated", "surface (lowest level)", "surface", "m/s", {
+  V(S4, "wind", "wspd", "Surface wind speed", "derived", "10 m", "surface", "m/s", {
     productId: "wspd",
     core: true,
-    definition: "Horizontal wind speed on the lowest model level.",
-    formula: "|V| = √(u² + v²)",
-    assumptions: "Cell-centred C-grid winds; lowest model level.",
+    definition: "Wind speed 10 m above the ground.",
+    formula: "V(10 m) = V₁ − u*/κ·[ln(z₁/10) − ψm(z₁/L) + ψm(10/L)]",
+    assumptions: "Follows the surface-layer profile down from the lowest model level. With radiation off it shows the lowest level.",
     aliases: "wind speed surface",
   }),
   V(S4, "wind", "wdir", "Surface wind direction", "derived", "surface (lowest level)", "surface", "°", {
@@ -1193,9 +1193,9 @@ export const VIEW_CATALOG: CatalogView[] = [
   V(S8, "lightning", "flash-density", "Lightning flash density", "derived", "column", "column", "flashes/min", {
     productId: "ltg",
     core: true,
-    definition: "Recent lightning flash rate per grid column.",
-    formula: "Discharge increment with a ~5 minute decay",
-    assumptions: "Diagnostic of recent flashes from the charge-field model; not a Poisson electrostatic solve.",
+    definition: "How often the storm flashes, brightest at its most active column.",
+    formula: "Graupel carried up through the -15 °C level, plus a small share from total ice (McCaul et al. 2009)",
+    assumptions: "A cloud needs graupel among ice crystals at -10 to -25 °C to flash at all.",
     aliases: "lightning density strikes",
   }),
   V(S8, "lightning", "strike-locations", "Lightning strike locations", "visual", "surface", "surface", "—", {
@@ -1205,8 +1205,8 @@ export const VIEW_CATALOG: CatalogView[] = [
   V(S8, "lightning", "flash-rate", "Lightning flash rate", "derived", "column", "column", "flashes/min", {
     productId: "ltg",
     definition: "Same flash-rate field as lightning flash density.",
-    formula: "Discharge increment with a ~5 minute decay",
-    assumptions: "Incremented when a flash fires; decays over about 5 minutes.",
+    formula: "Graupel carried up through the -15 °C level, plus a small share from total ice (McCaul et al. 2009)",
+    assumptions: "A cloud needs graupel among ice crystals at -10 to -25 °C to flash at all.",
   }),
   V(S8, "lightning", "cg", "Cloud-to-ground (CG) lightning", "derived", "column", "column", "flashes/min", {
     definition: "Cloud-to-ground flash rate.",
@@ -1983,13 +1983,13 @@ const PLANNED_PROMOTIONS: Record<
   },
   "energy-balance": {
     productId: "energybal",
-    formula: "(θ − θ₀)·sunFrac",
-    assumptions: "Soft surface energy-balance proxy.",
+    formula: "H = ρ·cp·Ch·|U|·(θs − θ₁)",
+    assumptions: "Shows the sensible heat flux of the surface energy balance. Zero with radiation off.",
   },
   evapotranspiration: {
     productId: "et",
-    formula: "(θ − θ₀)·sunFrac",
-    assumptions: "ET proxy from near-surface thermal anomaly.",
+    formula: "LE = ρ·Lv·Ch·|U|·β·(qs − q₁)",
+    assumptions: "Evaporation shown as heat: 100 W/m² is about 0.14 mm/h. Zero with radiation off.",
   },
   "e-field": {
     productId: "efield",
@@ -2063,13 +2063,13 @@ const PLANNED_PROMOTIONS: Record<
   },
   "sensible-heat-flux": {
     productId: "energybal",
-    formula: "θ anomaly · sunFrac",
-    assumptions: "Flux not in W/m²; anomaly proxy.",
+    formula: "H = ρ·cp·Ch·|U|·(θs − θ₁)",
+    assumptions: "From the surface energy balance; upward is positive. Zero with radiation off.",
   },
   "latent-heat-flux": {
     productId: "et",
-    formula: "Same ET/energy proxy",
-    assumptions: "Latent flux not explicitly computed.",
+    formula: "LE = ρ·Lv·Ch·|U|·β·(qs − q₁)",
+    assumptions: "From the surface energy balance; upward is positive. Zero with radiation off.",
   },
   "parcel-buoyancy": {
     productId: "cape",

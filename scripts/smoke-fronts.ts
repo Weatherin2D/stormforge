@@ -1,6 +1,6 @@
 /**
  * Drawn fronts are an initial condition: the air-mass contrast holds without
- * per-step relaxation, cold air shifts with steering wind when move is on,
+ * per-step relaxation, cold air moves with the front when move is on,
  * and mid-run setSynoptic still takes effect once.
  */
 import { Grid3D } from "../src/sim/Grid3D";
@@ -104,7 +104,7 @@ function check(ok: boolean, message: string): void {
   check(cold < warm - 2, "drawn front keeps cold side colder than warm side");
 }
 
-// ── 2. Steering wind shifts the cold air when move is on ─────────────────
+// ── 2. The cold air follows a moving front ─────────────────
 {
   const { g, solver } = build(setup([northSouthFront], true));
   const c0 = coldCentroidX(g, solver);
@@ -116,7 +116,7 @@ function check(ok: boolean, message: string): void {
     `line ${lineStart.toFixed(2)} → ${lineEnd.toFixed(2)} · cold centroid ${c0.toFixed(2)} → ${c1.toFixed(2)}`,
   );
   check(lineEnd > lineStart + 0.05, "a moving front's line advances east");
-  check(c1 > c0 + 0.03, "cold air shifts east with the steering wind");
+  check(c1 > c0 + 0.03, "cold air moves east with the front");
 }
 
 // ── 3. Mid-run pattern swap takes effect once ────────────────────────────

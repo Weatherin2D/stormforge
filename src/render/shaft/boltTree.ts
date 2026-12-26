@@ -19,6 +19,12 @@ export interface BoltTree {
   lights: Float32Array;
   mid: [number, number, number];
   strength: number;
+  /**
+   * Where each kind of segment ends, for the thunder engine:
+   * [0, e0) main channel, [e0, e1) forks, [e1, e2) twigs, [e2, e3) streamers,
+   * [e3, end) the last link down to the ground (main channel again).
+   */
+  kindEdges: [number, number, number, number];
 }
 
 const MAX_SEGS = 100;
@@ -193,6 +199,7 @@ export function genBoltTree(
     }
   }
 
+  const edgeMain = segs.length;
   const d: P3 = [(B[0] - A[0]) / len, (B[1] - A[1]) / len, (B[2] - A[2]) / len];
   const nb = sprite
     ? 5 + Math.floor(3 * s)
@@ -243,6 +250,7 @@ export function genBoltTree(
     }
   }
 
+  const edgeFork = segs.length;
   const twigN = kind === "spider" ? 14 : sprite ? 6 : kind === "poscg" ? 4 : 8;
   for (let k = 0; k < twigN; k++) {
     const P0 = main[1 + Math.floor(R() * Math.max(1, main.length - 2))] ?? A;
@@ -263,6 +271,7 @@ export function genBoltTree(
     for (let i = 1; i < q.length; i++) add(q[i - 1], q[i], sprite ? 0.18 : 0.25, sprite ? 0.22 : 0.3);
   }
 
+  const edgeTwig = segs.length;
   if (isCgKind(kind)) {
     const nUp = kind === "poscg" ? 2 : 3;
     for (let k = 0; k < nUp; k++) {
@@ -277,6 +286,7 @@ export function genBoltTree(
     }
   }
 
+  const edgeStream = segs.length;
   const pick = (t: number) =>
     main[Math.min(main.length - 1, Math.floor(main.length * t))] ?? A;
   const lp = new Float32Array(24);
@@ -343,6 +353,7 @@ export function genBoltTree(
           ? [(A[0] + B[0]) / 2, A[1], (A[2] + B[2]) / 2]
           : [B[0], B[1], B[2]],
     strength: sprite ? s * 0.45 : s,
+    kindEdges: [edgeMain, edgeFork, edgeTwig, edgeStream],
   };
 }
 

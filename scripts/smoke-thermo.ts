@@ -48,7 +48,9 @@ const MAX_SURFACE_JUMP = 8;
 
 let failed = false;
 
-for (const c of cfgs) {
+// `smoke-thermo 2` runs only the third case, so the cases can run side by side.
+const only = process.argv[2];
+for (const c of only === undefined ? cfgs : [cfgs[Number(only)]]) {
   const g = new Grid3D({ nx: c.nx, ny: c.ny, nz: c.nz, zTop: c.zTop });
   const s = new FluidSolver(g);
   const syn = defaultSynoptic();

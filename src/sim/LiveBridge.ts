@@ -285,6 +285,7 @@ export class LiveBridge {
     wantVolume: boolean;
     map: MapProductId | null;
     winds: boolean;
+    windStride?: number;
     wantSwath?: boolean;
     wantColdPool?: boolean;
     fieldMode?: OverlayField;

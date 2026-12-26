@@ -17,7 +17,7 @@ function createWindow() {
     minWidth: 960,
     minHeight: 640,
     title: "Stormforge",
-    backgroundColor: "#0a0f16",
+    backgroundColor: "#131416",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,

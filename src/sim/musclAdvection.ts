@@ -6,10 +6,10 @@ import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { TFromTheta, qsat } from "./thermo";
 import { sampleSynoptic } from "./synoptic";
-import { edgeFaceWind, sampleBoundaryInflow } from "./boundarySoundings";
-import { musclFace, clampIdx } from "./advection";
+import { sampleBoundaryInflow } from "./boundarySoundings";
+import { musclFace, clampIdx, sampleWind } from "./advection";
 
-/** Advect face winds with a single MUSCL upwind step (RK2-ready caller). */
+/** Carry the face winds along the flow (semi-Lagrangian, see sampleWind). */
 export function musclAdvectVelocity(
   grid: Grid3D,
   f: SimFields,
@@ -22,7 +22,9 @@ export function musclAdvectVelocity(
 ): void {
   const g = grid;
   const { nx, ny, nz, dx, dy, dz } = g;
-  const height: Float32Array | null = null; // caller seals floor after
+  const cx = dt / dx;
+  const cy = dt / dy;
+  const cz = dt / dz;
 
   // --- u ---
   for (let k = 0; k < nz; k++) {
@@ -61,38 +63,18 @@ export function musclAdvectVelocity(
                   f.w[g.wIdx(i - 1, j, k + 1)] +
                   f.w[g.wIdx(i, j, k + 1)]);
 
-        const iL = clampIdx(i - 1, nx + 1);
-        const iR = clampIdx(i + 1, nx + 1);
-        const jB = clampIdx(j - 1, ny);
-        const jT = clampIdx(j + 1, ny);
-        const kD = clampIdx(k - 1, nz);
-        const kU = clampIdx(k + 1, nz);
-
-        const du =
-          -(
-            (uc >= 0
-              ? uc * (f.u[id] - f.u[g.uIdx(iL, j, k)])
-              : uc * (f.u[g.uIdx(iR, j, k)] - f.u[id])) / dx
-          ) -
-          ((vc >= 0
-            ? vc * (f.u[id] - f.u[g.uIdx(i, jB, k)])
-            : vc * (f.u[g.uIdx(i, jT, k)] - f.u[id])) /
-            dy) -
-          ((wc >= 0
-            ? wc * (f.u[id] - f.u[g.uIdx(i, j, kD)])
-            : wc * (f.u[g.uIdx(i, j, kU)] - f.u[id])) /
-            dz);
-
-        // Edge faces take the sounding feeding that edge. Model feed
-        // already includes the synoptic wind; the manual feed does not.
         if (i === 0 || i === nx) {
           const yn = j / Math.max(1, ny - 1);
+          // openEdges() sets the real edge wind; carry the old value to it.
           const base = useEdgeSoundings
-            ? edgeFaceWind(i === 0 ? "west" : "east", yn, k).u
+            ? f.u[id]
             : f.u0[k] + sampleSynoptic(i === 0 ? 0 : 1, yn, (k + 0.5) * dz).du;
           tmpU[id] = base;
         } else {
-          tmpU[id] = f.u[id] + du * dt;
+          tmpU[id] = sampleWind(
+            f.u, nx + 1, ny, nz,
+            i - uc * cx, j - vc * cy, k - wc * cz,
+          );
         }
       }
     }
@@ -135,36 +117,17 @@ export function musclAdvectVelocity(
                   f.w[g.wIdx(i, j - 1, k + 1)] +
                   f.w[g.wIdx(i, j, k + 1)]);
 
-        const iL = clampIdx(i - 1, nx);
-        const iR = clampIdx(i + 1, nx);
-        const jB = clampIdx(j - 1, ny + 1);
-        const jT = clampIdx(j + 1, ny + 1);
-        const kD = clampIdx(k - 1, nz);
-        const kU = clampIdx(k + 1, nz);
-
-        const dv =
-          -(
-            (uc >= 0
-              ? uc * (f.v[id] - f.v[g.vIdx(iL, j, k)])
-              : uc * (f.v[g.vIdx(iR, j, k)] - f.v[id])) / dx
-          ) -
-          ((vc >= 0
-            ? vc * (f.v[id] - f.v[g.vIdx(i, jB, k)])
-            : vc * (f.v[g.vIdx(i, jT, k)] - f.v[id])) /
-            dy) -
-          ((wc >= 0
-            ? wc * (f.v[id] - f.v[g.vIdx(i, j, kD)])
-            : wc * (f.v[g.vIdx(i, j, kU)] - f.v[id])) /
-            dz);
-
         if (j === 0 || j === ny) {
           const xn = i / Math.max(1, nx - 1);
           const base = useEdgeSoundings
-            ? edgeFaceWind(j === 0 ? "south" : "north", xn, k).v
+            ? f.v[id]
             : f.v0[k] + sampleSynoptic(xn, j === 0 ? 0 : 1, (k + 0.5) * dz).dv;
           tmpV[id] = base;
         } else {
-          tmpV[id] = f.v[id] + dv * dt;
+          tmpV[id] = sampleWind(
+            f.v, nx, ny + 1, nz,
+            i - uc * cx, j - vc * cy, k - wc * cz,
+          );
         }
       }
     }
@@ -197,28 +160,10 @@ export function musclAdvectVelocity(
             f.v[g.vIdx(i, j, k)] +
             f.v[g.vIdx(i, j + 1, k)]);
 
-        const iL = clampIdx(i - 1, nx);
-        const iR = clampIdx(i + 1, nx);
-        const jB = clampIdx(j - 1, ny);
-        const jT = clampIdx(j + 1, ny);
-        const kD = clampIdx(k - 1, nz + 1);
-        const kU = clampIdx(k + 1, nz + 1);
-
-        const dw =
-          -(
-            (uc >= 0
-              ? uc * (f.w[id] - f.w[g.wIdx(iL, j, k)])
-              : uc * (f.w[g.wIdx(iR, j, k)] - f.w[id])) / dx
-          ) -
-          ((vc >= 0
-            ? vc * (f.w[id] - f.w[g.wIdx(i, jB, k)])
-            : vc * (f.w[g.wIdx(i, jT, k)] - f.w[id])) /
-            dy) -
-          ((wc >= 0
-            ? wc * (f.w[id] - f.w[g.wIdx(i, j, kD)])
-            : wc * (f.w[g.wIdx(i, j, kU)] - f.w[id])) /
-            dz);
-        tmpW[id] = f.w[id] + dw * dt;
+        tmpW[id] = sampleWind(
+            f.w, nx, ny, nz + 1,
+            i - uc * cx, j - vc * cy, k - wc * cz,
+          );
       }
     }
   }
@@ -226,7 +171,6 @@ export function musclAdvectVelocity(
   f.u.set(tmpU);
   f.v.set(tmpV);
   f.w.set(tmpW);
-  void height;
 }
 
 /**
@@ -288,6 +232,10 @@ export function musclAdvectScalars(
     for (let k = 0; k < nz; k++) {
       const th0 = f.theta0[k];
       const qv0 = f.qv0[k];
+      // Air density at the faces below and above, relative to this level.
+      const rho = f.rho0[k];
+      const rD = (0.5 * (rho + f.rho0[Math.max(0, k - 1)])) / rho;
+      const rU = (0.5 * (rho + f.rho0[Math.min(nz - 1, k + 1)])) / rho;
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
           const id = i + j * nx + k * nxny;
@@ -333,7 +281,8 @@ export function musclAdvectScalars(
           const idUU = i + j * nx + kUU * nxny;
 
           // Advective form −u·∇φ (MUSCL face states) so residual divergence
-          // cannot source θ/qv. Condensate still uses flux form for positivity.
+          // cannot source θ/qv. Condensate uses flux form for positivity, and the
+          // fluxes carry air mass so its ratio does not thin as it rises.
           const uL = f.u[g.uIdx(i, j, k)];
           const uR = f.u[g.uIdx(i + 1, j, k)];
           const vB = f.v[g.vIdx(i, j, k)];
@@ -353,7 +302,7 @@ export function musclAdvectScalars(
             tend =
               -((uR * fxR - uL * fxL) / dx +
                 (vT * fyT - vB * fyB) / dy +
-                (wU * fzU - wD * fzD) / dz);
+                (rU * wU * fzU - rD * wD * fzD) / dz);
           } else {
             // −u·∇φ ≈ −[u(φR−φL)/dx + …]
             tend =

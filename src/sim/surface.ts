@@ -63,9 +63,9 @@ export interface SampledCover extends ResolvedCover {
 const TERRAIN_FRACTION = 0.4;
 const OPEN_LEVELS = 8;
 const RELAX_W_S = 60;
-const RELAX_SST_S = 1800;
 
 let editorWater: Float32Array | null = null;
+let editorWaterTemp: Float32Array | null = null;
 let drawH: Float32Array | null = null;
 let drawW: Float32Array | null = null;
 let drawKind: Float32Array | null = null;
@@ -76,7 +76,11 @@ let drawSst = 22;
 let floorK: Uint16Array | null = null;
 let floorNx = 0;
 
-export function setActiveWater(mask: ArrayLike<number> | null): void {
+export function setActiveWater(
+  mask: ArrayLike<number> | null,
+  tempC?: ArrayLike<number> | null,
+): void {
+  editorWaterTemp = null;
   if (!mask || mask.length !== SURFACE_N * SURFACE_N) {
     editorWater = null;
     return;
@@ -95,6 +99,13 @@ export function setActiveWater(mask: ArrayLike<number> | null): void {
   const out = new Float32Array(SURFACE_N * SURFACE_N);
   for (let i = 0; i < out.length; i++) out[i] = mask[i];
   editorWater = out;
+  if (tempC && tempC.length === out.length) editorWaterTemp = Float32Array.from(tempC);
+}
+
+/** Temperature (°C) of the painted sea at a normalized map point, if known. */
+export function seaTempAt(xn: number, yn: number): number | null {
+  if (!editorWater || !editorWaterTemp) return null;
+  return bilinear(editorWaterTemp, SURFACE_N, xn, yn);
 }
 
 /** Water fraction at a normalized map point, or null when the legacy sea is in use. */
@@ -379,6 +390,11 @@ export function resolveEditorCover(spec: SurfaceSpec | null | undefined): Resolv
 }
 
 /** Ocean mask for the marine layer. Lakes stay out of it. */
+/** Editor-resolution water temperature (°C). */
+export function oceanTempOf(spec: SurfaceSpec | null | undefined): Float32Array | null {
+  return spec ? resolveEditorCover(spec).waterTemp : null;
+}
+
 export function oceanMaskOf(spec: SurfaceSpec | null | undefined): Float32Array | null {
   if (!spec) return null;
   const cover = resolveEditorCover(spec);
@@ -446,7 +462,9 @@ export function coverAlbedo(kind: number, soil: number, veg: number): number {
 /** Smooth water, smoother bare ground, rougher forest. Metres. */
 export function coverRoughness(kind: number, veg: number): number {
   if (kind >= 0.5) return 0.0002;
-  return 0.01 + 0.8 * clamp01(veg);
+  // Sparse grass is a few centimetres; only dense cover reaches forest values.
+  const v = clamp01(veg);
+  return 0.01 + 0.8 * v * v;
 }
 
 export function buildHeights(
@@ -582,7 +600,6 @@ export function relaxFactor(dt: number, tau: number): number {
 }
 
 export const TERRAIN_TAU = RELAX_W_S;
-export const SST_TAU = RELAX_SST_S;
 
 function smooth(num: number, den: number): number {
   const t = num / den;

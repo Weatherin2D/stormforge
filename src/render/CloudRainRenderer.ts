@@ -2,13 +2,23 @@ import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
 import { isCgKind, type LightningKind } from "../sim/FluidSolver";
+import {
+  StormAudio,
+  type AudioWeather,
+  type ThunderEvent,
+  type ThunderInfo,
+  type ThunderType,
+  type V3,
+} from "../audio/StormAudio";
+import { NearFieldFX } from "./fx/NearFieldFX";
+import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
 import type { VortexLevel } from "../sim/fieldPack";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
-import { createShapeNoise } from "./clouds/noiseTextures";
 import { shaftFragmentShader, shaftVertexShader } from "./shaft/shaftShader";
+import { createShaftDetail, ShaftBloom, ShaftLight } from "./shaft/shaftPasses";
 import {
   BETA_KM,
   BOLT_SEGS_PER_SLOT,
@@ -24,6 +34,41 @@ const FLASH_SLOTS = BOLT_SLOTS;
 const VOLUME_EXTRAP_MAX = 1.5;
 const VOLUME_FADE_MIN_MS = 90;
 const VOLUME_FADE_MAX_MS = 700;
+/** Bloom / glare strength. */
+const BLOOM = 0.3;
+/** Cloud base height (storm units) assumed until a pack shows a real one. */
+const DEFAULT_BASE = 1.35;
+/** Pace of "walk pace" mode, m/s (Shift = jog). */
+const WALK_MPS = 1.7;
+/** Fall speed rain is assumed to have when working out how far the wind leans it. */
+const LEAN_FALL_MPS = 9;
+const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
+/** Rain "rate" the sound engine should play for a visual rain intensity 0..1 (it takes mm/h-style input). */
+const visRate = (vis: number): number => Math.pow(10, clamp01(vis) * 2.3) - 1;
+const smooth = (a: number, b: number, x: number): number => {
+  const t = clamp01((x - a) / (b - a));
+  return t * t * (3 - 2 * t);
+};
+
+/** What the on-screen weather read-out shows. */
+export interface WeatherHud {
+  dbz: number;
+  rate: number;
+  hailCm: number;
+  windMs: number;
+  /** Direction the wind blows FROM, degrees clockwise from north. */
+  windFromDeg: number;
+  aglM: number;
+  speedMs: number;
+  /** Particles are on screen right now. */
+  particles: boolean;
+  /** How much rain is falling on the viewer, 0..1 (what the drops and sound follow). */
+  vis: number;
+  /** Nearest rain on the ground when it is dry here, as a distance and a compass bearing. */
+  nearRain: { km: number; deg: number } | null;
+  /** Last thunder, with its age in seconds since the flash, or null. */
+  thunder: (ThunderInfo & { age: number }) | null;
+}
 
 interface LiveBolt {
   i: number;
@@ -46,7 +91,7 @@ interface LiveBolt {
 }
 
 /**
- * Fullscreen cloud & rain-shaft view (ported from Cloud & Rain Shaft Renderer11).
+ * Fullscreen cloud & rain-shaft view (ported from the Cloud & Rain Shaft Renderer demo).
  * Keeps the App-facing CloudRainRenderer API; overlay/particle methods are no-ops.
  */
 export class CloudRainRenderer {
@@ -129,9 +174,17 @@ export class CloudRainRenderer {
   private rainFallMps = 9;
   /** Height the streaks have fallen so far, in scene units. */
   private rainFallUnits = 0;
+  /** Phase of the close-up rain streaks, seconds. */
+  private streakPhase = 0;
 
   /** Match HTML demo defaults; applyAdvanced may raise these. */
   private resScale = 0.5;
+  /** The most the resolution may be (the Cloud resolution setting); auto resolution works below it. */
+  private resMax = 0.5;
+  private autoRes = false;
+  private frameMsEma = 16;
+  private frameCount = 0;
+  private bloomAmt = BLOOM;
   private stepBudget = 72;
   private dens = 1;
   private rain = 1;
@@ -152,6 +205,20 @@ export class CloudRainRenderer {
   private boltTex: THREE.DataTexture;
   private detailTex: THREE.Data3DTexture;
 
+  private readonly light: ShaftLight;
+  private readonly bloom = new ShaftBloom();
+  /** Light volumes of the latest and the previous pack; they swap with the packs. */
+  private lightVol = ShaftLight.createTarget();
+  private lightVolPrev = ShaftLight.createTarget();
+  private lightStale = true;
+  private lightPrevStale = true;
+  private readonly lightSun = new THREE.Vector3();
+  private lightSunMs = -Infinity;
+  private readonly lightSpan = new THREE.Vector3();
+  /** Main cloud base of the latest pack, storm units, and its eased display value. */
+  private baseTarget = DEFAULT_BASE;
+  private baseShown = DEFAULT_BASE;
+
   private tune = {
     gain: 1,
     sigmaLiquid: 0.012,
@@ -159,8 +226,8 @@ export class CloudRainRenderer {
     erosionLiquid: 1,
     erosionIce: 0.48,
     lodDistance: 28000,
-    /** Storm green hue (Renderer4 default). */
-    greenHue: 0.6,
+    /** Extra storm green, on top of the turquoise tint of deep shade. */
+    greenHue: 0,
   };
 
   private ro: ResizeObserver | null = null;
@@ -168,6 +235,65 @@ export class CloudRainRenderer {
   private readonly presentCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private presentMesh: THREE.Mesh;
   private presentMat: THREE.ShaderMaterial;
+
+  /** Local weather read from the volume, near-field particles and sound. */
+  private readonly lw = new LocalWeather();
+  private readonly fx = new NearFieldFX();
+  private readonly audio = new StormAudio({ medium: (a, b) => this.lw.medium(a, b) });
+  private fxOn = true;
+  /** Settings from the Precip (visual) group. */
+  private precip = {
+    rain: true,
+    hail: true,
+    wind: true,
+    density: 1,
+    streak: 1,
+    rainSize: 1,
+    opacity: 1,
+    windLean: 1,
+  };
+  private moveScale = 1;
+  private boltThick = 1;
+  private fovSetting = 68;
+  /** Called when the mouse wheel changes the field of view, so the setting can follow. */
+  onFovChange: ((fov: number) => void) | null = null;
+  private look = { haze: 1, hazeOn: true, wisp: 1, cirrus: 1, rag: 0.5, turq: 0.5 };
+  private dawn = 0;
+  private dawnShown = 0;
+  private walkPace = false;
+  private soundVol = 0.75;
+  /** Surface wind, m/s toward east and north (from the sounding). */
+  private surfE = 0;
+  private surfN = 0;
+  /** The solver's own near-ground wind on a coarse grid (m/s east / north), or null before the first pack. */
+  private wfU: Float32Array | null = null;
+  private wfV: Float32Array | null = null;
+  private wfCols = 0;
+  private wfRows = 0;
+  private wfI0 = 0;
+  private wfJ0 = 0;
+  private wfStride = 1;
+  private gridNx = 1;
+  private gridNy = 1;
+  /** Wind at the viewer, eased so a new pack never jerks the rain sideways (east / north, m/s). */
+  private locE = 0;
+  private locN = 0;
+  private locInit = false;
+  private wx: LocalWx = DRY;
+  private wxSmooth: LocalWx = { ...DRY };
+  private prevCamX = NaN;
+  private prevCamZ = NaN;
+  private prevCamY = NaN;
+  private camSpeed = 0;
+  private gustPhase = 0;
+  private stepDist = 0;
+  private audioMs = 0;
+  private lastThunderMs = 0;
+  private thunderAtMs = 0;
+  private fxShown = false;
+  private fxPrevX = NaN;
+  private fxPrevZ = NaN;
+  private readonly leanNow = new THREE.Vector2(0.12, 0);
 
   private readonly camRight = new THREE.Vector3();
   private readonly camUp = new THREE.Vector3();
@@ -200,12 +326,9 @@ export class CloudRainRenderer {
     fallback.wrapS = fallback.wrapT = fallback.wrapR = THREE.ClampToEdgeWrapping;
     fallback.needsUpdate = true;
 
-    // Renderer3 detail noise: R Perlin-Worley, G/B/A Worley (mipmapped for gLod).
-    this.detailTex = createShapeNoise(48, 3);
-    this.detailTex.generateMipmaps = true;
-    this.detailTex.minFilter = THREE.LinearMipmapLinearFilter;
-    this.detailTex.magFilter = THREE.LinearFilter;
-    this.detailTex.needsUpdate = true;
+    const detail = createShaftDetail();
+    this.detailTex = detail.texture;
+    this.light = new ShaftLight(detail.erosion);
 
     this.boltTex = new THREE.DataTexture(
       this.boltPixels,
@@ -236,6 +359,8 @@ export class CloudRainRenderer {
         uTexPrev: { value: fallback },
         uVolumeMix: { value: 1 },
         uDet: { value: this.detailTex },
+        uLV: { value: this.lightVol.texture },
+        uLVPrev: { value: this.lightVolPrev.texture },
         uBolt: { value: this.boltTex },
         uRes: { value: this.resVec },
         uCam: { value: new THREE.Vector3() },
@@ -247,6 +372,13 @@ export class CloudRainRenderer {
         uUnit: { value: this.unit },
         uTime: { value: 0 },
         uFall: { value: 0 },
+        uStreak: { value: 0 },
+        uLean: { value: new THREE.Vector2(0.12, 0) },
+        uPaint: { value: 0 },
+        uBase: { value: DEFAULT_BASE },
+        uWisp: { value: 1 },
+        uRag: { value: 0.5 },
+        uTurq: { value: 0.5 },
         uDens: { value: this.dens },
         uRain: { value: this.rain },
         uExp: { value: this.exposure },
@@ -280,6 +412,9 @@ export class CloudRainRenderer {
 
     this.bindLook(canvas);
     this.spawnPlayer();
+    this.audio.onThunder = () => {
+      this.thunderAtMs = performance.now();
+    };
 
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(this.container);
@@ -294,6 +429,7 @@ export class CloudRainRenderer {
     const bh = Math.max(2, Math.floor(h * dpr));
     this.renderer.setPixelRatio(1);
     this.renderer.setSize(bw, bh, false);
+    this.bloom.setSize(bw, bh);
     const canvas = this.renderer.domElement;
     canvas.style.width = "100%";
     canvas.style.height = "100%";
@@ -306,7 +442,44 @@ export class CloudRainRenderer {
     this.cloudsOn = on;
   }
 
-  setDropletsVisible(_on: boolean): void {}
+  /** "Rain and snow" layer: the near-field drops, hail and splashes. */
+  setDropletsVisible(on: boolean): void {
+    this.fxOn = on;
+    if (!on) this.fx.clear();
+  }
+
+  /** Surface wind from the sounding, m/s toward east and north. Leans the rain and drives wind sound. */
+  setSurfaceWind(east: number, north: number): void {
+    this.surfE = Number.isFinite(east) ? east : 0;
+    this.surfN = Number.isFinite(north) ? north : 0;
+  }
+
+  /** Slow, steady pace with footsteps instead of the fast fly pace. */
+  setWalkMode(on: boolean): void {
+    this.walkPace = on;
+    this.stepDist = 0;
+  }
+  get walkMode(): boolean {
+    return this.walkPace;
+  }
+
+  /** Must be called from a click or key press the first time (browser autoplay rule). */
+  setSoundEnabled(on: boolean): boolean {
+    return this.audio.toggle(on);
+  }
+  get soundEnabled(): boolean {
+    return this.audio.on;
+  }
+  /** Removes deep bass small speakers cannot play and limits peaks. Turn off for headphones. */
+  setSpeakerSafe(on: boolean): void {
+    this.audio.setSafe(on);
+  }
+  get speakerSafe(): boolean {
+    return this.audio.safe;
+  }
+  setSoundVolume(v: number): void {
+    this.soundVol = clamp01(v);
+  }
   setFreezingLevel(_zAboveGround: number | null): void {}
   setRadarVisible(_on: boolean): void {}
   setWindsVisible(_on: boolean): void {}
@@ -356,7 +529,57 @@ export class CloudRainRenderer {
   updateVortex(_levels: VortexLevel[]): void {}
   updateField(_pack: (out: Uint8Array) => void): void {}
   updateRadar(_pack: (out: Uint8Array) => void): void {}
-  updateWinds(_samples: SurfaceWindSample[]): void {}
+  /**
+   * The simulation's wind just above the ground, sampled on a coarse grid. The rain, hail and wind
+   * sound follow it where the viewer stands, so outflow, inflow and rotation push them the way the
+   * storm does, instead of one steady wind everywhere.
+   */
+  updateWinds(samples: SurfaceWindSample[]): void {
+    const n = samples.length;
+    if (n < 1) return;
+    const j0 = samples[0].j;
+    let cols = 0;
+    while (cols < n && samples[cols].j === j0) cols++;
+    const rows = Math.floor(n / Math.max(1, cols));
+    if (cols < 1 || rows < 1) return;
+    if (!this.wfU || this.wfU.length !== cols * rows) {
+      this.wfU = new Float32Array(cols * rows);
+      this.wfV = new Float32Array(cols * rows);
+    }
+    const U = this.wfU;
+    const V = this.wfV as Float32Array;
+    for (let k = 0; k < cols * rows; k++) {
+      const sm = samples[k];
+      U[k] = Number.isFinite(sm.u) ? sm.u : 0;
+      V[k] = Number.isFinite(sm.v) ? sm.v : 0;
+    }
+    this.wfCols = cols;
+    this.wfRows = rows;
+    this.wfI0 = samples[0].i;
+    this.wfJ0 = j0;
+    this.wfStride = cols > 1 ? Math.max(1, samples[1].i - samples[0].i) : rows > 1 ? Math.max(1, samples[cols].j - j0) : 1;
+  }
+
+  /** The solver's wind (east, north) at world x, z, or null when none has arrived. */
+  private fieldWind(x: number, z: number): { e: number; n: number } | null {
+    const U = this.wfU;
+    const V = this.wfV;
+    if (!U || !V || this.wfCols < 1) return null;
+    const fi = (x / this.spanX + 0.5) * this.gridNx - 0.5;
+    const fj = (-z / this.spanZ + 0.5) * this.gridNy - 0.5;
+    const a = Math.min(this.wfCols - 1, Math.max(0, (fi - this.wfI0) / this.wfStride));
+    const b = Math.min(this.wfRows - 1, Math.max(0, (fj - this.wfJ0) / this.wfStride));
+    const i0 = Math.floor(a);
+    const j0 = Math.floor(b);
+    const i1 = Math.min(this.wfCols - 1, i0 + 1);
+    const j1 = Math.min(this.wfRows - 1, j0 + 1);
+    const tx = a - i0;
+    const ty = b - j0;
+    const at = (F: Float32Array, i: number, j: number): number => F[j * this.wfCols + i];
+    const mixF = (F: Float32Array): number =>
+      (at(F, i0, j0) * (1 - tx) + at(F, i1, j0) * tx) * (1 - ty) + (at(F, i0, j1) * (1 - tx) + at(F, i1, j1) * tx) * ty;
+    return { e: mixF(U), n: mixF(V) };
+  }
 
   teleportTo(xn: number, yn: number, altitudeM: number): void {
     const x = (Math.min(1, Math.max(0, xn)) - 0.5) * this.spanX;
@@ -446,24 +669,86 @@ export class CloudRainRenderer {
       shaftMax: number;
       boltBrightness?: number;
       boltDuration?: number;
+      boltThickness?: number;
+      fogStrength?: number;
+      cloudSoftness?: number;
+      cirrus?: number;
+      raggedBase?: number;
+      turquoise?: number;
+      bloom?: number;
+      cloudGrain?: number;
+      fov?: number;
+      moveSpeed?: number;
+      hailMaxCm?: number;
+      precipSpawn?: number;
+      precipStreak?: number;
+      precipWindDrag?: number;
+      rainSize?: number;
+      dropletOpacity?: number;
     },
-    t?: { enableLightning?: boolean },
+    t?: {
+      enableLightning?: boolean;
+      enableSkyHaze?: boolean;
+      enableRainParticles?: boolean;
+      enableHailParticles?: boolean;
+      enablePrecipWind?: boolean;
+      animateRain?: boolean;
+      autoResolution?: boolean;
+    },
   ): void {
     // HTML demo: exp 0.4–2.5, res 0.35–1, steps 40–160, rain 0–2.
     this.exposure = Math.max(0.4, Math.min(2.5, s.exposure || 1));
-    this.resScale = Math.max(0.35, Math.min(1, s.cloudResScale || 0.5));
+    this.resMax = Math.max(0.35, Math.min(1, s.cloudResScale || 0.5));
+    this.autoRes = t?.autoResolution === true;
+    // Auto resolution may sit below the setting, never above it; off means exactly the setting.
+    this.resScale = this.autoRes ? Math.min(this.resScale, this.resMax) : this.resMax;
     this.stepBudget = Math.max(40, Math.min(160, (s.cloudStepFloor | 0) || 72));
     if (s.shaftMax != null) {
       this.rain = Math.max(0, Math.min(2, s.shaftMax / 7));
     }
     if (s.boltBrightness != null) this.boltBrightScale = s.boltBrightness;
     if (s.boltDuration != null) this.boltLifeScale = s.boltDuration;
+    // Bolt thickness 1.25 is the long-standing look, so it counts as 1.
+    if (s.boltThickness != null) this.boltThick = s.boltThickness / 1.25;
     if (t && t.enableLightning === false) {
       this.lightningOn = false;
       this.liveBolts.length = 0;
     } else if (t && t.enableLightning === true) {
       this.lightningOn = true;
     }
+
+    // Look: haze, wispy edges, cirrus, base texture, turquoise, bloom.
+    const L = this.look;
+    if (s.fogStrength != null) L.haze = s.fogStrength;
+    if (t?.enableSkyHaze != null) L.hazeOn = t.enableSkyHaze;
+    if (s.cloudSoftness != null) L.wisp = s.cloudSoftness;
+    if (s.cirrus != null) L.cirrus = s.cirrus;
+    if (s.raggedBase != null) L.rag = s.raggedBase;
+    if (s.turquoise != null) L.turq = s.turquoise;
+    if (s.bloom != null) this.bloomAmt = s.bloom;
+    if (s.cloudGrain != null) this.bloom.setSmooth(s.cloudGrain);
+
+    // Camera: the field of view only changes when its setting does, so the mouse wheel is not undone.
+    if (s.fov != null && s.fov !== this.fovSetting) {
+      this.fovSetting = s.fov;
+      this.camera.fov = Math.min(this.fovWide, Math.max(this.fovTight, s.fov));
+      this.camera.updateProjectionMatrix();
+    }
+    if (s.moveSpeed != null) this.moveScale = Math.max(0.05, s.moveSpeed);
+
+    // Rain and hail up close.
+    const P = this.precip;
+    if (t?.enableRainParticles != null) P.rain = t.enableRainParticles;
+    if (t?.enableHailParticles != null) P.hail = t.enableHailParticles;
+    if (t?.enablePrecipWind != null) P.wind = t.enablePrecipWind;
+    if (s.precipSpawn != null) P.density = s.precipSpawn;
+    if (s.precipStreak != null) P.streak = s.precipStreak;
+    if (s.precipWindDrag != null) P.windLean = s.precipWindDrag;
+    if (s.rainSize != null) P.rainSize = s.rainSize;
+    if (s.dropletOpacity != null) P.opacity = s.dropletOpacity;
+    if (s.hailMaxCm != null) this.lw.hailMaxCm = s.hailMaxCm;
+    if (t?.animateRain != null) this.animateRain = t.animateRain;
+
     this.syncLookUniforms();
     this.resize();
   }
@@ -502,6 +787,12 @@ export class CloudRainRenderer {
     this.spanX = sx;
     this.spanZ = sz;
     this.spanY = height;
+    this.gridNx = Math.max(1, grid.nx);
+    this.gridNy = Math.max(1, grid.ny);
+    this.wfU = null;
+    this.wfV = null;
+    this.wfCols = 0;
+    this.locInit = false;
     this.groundY = -height / 2;
     this.domainSpan = Math.max(sx, sz);
 
@@ -510,6 +801,9 @@ export class CloudRainRenderer {
     this.unit = height / 14;
     this.boltWidthScale = boltResolutionScale(grid.dx, grid.dy);
     this.boltUnit = this.unit * this.boltWidthScale;
+    this.lw.setDomain(sx, sz, height);
+    this.fx.clear();
+    this.prevCamX = this.prevCamZ = this.prevCamY = NaN;
 
     this.volumeTex?.dispose();
     this.volumeTexPrev?.dispose();
@@ -525,6 +819,7 @@ export class CloudRainRenderer {
     this.volNx = disp.nx;
     this.volNy = disp.ny;
     this.volNz = disp.nz;
+    this.lw.setPack(this.volumeData, disp.nx, disp.nz, disp.ny);
     // Texture axes: X east, Y up (nz), Z south (ny) — matches packVolumeRGBA layout.
     this.volumeTex = this.makeVolumeTexture(this.volumeData, disp.nx, disp.nz, disp.ny);
     this.volumeTexPrev = this.makeVolumeTexture(
@@ -540,6 +835,9 @@ export class CloudRainRenderer {
     this.presentMat.uniforms.uBoxMax.value = this.boxMax;
     this.presentMat.uniforms.uUnit.value = this.unit;
     this.volumeClear = false;
+    this.lightSpan.subVectors(this.boxMax, this.boxMin).divideScalar(this.unit);
+    this.lightStale = this.lightPrevStale = true;
+    this.baseTarget = this.baseShown = DEFAULT_BASE;
     this.volumeIntervalMs = 180;
     this.volumeMix = 1;
     this.warnedEmpty = false;
@@ -633,6 +931,11 @@ export class CloudRainRenderer {
     this.volumeTex = this.volumeTexPrev;
     this.volumeDataPrev = prevData;
     this.volumeTexPrev = prevTex;
+    const prevLight = this.lightVol;
+    this.lightVol = this.lightVolPrev;
+    this.lightVolPrev = prevLight;
+    this.lightPrevStale = this.lightStale;
+    this.lightStale = true;
 
     if (empty) {
       this.volumeData!.fill(0);
@@ -640,21 +943,103 @@ export class CloudRainRenderer {
     } else {
       fill(this.volumeData!);
       this.volumeClear = false;
+      this.baseTarget = this.findCloudBase(this.volumeData!) ?? this.baseTarget;
+      if (startMix >= 1) this.baseShown = this.baseTarget;
     }
     this.volumeTex!.needsUpdate = true;
+    this.lw.setPack(this.volumeData, this.volNx, this.volNz, this.volNy);
     this.presentMat.uniforms.uTex.value = this.volumeTex;
     this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
+    this.presentMat.uniforms.uLV.value = this.lightVol.texture;
+    this.presentMat.uniforms.uLVPrev.value = this.lightVolPrev.texture;
     this.volumeMix = startMix;
     this.presentMat.uniforms.uVolumeMix.value = startMix;
   }
 
+  /**
+   * Height of the main cloud base in storm units: the lowest level where the
+   * cloud cover jumps up, so stray scud does not count. Null when clear.
+   */
+  private findCloudBase(vol: Uint8Array): number | null {
+    const nx = this.volNx;
+    const nUp = this.volNz;
+    const nz = this.volNy;
+    const cloudy = 0.15 * 255 / this.presentMat.uniforms.uFieldGain.value;
+    const counts = new Uint32Array(nUp);
+    let most = 0;
+    for (let j = 0; j < nUp; j++) {
+      let n = 0;
+      for (let k = 0; k < nz; k += 4) {
+        let o = (k * nUp + j) * nx * 4;
+        for (let i = 0; i < nx; i += 2, o += 8) {
+          if (vol[o] > cloudy || vol[o + 1] > cloudy) n++;
+        }
+      }
+      counts[j] = n;
+      if (n > most) most = n;
+    }
+    if (most === 0) return null;
+    // Cover gained over two levels, the smear a flat base has in the packed volume.
+    const gain = (j: number) => counts[j] - (j > 1 ? counts[j - 2] : 0);
+    let sharpest = 0;
+    for (let j = 0; j < nUp; j++) sharpest = Math.max(sharpest, gain(j));
+    let j = 0;
+    while (gain(j) < sharpest * 0.4) j++;
+    return (Math.max(0, j - 0.5) / nUp) * this.lightSpan.y;
+  }
+
+  /** Re-bakes the light volumes whose pack, sun or look settings changed. */
+  private updateLight(): void {
+    const u = this.presentMat.uniforms;
+    // Below the horizon only the overhead cloud matters, and that ignores the sun.
+    // Fast sims move the sun every frame, so those re-bakes are spaced out.
+    const now = performance.now();
+    if (
+      this.sunDir.y > -0.1 &&
+      now - this.lightSunMs > 150 &&
+      this.lightSun.distanceToSquared(this.sunDir) > 4e-6
+    ) {
+      this.lightSunMs = now;
+      this.lightSun.copy(this.sunDir);
+      this.lightStale = this.lightPrevStale = true;
+    }
+    const bake = (target: THREE.WebGL3DRenderTarget, volume: THREE.Data3DTexture | null) => {
+      if (!volume) return;
+      this.light.bake(this.renderer, target, {
+        volume,
+        span: this.lightSpan,
+        sun: this.lightSun,
+        dens: this.dens,
+        rain: this.rain,
+        fieldGain: u.uFieldGain.value,
+      });
+    };
+    if (this.lightStale) {
+      bake(this.lightVol, this.volumeTex);
+      this.lightStale = false;
+    }
+    // The previous pack only shows while a fade is running.
+    if (this.lightPrevStale && this.volumeMix < 1) {
+      bake(this.lightVolPrev, this.volumeTexPrev);
+      this.lightPrevStale = false;
+    }
+  }
+
   render(): void {
     const now = performance.now();
-    const dt = Math.min(0.1, Math.max(0, (now - this.lastFrameMs) / 1000));
+    const frameMs = Math.min(200, Math.max(0, now - this.lastFrameMs));
+    const dt = Math.min(0.1, Math.max(0, frameMs / 1000));
     this.lastFrameMs = now;
+    this.autoResolution(frameMs);
     this.applyKeyboardMove();
-    if (this.animateRain) this.timeSeconds += dt;
-    this.rainFallUnits += (this.rainFallMps * dt) / Math.max(this.unit, 1);
+    if (this.animateRain) {
+      this.timeSeconds += dt;
+      this.rainFallUnits += (this.rainFallMps * dt) / Math.max(this.unit, 1);
+      // Drops right in front of the lens follow the rain's speed, capped so fast sims do not strobe.
+      this.streakPhase = (this.streakPhase + dt * Math.min(1.5, this.rainFallMps / 9)) % 1000;
+    }
+    this.dawnShown += (this.dawn - this.dawnShown) * (1 - Math.exp(-dt / 2));
+    this.baseShown += (this.baseTarget - this.baseShown) * (1 - Math.exp(-dt / 0.8));
 
     {
       // Constant-speed fade (no ease): easing would slow the motion to a stop at
@@ -703,19 +1088,252 @@ export class CloudRainRenderer {
     u.uB.value = this.basis;
     u.uTime.value = this.timeSeconds;
     u.uFall.value = this.rainFallUnits;
+    u.uStreak.value = this.streakPhase;
+    u.uBase.value = this.baseShown;
     u.uDens.value = this.cloudsOn ? this.dens : 0;
     u.uRain.value = this.cloudsOn ? this.rain : 0;
     u.uExp.value = this.exposure;
     u.uLtn.value = this.lightningOn ? 1 : 0;
     u.uTanHalfFov.value = Math.tan((this.camera.fov * Math.PI) / 360);
+    u.uDawn.value = this.dawnShown;
     u.uSteps.value = this.stepBudget | 0;
     u.uUnit.value = this.unit;
     u.uRes.value = this.resVec;
     this.uploadFlashes();
 
-    this.renderer.setRenderTarget(null);
-    this.renderer.clear();
+    this.updateLight();
+    this.updateNearField(dt);
+    this.renderer.setRenderTarget(this.bloom.scene);
     this.renderer.render(this.presentScene, this.presentCam);
+    this.bloom.present(this.renderer, this.bloomAmt);
+    this.drawNearField(dt);
+  }
+
+  /**
+   * With "auto resolution" on, drops the render resolution when frames take too long and raises it
+   * again when there is room, never past the Cloud resolution setting.
+   */
+  private autoResolution(frameMs: number): void {
+    if (document.hidden || frameMs <= 0) return;
+    this.frameMsEma = this.frameMsEma * 0.93 + frameMs * 0.07;
+    this.frameCount++;
+    if (!this.autoRes || this.frameCount % 25 !== 0) return;
+    if (this.frameMsEma > 36 && this.resScale > 0.36) {
+      this.resScale = Math.max(0.35, this.resScale * 0.88);
+      this.frameMsEma = 24;
+      this.resize();
+    } else if (this.frameMsEma < 19 && this.resScale < this.resMax) {
+      this.resScale = Math.min(this.resMax, this.resScale * 1.06);
+      this.frameMsEma = 24;
+      this.resize();
+    }
+  }
+
+  /** Morning light has a slightly different warm tint than evening light. */
+  setSunPhase(morning: boolean): void {
+    this.dawn = morning ? 1 : 0;
+  }
+
+  /** Wind with gusts, m/s toward east and south (the world's +x and +z). */
+  private windNow(): { x: number; z: number; speed: number; gust: number } {
+    const t = this.gustPhase;
+    const e = this.wfU ? this.locE : this.surfE;
+    const n = this.wfU ? this.locN : this.surfN;
+    const w = Math.hypot(e, n);
+    const g =
+      1 +
+      (0.5 * Math.sin(0.63 * t + 1.1) + 0.3 * Math.sin(1.7 * t + 0.2) + 0.2 * Math.sin(4.3 * t + 2.2)) *
+        (0.12 + 0.3 * clamp01(w / 25));
+    return { x: e * g, z: -n * g, speed: w * g, gust: g };
+  }
+
+  /** The wind that pushes rain and hail: off when "wind leans the rain" is off, scaled by "wind lean". */
+  private precipWind(): { x: number; z: number } {
+    const w = this.windNow();
+    const k = this.precip.wind ? this.precip.windLean : 0;
+    return { x: w.x * k, z: w.z * k };
+  }
+
+  /** Samples the weather under the camera, eases the rain lean and keeps the sound going. */
+  private updateNearField(dt: number): void {
+    const cam = this.camera.position;
+    const agl = Math.max(0, cam.y - this.groundY);
+    this.gustPhase = (this.gustPhase + dt) % 4000;
+
+    // How fast the viewer is moving (smoothed); teleports do not count.
+    let speed = this.camSpeed;
+    if (Number.isFinite(this.prevCamX) && dt > 0) {
+      const step = Math.hypot(cam.x - this.prevCamX, cam.y - this.prevCamY, cam.z - this.prevCamZ);
+      const inst = step / dt;
+      speed = step > 400 ? 0 : speed + (inst - speed) * (1 - Math.exp(-dt / 0.12));
+    }
+    this.camSpeed = speed;
+
+    // Weather under the viewer, eased so pack changes never make drops pop in and out.
+    const raw = this.lw.sample(cam.x, cam.z, agl);
+    const k = 1 - Math.exp(-dt / 0.3);
+    const sm = this.wxSmooth;
+    sm.rr += (raw.rr - sm.rr) * k;
+    sm.dbz += (raw.dbz - sm.dbz) * k;
+    sm.rate += (raw.rate - sm.rate) * k;
+    sm.vis += (raw.vis - sm.vis) * k;
+    sm.hs += (raw.hs - sm.hs) * k;
+    sm.prox += (raw.prox - sm.prox) * k;
+    sm.hail = raw.hail > 0 ? raw.hail : sm.hs > 0.02 ? sm.hail : 0;
+    this.wx = sm;
+
+    // The simulation's wind where the viewer stands, eased over about a second.
+    const fw = this.fieldWind(cam.x, cam.z);
+    if (fw) {
+      if (!this.locInit) {
+        this.locE = fw.e;
+        this.locN = fw.n;
+        this.locInit = true;
+      } else {
+        const kw = 1 - Math.exp(-dt / 0.9);
+        this.locE += (fw.e - this.locE) * kw;
+        this.locN += (fw.n - this.locN) * kw;
+      }
+    }
+
+    // Rain in the shafts leans with the wind: wind speed over fall speed.
+    const wind = this.windNow();
+    const pw = this.precipWind();
+    const lx = Math.max(-1.7, Math.min(1.7, 0.12 + pw.x / LEAN_FALL_MPS));
+    const lz = Math.max(-1.7, Math.min(1.7, pw.z / LEAN_FALL_MPS));
+    const ke = 1 - Math.exp(-dt / 1.5);
+    this.leanNow.x += (lx - this.leanNow.x) * ke;
+    this.leanNow.y += (lz - this.leanNow.y) * ke;
+    const u = this.presentMat.uniforms;
+    (u.uLean.value as THREE.Vector2).copy(this.leanNow);
+    u.uPaint.value = 0;
+
+    // Footsteps while walking on the ground.
+    if (this.walkPace && agl < 4 && speed > 0.25 && speed < 12 && this.audio.on) {
+      this.stepDist += speed * dt;
+      const stride = speed > 4 ? 1.9 : 0.72;
+      if (this.stepDist >= stride) {
+        this.stepDist -= stride;
+        this.audio.step(visRate(this.wx.vis));
+      }
+    } else if (speed < 0.25) {
+      this.stepDist = 0;
+    }
+
+    // Ambient sound (rain, wind, hail) about 25 times a second.
+    const now = performance.now();
+    if (this.audio.on && now - this.audioMs > 40) {
+      this.audioMs = now;
+      const air = Math.exp(-agl / 60);
+      const rt = this.camRight;
+      const pan = -((wind.x / Math.max(wind.speed, 0.01)) * rt.x + (wind.z / Math.max(wind.speed, 0.01)) * rt.z) * 0.6;
+      const w: AudioWeather = {
+        rate: visRate(this.wx.vis) * air,
+        hs: this.wx.hs * air,
+        hailCm: this.wx.hail,
+        hr: this.wx.prox * air,
+        hailMax: this.wx.hail > 0 ? this.wx.hail : 3,
+        wind: wind.speed * (0.35 + 0.65 * Math.exp(-agl / 400)),
+        pan: wind.speed > 0.5 ? pan : 0,
+        air,
+        vol: this.soundVol,
+        walk: this.walkPace,
+      };
+      this.audio.update(w);
+    }
+    this.prevCamX = cam.x;
+    this.prevCamY = cam.y;
+    this.prevCamZ = cam.z;
+  }
+
+  /** Draws the near-field drops and stones over the finished picture. */
+  private drawNearField(dt: number): void {
+    const cam = this.camera.position;
+    const agl = Math.max(0, cam.y - this.groundY);
+    const wind = this.precipWind();
+    // Sun and flash light on the particles.
+    const sy = this.sunDir.y;
+    const amb = (0.05 + 0.75 * smooth(-0.14, 0.32, sy)) * 0.62;
+    let flash = 0;
+    for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i] * (this.lightningOn ? 1 : 0));
+    flash = Math.min(1, flash);
+    const lum: [number, number, number] = [
+      amb * 1.0 + flash * 0.85 * 0.9,
+      amb * 1.03 + flash * 0.85 * 0.92,
+      amb * 1.1 + flash * 0.85 * 1.0,
+    ];
+    const prevX = this.fxPrevX;
+    const prevZ = this.fxPrevZ;
+    const mx = Number.isFinite(prevX) ? cam.x - prevX : 0;
+    const mz = Number.isFinite(prevZ) ? cam.z - prevZ : 0;
+    this.fxPrevX = cam.x;
+    this.fxPrevZ = cam.z;
+    // Fades out while flying fast: the streaks only make sense at walking speed.
+    const opacity = 1 - smooth(14, 55, this.camSpeed);
+    const on = this.fxOn && this.cloudsOn && (this.precip.rain || this.precip.hail);
+    this.fxShown = on && opacity > 0.01 && this.wx.rr > 0.006;
+    const doHail = (Dcm: number, vin: number, ox: number, oz: number) => {
+      if (!this.audio.on) return;
+      const r = this.camRight;
+      const f = this.camFwd;
+      this.audio.hail(Dcm, vin, ox * r.x + oz * r.z, ox * f.x + oz * f.z);
+    };
+    this.fx.render(this.renderer, this.presentCam, {
+      dt: this.rainFallMps > 0 ? dt : 0,
+      moveX: mx,
+      moveZ: mz,
+      agl,
+      right: this.camRight,
+      up: this.camUp,
+      fwd: this.camFwd,
+      tanHalfFov: Math.tan((this.camera.fov * Math.PI) / 360),
+      viewH: this.resVec.y,
+      aspect: this.resVec.x / Math.max(1, this.resVec.y),
+      windX: Math.max(-28, Math.min(28, wind.x)),
+      windZ: Math.max(-28, Math.min(28, wind.z)),
+      wx: this.wx,
+      density: on ? this.precip.density : 0,
+      rainOn: this.precip.rain,
+      hailOn: this.precip.hail,
+      rainSize: this.precip.rainSize,
+      streak: this.precip.streak,
+      opacity: opacity * this.precip.opacity,
+      lum,
+      onHail: doHail,
+    });
+  }
+
+  /** Numbers for the weather read-out. */
+  weatherHud(): WeatherHud {
+    const wind = this.windNow();
+    const from = (Math.atan2(-(this.wfU ? this.locE : this.surfE), -(this.wfU ? this.locN : this.surfN)) * 180) / Math.PI;
+    const th = this.audio.lastThunder;
+    return {
+      dbz: this.wx.dbz,
+      rate: this.wx.rate,
+      hailCm: this.wx.hs > 0.05 ? this.wx.hail : 0,
+      windMs: wind.speed,
+      windFromDeg: (from + 360) % 360,
+      aglM: Math.max(0, this.camera.position.y - this.groundY),
+      speedMs: this.camSpeed,
+      particles: this.fxShown,
+      vis: this.wx.vis,
+      nearRain: this.wx.vis < 0.03 ? this.nearRainNow() : null,
+      thunder: th && this.thunderAtMs ? { ...th, age: (performance.now() - this.thunderAtMs) / 1000 } : null,
+    };
+  }
+
+  private nearRainNow(): { km: number; deg: number } | null {
+    const c = this.camera.position;
+    const r = this.lw.nearestRain(c.x, c.z);
+    return r ? { km: r.dist / 1000, deg: r.deg } : null;
+  }
+
+  /** Where the strongest rain on the ground is, as normalised map position, or null when it is dry. */
+  rainCoreNormalised(): { xn: number; yn: number } | null {
+    const c = this.lw.findCore();
+    if (!c) return null;
+    return { xn: c[0] / this.spanX + 0.5, yn: -c[1] / this.spanZ + 0.5 };
   }
 
   clearLightning(): void {
@@ -741,6 +1359,8 @@ export class CloudRainRenderer {
     endX?: number;
     endY?: number;
     endZ?: number;
+    /** 0..1: how powerful the flash is (colour, thickness, brightness). Chosen at random when left out. */
+    strength?: number;
   }): void {
     if (!this.lightningOn) return;
 
@@ -782,7 +1402,9 @@ export class CloudRainRenderer {
     if (kind === "sprite") c.end += 220 + rng() * 280;
     const life = Math.max(0.25, (c.end / 1000) * this.boltLifeScale);
     const bright =
-      (kind === "poscg" || kind === "anvil"
+      hit.strength != null
+        ? (0.55 + 0.95 * Math.min(1, Math.max(0, hit.strength))) * this.boltBrightScale
+        : (kind === "poscg" || kind === "anvil"
         ? 1.2 + Math.random() * 0.4
         : kind === "spider" || kind === "ca" || kind === "ribbon"
           ? 1.1 + Math.random() * 0.35
@@ -812,18 +1434,164 @@ export class CloudRainRenderer {
       tree: genBoltTree(
         [hit.x, hit.y, hit.z],
         [endX, endY, endZ],
-        Math.min(1, bright / 1.4),
+        hit.strength != null ? Math.min(1, Math.max(0, hit.strength)) : Math.min(1, bright / 1.4),
         kind,
         this.boltUnit,
         isCg ? strikeY : this.groundY,
         rng(),
-        this.boltWidthScale,
+        this.boltWidthScale * this.boltThick,
       ),
     });
     // Cap concurrent channels so the 4 GPU slots stay readable.
     if (this.liveBolts.length > 12) {
       this.liveBolts.splice(0, this.liveBolts.length - 12);
     }
+    this.fireThunder(this.liveBolts[this.liveBolts.length - 1]);
+  }
+
+  /**
+   * Hands the bolt to the sound engine: every segment of the real channel, where
+   * it is, how high, and when it fired. The engine works out how long the sound
+   * takes to arrive and what the cloud, rain and distance do to it.
+   */
+  private fireThunder(b: LiveBolt | undefined): void {
+    if (!b || !this.audio.on) return;
+    const nowMs = performance.now();
+    // Very fast simulation speeds fire bolts faster than they can be heard; keep the loudest spacing.
+    if (nowMs - this.lastThunderMs < 160) return;
+    this.lastThunderMs = nowMs;
+
+    const g = this.groundY;
+    const km = (x: number, y: number, z: number): V3 => [x / 1000, Math.max(0, y - g) / 1000, z / 1000];
+    const span = Math.hypot(b.endX - b.x, b.endZ - b.z);
+    const rise = Math.abs(b.endY - b.y);
+    let type: ThunderType;
+    switch (b.kind) {
+      case "negcg":
+      case "bead":
+        type = "CG-";
+        break;
+      case "poscg":
+      case "anvil":
+        type = "CG+";
+        break;
+      case "ribbon":
+        type = "MCG";
+        break;
+      case "ca":
+        type = "CA";
+        break;
+      case "spider":
+        type = "CRAWL";
+        break;
+      case "sprite":
+        type = "SHEET";
+        break;
+      default:
+        type = span > 4000 && span > rise * 3 ? "CC" : "IC";
+    }
+    const ground = type === "CG-" || type === "CG+" || type === "MCG";
+    const tree = b.tree;
+    const [e0, e1, e2, e3] = tree.kindEdges;
+    const leader = Math.max(0.05, b.course.leader / 1000);
+    const o = tree.segs.length ? tree.segs[0] : null;
+    const ox = o ? o.ax : b.x;
+    const oy = o ? o.ay : b.y;
+    const oz = o ? o.az : b.z;
+    // Distance from the start of the channel, to time when each part of a spreading flash fires.
+    let far = 1;
+    for (const q of tree.segs) far = Math.max(far, Math.hypot(q.bx - ox, q.by - oy, q.bz - oz));
+    const segs: number[][] = [];
+    for (let i = 0; i < tree.segs.length; i++) {
+      const q = tree.segs[i];
+      const kind = i < e0 ? 0 : i < e1 ? 1 : i < e2 ? 3 : i < e3 ? 4 : 0;
+      const a = km(q.ax, q.ay, q.az);
+      const c = km(q.bx, q.by, q.bz);
+      const birth = ground ? 0 : (Math.hypot(q.ax - ox, q.ay - oy, q.az - oz) / far) * leader;
+      segs.push([a[0], a[1], a[2], q.bright, c[0], c[1], c[2], q.width, birth, kind, (i * 7919) % 1000]);
+    }
+    const ev: ThunderEvent = {
+      type,
+      s: tree.strength,
+      mid: km(tree.mid[0], tree.mid[1], tree.mid[2]),
+      A: km(ox, oy, oz),
+      segs,
+      strokes: b.course.strokes.map((k): [number, number] => [k.at / 1000, k.peak]),
+    };
+    const cam = this.camera.position;
+    this.camera.updateMatrixWorld(true);
+    this.camFwd.setFromMatrixColumn(this.camera.matrixWorld, 2).normalize().negate();
+    this.audio.thunder(ev, {
+      pos: [cam.x / 1000, Math.max(0, cam.y - g) / 1000, cam.z / 1000],
+      // Angle of the viewing direction in the pan formula's frame (right = positive pan).
+      yaw: Math.atan2(-this.camFwd.x, -this.camFwd.z),
+    });
+  }
+
+  /**
+   * A test flash of one kind at the storm: at the near edge of the heaviest rain (where the channel
+   * is in the clear), or a few km ahead when it is dry. Strength 0..1, or left out for a random one.
+   */
+  strikeNow(kind: LightningKind | "random", strength?: number): void {
+    const kinds: LightningKind[] = ["negcg", "poscg", "ic", "ca", "spider", "anvil", "ribbon", "bead", "sprite"];
+    const k = kind === "random" ? kinds[Math.floor(Math.random() * kinds.length)] : kind;
+    const core = this.lw.findCore();
+    const cam = this.camera.position;
+    this.camera.updateMatrixWorld(true);
+    this.camFwd.setFromMatrixColumn(this.camera.matrixWorld, 2).normalize().negate();
+    let cx: number;
+    let cz: number;
+    if (core) {
+      // The near edge of the rain, on the side facing the viewer, where the channel is not hidden behind the shaft.
+      const dx = cam.x - core[0];
+      const dz = cam.z - core[1];
+      const dist = Math.hypot(dx, dz);
+      let reach = 0;
+      if (dist > 1) {
+        for (let d = 0; d < dist - 800; d += 250) {
+          const w = this.lw.sample(core[0] + (dx / dist) * d, core[1] + (dz / dist) * d);
+          if (w.rr > 0.08) reach = d;
+        }
+      }
+      const ux = dist > 1 ? dx / dist : 0;
+      const uz = dist > 1 ? dz / dist : 1;
+      cx = core[0] + ux * reach + (Math.random() * 2 - 1) * 500 - uz * (Math.random() * 2 - 1) * 900;
+      cz = core[1] + uz * reach + (Math.random() * 2 - 1) * 500 + ux * (Math.random() * 2 - 1) * 900;
+    } else {
+      cx = cam.x + this.camFwd.x * 4000 + (Math.random() * 2 - 1) * 1500;
+      cz = cam.z + this.camFwd.z * 4000 + (Math.random() * 2 - 1) * 1500;
+    }
+    const base = this.groundY + Math.max(400, this.baseShown * this.unit);
+    const top = this.groundY + Math.min(this.spanY * 0.85, 11000);
+    const at = (x: number, z: number) => ({
+      x: Math.max(-this.spanX * 0.48, Math.min(this.spanX * 0.48, x)),
+      z: Math.max(-this.spanZ * 0.48, Math.min(this.spanZ * 0.48, z)),
+    });
+    const a = at(cx, cz);
+    const ang = Math.random() * Math.PI * 2;
+    const run = (d: number) => at(a.x + Math.cos(ang) * d, a.z + Math.sin(ang) * d);
+    let hit: Parameters<CloudRainRenderer["addLightning"]>[0];
+    if (k === "negcg" || k === "poscg" || k === "bead" || k === "ribbon") {
+      const e = run(500 + Math.random() * 900);
+      hit = { i: 0, j: 0, kind: k, x: a.x, y: base + Math.random() * 500, z: a.z, endX: e.x, endZ: e.z, endY: this.groundY };
+    } else if (k === "anvil") {
+      const e = run(2500 + Math.random() * 2500);
+      hit = { i: 0, j: 0, kind: k, x: a.x, y: top - Math.random() * 1500, z: a.z, endX: e.x, endZ: e.z, endY: this.groundY };
+    } else if (k === "spider") {
+      const e = run(5000 + Math.random() * 7000);
+      const y = top - Math.random() * 1200;
+      hit = { i: 0, j: 0, kind: k, x: a.x, y, z: a.z, endX: e.x, endY: y + 200, endZ: e.z };
+    } else if (k === "sprite") {
+      const y = this.groundY + this.spanY * 0.8;
+      hit = { i: 0, j: 0, kind: k, x: a.x, y, z: a.z };
+    } else {
+      // Intra-cloud and cloud-to-air: inside the tower, running sideways and up.
+      const e = run(2500 + Math.random() * 3500);
+      const y0 = base + 1500 + Math.random() * 4000;
+      hit = { i: 0, j: 0, kind: k, x: a.x, y: y0, z: a.z, endX: e.x, endY: Math.min(top, y0 + 500 + Math.random() * 2500), endZ: e.z };
+    }
+    hit.strength = strength;
+    this.addLightning(hit);
   }
 
   lightningMarks(): { i: number; j: number; alpha: number; kind: LightningKind }[] {
@@ -951,6 +1719,8 @@ export class CloudRainRenderer {
   }
 
   dispose(): void {
+    this.fx.dispose();
+    this.audio.dispose();
     this.ro?.disconnect();
     this.ro = null;
     this.unbindLook?.();
@@ -962,6 +1732,10 @@ export class CloudRainRenderer {
     this.volumeData = null;
     this.volumeDataPrev = null;
     this.detailTex.dispose();
+    this.light.dispose();
+    this.lightVol.dispose();
+    this.lightVolPrev.dispose();
+    this.bloom.dispose();
     this.boltTex.dispose();
     this.presentMesh.geometry.dispose();
     this.presentMat.dispose();
@@ -974,6 +1748,9 @@ export class CloudRainRenderer {
     // Map legacy tune knobs onto HTML dens/rain/exposure.
     this.dens = Math.max(0.4, Math.min(2, this.tune.gain * (this.tune.sigmaLiquid / 0.012)));
     this.rain = Math.max(0, Math.min(2, this.tune.sigmaRain / 0.0028));
+    this.lightStale = this.lightPrevStale = true;
+    this.lw.dens = this.dens;
+    this.lw.rain = this.rain;
     this.presentMat.uniforms.uDens.value = this.dens;
     this.presentMat.uniforms.uRain.value = this.rain;
     this.presentMat.uniforms.uExp.value = this.exposure;
@@ -983,6 +1760,12 @@ export class CloudRainRenderer {
     );
     this.presentMat.uniforms.uSteps.value = this.stepBudget;
     this.presentMat.uniforms.uGreen.value = this.tune.greenHue;
+    const L = this.look;
+    this.presentMat.uniforms.uHaze.value = L.hazeOn ? L.haze : 0;
+    this.presentMat.uniforms.uWisp.value = L.wisp;
+    this.presentMat.uniforms.uCirrus.value = L.cirrus;
+    this.presentMat.uniforms.uRag.value = L.rag;
+    this.presentMat.uniforms.uTurq.value = L.turq;
   }
 
   private spawnPlayer(): void {
@@ -990,7 +1773,7 @@ export class CloudRainRenderer {
     this.pitch = -0.22;
     this.camera.position.set(0, this.groundY + this.eyeM, 0);
     this.camera.rotation.set(this.pitch, this.yaw, 0);
-    this.camera.fov = 68;
+    this.camera.fov = Math.min(this.fovWide, Math.max(this.fovTight, this.fovSetting));
     this.camera.updateProjectionMatrix();
   }
 
@@ -1033,6 +1816,9 @@ export class CloudRainRenderer {
         Math.max(this.fovTight, this.camera.fov + step),
       );
       this.camera.updateProjectionMatrix();
+      // Keep the Field of view setting in step with the wheel.
+      this.fovSetting = Math.round(this.camera.fov);
+      this.onFovChange?.(this.fovSetting);
     };
     const typingTarget = (t: EventTarget | null): boolean => {
       if (!(t instanceof HTMLElement)) return false;
@@ -1127,8 +1913,8 @@ export class CloudRainRenderer {
     this.moveRight.set(cy, 0, -sy);
     const len = Math.hypot(ax, az) || 1;
     const domainPace = Math.min(this.spanX, this.spanZ) * 0.005;
-    const base = Math.max(this.walkSpeed, domainPace);
-    const speed = base * (this.moveFast ? 4.5 : 1) * dt;
+    const base = this.walkPace ? WALK_MPS : Math.max(this.walkSpeed, domainPace);
+    const speed = base * this.moveScale * (this.moveFast ? 4.5 : 1) * dt;
     const dx = ((this.moveRight.x * ax + this.moveFwd.x * az) / len) * speed;
     const dz = ((this.moveRight.z * ax + this.moveFwd.z * az) / len) * speed;
 
@@ -1155,11 +1941,12 @@ export class CloudRainRenderer {
     );
     tex.format = THREE.RGBAFormat;
     tex.type = THREE.UnsignedByteType;
-    tex.minFilter = THREE.LinearFilter;
+    // Mips give the shader a coarse occupancy test for skipping empty air.
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
     tex.wrapS = tex.wrapT = tex.wrapR = THREE.ClampToEdgeWrapping;
     tex.unpackAlignment = 1;
-    tex.generateMipmaps = false;
+    tex.generateMipmaps = true;
     tex.flipY = false;
     if ("colorSpace" in tex) tex.colorSpace = THREE.NoColorSpace;
     tex.needsUpdate = true;

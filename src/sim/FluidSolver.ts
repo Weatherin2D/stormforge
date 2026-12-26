@@ -5,14 +5,14 @@ import {
   createFields,
   initFromSounding,
   spawnInitBubble,
+  shiftBalancedWind,
   InitOptions,
 } from "./InitFromSounding";
 import { stepMicrophysics } from "./Microphysics";
-import { SoundingLevel, G, TFromTheta, exnerFromP, qsat } from "./thermo";
+import { SoundingLevel, G, TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
 import {
   defaultBoundarySoundings,
-  edgeFaceWind,
   setActiveBoundarySoundings,
   setBoundaryFrameShift,
   type BoundarySoundingSetup,
@@ -22,6 +22,7 @@ import {
   getActiveSynoptic,
   advanceSynoptic,
   setActiveSynoptic,
+  setPatternScale,
 } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import { applySynopticPattern } from "./synopticForcing";
@@ -33,6 +34,8 @@ import {
 import { isPlannedProduct, packChargeProduct, packPlannedProduct } from "./mapPlanned";
 import {
   assignStormLightning,
+  rollStormFlashes,
+  thunderstormFlashRates,
   type StormLightningMemory,
 } from "./lightningStorms";
 import { holdBoltInCloud, stepBoltAway } from "./boltScale";
@@ -57,9 +60,9 @@ import {
   orographicW,
   relaxFactor,
   oceanMaskOf,
+  oceanTempOf,
   sampleCover,
   setActiveWater,
-  SST_TAU,
   TERRAIN_TAU,
   type NestRect,
   type SurfaceSpec,
@@ -69,6 +72,15 @@ import { musclFace, clampIdx } from "./advection";
 import { stepSaturationAdjustment } from "./saturation";
 import { applyCoriolis, applySmagorinsky } from "./turbulence";
 import { stepSlowColumnPhysics } from "./boundaryLayer";
+import { inflowThermals, openEdges } from "./openEdges";
+import { restoreProfile } from "./profileRestore";
+import { UpstreamAir } from "./upstreamAir";
+import { stirThermals } from "./thermals";
+import {
+  initSurfaceState,
+  type SurfaceContext,
+  type SurfaceState,
+} from "./surfaceEnergy";
 import { stepCumulusMassFlux } from "./cumulus";
 import { stepHydrostaticDynamics } from "./hydrostaticStep";
 import { musclAdvectVelocity, musclAdvectScalars } from "./musclAdvection";
@@ -169,6 +181,8 @@ export class FluidSolver implements SimBackend {
   /** Normalized distance to the nearest front. */
   private frontDist: Float32Array = new Float32Array(0);
   private landMask: Float32Array;
+  /** Ground temperature and moisture. Built on the first slow pass. */
+  private ground: SurfaceState | null = null;
   private plumeCooldown: Float32Array;
   /** Recent flash rate, flashes per minute, decaying over ~5 minutes. */
   private flash: Float32Array;
@@ -230,6 +244,9 @@ export class FluidSolver implements SimBackend {
   /** Runtime override for nest follow; null → Advanced + NestRect.follow. */
   private nestFollowOverride: boolean | null = null;
   /** Accumulated simulated time since the last slow-physics pass (s). */
+  /** Air that will blow in through each edge. */
+  private upstream: UpstreamAir | null = null;
+  private thermalTick = 0;
   private slowClock = 0;
   /** Slow physics cadence (surface / PBL / longwave / cumulus), seconds. */
   private static readonly SLOW_DT = 120;
@@ -282,6 +299,7 @@ export class FluidSolver implements SimBackend {
     this.liftK = new Float32Array(g.nx * g.ny);
     this.frontDist = new Float32Array(g.nx * g.ny);
     this.landMask = buildLandMask(g.nx, g.ny);
+    this.ground = null;
     this.plumeCooldown = new Float32Array(g.nx * g.ny);
     this.flash = new Float32Array(g.nx * g.ny);
     this.lightningActivity = new Float32Array(g.nx * g.ny);
@@ -302,19 +320,6 @@ export class FluidSolver implements SimBackend {
       getActiveSynoptic().marine,
       this.waterGrid,
     );
-    const soil = this.soilGrid;
-    const veg = this.vegGrid;
-    if (!soil && !veg) return;
-    const kind = this.kindGrid;
-    const n = this.grid.nx * this.grid.ny;
-    for (let s = 0; s < n; s++) {
-      if (kind && kind[s] >= 0.5) continue;
-      const m = soil ? soil[s] : 0;
-      const v = veg ? veg[s] : 0;
-      // Mild albedo/roughness shade; Bowen split lives in applySurfaceRadiation.
-      const shade = Math.max(0.55, 1 - 0.28 * Math.max(m * 0.6, v * 0.5));
-      this.landMask[s] *= shade;
-    }
   }
 
   /** Grid the 3D view draws. The nest, when one is running. */
@@ -368,9 +373,10 @@ export class FluidSolver implements SimBackend {
     this.stepCount = 0;
     this.groundEast = 0;
     this.groundNorth = 0;
+    this.thermalTick = 0;
     this.lastBubbleOpts = { ...opts };
     this.allocWork();
-    this.prepareSurface(opts.surface);
+    this.prepareSurface(opts.surface, sounding);
     initFromSounding(grid, sounding, this.fields, opts);
     this.installBoundarySoundings(sounding, opts);
     this.finishSurface(opts.surface, sounding, opts);
@@ -384,9 +390,12 @@ export class FluidSolver implements SimBackend {
     this.stepCount = 0;
     this.groundEast = 0;
     this.groundNorth = 0;
+    this.thermalTick = 0;
+    this.ground = null;
+    this.slowClock = 0;
     const synoptic = opts.synoptic ?? this.lastBubbleOpts.synoptic;
     this.lastBubbleOpts = { ...opts, synoptic };
-    this.prepareSurface(this.lastBubbleOpts.surface);
+    this.prepareSurface(this.lastBubbleOpts.surface, sounding);
     initFromSounding(this.grid, sounding, this.fields, this.lastBubbleOpts);
     this.installBoundarySoundings(sounding, this.lastBubbleOpts);
     this.finishSurface(this.lastBubbleOpts.surface, sounding, this.lastBubbleOpts);
@@ -451,6 +460,7 @@ export class FluidSolver implements SimBackend {
     }
     for (let i = 0; i < f.u.length; i++) f.u[i] += du;
     for (let i = 0; i < f.v.length; i++) f.v[i] += dv;
+    shiftBalancedWind(f, du, dv);
     if (!this.nestChild) {
       setBoundaryFrameShift(enter ? -this.frameU : 0, enter ? -this.frameV : 0);
     }
@@ -476,6 +486,7 @@ export class FluidSolver implements SimBackend {
     } else {
       setBoundaryFrameShift(0, 0);
     }
+    this.upstream = new UpstreamAir(this.grid, this.fields);
   }
 
   /**
@@ -493,6 +504,7 @@ export class FluidSolver implements SimBackend {
       this.grid.nz,
       this.grid.dz,
       fallback.length ? fallback : setup.west,
+      this.upstream,
     );
     this.lastBubbleOpts = { ...this.lastBubbleOpts, boundaries: setup };
     if (this.followStorm) {
@@ -525,7 +537,11 @@ export class FluidSolver implements SimBackend {
   }
 
   setSolarHour(hour: number): void {
-    this.radiation.solarHour = ((hour % 24) + 24) % 24;
+    const next = ((hour % 24) + 24) % 24;
+    const gap = Math.abs(next - this.radiation.solarHour);
+    // Jumping the clock puts the ground where that hour would have it.
+    if (Math.min(gap, 24 - gap) > 0.5) this.ground = null;
+    this.radiation.solarHour = next;
   }
 
   getSolarStatus(): SolarStatus {
@@ -608,7 +624,7 @@ export class FluidSolver implements SimBackend {
           this.qvEnv,
           this.openK,
         );
-        this.applyEdgeWindFaces();
+        openEdges(this.grid, this.fields, h, this.openK);
         this.advectScalars(h);
       } else {
         if (tog.enableBuoyancy) this.applyBuoyancy(h);
@@ -629,6 +645,9 @@ export class FluidSolver implements SimBackend {
         // frontal-upglide / stable-draft / grid-broadening corrections masked
         // errors in those processes and could create non-physical circulation.
         this.advectScalars(h);
+        if (!this.nestChild) {
+          inflowThermals(this.grid, this.fields, this.upstream?.thermalSwing ?? 0, this.openK);
+        }
         applySmagorinsky(this.grid, this.fields, h, this.openK);
       }
 
@@ -673,15 +692,22 @@ export class FluidSolver implements SimBackend {
         const slowDt = this.slowClock;
         this.slowClock = 0;
         if (tog.enableRadiation) {
-          stepSlowColumnPhysics(this.grid, this.fields, slowDt, {
-            landMask: this.landMask,
-            height: this.heightGrid,
-            openK: this.openK,
-            soil: this.soilGrid,
-            veg: this.vegGrid,
-            kind: this.kindGrid,
-            radiation: this.radiation,
-          });
+          const ctx = this.surfaceContext();
+          this.ground ??= initSurfaceState(this.grid, this.fields, ctx);
+          stepSlowColumnPhysics(
+            this.grid,
+            this.fields,
+            slowDt,
+            ctx,
+            this.ground,
+          );
+          this.upstream?.step(slowDt, ctx, tog.enableProfileNudge);
+          if (!isHydrostatic) {
+            stirThermals(
+              this.grid, this.fields, slowDt, this.ground.sh, this.ground.zi,
+              this.thermalTick++, this.openK,
+            );
+          }
         }
         if (isHydrostatic && !this.nestChild) {
           stepCumulusMassFlux(
@@ -699,7 +725,7 @@ export class FluidSolver implements SimBackend {
       }
 
       this.enforceMoistureBounds();
-      if (tog.enableProfileNudge) this.applyProfileRestore(h);
+      if (tog.enableProfileNudge) restoreProfile(this.grid, this.fields, h);
       if (tog.enableSponge) this.applySponge(h);
       this.applyTerrain(h);
       if (!this.nestChild && !this.clockPaused) {
@@ -719,6 +745,26 @@ export class FluidSolver implements SimBackend {
     // Nest always runs storm-mode inside the parent.
     if (!this.nestChild) this.updateStormNest(dt);
     this.stepNest(dt);
+  }
+
+  private surfaceContext(): SurfaceContext {
+    return {
+      landMask: this.landMask,
+      height: this.heightGrid,
+      openK: this.openK,
+      soil: this.soilGrid,
+      veg: this.vegGrid,
+      kind: this.kindGrid,
+      waterTemp: this.tempGrid,
+      radiation: this.radiation,
+      frameU: this.frameU,
+      frameV: this.frameV,
+    };
+  }
+
+  /** Ground temperature, soil wetness, and surface fluxes, once running. */
+  get surfaceState(): SurfaceState | null {
+    return this.ground;
   }
 
   /** Current nest footprint in parent [0..1]^2, or null. */
@@ -810,7 +856,7 @@ export class FluidSolver implements SimBackend {
             g *
             ((thv - thv0) / Math.max(1, thv0) -
               qc -
-              1.6 * qr * coldPool -
+              qr * coldPool -
               cold * coldPool);
           f.w[this.grid.wIdx(i, j, k)] += buoy * dt;
         }
@@ -1097,6 +1143,7 @@ export class FluidSolver implements SimBackend {
       this.openK,
       !this.nestChild,
     );
+    if (!this.nestChild) openEdges(this.grid, this.fields, dt, this.openK);
     // No interior wind nudging is applied here. Relaxing quiet cells toward
     // the initial hodograph is a momentum source unrelated to resolved
     // pressure-gradient, Coriolis, friction or boundary forces. Lateral
@@ -1124,29 +1171,6 @@ export class FluidSolver implements SimBackend {
       this.openK,
       !this.nestChild,
     );
-  }
-
-  /**
-   * Hold the outer normal faces at the sounding feeding that edge.
-   * Hydrostatic steps do not Dirichlet those faces during advection.
-   */
-  private applyEdgeWindFaces(): void {
-    if (this.nestChild) return;
-    const g = this.grid;
-    const f = this.fields;
-    const { nx, ny, nz } = g;
-    for (let k = 0; k < nz; k++) {
-      for (let j = 0; j < ny; j++) {
-        const yn = j / Math.max(1, ny - 1);
-        f.u[g.uIdx(0, j, k)] = edgeFaceWind("west", yn, k).u;
-        f.u[g.uIdx(nx, j, k)] = edgeFaceWind("east", yn, k).u;
-      }
-      for (let i = 0; i < nx; i++) {
-        const xn = i / Math.max(1, nx - 1);
-        f.v[g.vIdx(i, 0, k)] = edgeFaceWind("south", xn, k).v;
-        f.v[g.vIdx(i, ny, k)] = edgeFaceWind("north", xn, k).v;
-      }
-    }
   }
 
   /**
@@ -1673,63 +1697,6 @@ export class FluidSolver implements SimBackend {
     }
   }
 
-  /**
-   * Soft restore toward the init sounding without killing initiation.
-   * Near-surface warm anomalies (daytime heating / bubbles) are never cooled
-   * back — that was erasing CAPE before towers could form. qv is only
-   * remoistened when clearly dry.
-   */
-  private applyProfileRestore(dt: number): void {
-    if (dt <= 0) return;
-    const g = this.grid;
-    const f = this.fields;
-    const { nx, ny, nz, dz } = g;
-    const tauH = Math.max(2, getAdvanced().profileNudgeTau);
-    const tau = tauH * 3600;
-    const base = 1 - Math.exp(-dt / tau);
-    if (base < 1e-8) return;
-
-    for (let k = 0; k < nz; k++) {
-      const z = (k + 0.5) * dz;
-      const zFrac = (k + 0.5) / nz;
-      // Stronger aloft; very weak in the BL so diurnal heating can build.
-      let rate = base * (0.35 + 1.1 * zFrac * zFrac);
-      if (z < 2500) rate *= 0.2;
-      if (rate < 1e-9) continue;
-      const th0 = f.theta0[k];
-      const qv0 = f.qv0[k];
-      for (let j = 0; j < ny; j++) {
-        for (let i = 0; i < nx; i++) {
-          const id = g.idx(i, j, k);
-          const hydro =
-            f.qc[id] + f.qr[id] + f.qi[id] + f.qs[id] + f.qg[id] + f.qh[id];
-          if (hydro > 1e-5) continue;
-          const wAbs = Math.abs(f.w[g.wIdx(i, j, k)]);
-          if (wAbs > 1) continue;
-
-          const dTh = th0 - f.theta[id];
-          if (z < 3000) {
-            // BL: only recover cold pools; leave heated / bubble air alone.
-            if (dTh > 0.15) f.theta[id] += dTh * rate;
-          } else if (Math.abs(dTh) > 0.1) {
-            f.theta[id] += dTh * rate;
-          }
-
-          // Remoisten only dry, unsaturated air — never push RH toward 100%.
-          const qsLoc = Math.max(
-            1e-6,
-            qsat(TFromTheta(f.theta[id], f.p0[k]), f.p0[k]),
-          );
-          if (f.qv[id] < qv0 * 0.85 && f.qv[id] < 0.75 * qsLoc) {
-            const target = Math.min(qv0, 0.8 * qsLoc);
-            f.qv[id] += (target - f.qv[id]) * rate;
-          }
-          if (f.qv[id] < 0) f.qv[id] = 0;
-        }
-      }
-    }
-  }
-
   private applySponge(dt: number): void {
     const g = this.grid;
     const { nx, ny, nz } = g;
@@ -1787,24 +1754,19 @@ export class FluidSolver implements SimBackend {
         for (let k = 0; k < nz; k++) {
           f.w[g.wIdx(i, j, k)] *= 1 - damp;
           f.w[g.wIdx(i, j, k + 1)] *= 1 - damp;
-          // Nudge only the outward-normal wind faces toward the edge sounding.
+          // openEdges() owns the outer wind faces, except in a nest.
+          if (!this.nestChild) continue;
           if (di <= dj) {
             const iu = i === 0 ? 0 : i === nx - 1 ? nx : i;
             if (i === 0 || i === nx - 1) {
-              const along = j / Math.max(1, ny - 1);
-              const target = this.nestChild
-                ? f.u0[k]
-                : edgeFaceWind(i === 0 ? "west" : "east", along, k).u;
+              const target = f.u0[k];
               f.u[g.uIdx(iu, j, k)] +=
                 (target - f.u[g.uIdx(iu, j, k)]) * damp;
             }
           } else {
             const jv = j === 0 ? 0 : j === ny - 1 ? ny : j;
             if (j === 0 || j === ny - 1) {
-              const along = i / Math.max(1, nx - 1);
-              const target = this.nestChild
-                ? f.v0[k]
-                : edgeFaceWind(j === 0 ? "south" : "north", along, k).v;
+              const target = f.v0[k];
               f.v[g.vIdx(i, jv, k)] +=
                 (target - f.v[g.vIdx(i, jv, k)]) * damp;
             }
@@ -2062,8 +2024,9 @@ export class FluidSolver implements SimBackend {
 
   rollLightning(dt: number): LightningStrike[] {
     if (dt <= 0) return [];
-    const hits = this.collectLightningCandidates().filter(
-      (hit) => Math.random() <= 1 - Math.exp(-(hit.rate / 60) * dt),
+    const hits = rollStormFlashes(
+      assignStormLightning(this.grid, this.collectLightningCandidates(), []).candidates,
+      dt,
     );
     return this.commitLightningHits(hits);
   }
@@ -2076,10 +2039,13 @@ export class FluidSolver implements SimBackend {
     const nxny = nx * ny;
     const q = this.charge;
     const hits: LightningCandidate[] = [];
+    const flashRate = thunderstormFlashRates(this.grid, f);
 
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const ij = i + j * nx;
+        const rate = flashRate[ij];
+        if (rate < 0.4) continue;
         if (this.chargeCol[ij] < getAdvanced().flashThreshold) continue;
 
         let qLower = 0;
@@ -2161,7 +2127,6 @@ export class FluidSolver implements SimBackend {
           qUpper > 1.2 && anvil >= 2 && wMax < 16 ? qUpper * anvil * 0.2 : 0;
         const eBest = Math.max(eIc, eNeg, ePos, eSpi);
         if (eBest < 0.6) continue;
-        const rate = Math.min(36, 2 + eBest * 3);
 
         const cg = Math.max(0.2, getAdvanced().cgFraction);
         const wIc = lightningTog.enableIC ? (eIc * 0.22) / cg : 0;
@@ -2317,8 +2282,7 @@ export class FluidSolver implements SimBackend {
       }
     }
 
-    hits.sort((a, b) => b.score - a.score);
-    return hits.slice(0, 48);
+    return hits;
   }
 
   private commitLightningHits(
@@ -2443,9 +2407,14 @@ export class FluidSolver implements SimBackend {
   }
 
   /** Column-max reflectivity (legacy name for 3D radar plane). */
-  private prepareSurface(spec: SurfaceSpec | null | undefined): void {
+  private prepareSurface(
+    spec: SurfaceSpec | null | undefined,
+    sounding: SoundingLevel[],
+  ): void {
     if (this.nestChild) return;
-    setActiveWater(oceanMaskOf(spec ?? null));
+    setActiveWater(oceanMaskOf(spec), oceanTempOf(spec));
+    const sfc = interpolateProfile(sounding, 0);
+    setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p);
   }
 
   private finishSurface(
@@ -2704,6 +2673,7 @@ export class FluidSolver implements SimBackend {
     );
     this.heightGrid = built.height;
     this.openK = built.openK;
+    this.ground = null;
     this.refreshLandMask();
     this.sealBuriedVelocity();
     this.clearBuriedScalars();
@@ -2804,9 +2774,8 @@ export class FluidSolver implements SimBackend {
    * Terrain coupling after the revamp:
    *  - zero winds/condensate under the height field
    *  - orographic lift decaying through the first few open levels
-   *  - surface drag on the lowest free layer
    *  - anabatic / katabatic slope winds from near-surface θ anomalies
-   *  - SST / soil moisture exchange at the first open cell
+   * Friction, heat, and moisture exchange with the ground live in surfaceEnergy.ts.
    */
   private applyTerrain(dt: number): void {
     const height = this.heightGrid;
@@ -2818,13 +2787,6 @@ export class FluidSolver implements SimBackend {
     const S = getAdvanced();
     const T = getToggles();
     const aw = relaxFactor(dt, TERRAIN_TAU / Math.max(0.3, S.terrainTau));
-    const asst = T.enableSST
-      ? relaxFactor(dt, SST_TAU / Math.max(0.3, S.sstTau))
-      : 0;
-    const drag = T.enableTerrainDrag
-      ? relaxFactor(dt, 280 / Math.max(0.2, S.terrainDrag))
-      : 0;
-    const water = this.waterGrid;
     const hAt = (ii: number, jj: number) =>
       height[
         Math.max(0, Math.min(nx - 1, ii)) +
@@ -2880,25 +2842,6 @@ export class FluidSolver implements SimBackend {
           f.w[face] += (tgt - f.w[face]) * mix;
         }
 
-        // Quadratic-ish surface drag on the lowest free u/v faces.
-        if (kOpen < nz && drag > 0) {
-          const rough =
-            0.35 +
-            0.45 *
-              (this.vegGrid ? Math.min(1, this.vegGrid[s]) : 0) *
-              S.roughnessVeg +
-            0.35 * Math.min(1, slope * 40);
-          const dragHere = Math.min(0.45, drag * rough);
-          const ku = g.uIdx(i, j, kOpen);
-          const ku1 = g.uIdx(i + 1, j, kOpen);
-          const kv = g.vIdx(i, j, kOpen);
-          const kv1 = g.vIdx(i, j + 1, kOpen);
-          f.u[ku] *= 1 - dragHere;
-          f.u[ku1] *= 1 - dragHere;
-          f.v[kv] *= 1 - dragHere;
-          f.v[kv1] *= 1 - dragHere;
-        }
-
         // Slope winds: daytime warm skin → anabatic (up-slope); night cool → katabatic.
         if (T.enableSlopeWinds && kOpen < nz && slope > 1e-4) {
           const id = g.idx(i, j, kOpen);
@@ -2921,37 +2864,6 @@ export class FluidSolver implements SimBackend {
           // Continuity: climbing air lifts at the first open face.
           f.w[g.wIdx(i, j, kOpen)] +=
             Math.max(0, dTh) * slope * 0.15 * S.slopeWind * Math.min(1, dt);
-        }
-
-        const kind = this.kindGrid ? this.kindGrid[s] : 0;
-        const wetFrac = water ? Math.min(1, Math.max(0, water[s])) : 0;
-        const onWater = kind >= 0.5 || wetFrac > 0.02;
-        if (onWater && kOpen < nz && asst > 0) {
-          const id = g.idx(i, j, kOpen);
-          const p = f.p0[kOpen];
-          const wet = kind >= 0.5 && kind < 1.5 ? 1 : wetFrac;
-          const tC = this.tempGrid ? this.tempGrid[s] : this.sstC;
-          const th = (tC + 273.15) / exnerFromP(p);
-          f.theta[id] += (th - f.theta[id]) * asst * wet;
-          const tNow = TFromTheta(f.theta[id], p);
-          const qTarget = qsat(tNow, p) * 0.98;
-          const moist = relaxFactor(dt, 600);
-          f.qv[id] += (qTarget - f.qv[id]) * moist * wet;
-        } else if (T.enableSoilMoisture && kOpen < nz && this.soilGrid) {
-          const soil = this.soilGrid[s];
-          const veg = this.vegGrid ? this.vegGrid[s] : 0;
-          const supply =
-            soil *
-            S.soilMoistureFlux *
-            (0.25 + 0.75 * veg * S.vegMoistureFlux);
-          if (supply > 0.04) {
-            const id = g.idx(i, j, kOpen);
-            const p = f.p0[kOpen];
-            const tNow = TFromTheta(f.theta[id], p);
-            const qTarget = qsat(tNow, p) * 0.92;
-            const add = (qTarget - f.qv[id]) * relaxFactor(dt, 700) * supply;
-            if (add > 0) f.qv[id] += add;
-          }
         }
       }
     }
@@ -2989,6 +2901,8 @@ export class FluidSolver implements SimBackend {
     child.hydrostatic = "off";
     child.clockPaused = true;
     child.radiation.solarHour = this.radiation.solarHour;
+    child.frameU = this.frameU;
+    child.frameV = this.frameV;
     const n = nest.refinement >= 3 ? 3 : 2;
     const h = dt / n;
     for (let s = 0; s < n; s++) {

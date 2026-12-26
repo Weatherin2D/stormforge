@@ -51,6 +51,7 @@ const kx = (x1 - x0) / 85;
 const sk = 0.55;
 
 export const HODO_SIZE = 720;
+const CHART_FONT = '"Hanken Grotesk", system-ui, sans-serif';
 
 function setup(
   c: HTMLCanvasElement,
@@ -130,6 +131,12 @@ const dot = (
   x.stroke();
 };
 
+/** Enlarges chart text so it stays readable when the chart is shown small. */
+function textScale(canvas: HTMLCanvasElement, logicalW: number): number {
+  const shown = canvas.clientWidth || logicalW;
+  return Math.max(1, (0.68 * logicalW) / shown);
+}
+
 export function drawSkewT(
   canvas: HTMLCanvasElement,
   L: CreatorLevel[],
@@ -138,11 +145,13 @@ export function drawSkewT(
   css: CreatorCss,
   opts?: DrawOpts,
 ): void {
+  const ts = textScale(canvas, ST_W);
+  // In a narrow panel the pressure labels move inside the frame.
+  const small = ts > 1.6;
   const x = setup(canvas, ST_W, ST_H);
   const gr = css.grid;
   const fg = css.fg;
   const mu = css.muted;
-  x.font = "16px system-ui, sans-serif";
   x.save();
   x.beginPath();
   x.rect(x0, y0, x1 - x0, y1 - y0);
@@ -226,16 +235,23 @@ export function drawSkewT(
   x.setLineDash([]);
   x.lineWidth = 1.25;
   x.strokeRect(x0, y0, x1 - x0, y1 - y0);
-  x.font = "17px system-ui, sans-serif";
-  for (let p = 100; p <= 1000; p += 100) x.fillText(String(p), 6, Y(p) + 5);
-  for (let T = -30; T <= 50; T += 10) {
-    x.fillText(String(T), X(T, 1050) - 10, ST_H - 12);
+  x.font = `${17 * ts}px ${CHART_FONT}`;
+  if (small) {
+    for (const p of [200, 300, 500, 700]) x.fillText(String(p), x0 + 10, Y(p) - 8);
+  } else {
+    for (let p = 100; p <= 1000; p += 100) x.fillText(String(p), 6, Y(p) + 5);
   }
+  x.textAlign = "center";
+  for (let T = -30; T <= 50; T += small ? 20 : 10) {
+    x.fillText(String(T), Math.min(X(T, 1050), ST_W - 14 * ts), ST_H - 12 + (small ? 8 : 0));
+  }
+  x.textAlign = "right";
   x.fillStyle = fg;
   x.strokeStyle = fg;
   x.setLineDash([3, 4]);
   x.lineWidth = 1.5;
-  x.font = "15px system-ui, sans-serif";
+  x.font = `${16 * ts}px ${CHART_FONT}`;
+  const lineW = 118 * ts;
   (
     [
       ["LCL", pc.pl],
@@ -245,15 +261,17 @@ export function drawSkewT(
   ).forEach(([n, p]) => {
     if (p == null) return;
     x.beginPath();
-    x.moveTo(x1 - 110, Y(p));
+    x.moveTo(x1 - lineW, Y(p));
     x.lineTo(x1, Y(p));
     x.stroke();
     x.fillText(
       `${sel} ${n} ${Math.round(Zat(L, p))} m`,
-      x1 - 108,
-      Y(p) - 4,
+      x1 - 6,
+      // The LCL label sits below its line, so a close LFC does not cover it.
+      n === "LCL" ? Y(p) + 15 * ts : Y(p) - 5,
     );
   });
+  x.textAlign = "left";
 }
 
 export function hodoPoint(
@@ -275,11 +293,12 @@ export function drawHodograph(
 ): void {
   const hs = HODO_SIZE;
   const hc = hs / 2;
+  const ts = textScale(canvas, hs);
   const x = setup(canvas, hs, hs);
   const gr = css.grid;
   const mu = css.muted;
   const sc = (hc - 32) / hR;
-  x.font = "16px system-ui, sans-serif";
+  x.font = `${16 * ts}px ${CHART_FONT}`;
   x.fillStyle = mu;
   x.strokeStyle = gr;
   x.lineWidth = 1.25;

@@ -444,6 +444,7 @@ const LWP_STOPS: RgbaStop[] = [
 
 /** Pivotal-style VIL (kg/m²). */
 const VIL_STOPS: RgbaStop[] = [
+  [0, 22, 32, 48],
   [5, 106, 162, 106],
   [10, 232, 209, 134],
   [20, 226, 123, 18],
@@ -565,6 +566,37 @@ const WDIR_STOPS: RgbaStop[] = [
   [360, 220, 65, 16],
 ];
 
+/** Same ramp as `divergingToRgba`, so the legend shows the colours on the map. */
+function divergingLegend(limit: number): string {
+  return legendFromStops(
+    [
+      [-limit, 32, 64, 255],
+      [0, 240, 240, 240],
+      [limit, 255, 32, 32],
+    ],
+    -limit,
+    limit,
+  );
+}
+
+/**
+ * Legends for the surface and terrain maps. These repeat the ramps in
+ * `surface.ts`; scripts/smoke-map-legends.ts fails if the two drift apart.
+ */
+const SURFACE_LEGENDS = {
+  elev: legendFromStops([[0, 48, 92, 48], [800, 140, 150, 90], [1800, 170, 140, 90], [3000, 210, 200, 190], [4500, 245, 245, 245]], 0, 4500),
+  slope: legendFromStops([[0, 24, 32, 28], [5, 90, 140, 70], [15, 220, 170, 60], [30, 180, 50, 40]], 0, 30),
+  aspect: legendFromStops([[0, 220, 65, 16], [90, 232, 209, 134], [180, 67, 96, 117], [270, 143, 108, 210], [360, 220, 65, 16]], 0, 360),
+  orog: legendFromStops([[-5, 43, 108, 179], [0, 238, 238, 238], [5, 220, 65, 16]], -5, 5),
+  sst: legendFromStops([[-5, 43, 108, 179], [5, 167, 200, 206], [15, 232, 209, 134], [25, 226, 123, 18], [35, 180, 40, 30]], -5, 35),
+  coast: legendFromStops([[-12, 43, 108, 179], [0, 238, 238, 238], [12, 220, 65, 16]], -12, 12),
+  wkind: legendFromStops([[0, 120, 100, 70], [1, 140, 200, 214], [2, 18, 72, 120]], 0, 2),
+  soilm: legendFromStops([[0, 150, 100, 52], [0.5, 90, 110, 130], [1, 30, 80, 170]], 0, 1),
+  vegc: legendFromStops([[0, 150, 130, 80], [0.5, 80, 130, 60], [1, 20, 90, 36]], 0, 1),
+  albedo: legendFromStops([[0, 20, 30, 40], [0.15, 90, 110, 80], [0.35, 220, 210, 180]], 0, 0.35),
+  rough: legendFromStops([[0, 40, 80, 110], [0.2, 140, 140, 90], [1, 40, 90, 30]], 0, 1),
+};
+
 /** Compact metadata builder for the derived-scalar products. */
 function pm(
   id: MapProductId,
@@ -618,6 +650,8 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     legendCss: legendFromStops(
       [
         [0, 10, 16, 28],
+        [10, 10, 16, 28],
+        [10, 105, 105, 105],
         [50, 67, 96, 117],
         [100, 167, 200, 206],
         [200, 232, 209, 134],
@@ -628,6 +662,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
       400,
     ),
     ticks: ["0", "50", "150", "300", "400"],
+    scale: { min: 0, max: 400, values: [0, 50, 150, 300, 400] },
   },
   tsfc: {
     id: "tsfc",
@@ -651,13 +686,15 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     units: "m/s",
     legendCss: legendFromStops(SHEAR_STOPS, 0, 40),
     ticks: ["0", "10", "20", "30", "40"],
+    scale: { min: 0, max: 40, values: [0, 10, 20, 30, 40] },
   },
   psfc: {
     id: "psfc",
-    title: "Surface pressure",
+    title: "Surface pressure anomaly",
     units: "hPa",
-    legendCss: legendFromStops(MSLP_STOPS, 980, 1040),
-    ticks: ["-12", "0", "+12"],
+    legendCss: divergingLegend(12),
+    ticks: ["−12", "0", "+12"],
+    scale: { min: -12, max: 12, values: [-12, 0, 12] },
   },
   ltg: {
     id: "ltg",
@@ -666,22 +703,25 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     legendCss: legendFromStops(
       [
         [0, 10, 16, 28],
-        [5, 226, 123, 18],
-        [15, 220, 65, 16],
+        [0.4, 10, 16, 28],
+        [0.4, 226, 123, 18],
+        [5, 220, 65, 16],
+        [15, 148, 15, 73],
         [30, 233, 213, 192],
       ],
       0,
       30,
     ),
     ticks: ["0", "5", "15", "30"],
+    scale: { min: 0, max: 30, values: [0, 5, 15, 30] },
   },
   vis: {
     id: "vis",
     title: "Visible satellite",
     units: "albedo",
-    legendCss:
-      "linear-gradient(90deg,#141820 0%,#6a7384 42%,#d8dce4 78%,#ffffff 100%)",
+    legendCss: "linear-gradient(90deg,#121216 0%,#fbfbff 98.3%,#ffffff 100%)",
     ticks: ["clear", "thin", "thick"],
+    scale: { min: 0, max: 1, values: [0, 0.5, 1] },
   },
   ir: {
     id: "ir",
@@ -799,9 +839,9 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "w3k",
     title: "3 km vertical velocity",
     units: "m/s",
-    legendCss:
-      "linear-gradient(90deg,#2b6cb3 0%,#a0c0ff 35%,#eeeeee 50%,#f89c84 65%,#dc283c 100%)",
-    ticks: ["-15", "-5", "0", "+5", "+15"],
+    legendCss: divergingLegend(15),
+    ticks: ["−15", "−5", "0", "+5", "+15"],
+    scale: { min: -15, max: 15, values: [-15, -5, 0, 5, 15] },
   },
   shear06: {
     id: "shear06",
@@ -815,25 +855,25 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "conv",
     title: "Surface wind convergence",
     units: "10⁻⁴ s⁻¹",
-    legendCss:
-      "linear-gradient(90deg,#2b6cb3 0%,#a0c0ff 40%,#eeeeee 50%,#f89c84 60%,#dc283c 100%)",
-    ticks: ["-20", "0", "+20"],
+    legendCss: divergingLegend(20),
+    ticks: ["−20", "0", "+20"],
+    scale: { min: -20, max: 20, values: [-20, 0, 20] },
   },
   vort: {
     id: "vort",
     title: "Surface relative vorticity",
     units: "10⁻⁴ s⁻¹",
-    legendCss:
-      "linear-gradient(90deg,#2b6cb3 0%,#a0c0ff 40%,#eeeeee 50%,#f89c84 60%,#dc283c 100%)",
-    ticks: ["-20", "0", "+20"],
+    legendCss: divergingLegend(20),
+    ticks: ["−20", "0", "+20"],
+    scale: { min: -20, max: 20, values: [-20, 0, 20] },
   },
   mconv: {
     id: "mconv",
     title: "Surface moisture convergence",
     units: "10⁻⁶ kg kg⁻¹ s⁻¹",
-    legendCss:
-      "linear-gradient(90deg,#2b6cb3 0%,#a0c0ff 40%,#eeeeee 50%,#f89c84 60%,#dc283c 100%)",
-    ticks: ["-20", "0", "+20"],
+    legendCss: divergingLegend(30),
+    ticks: ["−30", "0", "+30"],
+    scale: { min: -30, max: 30, values: [-30, 0, 30] },
   },
   uh25: {
     id: "uh25",
@@ -975,9 +1015,9 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "div",
     title: "Surface wind divergence",
     units: "10⁻⁴ s⁻¹",
-    legendCss:
-      "linear-gradient(90deg,#2b6cb3 0%,#a0c0ff 40%,#eeeeee 50%,#f89c84 60%,#dc283c 100%)",
-    ticks: ["-20", "0", "+20"],
+    legendCss: divergingLegend(20),
+    ticks: ["−20", "0", "+20"],
+    scale: { min: -20, max: 20, values: [-20, 0, 20] },
   },
   precip: {
     id: "precip",
@@ -1069,17 +1109,17 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
   ehi: pm("ehi", "Energy–helicity index", "—", DERIVED_LEGENDS.scalar, 0, 5, [0, 1, 2, 5], ["0", "1", "2", "5"]),
   ship: pm("ship", "Significant hail parameter", "—", DERIVED_LEGENDS.scalar, 0, 5, [0, 0.5, 1, 5], ["0", "0.5", "1", "5"]),
   mburst: pm("mburst", "Microburst index", "—", DERIVED_LEGENDS.scalar, 0, 5, [0, 1, 2, 5], ["0", "1", "2", "5"]),
-  elev: pm("elev", "Terrain elevation", "m", DERIVED_LEGENDS.scalar, 0, 4500, [0, 800, 1800, 3000, 4500], ["0", "800", "1800", "3000", "4500"]),
-  slope: pm("slope", "Terrain slope", "°", DERIVED_LEGENDS.scalar, 0, 30, [0, 5, 15, 30], ["0", "5", "15", "30"]),
-  aspect: pm("aspect", "Terrain aspect", "°", DERIVED_LEGENDS.scalar, 0, 360, [0, 90, 180, 270, 360], ["0", "90", "180", "270", "360"]),
-  orog: pm("orog", "Orographic lift", "m/s", DERIVED_LEGENDS.diverging, -5, 5, [-5, 0, 5], ["−5", "0", "+5"]),
-  sst: pm("sst", "Sea-surface temperature", "°C", DERIVED_LEGENDS.scalar, -5, 35, [-5, 5, 15, 25, 35], ["−5", "5", "15", "25", "35"]),
-  coast: pm("coast", "Sea–land temperature contrast", "K", DERIVED_LEGENDS.diverging, -12, 12, [-12, 0, 12], ["−12", "0", "+12"]),
-  wkind: pm("wkind", "Lake versus ocean", "—", DERIVED_LEGENDS.scalar, 0, 2, [0, 1, 2], ["Land", "Lake", "Ocean"]),
-  soilm: pm("soilm", "Soil moisture", "—", DERIVED_LEGENDS.scalar, 0, 1, [0, 0.5, 1], ["0", "0.5", "1"]),
-  vegc: pm("vegc", "Vegetation cover", "—", DERIVED_LEGENDS.scalar, 0, 1, [0, 0.5, 1], ["Bare", "0.5", "Forest"]),
-  albedo: pm("albedo", "Surface albedo", "—", DERIVED_LEGENDS.scalar, 0, 0.4, [0, 0.15, 0.35], ["0", "0.15", "0.35"]),
-  rough: pm("rough", "Surface roughness", "m", DERIVED_LEGENDS.scalar, 0, 1, [0, 0.2, 1], ["0", "0.2", "1"]),
+  elev: pm("elev", "Terrain elevation", "m", SURFACE_LEGENDS.elev, 0, 4500, [0, 800, 1800, 3000, 4500], ["0", "800", "1800", "3000", "4500"]),
+  slope: pm("slope", "Terrain slope", "°", SURFACE_LEGENDS.slope, 0, 30, [0, 5, 15, 30], ["0", "5", "15", "30"]),
+  aspect: pm("aspect", "Terrain aspect", "°", SURFACE_LEGENDS.aspect, 0, 360, [0, 90, 180, 270, 360], ["0", "90", "180", "270", "360"]),
+  orog: pm("orog", "Orographic lift", "m/s", SURFACE_LEGENDS.orog, -5, 5, [-5, 0, 5], ["−5", "0", "+5"]),
+  sst: pm("sst", "Sea-surface temperature", "°C", SURFACE_LEGENDS.sst, -5, 35, [-5, 5, 15, 25, 35], ["−5", "5", "15", "25", "35"]),
+  coast: pm("coast", "Sea–land temperature contrast", "K", SURFACE_LEGENDS.coast, -12, 12, [-12, 0, 12], ["−12", "0", "+12"]),
+  wkind: pm("wkind", "Lake versus ocean", "—", SURFACE_LEGENDS.wkind, 0, 2, [0, 1, 2], ["Land", "Lake", "Ocean"]),
+  soilm: pm("soilm", "Soil moisture", "—", SURFACE_LEGENDS.soilm, 0, 1, [0, 0.5, 1], ["0", "0.5", "1"]),
+  vegc: pm("vegc", "Vegetation cover", "—", SURFACE_LEGENDS.vegc, 0, 1, [0, 0.5, 1], ["Bare", "0.5", "Forest"]),
+  albedo: pm("albedo", "Surface albedo", "—", SURFACE_LEGENDS.albedo, 0, 0.35, [0, 0.15, 0.35], ["0", "0.15", "0.35"]),
+  rough: pm("rough", "Surface roughness", "m", SURFACE_LEGENDS.rough, 0, 1, [0, 0.2, 1], ["0", "0.2", "1"]),
   // ── Derived moisture and surface thermodynamics ───────────────────────────
   dptdep: pm("dptdep", "Surface dew-point depression", "K", DERIVED_LEGENDS.scalar, 0, 30, [0, 10, 20, 30], ["0", "10", "20", "30"]),
   qsfc: pm("qsfc", "Surface specific humidity", "g/kg", DERIVED_LEGENDS.scalar, 0, 25, [0, 5, 10, 15, 25], ["0", "5", "10", "15", "25"]),
@@ -1098,11 +1138,11 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
   ctdiv: pm("ctdiv", "Cloud-top divergence", "10⁻⁴ s⁻¹", DERIVED_LEGENDS.diverging, -20, 20, [-20, 0, 20], ["-20", "0", "+20"]),
   downdraft: pm("downdraft", "Column-max downdraft", "m/s", DERIVED_LEGENDS.scalar, 0, 20, [0, 5, 10, 15, 20], ["0", "5", "10", "15", "20"]),
   // ── Derived wind and dynamics ─────────────────────────────────────────────
-  w925: pm("w925", "925 hPa wind speed", "m/s", DERIVED_LEGENDS.scalar, 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40"]),
-  w700: pm("w700", "700 hPa wind speed", "m/s", DERIVED_LEGENDS.scalar, 0, 50, [0, 10, 20, 35, 50], ["0", "10", "20", "35", "50"]),
-  w500: pm("w500", "500 hPa wind speed", "m/s", DERIVED_LEGENDS.scalar, 0, 60, [0, 15, 30, 45, 60], ["0", "15", "30", "45", "60"]),
-  w300: pm("w300", "300 hPa wind speed", "m/s", DERIVED_LEGENDS.scalar, 0, 70, [0, 15, 30, 50, 70], ["0", "15", "30", "50", "70"]),
-  w200: pm("w200", "200 hPa wind speed", "m/s", DERIVED_LEGENDS.scalar, 0, 70, [0, 15, 30, 50, 70], ["0", "15", "30", "50", "70"]),
+  w925: pm("w925", "925 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
+  w700: pm("w700", "700 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
+  w500: pm("w500", "500 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
+  w300: pm("w300", "300 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
+  w200: pm("w200", "200 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
   omega: pm("omega", "700 hPa pressure vertical velocity", "Pa/s", DERIVED_LEGENDS.diverging, -5, 5, [-5, 0, 5], ["-5", "0", "+5"]),
   shear08: pm("shear08", "0–8 km bulk shear", "m/s", DERIVED_LEGENDS.scalar, 0, 50, [0, 10, 20, 35, 50], ["0", "10", "20", "35", "50"]),
   srh01: pm("srh01", "0–1 km storm-relative helicity", "m²/s²", DERIVED_LEGENDS.diverging, -150, 150, [-150, 0, 150], ["-150", "0", "+150"]),
@@ -1671,8 +1711,8 @@ function packSurfaceT(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const th = f.theta[grid.idx(i, j, k)];
-      const tC = TFromTheta(th, f.p0[k]) - 273.15;
+      const tK = f.t2m ? f.t2m[i + j * nx] : TFromTheta(f.theta[grid.idx(i, j, k)], f.p0[k]);
+      const tC = tK - 273.15;
       tempToRgba(tC, out, mapPix(i, j, nx, ny));
     }
   }
@@ -1697,10 +1737,9 @@ function packWindSpeed(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const spd = Math.hypot(
-        grid.uCenter(f.u, i, j, k),
-        grid.vCenter(f.v, i, j, k),
-      );
+      const spd = f.wind10
+        ? f.wind10[i + j * nx]
+        : Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k));
       speedToRgba(spd, out, mapPix(i, j, nx, ny));
     }
   }

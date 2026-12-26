@@ -1,0 +1,349 @@
+/*
+ * Tokens and controls shared by every screen.
+ * The chrome stays neutral grey so that colour always means weather data.
+ */
+:root {
+  --bg: #131416;
+  --panel: #1b1c1f;
+  --raised: #26282c;
+  --raised-hover: #303338;
+  --map-ground: #222428;
+  --line: #303236;
+  --line-strong: #484b51;
+  --text: #edeef0;
+  --text-2: #b9bcc2;
+  --muted: #9a9ea6;
+  --pick: #e9eaec;
+  --pick-ink: #17181a;
+  --accent: #8cc8f2;
+  --accent-ink: #0b2233;
+  --warn: #f0c36a;
+  --danger: #f08a80;
+  --ok: #84d795;
+  --glass: rgba(24, 25, 28, 0.9);
+  --font: "Hanken Grotesk", system-ui, "Segoe UI", sans-serif;
+  --radius: 8px;
+  --control-h: 32px;
+  /* Read by the sounding and front canvases. */
+  --border: var(--line);
+  --bg-elevated: var(--raised);
+  --creator-grid: #3a3d42;
+  --creator-fg: var(--text);
+  --creator-muted: var(--muted);
+  --creator-card: var(--panel);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+.hidden {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 14px/1.45 var(--font);
+  overflow: hidden;
+}
+
+#app {
+  height: 100%;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button,
+.file-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--control-h);
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--raised);
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+button:hover,
+.file-btn:hover {
+  background: var(--raised-hover);
+}
+
+button.active,
+button.active:hover {
+  background: var(--pick);
+  color: var(--pick-ink);
+}
+
+button.primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+button.primary:hover {
+  background: #a9d7f7;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.icon-btn {
+  width: var(--control-h);
+  padding: 0;
+  font-size: 24px;
+  line-height: 1;
+}
+
+.icon-btn svg:not(.line) {
+  width: 14px;
+  height: 14px;
+  fill: currentColor;
+}
+
+svg.line {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* One choice out of a few. */
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--raised);
+}
+
+.seg button,
+.seg label > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: calc(var(--control-h) - 4px);
+  padding: 0 10px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.seg button:hover,
+.seg label > span:hover {
+  background: var(--raised-hover);
+  color: var(--text);
+}
+
+.seg button.active,
+.seg input:checked + span {
+  background: var(--pick);
+  color: var(--pick-ink);
+}
+
+.seg label {
+  position: relative;
+  display: flex;
+}
+
+.seg input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.seg input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.seg--fill {
+  display: flex;
+}
+
+.seg--fill > * {
+  flex: 1 1 auto;
+}
+
+.seg--fill > legend {
+  flex: none;
+}
+
+.seg--fill label > span {
+  flex: 1;
+}
+
+input[type="number"],
+input[type="text"],
+input[type="search"],
+textarea,
+select {
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+}
+
+input[type="number"] {
+  font-variant-numeric: tabular-nums;
+}
+
+textarea {
+  padding: 8px 10px;
+}
+
+::placeholder {
+  color: var(--muted);
+}
+
+select {
+  appearance: none;
+  padding-right: 28px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23b9bcc2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E");
+  background-position: right 9px center;
+  background-repeat: no-repeat;
+  background-size: 12px;
+  cursor: pointer;
+}
+
+select option {
+  background: var(--panel);
+}
+
+input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+input[type="range"] {
+  --fill: 0%;
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 20px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(var(--text-2), var(--text-2)) 0 0 / var(--fill) 100% no-repeat
+    var(--line-strong);
+}
+
+input[type="range"]::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: var(--pick);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--pick);
+}
+
+input[type="range"]:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.check-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.screen {
+  display: none;
+  height: 100%;
+}
+
+.screen.active {
+  display: flex;
+}
+
+.wordmark {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}

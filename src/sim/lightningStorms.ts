@@ -1,5 +1,7 @@
 import type { Grid3D } from "./Grid3D";
 import type { LightningCandidate } from "./FluidSolver";
+import type { SimFields } from "./InitFromSounding";
+import { TFromTheta } from "./thermo";
 
 export interface StormLightningMemory {
   x: number;
@@ -13,13 +15,99 @@ export interface StormLightningAssign {
   memory: StormLightningMemory[];
 }
 
+/** Lowest storm flash rate worth showing, per minute. */
+const MIN_RATE = 0.4;
+/** Graupel plus hail needed among ice crystals at -10 to -25 C to charge a cloud, kg/kg. */
+const CHARGING_GRAUPEL = 5e-4;
+
+/**
+ * Flash rate of every thunderstorm, in flashes per minute.
+ *
+ * Clouds charge when graupel collides with ice crystals in supercooled air, so
+ * a cloud without both there is not a thunderstorm however strong its updraft
+ * or rain. The rate is the lightning threat of McCaul et al. (2009): graupel
+ * carried up through the -15 C level, with a small share from the total ice,
+ * added up over the storm. The hottest column holds the whole storm's rate and
+ * the others are scaled to it.
+ */
+export function thunderstormFlashRates(grid: Grid3D, f: SimFields): Float32Array {
+  const { nx, ny, nz, dx, dy, dz } = grid;
+  const nxny = nx * ny;
+  const threat = new Float32Array(nxny);
+  const graupel = new Float32Array(nxny);
+  for (let ij = 0; ij < nxny; ij++) {
+    let ice = 0;
+    let flux = -1;
+    for (let k = 0; k < nz; k++) {
+      const id = ij + k * nxny;
+      const rimer = f.qg[id] + f.qh[id];
+      const crystals = f.qi[id] + f.qs[id];
+      ice += f.rho0[k] * (rimer + crystals) * dz;
+      const tc = TFromTheta(f.theta[id], f.p0[k]) - 273.15;
+      if (flux < 0 && tc <= -15) {
+        flux = Math.max(0, 0.5 * (f.w[id] + f.w[id + nxny])) * rimer * 1000;
+      }
+      if (tc <= -10 && tc >= -25 && crystals > 1e-5 && rimer > graupel[ij]) graupel[ij] = rimer;
+    }
+    // Flashes per 5 minutes and km2.
+    threat[ij] = 0.95 * 0.042 * Math.max(0, flux) + 0.05 * 0.2 * ice;
+  }
+
+  const out = new Float32Array(nxny);
+  const seen = new Uint8Array(nxny);
+  // Coarse cells average a storm core with the clear air around it.
+  const needed = CHARGING_GRAUPEL * Math.min(1, 2000 / Math.max(dx, dy));
+  const perCell = (dx * dy) / 1e6 / 5;
+  for (let start = 0; start < nxny; start++) {
+    if (seen[start] || threat[start] < 0.01) continue;
+    const cells = [start];
+    seen[start] = 1;
+    let sum = 0;
+    let peak = 0;
+    let core = 0;
+    for (let n = 0; n < cells.length; n++) {
+      const ij = cells[n];
+      sum += threat[ij] * perCell;
+      peak = Math.max(peak, threat[ij]);
+      core = Math.max(core, graupel[ij]);
+      const ci = ij % nx;
+      const cj = (ij / nx) | 0;
+      for (let nj = Math.max(0, cj - 1); nj <= Math.min(ny - 1, cj + 1); nj++) {
+        for (let ni = Math.max(0, ci - 1); ni <= Math.min(nx - 1, ci + 1); ni++) {
+          const nij = ni + nj * nx;
+          if (seen[nij] || threat[nij] < 0.01) continue;
+          seen[nij] = 1;
+          cells.push(nij);
+        }
+      }
+    }
+    const rate = stormFlashRate(sum);
+    if (core < needed || rate <= 0) continue;
+    for (const ij of cells) out[ij] = (rate * threat[ij]) / peak;
+  }
+  return out;
+}
+
+/**
+ * Roll which columns flash within dt wall seconds. A storm's rate belongs to the
+ * whole storm, so its columns share it by how active each one is.
+ */
+export function rollStormFlashes(candidates: LightningCandidate[], dt: number): LightningCandidate[] {
+  const total = new Map<number, number>();
+  for (const c of candidates) total.set(c.stormId, (total.get(c.stormId) ?? 0) + c.product);
+  return candidates.filter((c) => {
+    const share = c.product / Math.max(1e-9, total.get(c.stormId) ?? 0);
+    return Math.random() <= 1 - Math.exp(-((c.rate * share) / 60) * dt);
+  });
+}
+
 /**
  * Storm flash rate (flashes per minute) read straight off the "Lightning
  * hotspots" product: the storm flashes as often as its hottest cell says.
  * The product already is a rate in /min, so there is no separate curve.
  */
 export function stormFlashRate(productPeak: number): number {
-  if (productPeak < 0.4) return 0;
+  if (productPeak < MIN_RATE) return 0;
   return Math.min(90, productPeak);
 }
 
@@ -52,7 +140,7 @@ export function assignStormLightning(
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const start = i + j * nx;
-      if (seen[start] || product[start] < 0.4) continue;
+      if (seen[start] || product[start] < MIN_RATE) continue;
       const cells: number[] = [];
       let peak = 0;
       let sx = 0;
@@ -78,7 +166,7 @@ export function assignStormLightning(
             const nj = cj + dj;
             if (ni < 0 || nj < 0 || ni >= nx || nj >= ny) continue;
             const nij = ni + nj * nx;
-            if (seen[nij] || product[nij] < 0.4) continue;
+            if (seen[nij] || product[nij] < MIN_RATE) continue;
             seen[nij] = 1;
             stack.push(nij);
           }

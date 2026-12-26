@@ -80,3 +80,114 @@ validated or that the removed mechanisms have all been replaced. It may expose
 instabilities that those corrections previously masked. The next work item is
 to measure projection residuals and test momentum/advection behaviour before
 changing the pressure algorithm.
+
+
+## Real-weather physics: staged plan
+
+These stages replace the remaining open-ended milestones above. The development
+rule still holds: each change is checked against known physics, and each stage
+leaves the app running on both solvers.
+
+### Stage 1: Sun and ground heating (implemented)
+
+`src/sim/surfaceEnergy.ts` (CPU) and `src/sim/surfaceEnergyWgsl.ts` (GPU) solve
+a surface energy balance for every column:
+
+- sunlight from latitude, date, and time, thinned by air, cloud, and slope;
+- longwave from the ground, clear air, and cloud;
+- a ground temperature with a deep-soil memory; oceans and lakes with depth;
+- heat and vapour fluxes from wind, stability, roughness, soil water, and plants;
+- a flux-driven mixed layer that hands over to resolved eddies on fine grids;
+- surface friction from the same exchange coefficients.
+
+Cloud forms in clear air at 100.3 % humidity instead of a fixed 0.08 g/kg margin.
+The older friction in `applyTerrain`, which stopped the lowest wind within
+minutes even over sea, is removed.
+
+Checks: `smoke-surface-energy` (full-day cycle), `smoke-webgpu-surface` (GPU
+against CPU), `smoke-surface`, `smoke-marine-layer`.
+
+### Stage 2: Pressure, Coriolis, and wind (done)
+
+Done on the GPU solver, to match the CPU:
+
+- imposed frontal drafts, phantom damping, and spike mixing removed;
+- blanket smoothing (about 100,000 m2/s on a 2 km grid) replaced by the CPU
+  Smagorinsky mixing of heat and vapour;
+- ice and rain loading in buoyancy;
+- the Coriolis kernel writes to its own buffers, so timing cannot change it;
+- every kernel compiles before the first step. A kernel dispatched too early did
+  nothing, and copying its stale output reset the air on every step.
+
+On both solvers:
+
+- wind is carried by a quasi-cubic semi-Lagrangian scheme instead of first-order
+  upwinding. A gust moved 16 cells keeps 83 % of its peak, up from 54 %
+  (`smoke-wind-transport`);
+- buoyancy and pressure reproduce the internal gravity wave period within 2 %
+  (`smoke-gravity-wave`, which also runs through `electron-gpu-smoke`).
+
+### Stage 3: Friction and turbulence (done)
+
+On both solvers:
+
+- the Coriolis turn was reversed. It now turns wind right in the northern
+  hemisphere and left in the southern (`smoke-wind-direction`);
+- friction acts through the whole mixed layer with stability-dependent mixing of
+  momentum, solved implicitly. Surface wind turns toward low pressure by about
+  10 degrees by day and 30 at night, with a night-time jet above
+  (`smoke-friction`);
+- the temperature and wind maps show 2 m air and 10 m wind, found from the
+  surface-layer profile (`nearSurface.ts`), not the lowest model level.
+
+### Stage 4: Storm convection (done)
+
+- Rain evaporation was 7.5 times too slow, and fall speed was wrong, because the
+  Kessler formulas need density in g/cm3. Both now match published values
+  (`smoke-rain`).
+- Falling rain, snow, graupel, and hail conserve water down to the ground.
+- `smoke-supercell-env` uses the Weisman and Klemp (1982) sounding for 40
+  minutes on both solvers: updrafts of 42 to 44 m/s and a cold pool.
+
+Open: the GPU ice scheme is simpler than the CPU one. It makes no hail in this
+test and a weaker cold pool.
+
+### Stage 5: Large-scale weather (done, with open items)
+
+- Winds around drawn highs and lows follow gradient-wind balance, so they depend
+  on pressure, latitude, and map size. A high cannot exceed its physical limit,
+  so a strong high on a small map has light wind (`smoke-highs-lows`).
+- Friction, not a fixed fraction, turns air into lows and out of highs.
+- Air over a painted sea starts near that sea's temperature. The fixed 2.6 K
+  chill and onshore wind remain only for the unpainted corner sea, which has no
+  temperature.
+- Sea breezes form from the surface fluxes alone (`smoke-sea-breeze`).
+- The energy and evaporation maps show the real fluxes in W/m2.
+
+Open: the wind around a drawn low or high fades with height faster than in
+nature, drawn systems do not deepen or fill by themselves, and terrain does not
+work together with the follow-storm frame.
+
+### Stage 6: Storms anywhere, and storms that last (done)
+
+- Air entering the map now has the same heating, moisture, and thermals as the
+  air inside. Before, fresh unheated air held storms back everywhere but the
+  downwind edge.
+- The storm-motion setting moves drawn fronts only. It no longer adds wind.
+- Storms leave the map freely; a storm near the edge matches the same storm on
+  a map twice as wide (`smoke-storm-exit`).
+- The GPU runs the full three-ice scheme of `coldMicrophysics.ts`.
+- GPU east-west wind transport read the north-south wind from the wrong row
+  above the ground. Fixed.
+- Heat, water, and ice use sharp mass-weighted transport on the GPU, and the
+  CPU weights rain and ice fluxes by air density in the vertical.
+- Rain weighs what it weighs in buoyancy; it counted 1.6 times before.
+- Rain is drawn where it falls out of the cloud, not over the cloud.
+- A cloud flashes only when it holds graupel among ice crystals at -10 to -25 C,
+  at a rate from the graupel carried up through -15 C (McCaul et al. 2009,
+  `smoke-lightning`). Any brisk updraft or rain used to count.
+- `smoke-storm-placement` checks that storms start in every quarter of the map.
+
+With the Weisman and Klemp (1982) sounding the updraft stays above 23 m/s for
+two hours. Open: hail on the ground counts as rain on the GPU, drawn highs and
+lows do not deepen or fill, and their winds fade too fast with height.

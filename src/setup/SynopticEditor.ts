@@ -1,3 +1,4 @@
+import { drawEditorGrid } from "./editorGrid";
 import {
   DrawnFront,
   FRONT_COLORS,
@@ -93,10 +94,10 @@ export class SynopticEditor {
         <button type="button" data-tool="low">Low</button>
         <button type="button" data-tool="high">High</button>
       </div>
-        <canvas id="sf-front-canvas"></canvas>
+        <div class="front-map"><canvas id="sf-front-canvas"></canvas></div>
         <label class="front-marine">
           <input id="sf-front-symbols" type="checkbox" checked />
-          Front symbols (triangles / scallops)
+          Triangles and half-circles on fronts
         </label>
         <label class="front-marine">
           <input id="sf-front-marine" type="checkbox" checked />
@@ -104,11 +105,11 @@ export class SynopticEditor {
         </label>
         <label class="front-marine">
           <input id="sf-synoptic-toggle" type="checkbox" />
-          Enable synoptic systems (highs/lows/fronts)
+          Use these highs, lows, and fronts
         </label>
         <label class="front-marine">
           <input id="sf-jetstream-toggle" type="checkbox" />
-          Enable jetstream
+          Jet stream
         </label>
         <div class="front-strength" id="sf-jetstream-row" style="display:none;">
           Jetstream south extent
@@ -117,7 +118,7 @@ export class SynopticEditor {
         </div>
         <label class="front-marine">
           <input id="sf-move-toggle" type="checkbox" checked />
-          Move west→east
+          Move from west to east
         </label>
         <div class="front-strength" id="sf-move-row">
           Front speed (km/h)
@@ -189,14 +190,14 @@ export class SynopticEditor {
     this.jetstreamToggle.addEventListener("change", () => {
       this.setup.jetstream = this.jetstreamToggle.checked;
       if (this.jetstreamRow) {
-        this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "flex" : "none";
+        this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "grid" : "none";
       }
       this.draw();
       this.notify();
     });
     this.moveToggle.addEventListener("change", () => {
       this.setup.move = this.moveToggle.checked;
-      if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "flex" : "none";
+      if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "grid" : "none";
       this.draw();
       this.notify();
     });
@@ -227,7 +228,7 @@ export class SynopticEditor {
       if (this.synopticToggle) this.synopticToggle.checked = this.setup.enabled === true;
       if (this.jetstreamToggle) {
         this.jetstreamToggle.checked = this.setup.jetstream === true;
-        if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "flex" : "none";
+        if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "grid" : "none";
       }
       if (this.jetstreamSlider) {
         this.jetstreamSlider.value = String(this.setup.jetstreamSouth ?? 0.5);
@@ -235,7 +236,7 @@ export class SynopticEditor {
       }
       if (this.moveToggle) {
         this.moveToggle.checked = this.setup.move !== false;
-        if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "flex" : "none";
+        if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "grid" : "none";
       }
       if (this.moveSpeed) {
         this.moveSpeed.value = String(this.setup.moveSpeed ?? 35);
@@ -254,7 +255,7 @@ export class SynopticEditor {
       if (this.synopticToggle) this.synopticToggle.checked = this.setup.enabled === true;
       if (this.jetstreamToggle) {
         this.jetstreamToggle.checked = this.setup.jetstream === true;
-        if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "flex" : "none";
+        if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "grid" : "none";
       }
       if (this.jetstreamSlider) {
         this.jetstreamSlider.value = String(this.setup.jetstreamSouth ?? 0.5);
@@ -262,7 +263,7 @@ export class SynopticEditor {
       }
       if (this.moveToggle) {
         this.moveToggle.checked = this.setup.move !== false;
-        if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "flex" : "none";
+        if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "grid" : "none";
       }
       if (this.moveSpeed) {
         this.moveSpeed.value = String(this.setup.moveSpeed ?? 35);
@@ -311,15 +312,6 @@ export class SynopticEditor {
     this.ro = new ResizeObserver(() => this.draw());
     this.ro.observe(this.canvas);
     this.ro.observe(this.root);
-    // Match the Skew-T when it resizes (same visual footprint).
-    const st = () => document.querySelector("#sc-st");
-    const bindSt = () => {
-      const el = st();
-      if (el && this.ro) this.ro.observe(el);
-    };
-    bindSt();
-    // Creator mounts slightly later on setup / drawer open.
-    Promise.resolve().then(bindSt);
     if (opts.setup) this.setup = cloneSynoptic(opts.setup);
     this.renderList();
     this.syncSelectionUi();
@@ -327,7 +319,7 @@ export class SynopticEditor {
     if (this.synopticToggle) this.synopticToggle.checked = this.setup.enabled === true;
     if (this.jetstreamToggle) {
       this.jetstreamToggle.checked = this.setup.jetstream === true;
-      if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "flex" : "none";
+      if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "grid" : "none";
     }
     if (this.jetstreamSlider) {
       this.jetstreamSlider.value = String(this.setup.jetstreamSouth ?? 0.5);
@@ -335,7 +327,7 @@ export class SynopticEditor {
     }
     if (this.moveToggle) {
       this.moveToggle.checked = this.setup.move !== false;
-      if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "flex" : "none";
+      if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "grid" : "none";
     }
     if (this.moveSpeed) {
       this.moveSpeed.value = String(this.setup.moveSpeed ?? 35);
@@ -356,7 +348,7 @@ export class SynopticEditor {
     if (this.synopticToggle) this.synopticToggle.checked = this.setup.enabled === true;
     if (this.jetstreamToggle) {
       this.jetstreamToggle.checked = this.setup.jetstream === true;
-      if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "flex" : "none";
+      if (this.jetstreamRow) this.jetstreamRow.style.display = this.jetstreamToggle.checked ? "grid" : "none";
     }
     if (this.jetstreamSlider) {
       this.jetstreamSlider.value = String(this.setup.jetstreamSouth ?? 0.5);
@@ -364,7 +356,7 @@ export class SynopticEditor {
     }
     if (this.moveToggle) {
       this.moveToggle.checked = this.setup.move !== false;
-      if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "flex" : "none";
+      if (this.moveRow) this.moveRow.style.display = this.moveToggle.checked ? "grid" : "none";
     }
     if (this.moveSpeed) {
       this.moveSpeed.value = String(this.setup.moveSpeed ?? 35);
@@ -381,8 +373,6 @@ export class SynopticEditor {
   }
 
   resize(): void {
-    const st = document.querySelector("#sc-st");
-    if (st && this.ro) this.ro.observe(st);
     this.draw();
   }
 
@@ -580,20 +570,11 @@ export class SynopticEditor {
     this.notify();
   }
 
-  /** Match the on-screen Skew-T box; fall back to ST aspect in the host width. */
+  /** A square map that fits its column and the window. */
   private frontCssSize(): { cssW: number; cssH: number } {
-    const st = document.querySelector("#sc-st") as HTMLCanvasElement | null;
-    if (st && st.clientWidth > 40 && st.clientHeight > 40) {
-      return { cssW: Math.round(st.clientWidth), cssH: Math.round(st.clientHeight) };
-    }
-    const parentW = Math.max(
-      1,
-      this.canvas.parentElement?.clientWidth || this.root.clientWidth || 640,
-    );
-    // Same logical aspect as creatorDraw ST_W/ST_H (1200×1120).
-    const cssW = Math.round(Math.min(parentW, 1200));
-    const cssH = Math.round(cssW * (1120 / 1200));
-    return { cssW, cssH };
+    const parentW = this.canvas.parentElement?.clientWidth || 640;
+    const css = Math.round(Math.min(parentW, Math.max(320, window.innerHeight - 170)));
+    return { cssW: css, cssH: css };
   }
 
   private draw(): void {
@@ -612,9 +593,10 @@ export class SynopticEditor {
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.fillStyle =
       getComputedStyle(document.documentElement)
-        .getPropertyValue("--bg")
-        .trim() || "#0a0f16";
+        .getPropertyValue("--map-ground")
+        .trim() || "#222428";
     ctx.fillRect(0, 0, cssW, cssH);
+    drawEditorGrid(ctx, cssW, cssH);
     this.paintTint(cssW, cssH);
     this.paintMarine(cssW, cssH);
     for (const f of this.setup.fronts) this.paintFront(f, cssW, cssH, false);
@@ -827,11 +809,11 @@ export class SynopticEditor {
     ctx.save();
     ctx.globalAlpha = c.enabled ? 1 : 0.4;
     ctx.fillStyle = c.kind === "low" ? "#ff5d5d" : "#6eb6ff";
-    ctx.font = "700 18px Segoe UI, system-ui, sans-serif";
+    ctx.font = "700 18px Hanken Grotesk, system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(c.kind === "low" ? "L" : "H", p.x, p.y);
-    ctx.font = "11px Segoe UI, system-ui, sans-serif";
+    ctx.font = "11px Hanken Grotesk, system-ui, sans-serif";
     ctx.fillText(String(c.hPa), p.x, p.y + 14);
     if (c.id === this.selectedId) {
       ctx.strokeStyle = "#ffffff";
@@ -846,7 +828,7 @@ export class SynopticEditor {
   private paintCompass(w: number, h: number): void {
     const ctx = this.ctx;
     ctx.fillStyle = "rgba(232, 238, 248, 0.7)";
-    ctx.font = "12px Segoe UI, system-ui, sans-serif";
+    ctx.font = "12px Hanken Grotesk, system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     ctx.fillText("N", w / 2, 6);
