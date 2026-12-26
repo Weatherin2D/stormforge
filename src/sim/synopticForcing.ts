@@ -1,5 +1,9 @@
 import { Grid3D } from "./Grid3D";
-import type { SimFields } from "./InitFromSounding";
+import {
+  ensureBalancedWind,
+  shiftBalancedWind,
+  type SimFields,
+} from "./InitFromSounding";
 import { TFromTheta, qsat } from "./thermo";
 import {
   BackgroundWeights,
@@ -400,6 +404,9 @@ export function applySynopticPattern(
   const yDen = Math.max(1, ny - 1);
   const nxny = nx * ny;
   const prof = levelProfiles(nz, dz);
+  ensureBalancedWind(f);
+  const uBal = f.uBal!;
+  const vBal = f.vBal!;
   const geoOld: FrontGeometry = { hits: [], nearest: Infinity };
   const geoNew: FrontGeometry = { hits: [], nearest: Infinity };
   const sOld: SynopticSample = { dTheta: 0, qScale: 1, du: 0, dv: 0, qPull: 0 };
@@ -475,10 +482,23 @@ export function applySynopticPattern(
         // around highs/lows plus front-parallel flow).
         const du = (sNew.du + bgNew.du) - (sOld.du + bgOld.du);
         const dv = (sNew.dv + bgNew.dv) - (sOld.dv + bgOld.dv);
-        f.u[grid.uIdx(i, j, k)] += du;
-        if (i + 1 <= nx) f.u[grid.uIdx(i + 1, j, k)] += du;
-        f.v[grid.vIdx(i, j, k)] += dv;
-        if (j + 1 <= ny) f.v[grid.vIdx(i, j + 1, k)] += dv;
+        // The balanced reference wind moves with the painted circulation.
+        const u0i = grid.uIdx(i, j, k);
+        const u1i = grid.uIdx(i + 1, j, k);
+        const v0i = grid.vIdx(i, j, k);
+        const v1i = grid.vIdx(i, j + 1, k);
+        f.u[u0i] += du;
+        uBal[u0i] += du;
+        if (i + 1 <= nx) {
+          f.u[u1i] += du;
+          uBal[u1i] += du;
+        }
+        f.v[v0i] += dv;
+        vBal[v0i] += dv;
+        if (j + 1 <= ny) {
+          f.v[v1i] += dv;
+          vBal[v1i] += dv;
+        }
       }
     }
   }
@@ -495,6 +515,7 @@ export function applySynopticPattern(
   const dSteer = steerNew - steerOld;
   if (Math.abs(dSteer) > 1e-3) {
     for (let i = 0; i < f.u.length; i++) f.u[i] += dSteer;
+    shiftBalancedWind(f, dSteer, 0);
   }
 }
 

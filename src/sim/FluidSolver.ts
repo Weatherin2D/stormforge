@@ -5,6 +5,7 @@ import {
   createFields,
   initFromSounding,
   spawnInitBubble,
+  shiftBalancedWind,
   InitOptions,
 } from "./InitFromSounding";
 import { stepMicrophysics } from "./Microphysics";
@@ -451,6 +452,7 @@ export class FluidSolver implements SimBackend {
     }
     for (let i = 0; i < f.u.length; i++) f.u[i] += du;
     for (let i = 0; i < f.v.length; i++) f.v[i] += dv;
+    shiftBalancedWind(f, du, dv);
     if (!this.nestChild) {
       setBoundaryFrameShift(enter ? -this.frameU : 0, enter ? -this.frameV : 0);
     }

@@ -23,6 +23,8 @@ import {
   InitOptions,
   initFromSounding,
   spawnInitBubble,
+  ensureBalancedWind,
+  shiftBalancedWind,
 } from "./InitFromSounding";
 import { SoundingLevel } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
@@ -836,6 +838,7 @@ const KERNELS: Record<string, KernelSpec> = {
   ]},
   coriolis: { wgsl: coriolisWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: false },
+    { binding: 2, readonly: true }, { binding: 3, readonly: true },
   ]},
   sponge: { wgsl: spongeWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: false },
@@ -1003,6 +1006,7 @@ export class WebGPUBackend implements SimBackend {
     theta: GPUBuffer; qv: GPUBuffer; qc: GPUBuffer; qr: GPUBuffer; p: GPUBuffer;
     qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer; ni: GPUBuffer;
     u: GPUBuffer; v: GPUBuffer; w: GPUBuffer;
+    uBal: GPUBuffer; vBal: GPUBuffer;
     thetaNext: GPUBuffer; qvNext: GPUBuffer; qcNext: GPUBuffer; qrNext: GPUBuffer;
     qiNext: GPUBuffer; qsNext: GPUBuffer; qgNext: GPUBuffer; qhNext: GPUBuffer;
     uNext: GPUBuffer; vNext: GPUBuffer; wNext: GPUBuffer;
@@ -1152,6 +1156,7 @@ export class WebGPUBackend implements SimBackend {
       theta, qv: mk(g.n, "qv")!, qc: mk(g.n, "qc")!, qr: mk(g.n, "qr")!, p: mk(g.n, "p")!,
       qi: mk(g.n, "qi")!, qs: mk(g.n, "qs")!, qg: mk(g.n, "qg")!, qh: mk(g.n, "qh")!, ni: mk(g.n, "ni")!,
       u: mk(g.nu, "u")!, v: mk(g.nv, "v")!, w: mk(g.nw, "w")!,
+      uBal: mk(g.nu, "uBal")!, vBal: mk(g.nv, "vBal")!,
       thetaNext: mk(g.n, "thetaNext")!, qvNext: mk(g.n, "qvNext")!, qcNext: mk(g.n, "qcNext")!, qrNext: mk(g.n, "qrNext")!,
       qiNext: mk(g.n, "qiNext")!, qsNext: mk(g.n, "qsNext")!, qgNext: mk(g.n, "qgNext")!, qhNext: mk(g.n, "qhNext")!,
       uNext: mk(g.nu, "uNext")!, vNext: mk(g.nv, "vNext")!, wNext: mk(g.nw, "wNext")!,
@@ -1381,6 +1386,9 @@ export class WebGPUBackend implements SimBackend {
     this.writeBuffer(b.u, fields.u);
     this.writeBuffer(b.v, fields.v);
     this.writeBuffer(b.w, fields.w);
+    ensureBalancedWind(fields);
+    this.writeBuffer(b.uBal, fields.uBal!);
+    this.writeBuffer(b.vBal, fields.vBal!);
     this.writeBuffer(b.thetaNext, fields.theta);
     this.writeBuffer(b.qvNext, fields.qv);
     this.writeBuffer(b.qcNext, fields.qc);
@@ -1683,6 +1691,7 @@ export class WebGPUBackend implements SimBackend {
     }
     for (let i = 0; i < f.u.length; i++) f.u[i] += du;
     for (let i = 0; i < f.v.length; i++) f.v[i] += dv;
+    shiftBalancedWind(f, du, dv);
   }
 
   setRadiation(partial: Partial<RadiationOptions>): void {
@@ -1827,7 +1836,7 @@ export class WebGPUBackend implements SimBackend {
         dispatch("buoyancy", g.nx, g.ny, 1, "buoyancy", [b.theta, b.qv, b.qc, b.qr, b.thetaEnv, b.qvEnv, b.w]);
       }
 
-      dispatch("coriolis", Math.max(g.nx + 1, g.nx), Math.max(g.ny + 1, g.ny), g.nz, "coriolis", [b.u, b.v]);
+      dispatch("coriolis", Math.max(g.nx + 1, g.nx), Math.max(g.ny + 1, g.ny), g.nz, "coriolis", [b.u, b.v, b.uBal, b.vBal]);
 
       dispatch("advectU", g.nx + 1, g.ny, g.nz, "advectU", [b.u, b.v, b.w, b.uNext]);
       dispatch("advectV", g.nx, g.ny + 1, g.nz, "advectV", [b.u, b.v, b.w, b.vNext]);

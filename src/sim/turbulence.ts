@@ -3,7 +3,7 @@
  */
 
 import { Grid3D } from "./Grid3D";
-import { SimFields } from "./InitFromSounding";
+import { SimFields, ensureBalancedWind } from "./InitFromSounding";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
 import { getActiveSynoptic } from "./synoptic";
 
@@ -21,8 +21,15 @@ export function coriolisF(latitudeDeg: number, scale = 1): number {
 }
 
 /**
- * Apply f × u on horizontal face winds. Synoptic latitude wins when a
- * pattern is active; otherwise the radiation latitude is used.
+ * Apply f × (u − u_bal) on horizontal face winds. Synoptic latitude wins when
+ * a pattern is active; otherwise the radiation latitude is used.
+ *
+ * The initial wind (sounding hodograph plus the painted highs, lows and
+ * fronts) is the geostrophically balanced flow: the large-scale pressure
+ * gradient that holds it is not a prognostic field here, so Coriolis acts
+ * only on the departure from that balanced wind. Rotating the full wind
+ * instead is an unbalanced inertial oscillation that turns every wind in the
+ * domain clockwise together and washes the drawn pattern out.
  */
 export function applyCoriolis(
   grid: Grid3D,
@@ -40,6 +47,9 @@ export function applyCoriolis(
   if (Math.abs(ff) < 1e-8 || dt <= 0) return;
 
   const { nx, ny, nz } = grid;
+  ensureBalancedWind(f);
+  const ub = f.uBal!;
+  const vb = f.vBal!;
   // Semi-implicit (u,v) rotation over dt keeps |f|dt from overshooting.
   const a = Math.cos(ff * dt);
   const b = Math.sin(ff * dt);
@@ -56,15 +66,20 @@ export function applyCoriolis(
         // v at the u-face: average of surrounding v faces
         const iC = i < nx ? i : nx - 1;
         const iW = i > 0 ? i - 1 : 0;
+        const v00 = grid.vIdx(iC, j, k);
+        const v01 = grid.vIdx(iC, j + 1, k);
+        const v10 = grid.vIdx(iW, j, k);
+        const v11 = grid.vIdx(iW, j + 1, k);
         const vHere =
           0.25 *
-          (f.v[grid.vIdx(iC, j, k)] +
-            f.v[grid.vIdx(iC, j + 1, k)] +
-            f.v[grid.vIdx(iW, j, k)] +
-            f.v[grid.vIdx(iW, j + 1, k)]);
-        const u0 = f.u[uid];
+          (f.v[v00] -
+            vb[v00] +
+            (f.v[v01] - vb[v01]) +
+            (f.v[v10] - vb[v10]) +
+            (f.v[v11] - vb[v11]));
+        const u0 = f.u[uid] - ub[uid];
         // Only rotate u here; v is updated on its own faces below.
-        f.u[uid] = a * u0 - b * vHere;
+        f.u[uid] = ub[uid] + a * u0 - b * vHere;
       }
     }
     for (let j = 0; j <= ny; j++) {
@@ -77,14 +92,19 @@ export function applyCoriolis(
         const vid = grid.vIdx(i, j, k);
         const jC = j < ny ? j : ny - 1;
         const jS = j > 0 ? j - 1 : 0;
+        const u00 = grid.uIdx(i, jC, k);
+        const u01 = grid.uIdx(i + 1, jC, k);
+        const u10 = grid.uIdx(i, jS, k);
+        const u11 = grid.uIdx(i + 1, jS, k);
         const uHere =
           0.25 *
-          (f.u[grid.uIdx(i, jC, k)] +
-            f.u[grid.uIdx(i + 1, jC, k)] +
-            f.u[grid.uIdx(i, jS, k)] +
-            f.u[grid.uIdx(i + 1, jS, k)]);
-        const v0 = f.v[vid];
-        f.v[vid] = b * uHere + a * v0;
+          (f.u[u00] -
+            ub[u00] +
+            (f.u[u01] - ub[u01]) +
+            (f.u[u10] - ub[u10]) +
+            (f.u[u11] - ub[u11]));
+        const v0 = f.v[vid] - vb[vid];
+        f.v[vid] = vb[vid] + b * uHere + a * v0;
       }
     }
   }

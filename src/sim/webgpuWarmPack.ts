@@ -797,8 +797,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 export const coriolisWgsl = /* wgsl */ `
 ${packedParams}
+// Coriolis acts on the departure from the balanced reference wind
+// (uBal / vBal): the geostrophic flow held by the large-scale pressure field.
 @group(1) @binding(0) var<storage, read_write> u: array<f32>;
 @group(1) @binding(1) var<storage, read_write> v: array<f32>;
+@group(1) @binding(2) var<storage, read> uBal: array<f32>;
+@group(1) @binding(3) var<storage, read> vBal: array<f32>;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -817,23 +821,31 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let uid = i + nu * (j + ny * k);
     let iC = min(i, nx - 1);
     let iW = max(i - 1, 0);
+    let v00 = iC + nx * (j + nv * k);
+    let v01 = iC + nx * ((j + 1) + nv * k);
+    let v10 = iW + nx * (j + nv * k);
+    let v11 = iW + nx * ((j + 1) + nv * k);
     let vHere = 0.25 * (
-      v[iC + nx * (j + nv * k)] + v[iC + nx * ((j + 1) + nv * k)] +
-      v[iW + nx * (j + nv * k)] + v[iW + nx * ((j + 1) + nv * k)]
+      (v[v00] - vBal[v00]) + (v[v01] - vBal[v01]) +
+      (v[v10] - vBal[v10]) + (v[v11] - vBal[v11])
     );
-    let u0 = u[uid];
-    u[uid] = a * u0 - b * vHere;
+    let up = u[uid] - uBal[uid];
+    u[uid] = uBal[uid] + a * up - b * vHere;
   }
   if (i < nx && j <= ny) {
     let vid = i + nx * (j + nv * k);
     let jC = min(j, ny - 1);
     let jS = max(j - 1, 0);
+    let u00 = i + nu * (jC + ny * k);
+    let u01 = (i + 1) + nu * (jC + ny * k);
+    let u10 = i + nu * (jS + ny * k);
+    let u11 = (i + 1) + nu * (jS + ny * k);
     let uHere = 0.25 * (
-      u[i + nu * (jC + ny * k)] + u[(i + 1) + nu * (jC + ny * k)] +
-      u[i + nu * (jS + ny * k)] + u[(i + 1) + nu * (jS + ny * k)]
+      (u[u00] - uBal[u00]) + (u[u01] - uBal[u01]) +
+      (u[u10] - uBal[u10]) + (u[u11] - uBal[u11])
     );
-    let v0 = v[vid];
-    v[vid] = a * v0 + b * uHere;
+    let vp = v[vid] - vBal[vid];
+    v[vid] = vBal[vid] + b * uHere + a * vp;
   }
 }
 `;
