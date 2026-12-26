@@ -2165,21 +2165,10 @@ export class WebGPUBackend implements SimBackend {
   }
 
   private flashField(): Float32Array {
-    // Lightning proxy: max column rain as a flash-rate proxy.
-    const { nx, ny, nz } = this.grid;
-    const flash = new Float32Array(nx * ny);
-    const nxny = nx * ny;
-    const f = this.fields;
-    for (let j = 0; j < ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        let best = 0;
-        for (let k = 0; k < nz; k++) {
-          best = Math.max(best, f.qr[i + nx * (j + ny * k)]);
-        }
-        flash[i + j * nx] = best;
-      }
+    if (this.lightningActivity.length !== this.grid.nx * this.grid.ny) {
+      this.sampleDisplayLightning();
     }
-    return flash;
+    return this.lightningActivity;
   }
 
   cloudRainStats(): { cloudMax: number; rainMax: number; cloudMass: number } {

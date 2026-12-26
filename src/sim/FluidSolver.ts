@@ -34,6 +34,8 @@ import {
 import { isPlannedProduct, packChargeProduct, packPlannedProduct } from "./mapPlanned";
 import {
   assignStormLightning,
+  rollStormFlashes,
+  thunderstormFlashRates,
   type StormLightningMemory,
 } from "./lightningStorms";
 import { holdBoltInCloud, stepBoltAway } from "./boltScale";
@@ -2022,8 +2024,9 @@ export class FluidSolver implements SimBackend {
 
   rollLightning(dt: number): LightningStrike[] {
     if (dt <= 0) return [];
-    const hits = this.collectLightningCandidates().filter(
-      (hit) => Math.random() <= 1 - Math.exp(-(hit.rate / 60) * dt),
+    const hits = rollStormFlashes(
+      assignStormLightning(this.grid, this.collectLightningCandidates(), []).candidates,
+      dt,
     );
     return this.commitLightningHits(hits);
   }
@@ -2036,10 +2039,13 @@ export class FluidSolver implements SimBackend {
     const nxny = nx * ny;
     const q = this.charge;
     const hits: LightningCandidate[] = [];
+    const flashRate = thunderstormFlashRates(this.grid, f);
 
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const ij = i + j * nx;
+        const rate = flashRate[ij];
+        if (rate < 0.4) continue;
         if (this.chargeCol[ij] < getAdvanced().flashThreshold) continue;
 
         let qLower = 0;
@@ -2121,7 +2127,6 @@ export class FluidSolver implements SimBackend {
           qUpper > 1.2 && anvil >= 2 && wMax < 16 ? qUpper * anvil * 0.2 : 0;
         const eBest = Math.max(eIc, eNeg, ePos, eSpi);
         if (eBest < 0.6) continue;
-        const rate = Math.min(36, 2 + eBest * 3);
 
         const cg = Math.max(0.2, getAdvanced().cgFraction);
         const wIc = lightningTog.enableIC ? (eIc * 0.22) / cg : 0;
@@ -2277,8 +2282,7 @@ export class FluidSolver implements SimBackend {
       }
     }
 
-    hits.sort((a, b) => b.score - a.score);
-    return hits.slice(0, 48);
+    return hits;
   }
 
   private commitLightningHits(

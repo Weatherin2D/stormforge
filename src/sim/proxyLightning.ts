@@ -7,13 +7,18 @@ import {
   type LightningKind,
   type LightningStrike,
 } from "./FluidSolver";
-import { assignStormLightning, type StormLightningMemory } from "./lightningStorms";
+import {
+  assignStormLightning,
+  rollStormFlashes,
+  thunderstormFlashRates,
+  type StormLightningMemory,
+} from "./lightningStorms";
 import type { SimFields } from "./InitFromSounding";
 import { TFromTheta } from "./thermo";
 
 /**
  * Display flashes for backends that do not keep a charge field (WebGPU).
- * Rate comes from column ice, rain shaft, and updraft on the wall clock.
+ * Which clouds flash, and how often, comes from thunderstormFlashRates().
  */
 export function sampleProxyLightning(
   grid: Grid3D,
@@ -32,6 +37,7 @@ export function sampleProxyLightning(
   const { nx, ny, nz, dz, dx, dy } = grid;
   const nxny = nx * ny;
   const hits: LightningCandidate[] = [];
+  const flashRate = thunderstormFlashRates(grid, fields);
   const stride = nxny > 40_000 ? 2 : 1;
   const stepAway = (i: number, j: number, minCells: number, extra: number) =>
     stepBoltAway(i, j, nx, ny, dx, dy, minCells, extra);
@@ -66,7 +72,8 @@ export function sampleProxyLightning(
   for (let j = 0; j < ny; j += stride) {
     for (let i = 0; i < nx; i += stride) {
       const ij = i + j * nx;
-      let cold = 0;
+      const rate = flashRate[ij];
+      if (rate < 0.4) continue;
       let shaft = 0;
       let topK = 1;
       let kMid = Math.max(1, Math.floor(nz * 0.4));
@@ -77,16 +84,13 @@ export function sampleProxyLightning(
         const ice = fields.qi[id] + fields.qs[id] + fields.qg[id] + fields.qh[id];
         const cond = fields.qc[id] + fields.qr[id] + ice;
         if (cond > 1e-4) topK = k;
-        cold += ice;
         const T = TFromTheta(fields.theta[id], fields.p0[k]) - 273.15;
         if (T > -12) shaft += fields.qr[id] + fields.qg[id] + fields.qh[id];
         const ww = 0.5 * (fields.w[id] + fields.w[id + nxny]);
         if (ww > wMax) wMax = ww;
         if (ice > 2e-4 && k > kMid) kTop = k;
       }
-      const score = cold * 900 + shaft * 1400 + Math.max(0, wMax - 4) * 0.35;
-      if (score < 0.55) continue;
-      const rate = Math.min(32, 1.5 + score * 2.4);
+      const score = rate / 3;
 
       let anvil = 0;
       const gate = tog.enableAnvilLightning ? 0.35 : 1e9;
@@ -210,9 +214,7 @@ export function rollProxyLightning(
   if (dt <= 0) return [];
   const tog = getToggles();
   const { nz } = grid;
-  const hits = sampleProxyLightning(grid, fields).candidates.filter(
-    (hit) => Math.random() <= 1 - Math.exp(-(hit.rate / 60) * dt),
-  );
+  const hits = rollStormFlashes(sampleProxyLightning(grid, fields).candidates, dt);
   const out: LightningStrike[] = [];
   for (const hit of hits) {
     if (out.length >= 4) break;

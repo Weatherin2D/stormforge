@@ -1193,9 +1193,9 @@ export const VIEW_CATALOG: CatalogView[] = [
   V(S8, "lightning", "flash-density", "Lightning flash density", "derived", "column", "column", "flashes/min", {
     productId: "ltg",
     core: true,
-    definition: "Recent lightning flash rate per grid column.",
-    formula: "Discharge increment with a ~5 minute decay",
-    assumptions: "Diagnostic of recent flashes from the charge-field model; not a Poisson electrostatic solve.",
+    definition: "How often the storm flashes, brightest at its most active column.",
+    formula: "Graupel carried up through the -15 °C level, plus a small share from total ice (McCaul et al. 2009)",
+    assumptions: "A cloud needs graupel among ice crystals at -10 to -25 °C to flash at all.",
     aliases: "lightning density strikes",
   }),
   V(S8, "lightning", "strike-locations", "Lightning strike locations", "visual", "surface", "surface", "—", {
@@ -1205,8 +1205,8 @@ export const VIEW_CATALOG: CatalogView[] = [
   V(S8, "lightning", "flash-rate", "Lightning flash rate", "derived", "column", "column", "flashes/min", {
     productId: "ltg",
     definition: "Same flash-rate field as lightning flash density.",
-    formula: "Discharge increment with a ~5 minute decay",
-    assumptions: "Incremented when a flash fires; decays over about 5 minutes.",
+    formula: "Graupel carried up through the -15 °C level, plus a small share from total ice (McCaul et al. 2009)",
+    assumptions: "A cloud needs graupel among ice crystals at -10 to -25 °C to flash at all.",
   }),
   V(S8, "lightning", "cg", "Cloud-to-ground (CG) lightning", "derived", "column", "column", "flashes/min", {
     definition: "Cloud-to-ground flash rate.",

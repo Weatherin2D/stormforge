@@ -183,6 +183,9 @@ work together with the follow-storm frame.
   CPU weights rain and ice fluxes by air density in the vertical.
 - Rain weighs what it weighs in buoyancy; it counted 1.6 times before.
 - Rain is drawn where it falls out of the cloud, not over the cloud.
+- A cloud flashes only when it holds graupel among ice crystals at -10 to -25 C,
+  at a rate from the graupel carried up through -15 C (McCaul et al. 2009,
+  `smoke-lightning`). Any brisk updraft or rain used to count.
 - `smoke-storm-placement` checks that storms start in every quarter of the map.
 
 With the Weisman and Klemp (1982) sounding the updraft stays above 23 m/s for
