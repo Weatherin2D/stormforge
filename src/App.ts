@@ -9,7 +9,7 @@ import {
   gridFromExtentAndResolution,
   setVolumeDisplayCaps,
 } from "./sim/Grid3D";
-import { stableOuterDt } from "./sim/FluidSolver";
+import { pictureInterval, pictureOwed, stepLength } from "./sim/pacing";
 import { LiveMeta } from "./sim/LiveMeta";
 import type { LightningCandidate, LightningKind, LightningStrike } from "./sim/FluidSolver";
 import type { SimBackend } from "./sim/SimBackend";
@@ -162,6 +162,8 @@ export class App {
   /** Live physics, off the render thread. */
   private live: LiveBridge | null = null;
   private liveDebt = 0;
+  /** Storm seconds simulated since the last picture was asked for. */
+  private liveSinceView = 0;
   private liveVolumeAsk = 0;
   /** Last time the drops asked for the sim's wind (ms). */
   private liveRainWindAsk = 0;
@@ -241,7 +243,7 @@ export class App {
           <button type="button" id="btn-pause" title="Pause / resume simulation time (Space)">Pause</button>
           <label
             class="sim-speed"
-            title="How fast simulation time advances relative to the wall clock. The solver still takes CFL-safe substeps — this is a time rate, not a step count."
+            title="How fast simulation time advances relative to the wall clock. Steps stay small at every speed, so a speed this computer cannot hold runs slower instead of skipping ahead."
           >
             <span>Speed</span>
                 <select id="sim-speed">
@@ -1567,6 +1569,7 @@ export class App {
     };
     this.solver.setRadiation(radiation);
     this.liveDebt = 0;
+    this.liveSinceView = 0;
     this.liveDth = null;
     this.liveCloud = null;
     this.liveVolumeSeen = false;
@@ -2279,7 +2282,10 @@ export class App {
     this.syncSunUi(true);
   }
 
-  /** Live 2D products refresh once per outputIntervalSec of simulation time. */
+  /**
+   * Live 2D products refresh once per outputIntervalSec of simulation time, or
+   * sooner when a storm would jump across the map in between.
+   */
   private mapRefreshDue(product: MapProductId): boolean {
     if (!this.solver) return false;
     return (
@@ -2290,7 +2296,9 @@ export class App {
 
   /** Which output interval a simulation time falls in. */
   private outputBucket(time: number): number {
-    return Math.floor(time / Math.max(0.5, this.outputIntervalSec));
+    const g = this.solver?.grid;
+    const most = g ? pictureInterval(g.xExtent, g.yExtent) * 0.5 : Infinity;
+    return Math.floor(time / Math.max(0.5, Math.min(this.outputIntervalSec, most)));
   }
 
   private markMapPacked(product: MapProductId): void {
@@ -2750,26 +2758,17 @@ export class App {
       }
       const g = this.solver.grid;
       const cells = (g.nx | 0) * (g.ny | 0) * (g.nz | 0);
-      const minH = Math.min(g.dx, g.dy);
-      const stable = stableOuterDt(
-        g.dx,
-        g.dy,
-        g.dz,
-        this.solver.hydrostatic === "on" ||
-          (this.solver.hydrostatic === "auto" && minH > 4000),
-      );
       const rate = Math.max(1e-6, this.simSpeed);
       // Speed is sim-seconds per wall-second. Short backlog at 1× keeps the
       // average near realtime; high rates may bank more catch-up.
       const maxDebt = this.simSpeedDebtCap();
       this.liveDebt = Math.min(maxDebt, this.liveDebt + wall);
       const owed = this.liveDebt * rate;
-      // One outer dt at the selected time rate. The solver CFL-splits inside
-      // step — do not batch N outer steps to fake speed. Chunk enough sim
-      // time to amortize a GPU/CPU dispatch without exceeding the rate.
-      const maxSimPerMsg = Math.min(120, Math.max(stable, rate * 0.35));
-      const minChunk = Math.min(maxSimPerMsg, Math.max(0.15, rate * 0.05));
-      const simDt = Math.min(owed, maxSimPerMsg);
+      // Constant small steps: a higher speed runs them more often, and only up to
+      // what the machine can do. The solver CFL-splits inside each one.
+      const interval = pictureInterval(g.xExtent, g.yExtent);
+      const simDt = stepLength(rate, interval);
+      const owesPicture = pictureOwed(this.liveSinceView, simDt, interval);
       const now = performance.now();
       // Pack the 3D volume less often as the grid grows. Physics is a
       // separate message, so a pack never stretches a step.
@@ -2786,10 +2785,10 @@ export class App {
       const wantVolume =
         this.showClouds &&
         !this.showRadar2d &&
-        now - this.liveVolumeAsk >= volumeMs &&
+        (owesPicture || now - this.liveVolumeAsk >= volumeMs) &&
         // Asked halfway through the current fade so the next pack is already
         // waiting when it ends, instead of after the picture has stopped.
-        (this.renderer?.volumeWantsNext() ?? true);
+        (this.renderer?.volumeWantsNext(owesPicture) ?? true);
       const map =
         this.showRadar2d && this.radar2d
           ? this.radar2d.nextMap(this.outputBucket(this.solver.time))
@@ -2812,11 +2811,12 @@ export class App {
         this.radar2d.inspectGeneration() !== this.inspectSentGen;
       const viewDue =
         wantVolume || map !== null || windsDue || overlayDue || inspectDue;
-      // Wait for a useful time chunk (or a full backlog) so Speed stays a
-      // rate and tiny per-frame steps do not dominate GPU overhead.
-      const physicsDue =
-        simDt >= 1e-4 &&
-        (owed >= minChunk || this.liveDebt >= maxDebt * 0.98);
+      // Physics waits for the picture it owes, but not for one that never comes.
+      const holdForPicture =
+        owesPicture &&
+        (map !== null ||
+          (this.showClouds && !this.showRadar2d && now - this.liveVolumeAsk < 1000));
+      const physicsDue = owed >= simDt * 0.999 && !holdForPicture;
       // Prefer physics while behind the selected rate — but never block the
       // view while the worker is busy, or realtime can deadlock.
       // A solver that cannot hold the rate stays "behind" forever; without a
@@ -2874,6 +2874,7 @@ export class App {
           })
         ) {
           this.liveLastKind = "view";
+          if (wantVolume || pictureFirst || map !== null) this.liveSinceView = 0;
           if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
           if (rainWinds) this.liveRainWindAsk = now;
           if (packWinds && this.showSurfaceWinds) {
@@ -2887,6 +2888,7 @@ export class App {
         }
       } else if (physicsDue && live.step({ dt: simDt })) {
         this.liveDebt = Math.max(0, this.liveDebt - simDt / rate);
+        this.liveSinceView += simDt;
         this.lightningWall = 0;
         this.liveLastKind = "step";
       }

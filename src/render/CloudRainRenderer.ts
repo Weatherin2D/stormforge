@@ -760,10 +760,11 @@ export class CloudRainRenderer {
 
   /**
    * Ask for the next pack about a third of the way through the current fade, so it is already
-   * waiting when the fade ends. Nothing is asked while one is already staged.
+   * waiting when the fade ends. Nothing is asked while one is already staged. With `soon`, the
+   * simulation is waiting for this picture before it moves on, so it is asked for right away.
    */
-  volumeWantsNext(): boolean {
-    return !this.nextPending && this.volumeMix >= 0.3;
+  volumeWantsNext(soon = false): boolean {
+    return !this.nextPending && (soon || this.volumeMix >= 0.3);
   }
 
   /**

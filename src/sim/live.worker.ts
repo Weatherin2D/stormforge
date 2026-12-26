@@ -588,7 +588,8 @@ async function handleMessage(msg: unknown): Promise<void> {
       data.winds;
     if (needFields && syncable.syncFields) {
       const nest = !!live.getNestInfo();
-      await maybeSyncFields(inspect || nest);
+      // A map read from the CPU copy must show this moment, not the last refresh.
+      await maybeSyncFields(inspect || nest || (!!data.map && cpuMaps));
     }
     // Lightning is rolled from the CPU copy of the fields. On the GPU solver that
     // copy only refreshes when something reads it, so a plain 3D view never sees
