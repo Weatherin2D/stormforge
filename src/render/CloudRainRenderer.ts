@@ -46,7 +46,7 @@ interface LiveBolt {
 }
 
 /**
- * Fullscreen cloud & rain-shaft view (ported from Cloud & Rain Shaft Renderer3).
+ * Fullscreen cloud & rain-shaft view (ported from Cloud & Rain Shaft Renderer11).
  * Keeps the App-facing CloudRainRenderer API; overlay/particle methods are no-ops.
  */
 export class CloudRainRenderer {
@@ -256,6 +256,8 @@ export class CloudRainRenderer {
         uSteps: { value: this.stepBudget },
         uGreen: { value: this.tune.greenHue },
         uHaze: { value: 1 },
+        uCirrus: { value: 1 },
+        uDawn: { value: 0 },
         uFI: { value: this.flashFI },
         uBW: { value: this.flashBW },
         uBC: { value: this.flashBC },
