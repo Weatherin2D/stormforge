@@ -12,6 +12,19 @@
  * Volume updates keep uTexPrev / uVolumeMix; rain streaks advance with uFall.
  */
 
+/**
+ * How dense rain looks. The pack stores (qr / 1.5 g/kg)^0.65; seen from outside,
+ * extinction follows about 2.2 qr^0.75 per km, which is this in units of SR.
+ * A trace of rain is clear air, and inside cloud the droplets hide the rain, so
+ * it shows where it falls out of the base.
+ */
+export const RAIN_LOOK = /* glsl */ `
+float rainOf(float raw, float cloud) {
+  float q = max(raw - 0.05, 0.0);
+  return min(1.36 * pow(q, 1.15), 1.4) * (1.0 - smoothstep(0.02, 0.3, cloud));
+}
+`;
+
 export const shaftVertexShader = /* glsl */ `
 void main() {
   gl_Position = vec4(position.xy, 0.0, 1.0);
@@ -136,6 +149,7 @@ vec4 pack(vec3 uv, float lod) {
   return max(mix(textureLod(uTexPrev, uv, lod), cur, clamp(uVolumeMix, 0.0, 1.6)), 0.0);
 }
 
+${RAIN_LOOK}
 float cloudOf(vec4 t) {
   return clamp(max(t.r, t.g) * uFieldGain, 0.0, 1.0);
 }
@@ -215,6 +229,7 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     }
     c *= mix(1.0, 0.3 * uCirrus, ice);
   }
+  rain = rainOf(t.b, cloud);
   if (rain > 0.004) {
     float mist = rain * uRain * 0.45 * exp(-pl.y * 1.5);
     // Curtains and falling streaks, mip-filtered so they do not alias; far away

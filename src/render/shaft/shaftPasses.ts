@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { shaftVertexShader } from "./shaftShader";
+import { RAIN_LOOK, shaftVertexShader } from "./shaftShader";
 
 /** Entries of the erosion table (cloud value 0..1 → mean density after erosion). */
 const ERODE_N = 17;
@@ -205,6 +205,7 @@ float erode(float x) {
   return mix(uErode[i], uErode[i + 1], f - float(i));
 }
 
+${RAIN_LOOK}
 bool outside(vec3 uv) {
   return any(lessThan(uv, vec3(0.0))) || any(greaterThan(uv, vec3(1.0)));
 }
@@ -220,7 +221,7 @@ float extinction(vec3 p) {
   vec3 uv = p / uSpan;
   if (outside(uv)) return 0.0;
   vec4 t = textureLod(uTex, uv, 0.0);
-  float rain = clamp(t.b * uFieldGain, 0.0, 1.0);
+  float rain = rainOf(t.b, max(t.r, t.g) * uFieldGain);
   return erode(max(t.r, t.g) * uFieldGain) * SC * uDens * mix(1.0, 0.3, smoothstep(11.7, 12.1, p.y))
     + rain * uRain * (0.6 + 0.45 * exp(-p.y * 1.5)) * SR;
 }
