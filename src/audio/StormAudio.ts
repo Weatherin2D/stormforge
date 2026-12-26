@@ -87,6 +87,8 @@ export interface AudioWeather {
   pan: number;
   /** 1 on the ground, falls to 0 with height. */
   air: number;
+  /** Roar of rain falling nearby but not here, 0..1. */
+  far: number;
   /** Master volume 0..1. */
   vol: number;
   walk: boolean;
@@ -203,6 +205,8 @@ export class StormAudio {
   private rainG: GainNode[] = [];
   private rainOut!: GainNode;
   private hissG!: GainNode;
+  private farG!: GainNode;
+  private farLP!: BiquadFilterNode;
   private wG: GainNode[] = [];
   private wPan!: StereoPannerNode | GainNode;
   private hailG!: GainNode;
@@ -528,6 +532,18 @@ export class StormAudio {
       this.rainG.push(g);
       this.loopSrc(this.mkRain(...a), g);
     }
+    // A rain shaft heard from outside: a low, breathing roar with no single drops in it.
+    this.farG = gain(0);
+    this.farLP = biq("lowpass", 700, 0.5);
+    const fhp = biq("highpass", 130, 0.5);
+    const fs = ctx.createBufferSource();
+    fs.buffer = this.NB.pink;
+    fs.loop = true;
+    fs.connect(fhp);
+    fhp.connect(this.farLP);
+    this.farLP.connect(this.farG);
+    this.farG.connect(M);
+    fs.start(0, 3.1);
     this.hissG = gain(0);
     const hb = biq("bandpass", 5800, 0.4);
     hb.connect(this.hissG);
@@ -629,6 +645,10 @@ export class StormAudio {
     set(this.rainG[1].gain, ss(0.05, 0.3, lv) * (1 - ss(0.5, 0.85, lv)) * amp);
     set(this.rainG[2].gain, ss(0.4, 0.85, lv) * amp * 1.05);
     set(this.hissG.gain, ss(0.45, 1, lv) * 0.16 * amp);
+    // Closer rain is louder and brighter; it swells and sinks slowly with the gusts.
+    const far = clamp(s.far || 0, 0, 1);
+    set(this.farG.gain, far * far * 0.34 * (0.85 + 0.15 * Math.sin(t * 0.7) * Math.sin(t * 0.31 + 1)));
+    set(this.farLP.frequency, 420 + 1900 * far * far);
     const w = clamp(s.wind / 32, 0, 1);
     const w2 = w * w;
     set(this.wG[0].gain, 0.06 + 0.75 * Math.pow(w, 1.4));
@@ -769,10 +789,33 @@ export class StormAudio {
   }
 
   /** Wet footstep: squelch + splash that grows with rain. */
-  step(rate: number): void {
+  step(rate: number, snowM = 0): void {
     const ctx = this.ctx;
     if (!ctx || !this.on) return;
     const t = this.t0();
+    if (snowM > 0.008) {
+      // Snow underfoot: a run of tiny dry crunches as it packs, deeper snow slower and softer.
+      const deep = clamp(snowM / 0.1, 0, 1);
+      const n = 9 + Math.floor(5 * RND());
+      const len = 0.15 + 0.10 * deep;
+      for (let i = 0; i < n; i++) {
+        const at = t + (len * (i + 0.7 * RND())) / n;
+        const c = ctx.createBufferSource();
+        c.buffer = this.NB.white;
+        const bp = this.biq("bandpass", (1500 + 1900 * RND()) * (1 - 0.35 * deep), 1.1);
+        const cg = this.gain(0);
+        const pk = 0.17 * (0.4 + 0.6 * RND()) * Math.sin((Math.PI * (i + 0.7)) / (n + 0.6));
+        cg.gain.setValueAtTime(0.0001, at);
+        cg.gain.linearRampToValueAtTime(pk, at + 0.002);
+        cg.gain.exponentialRampToValueAtTime(0.0004, at + 0.018 + 0.016 * RND());
+        c.connect(bp);
+        bp.connect(cg);
+        cg.connect(this.M);
+        c.start(at, RND() * 2);
+        c.stop(at + 0.06);
+      }
+      return;
+    }
     const wet = clamp(Math.log10(1 + rate) / 1.8, 0, 1);
     const n = ctx.createBufferSource();
     n.buffer = this.NB.brown;

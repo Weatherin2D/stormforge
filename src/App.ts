@@ -1223,7 +1223,15 @@ export class App {
     });
     q("#btn-strike").addEventListener("click", () => {
       const kind = (q("#strike-kind") as HTMLSelectElement).value as LightningKind | "random";
-      this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value));
+      const struck = this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value));
+      if (struck === false) {
+        // Lightning only comes out of storm cloud, so before one has formed there is nothing to strike from.
+        const btn = q("#btn-strike") as HTMLButtonElement;
+        const label = btn.dataset.label ?? btn.textContent ?? "";
+        btn.dataset.label = label;
+        btn.textContent = "No storm cloud yet";
+        window.setTimeout(() => (btn.textContent = label), 1600);
+      }
     });
     const liveHour = q("#live-hour") as HTMLInputElement;
     const liveLat = q("#live-lat") as HTMLInputElement;
@@ -1448,8 +1456,12 @@ export class App {
           ? "drizzle"
           : `${h.dbz.toFixed(0)} dBZ · ${h.rate < 10 ? h.rate.toFixed(1) : h.rate.toFixed(0)} mm/h` +
             (h.hailCm > 0 ? ` · hail ${h.hailCm.toFixed(1)} cm` : "");
+    const lying = h.snowCm >= 0.3 ? `${h.snowCm < 10 ? h.snowCm.toFixed(1) : h.snowCm.toFixed(0)} cm of snow lying` : "";
+    const snowing = h.snow > 0.04 ? (h.snow > 0.6 ? "heavy snow" : h.snow > 0.25 ? "snow" : "light snow") : "";
+    const parts = snowing ? [snowing, ...(h.rate >= 0.05 ? [precip] : [])] : [precip];
+    if (lying) parts.push(lying);
     const wxEl = this.simScreen.querySelector("#wx-hud");
-    if (wxEl) wxEl.textContent = `${precip} · ${wind}`;
+    if (wxEl) wxEl.textContent = `${parts.join(" · ")} · ${wind}`;
     const thEl = this.simScreen.querySelector("#thunder-hud") as HTMLElement | null;
     if (thEl) {
       const t = h.thunder;
@@ -1655,6 +1667,8 @@ export class App {
     // Sounding editors keep levels ordered, but never assume it.
     const sorted = [...levels].sort((a, b) => a.z - b.z);
     const target = 273.15;
+    // Freezing right at the surface: precipitation arrives as snow.
+    if (sorted[0].T <= target) return 0;
     for (let n = 1; n < sorted.length; n++) {
       const a = sorted[n - 1];
       const b = sorted[n];

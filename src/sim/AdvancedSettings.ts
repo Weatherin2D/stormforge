@@ -64,6 +64,9 @@ export interface AdvancedValues {
   /** Bloom / glare around bright cloud and lightning. */
   bloom: number;
   cloudGrain: number;
+  moonlight: number;
+  rainbow: number;
+  mammatus: number;
   /** Camera field of view, degrees (the mouse wheel changes it too). */
   fov: number;
   /** Multiplier on walking / flying speed. */
@@ -214,6 +217,7 @@ export interface AdvancedToggles {
   enableSkyHaze: boolean;
   /** Lower the render resolution when the frame rate drops (the cloud resolution is then the most it uses). */
   autoResolution: boolean;
+  temporalSmooth: boolean;
 
   // Clouds
   enableMammatus: boolean;
@@ -337,6 +341,9 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "groundBrightness", category: "display", label: "Ground bright", min: 0.4, max: 1.8, step: 0.05, default: 1, decimals: 2 },
   { id: "bloom", category: "display", label: "Bloom / glare", min: 0, max: 1, step: 0.05, default: 0.3, decimals: 2 },
   { id: "cloudGrain", category: "display", label: "Smooth cloud grain", min: 0, max: 1, step: 0.05, default: 0.85, decimals: 2 },
+  { id: "moonlight", category: "display", label: "Moonlight", min: 0, max: 3, step: 0.1, default: 1, decimals: 1 },
+  { id: "rainbow", category: "display", label: "Rainbow", min: 0, max: 2, step: 0.1, default: 1, decimals: 1 },
+  { id: "mammatus", category: "display", label: "Mammatus and base waves", min: 0, max: 2, step: 0.1, default: 1, decimals: 1 },
   { id: "fov", category: "display", label: "Field of view", min: 18, max: 80, step: 1, default: 68, unit: "°", decimals: 0 },
   { id: "moveSpeed", category: "display", label: "Move speed ×", min: 0.1, max: 5, step: 0.05, default: 1, decimals: 2 },
 
@@ -468,6 +475,7 @@ export const TOGGLE_DEFS: ToggleDef[] = [
   { id: "enableDepthOcclusion", category: "display", label: "Depth occlusion", default: true },
   { id: "enableSoftParticles", category: "display", label: "Soft precip particles", default: true },
   { id: "enableSkyHaze", category: "display", label: "Horizon haze", default: true },
+  { id: "temporalSmooth", category: "display", label: "Sharpen over time", default: true, hint: "Blends successive frames into a full-resolution picture: sharper clouds, no grain, almost no extra cost." },
   { id: "autoResolution", category: "display", label: "Auto resolution", default: false, hint: "Drops the render resolution when the frame rate falls and raises it again, never above Cloud resolution." },
 
   // Clouds
@@ -486,7 +494,7 @@ export const TOGGLE_DEFS: ToggleDef[] = [
 
   // Precip
   { id: "enableRainParticles", category: "precip", label: "Rain particles", default: true },
-  { id: "enableSnowParticles", category: "precip", label: "Snow particles (unused)", default: true },
+  { id: "enableSnowParticles", category: "precip", label: "Snowflakes", default: true },
   { id: "enableHailParticles", category: "precip", label: "Hail particles", default: true },
   { id: "enablePrecipWind", category: "precip", label: "Wind leans the rain", default: true },
   { id: "animateRain", category: "precip", label: "Animate rain", default: true },

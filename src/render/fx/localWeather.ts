@@ -34,9 +34,11 @@ export interface LocalWx {
   hail: number;
   /** 0..1: inside the hail core, not only its fringe. */
   prox: number;
+  /** Falling snow (or ice crystals aloft), 0..1. */
+  snow: number;
 }
 
-export const DRY: LocalWx = { rr: 0, dbz: 0, rate: 0, vis: 0, hs: 0, hail: 0, prox: 0 };
+export const DRY: LocalWx = { rr: 0, dbz: 0, rate: 0, vis: 0, hs: 0, hail: 0, prox: 0, snow: 0 };
 
 /** Air density near the ground, kg/m^3. */
 const RHO0 = 1.15;
@@ -60,6 +62,9 @@ export class LocalWeather {
   rain = 1;
   /** Largest stone shown, cm (stones scale up to this with the hail amount). */
   hailMaxCm = 5;
+
+  /** Height of 0 deg C above the ground, m; snow only falls above it and a little way below. */
+  freezeM = 1e9;
 
   setDomain(spanX: number, spanZ: number, height: number): void {
     this.spanX = Math.max(1, spanX);
@@ -141,7 +146,10 @@ export class LocalWeather {
     if (!this.data) return DRY;
     const rr = this.reach(x, z, agl, 2);
     const ha = this.reach(x, z, agl, 3);
-    if (rr < 0.006 && ha < 0.012) return DRY;
+    // The cold channel is ice and snow; below the melting layer what is left of it is slush, not flakes.
+    const cold = ss(this.freezeM - 420, this.freezeM - 60, agl);
+    const snow = cold > 0 ? cold * ss(0.05, 1, Math.pow(this.reach(x, z, agl, 1), 1.15)) : 0;
+    if (rr < 0.006 && ha < 0.012) return snow > 0.004 ? { ...DRY, snow } : DRY;
     // Rain and hail water content -> reflectivity (Z in mm^6/m^3).
     const qr = RAIN_UNIT * Math.pow(rr, 1 / 0.65);
     const qh = HAIL_UNIT * Math.pow(ha, 1 / 0.65);
@@ -166,6 +174,7 @@ export class LocalWeather {
       hs,
       hail: hs > 0 ? 0.6 + (this.hailMaxCm - 0.6) * Math.pow(ha, 1.2) : 0,
       prox: ss(0.012, 0.15, ha),
+      snow,
     };
   }
 
@@ -209,7 +218,7 @@ export class LocalWeather {
     for (let l = 0; l < this.nz; l++) {
       for (let i = 0; i < this.nx; i++) {
         let v = 0;
-        for (let j = 0; j < nLow; j++) v = Math.max(v, this.at(i, j, l, 2) + 0.5 * this.at(i, j, l, 3));
+        for (let j = 0; j < nLow; j++) v = Math.max(v, this.at(i, j, l, 2) + 0.5 * this.at(i, j, l, 3) + (this.freezeM < 400 ? this.at(i, j, l, 1) : 0));
         if (v > best) {
           best = v;
           bi = i;

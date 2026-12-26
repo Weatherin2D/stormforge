@@ -654,7 +654,8 @@ async function handleMessage(msg: unknown): Promise<void> {
         packedGround = await syncable.packGpuGround(ground);
       }
       if (!packedGround && (fieldsFresh || !syncable.syncFields)) {
-        packGroundCover(shown, shownFields, ground, live.groundCoverOffset());
+        // The 3D view moves with the domain, so the cover stays in the domain's frame.
+        packGroundCover(shown, shownFields, ground);
       } else if (!packedGround) {
         ground = null;
       }
