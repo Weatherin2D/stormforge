@@ -767,6 +767,8 @@ export class WebGPUBackend implements SimBackend {
   } | null = null;
   private bgCache = new Map<string, GPUBindGroup>();
   private peakWind = 25;
+  /** peakWind was measured on the winds the graphics card holds now. */
+  private peakWindFresh = false;
   private thetaEnv = new Float32Array(0);
   private qvEnv = new Float32Array(0);
   private liftK = new Float32Array(0);
@@ -1085,6 +1087,7 @@ export class WebGPUBackend implements SimBackend {
     this.writeBuffer(b.qg, fields.qg);
     this.writeBuffer(b.qh, fields.qh);
     this.writeBuffer(b.ni, fields.ni);
+    this.peakWindFresh = false;
     this.writeBuffer(b.u, fields.u);
     this.writeBuffer(b.v, fields.v);
     this.writeBuffer(b.w, fields.w);
@@ -1538,7 +1541,7 @@ export class WebGPUBackend implements SimBackend {
       this.hydrostatic === "on" ||
       (this.hydrostatic === "auto" && Math.min(g.dx, g.dy) > 4000);
     this.uploadBalancedEnvironment();
-    await this.reduceWinds();
+    if (!this.peakWindFresh) await this.reduceWinds();
     const cflSafe = 0.5 * Math.max(0.5, Math.min(1.5, adv.cflSafety));
     const cflLen = isHydrostatic
       ? Math.min(g.dx, g.dy)
@@ -1795,7 +1798,9 @@ export class WebGPUBackend implements SimBackend {
     }
     flushPass();
 
-    await d.queue.onSubmittedWorkDone();
+    // Waits for the step to finish, and measures the winds the next one needs, in
+    // one round trip: each trip queues behind a drawn frame.
+    await this.reduceWinds();
 
     const advanced = h * sub;
     this.time += advanced;
@@ -1840,7 +1845,6 @@ export class WebGPUBackend implements SimBackend {
     pass.end();
     enc.copyBufferToBuffer(b.colWind, 0, b.windReadback, 0, this.byteLen(g.nx * g.ny * 4));
     d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
     await b.windReadback.mapAsync(GPUMapMode.READ);
     const cols = new Float32Array(b.windReadback.getMappedRange());
     let peak = 1;
@@ -1851,6 +1855,7 @@ export class WebGPUBackend implements SimBackend {
     }
     b.windReadback.unmap();
     this.peakWind = peak;
+    this.peakWindFresh = true;
   }
 
   /**
@@ -1898,8 +1903,6 @@ export class WebGPUBackend implements SimBackend {
     enc.copyBufferToBuffer(b.colStats, 0, b.statsReadback, 0, this.byteLen(g.nx * g.ny * 4));
     enc.copyBufferToBuffer(b.theta, 0, b.surfReadback, 0, this.byteLen(g.nx * g.ny));
     d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
-
     await b.packReadback.mapAsync(GPUMapMode.READ);
     const packedView = new Uint8Array(b.packReadback.getMappedRange());
     this.packCache = packedView.slice(0, packBytes);
@@ -1962,7 +1965,6 @@ export class WebGPUBackend implements SimBackend {
     const bytes = g.nx * g.ny * 4;
     enc.copyBufferToBuffer(b.mapBuf, 0, b.mapReadback, 0, bytes);
     d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
     await b.mapReadback.mapAsync(GPUMapMode.READ);
     const packed = new Uint8Array(b.mapReadback.getMappedRange());
     out.set(packed.subarray(0, Math.min(out.length, bytes)));
@@ -1991,7 +1993,6 @@ export class WebGPUBackend implements SimBackend {
     const bytes = g.nx * g.ny * 4;
     enc.copyBufferToBuffer(b.mapBuf, 0, b.groundReadback, 0, bytes);
     d.queue.submit([enc.finish()]);
-    await d.queue.onSubmittedWorkDone();
     await b.groundReadback.mapAsync(GPUMapMode.READ);
     const packed = new Uint8Array(b.groundReadback.getMappedRange());
     out.set(packed.subarray(0, Math.min(out.length, bytes)));
