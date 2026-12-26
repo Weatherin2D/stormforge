@@ -50,7 +50,8 @@ function run(sstC: number) {
       sstC,
     },
   });
-  for (let i = 0; i < 120; i++) s.step(60);
+  // Air takes about 2.5 h to cross the domain; by 3 h the deck has settled.
+  for (let i = 0; i < 180; i++) s.step(60);
   const f = s.fields;
   const cols = g.nx * g.ny;
   let deck = 0;

@@ -35,6 +35,8 @@
     "smoke-inspect": "tsx scripts/smoke-inspect.ts",
     "smoke-surface": "tsx scripts/smoke-surface.ts",
     "smoke-surface-energy": "tsx scripts/smoke-surface-energy.ts",
+    "smoke-wind-transport": "tsx scripts/smoke-wind-transport.ts",
+    "smoke-gravity-wave": "tsx scripts/smoke-gravity-wave.ts",
     "smoke-webgpu-surface": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-surface",
     "preview": "vite preview",
     "smoke-dynamics-diagnostics": "tsx scripts/smoke-dynamics-diagnostics.ts"

@@ -107,7 +107,7 @@ minutes even over sea, is removed.
 Checks: `smoke-surface-energy` (full-day cycle), `smoke-webgpu-surface` (GPU
 against CPU), `smoke-surface`, `smoke-marine-layer`.
 
-### Stage 2: Pressure, Coriolis, and wind (started)
+### Stage 2: Pressure, Coriolis, and wind (done)
 
 Done on the GPU solver, to match the CPU:
 
@@ -119,10 +119,13 @@ Done on the GPU solver, to match the CPU:
 - every kernel compiles before the first step. A kernel dispatched too early did
   nothing, and copying its stale output reset the air on every step.
 
-Still to do:
+On both solvers:
 
-- Reduce the first-order momentum advection error.
-- Check buoyant acceleration against theory on both solvers.
+- wind is carried by a quasi-cubic semi-Lagrangian scheme instead of first-order
+  upwinding. A gust moved 16 cells keeps 83 % of its peak, up from 54 %
+  (`smoke-wind-transport`);
+- buoyancy and pressure reproduce the internal gravity wave period within 2 %
+  (`smoke-gravity-wave`, which also runs through `electron-gpu-smoke`).
 
 ### Stage 3: Friction and turbulence
 

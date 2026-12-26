@@ -38,6 +38,7 @@ import {
 } from "./SurfaceRadiation";
 import { exnerFromP } from "./thermo";
 import { CS, NU_CAP_FRAC } from "./turbulence";
+import { sampleWindWgsl } from "./advection";
 import { getActiveSynoptic, advanceSynoptic, setActiveSynoptic, fillSynopticEnvironment } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import {
@@ -174,36 +175,7 @@ ${paramsDecl}
 @group(1) @binding(2) var<storage, read> w: array<f32>;
 @group(1) @binding(3) var<storage, read_write> uOut: array<f32>;
 
-fn sampleU(nxu: i32, ny: i32, nz: i32, x: f32, y: f32, z: f32) -> f32 {
-  let xx = min(f32(nxu) - 1.001, max(0.0, x));
-  let yy = min(f32(ny) - 1.001, max(0.0, y));
-  let zz = min(f32(nz) - 1.001, max(0.0, z));
-  let i0 = i32(xx);
-  let j0 = i32(yy);
-  let k0 = i32(zz);
-  let i1 = min(nxu - 1, i0 + 1);
-  let j1 = min(ny - 1, j0 + 1);
-  let k1 = min(nz - 1, k0 + 1);
-  let fx = xx - f32(i0);
-  let fy = yy - f32(j0);
-  let fz = zz - f32(k0);
-  let c000 = u[i0 + nxu * (j0 + ny * k0)];
-  let c100 = u[i1 + nxu * (j0 + ny * k0)];
-  let c010 = u[i0 + nxu * (j1 + ny * k0)];
-  let c110 = u[i1 + nxu * (j1 + ny * k0)];
-  let c001 = u[i0 + nxu * (j0 + ny * k1)];
-  let c101 = u[i1 + nxu * (j0 + ny * k1)];
-  let c011 = u[i0 + nxu * (j1 + ny * k1)];
-  let c111 = u[i1 + nxu * (j1 + ny * k1)];
-  let c00 = c000 * (1.0 - fx) + c100 * fx;
-  let c10 = c010 * (1.0 - fx) + c110 * fx;
-  let c01 = c001 * (1.0 - fx) + c101 * fx;
-  let c11 = c011 * (1.0 - fx) + c111 * fx;
-  let c0 = c00 * (1.0 - fy) + c10 * fy;
-  let c1 = c01 * (1.0 - fy) + c11 * fy;
-  return c0 * (1.0 - fz) + c1 * fz;
-}
-
+${sampleWindWgsl("u")}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -235,7 +207,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let z = f32(k) - (wc * par.dt) / par.dz;
   // Outflow leaves the domain. Keep the face wind, matching the CPU clamp,
   // instead of writing a zero wall that the corner then turns into lift.
-  uOut[fid] = sampleU(nxu, ny, nz, x, y, z);
+  uOut[fid] = sampleWind(vec3<i32>(nxu, ny, nz), vec3<f32>(x, y, z));
 }
 `;
 
@@ -246,36 +218,7 @@ ${paramsDecl}
 @group(1) @binding(2) var<storage, read> w: array<f32>;
 @group(1) @binding(3) var<storage, read_write> vOut: array<f32>;
 
-fn sampleV(nx: i32, nyv: i32, nz: i32, x: f32, y: f32, z: f32) -> f32 {
-  let xx = min(f32(nx) - 1.001, max(0.0, x));
-  let yy = min(f32(nyv) - 1.001, max(0.0, y));
-  let zz = min(f32(nz) - 1.001, max(0.0, z));
-  let i0 = i32(xx);
-  let j0 = i32(yy);
-  let k0 = i32(zz);
-  let i1 = min(nx - 1, i0 + 1);
-  let j1 = min(nyv - 1, j0 + 1);
-  let k1 = min(nz - 1, k0 + 1);
-  let fx = xx - f32(i0);
-  let fy = yy - f32(j0);
-  let fz = zz - f32(k0);
-  let c000 = v[i0 + nx * (j0 + nyv * k0)];
-  let c100 = v[i1 + nx * (j0 + nyv * k0)];
-  let c010 = v[i0 + nx * (j1 + nyv * k0)];
-  let c110 = v[i1 + nx * (j1 + nyv * k0)];
-  let c001 = v[i0 + nx * (j0 + nyv * k1)];
-  let c101 = v[i1 + nx * (j0 + nyv * k1)];
-  let c011 = v[i0 + nx * (j1 + nyv * k1)];
-  let c111 = v[i1 + nx * (j1 + nyv * k1)];
-  let c00 = c000 * (1.0 - fx) + c100 * fx;
-  let c10 = c010 * (1.0 - fx) + c110 * fx;
-  let c01 = c001 * (1.0 - fx) + c101 * fx;
-  let c11 = c011 * (1.0 - fx) + c111 * fx;
-  let c0 = c00 * (1.0 - fy) + c10 * fy;
-  let c1 = c01 * (1.0 - fy) + c11 * fy;
-  return c0 * (1.0 - fz) + c1 * fz;
-}
-
+${sampleWindWgsl("v")}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -306,7 +249,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
   let z = f32(k) - (wc * par.dt) / par.dz;
-  vOut[fid] = sampleV(nx, nyv, nz, x, y, z);
+  vOut[fid] = sampleWind(vec3<i32>(nx, nyv, nz), vec3<f32>(x, y, z));
 }
 `;
 
@@ -317,36 +260,7 @@ ${paramsDecl}
 @group(1) @binding(2) var<storage, read> w: array<f32>;
 @group(1) @binding(3) var<storage, read_write> wOut: array<f32>;
 
-fn sampleW(nx: i32, ny: i32, nzw: i32, x: f32, y: f32, z: f32) -> f32 {
-  let xx = min(f32(nx) - 1.001, max(0.0, x));
-  let yy = min(f32(ny) - 1.001, max(0.0, y));
-  let zz = min(f32(nzw) - 1.001, max(0.0, z));
-  let i0 = i32(xx);
-  let j0 = i32(yy);
-  let k0 = i32(zz);
-  let i1 = min(nx - 1, i0 + 1);
-  let j1 = min(ny - 1, j0 + 1);
-  let k1 = min(nzw - 1, k0 + 1);
-  let fx = xx - f32(i0);
-  let fy = yy - f32(j0);
-  let fz = zz - f32(k0);
-  let c000 = w[i0 + nx * (j0 + ny * k0)];
-  let c100 = w[i1 + nx * (j0 + ny * k0)];
-  let c010 = w[i0 + nx * (j1 + ny * k0)];
-  let c110 = w[i1 + nx * (j1 + ny * k0)];
-  let c001 = w[i0 + nx * (j0 + ny * k1)];
-  let c101 = w[i1 + nx * (j0 + ny * k1)];
-  let c011 = w[i0 + nx * (j1 + ny * k1)];
-  let c111 = w[i1 + nx * (j1 + ny * k1)];
-  let c00 = c000 * (1.0 - fx) + c100 * fx;
-  let c10 = c010 * (1.0 - fx) + c110 * fx;
-  let c01 = c001 * (1.0 - fx) + c101 * fx;
-  let c11 = c011 * (1.0 - fx) + c111 * fx;
-  let c0 = c00 * (1.0 - fy) + c10 * fy;
-  let c1 = c01 * (1.0 - fy) + c11 * fy;
-  return c0 * (1.0 - fz) + c1 * fz;
-}
-
+${sampleWindWgsl("w")}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -374,7 +288,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
   let z = f32(k) - (wc * par.dt) / par.dz;
-  wOut[fid] = sampleW(nx, ny, nzw, x, y, z);
+  wOut[fid] = sampleWind(vec3<i32>(nx, ny, nzw), vec3<f32>(x, y, z));
 }
 `;
 
