@@ -1,6 +1,6 @@
 /**
  * Host WebGPU smoke inside Electron so navigator.gpu exists.
- * Bundles scripts/smoke-webgpu.ts, opens a hidden window, and fails if the
+ * Bundles scripts/smoke-webgpu.ts (or the script named on the command line), opens a hidden window, and fails if the
  * device is missing or the run does not form cloud.
  */
 const { app, BrowserWindow } = require("electron");
@@ -14,9 +14,10 @@ app.commandLine.appendSwitch("enable-unsafe-webgpu");
 app.commandLine.appendSwitch("enable-features", "Vulkan,WebGPU");
 
 const root = path.join(__dirname, "..");
+const script = process.argv.slice(2).find((a) => a.startsWith("smoke-")) ?? "smoke-webgpu";
 const outDir = path.join(root, ".smoke-gpu");
-const bundle = path.join(outDir, "smoke-webgpu.js");
-const html = path.join(outDir, "smoke-webgpu.html");
+const bundle = path.join(outDir, `${script}.js`);
+const html = path.join(outDir, `${script}.html`);
 
 function bundleSmoke() {
   fs.mkdirSync(outDir, { recursive: true });
@@ -26,7 +27,7 @@ function bundleSmoke() {
     node,
     [
       esbuild,
-      path.join(root, "scripts", "smoke-webgpu.ts"),
+      path.join(root, "scripts", `${script}.ts`),
       "--bundle",
       "--format=esm",
       `--outfile=${bundle}`,
@@ -41,7 +42,7 @@ function bundleSmoke() {
   }
   fs.writeFileSync(
     html,
-    `<!doctype html><html><body><script type="module" src="./smoke-webgpu.js"></script></body></html>`,
+    `<!doctype html><html><body><script type="module" src="./${script}.js"></script></body></html>`,
   );
 }
 

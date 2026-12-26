@@ -80,3 +80,52 @@ validated or that the removed mechanisms have all been replaced. It may expose
 instabilities that those corrections previously masked. The next work item is
 to measure projection residuals and test momentum/advection behaviour before
 changing the pressure algorithm.
+
+
+## Real-weather physics: staged plan
+
+These stages replace the remaining open-ended milestones above. The development
+rule still holds: each change is checked against known physics, and each stage
+leaves the app running on both solvers.
+
+### Stage 1: Sun and ground heating (implemented)
+
+`src/sim/surfaceEnergy.ts` (CPU) and `src/sim/surfaceEnergyWgsl.ts` (GPU) solve
+a surface energy balance for every column:
+
+- sunlight from latitude, date, and time, thinned by air, cloud, and slope;
+- longwave from the ground, clear air, and cloud;
+- a ground temperature with a deep-soil memory; oceans and lakes with depth;
+- heat and vapour fluxes from wind, stability, roughness, soil water, and plants;
+- a flux-driven mixed layer that hands over to resolved eddies on fine grids;
+- surface friction from the same exchange coefficients.
+
+Cloud forms in clear air at 100.3 % humidity instead of a fixed 0.08 g/kg margin.
+The older friction in `applyTerrain`, which stopped the lowest wind within
+minutes even over sea, is removed.
+
+Checks: `smoke-surface-energy` (full-day cycle), `smoke-webgpu-surface` (GPU
+against CPU), `smoke-surface`, `smoke-marine-layer`.
+
+### Stage 2: Pressure, Coriolis, and wind
+
+- Remove the prescribed frontal drafts, phantom damping, and spike mixing that
+  the GPU solver still applies; add ice loading to its buoyancy.
+- Reduce the first-order momentum advection error.
+
+### Stage 3: Friction and turbulence
+
+- Stability-dependent mixing of momentum; 2 m temperature and 10 m wind.
+
+### Stage 4: Storm convection
+
+- Rain cooling, melting, cold pools, and gust fronts. `smoke-supercell-env`
+  fails until storms make a surface cold pool.
+
+### Stage 5: Large-scale weather
+
+- Sea breezes and mountain winds from the real fluxes. Painted oceans still get
+  a prescribed 2.6 K chill and onshore wind (`backgroundWeights` in
+  `synoptic.ts`) whatever the sea temperature; replace it.
+- Moving highs, lows, and fronts; terrain with the follow-storm frame.
+- Energy and evaporation maps drawn from the real fluxes.

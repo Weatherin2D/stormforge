@@ -37,6 +37,7 @@ import {
   advanceSolarHour,
 } from "./SurfaceRadiation";
 import { exnerFromP } from "./thermo";
+import { CS, NU_CAP_FRAC } from "./turbulence";
 import { getActiveSynoptic, advanceSynoptic, setActiveSynoptic, fillSynopticEnvironment } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import {
@@ -81,7 +82,6 @@ import {
   moistureWgsl,
   profileRestoreWgsl,
   mixWarmWgsl,
-  slowPhysicsWgsl,
   mapReflWgsl,
   groundCoverWgsl,
   precipGroundWgsl,
@@ -89,12 +89,14 @@ import {
   restrictPWgsl,
   prolongAddWgsl,
   residualWgsl,
-  frontalDraftWgsl,
-  dampPhantomUWgsl,
-  dampPhantomVWgsl,
-  mixSpikeWgsl,
 } from "./webgpuWarmPack";
-import { frontalUpglideAmplitude } from "./stepDynamics";
+import { surfaceForcing } from "./surfaceEnergy";
+import {
+  GROUND_STRIDE,
+  packSurfaceUniforms,
+  surfaceDragWgsl,
+  surfaceEnergyWgsl,
+} from "./surfaceEnergyWgsl";
 import { setupNeedsCpu, type SurfaceSpec } from "./surface";
 
 const TILE_X = 16;
@@ -116,8 +118,8 @@ struct Params {
   nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
   nxny: f32,
   corA: f32, corB: f32, sponge: f32, qvFloor: f32,
-  profileRate: f32, sunFrac: f32, mixAmt: f32, rim: f32,
-  kFloor: f32, slowDt: f32, swHeat: f32, lwCool: f32,
+  profileRate: f32, sunFrac: f32, nuMom: f32, rim: f32,
+  kFloor: f32, coldPool: f32, nuH: f32, nuV: f32,
   _pad0: f32, _pad1: f32, _pad2: f32, _pad3: f32,
 };
 
@@ -133,6 +135,7 @@ ${paramsDecl}
 @group(1) @binding(4) var<storage, read> thetaEnv: array<f32>;
 @group(1) @binding(5) var<storage, read> qvEnv: array<f32>;
 @group(1) @binding(6) var<storage, read_write> w: array<f32>;
+@group(1) @binding(7) var<storage, read> cold: array<vec4<f32>>;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -155,7 +158,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let thv = 0.5 * (tha * (1.0 + 0.608 * qva) + thb * (1.0 + 0.608 * qvb));
     let qcc = 0.5 * (qc[ida] + qc[idb]);
     let qrr = 0.5 * (qr[ida] + qr[idb]);
-    let buoy = g * ((thv - thv0) / max(1.0, thv0) - qcc - 1.6 * qrr);
+    let ice = 0.5 * dot(cold[ida] + cold[idb], vec4<f32>(1.0));
+    let buoy = g * ((thv - thv0) / max(1.0, thv0) - qcc -
+      (1.6 * qrr + ice) * par.coldPool);
     let wid = i + nx * (j + ny * k);
     w[wid] = w[wid] + buoy * dt;
   }
@@ -723,7 +728,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let lap =
     (u[iR] - 2.0 * u[fid] + u[iL]) * par.invDx * par.invDx +
     (u[jT] - 2.0 * u[fid] + u[jB]) * par.invDy * par.invDy;
-  uOut[fid] = u[fid] + par.mixAmt * lap * par.dt;
+  uOut[fid] = u[fid] + par.nuMom * lap * par.dt;
 }
 `;
 
@@ -754,7 +759,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let lap =
     (v[iR] - 2.0 * v[fid] + v[iL]) * par.invDx * par.invDx +
     (v[jT] - 2.0 * v[fid] + v[jB]) * par.invDy * par.invDy;
-  vOut[fid] = v[fid] + par.mixAmt * lap * par.dt;
+  vOut[fid] = v[fid] + par.nuMom * lap * par.dt;
 }
 `;
 
@@ -784,7 +789,7 @@ const KERNELS: Record<string, KernelSpec> = {
   buoyancy: { wgsl: buoyancyWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
-    { binding: 6, readonly: false },
+    { binding: 6, readonly: false }, { binding: 7, readonly: true },
   ]},
   advectU: { wgsl: advectUWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false },
@@ -856,7 +861,8 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 3, readonly: true },
   ]},
   mixWarm: { wgsl: mixWarmWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: false },
+    { binding: 0, readonly: true }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: true },
   ]},
   diffuseU: { wgsl: diffuseUWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: false },
@@ -864,9 +870,13 @@ const KERNELS: Record<string, KernelSpec> = {
   diffuseV: { wgsl: diffuseVWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: false },
   ]},
-  slowPhysics: { wgsl: slowPhysicsWgsl, entry: "main", storage: [
+  surfaceEnergy: { wgsl: surfaceEnergyWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
-    { binding: 3, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: false }, { binding: 5, readonly: true },
+    { binding: 6, readonly: true }, { binding: 7, readonly: true },
+  ]},
+  surfaceDrag: { wgsl: surfaceDragWgsl, entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
   ]},
   mapRefl: { wgsl: mapReflWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
@@ -918,23 +928,6 @@ const KERNELS: Record<string, KernelSpec> = {
   residual: { wgsl: residualWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: false },
-  ]},
-  frontalDraft: { wgsl: frontalDraftWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: false },
-    { binding: 3, readonly: true }, { binding: 4, readonly: true },
-  ]},
-  dampPhantomU: { wgsl: dampPhantomUWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
-    { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
-    { binding: 6, readonly: false },
-  ]},
-  dampPhantomV: { wgsl: dampPhantomVWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
-    { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
-    { binding: 6, readonly: false },
-  ]},
-  mixSpike: { wgsl: mixSpikeWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: false },
   ]},
 };
 
@@ -1007,8 +1000,6 @@ export class WebGPUBackend implements SimBackend {
     qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer; ni: GPUBuffer;
     u: GPUBuffer; v: GPUBuffer; w: GPUBuffer;
     uBal: GPUBuffer; vBal: GPUBuffer;
-    thetaNext: GPUBuffer; qvNext: GPUBuffer; qcNext: GPUBuffer; qrNext: GPUBuffer;
-    qiNext: GPUBuffer; qsNext: GPUBuffer; qgNext: GPUBuffer; qhNext: GPUBuffer;
     uNext: GPUBuffer; vNext: GPUBuffer; wNext: GPUBuffer;
     div: GPUBuffer; pNext: GPUBuffer;
     theta0: GPUBuffer; qv0: GPUBuffer; thetaEnv: GPUBuffer; qvEnv: GPUBuffer;
@@ -1025,8 +1016,9 @@ export class WebGPUBackend implements SimBackend {
     mapBuf: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
     windReadback: GPUBuffer;
     microUniforms: GPUBuffer;
+    ground: GPUBuffer; surfUniforms: GPUBuffer;
     coarseP: GPUBuffer; coarsePNext: GPUBuffer; coarseRhs: GPUBuffer;
-    resid: GPUBuffer; upglideAmp: GPUBuffer; columnStable: GPUBuffer; coarseZero: GPUBuffer;
+    resid: GPUBuffer; coarseZero: GPUBuffer;
     surfReadback: GPUBuffer;
   } | null = null;
   private readback: {
@@ -1039,11 +1031,8 @@ export class WebGPUBackend implements SimBackend {
   private peakWind = 25;
   private thetaEnv = new Float32Array(0);
   private qvEnv = new Float32Array(0);
-  private exnerScratch = new Float32Array(0);
   private liftK = new Float32Array(0);
   private frontDist = new Float32Array(0);
-  private upglideAmp = new Float32Array(0);
-  private columnStable = new Float32Array(0);
   private slowClock = 0;
   private gpuStepped = false;
   private lastFieldSyncMs = 0;
@@ -1056,6 +1045,7 @@ export class WebGPUBackend implements SimBackend {
   private packUnifBG: GPUBindGroup | null = null;
   private packUnifLayout: GPUBindGroupLayout | null = null;
   private microUnifBG: GPUBindGroup | null = null;
+  private surfUnifBG: GPUBindGroup | null = null;
   private coarseNx = 1;
   private coarseNy = 1;
   private lastSurfaceDth = 0;
@@ -1064,7 +1054,8 @@ export class WebGPUBackend implements SimBackend {
   private shaderError: string | null = null;
   private uncapturedErrors: string[] = [];
   private shadersReady: Promise<void> = Promise.resolve();
-  private shaderModules: { key: string; module: GPUShaderModule }[] = [];
+  /** Kernels do not depend on the grid, so one build serves every run. */
+  private pipelinesBuilt: Promise<string | null> | null = null;
   private readyResolve!: () => void;
   private readonly readyPromise: Promise<void>;
   /** Cached display pack from last syncDisplay(). */
@@ -1157,8 +1148,6 @@ export class WebGPUBackend implements SimBackend {
       qi: mk(g.n, "qi")!, qs: mk(g.n, "qs")!, qg: mk(g.n, "qg")!, qh: mk(g.n, "qh")!, ni: mk(g.n, "ni")!,
       u: mk(g.nu, "u")!, v: mk(g.nv, "v")!, w: mk(g.nw, "w")!,
       uBal: mk(g.nu, "uBal")!, vBal: mk(g.nv, "vBal")!,
-      thetaNext: mk(g.n, "thetaNext")!, qvNext: mk(g.n, "qvNext")!, qcNext: mk(g.n, "qcNext")!, qrNext: mk(g.n, "qrNext")!,
-      qiNext: mk(g.n, "qiNext")!, qsNext: mk(g.n, "qsNext")!, qgNext: mk(g.n, "qgNext")!, qhNext: mk(g.n, "qhNext")!,
       uNext: mk(g.nu, "uNext")!, vNext: mk(g.nv, "vNext")!, wNext: mk(g.nw, "wNext")!,
       div: mk(g.n, "div")!, pNext: mk(g.n, "pNext")!,
       theta0: mk(g.nz, "theta0")!, qv0: mk(g.nz, "qv0")!, thetaEnv: mk(g.n, "thetaEnv")!, qvEnv: mk(g.n, "qvEnv")!,
@@ -1190,10 +1179,10 @@ export class WebGPUBackend implements SimBackend {
       coarsePNext: mk(Math.max(1, Math.ceil(g.nx / 2) * Math.ceil(g.ny / 2) * g.nz), "coarsePNext")!,
       coarseRhs: mk(Math.max(1, Math.ceil(g.nx / 2) * Math.ceil(g.ny / 2) * g.nz), "coarseRhs")!,
       resid: mk(g.n, "resid")!,
-      upglideAmp: mk(colCount, "upglideAmp")!,
-      columnStable: mk(colCount, "columnStable")!,
       coarseZero: mk(Math.max(1, Math.ceil(g.nx / 2) * Math.ceil(g.ny / 2) * g.nz), "coarseZero")!,
       surfReadback: d.createReadbackBuffer(this.byteLen(colCount)),
+      ground: mk(colCount * GROUND_STRIDE, "ground")!,
+      surfUniforms: d.createBuffer(this.byteLen(UNIFORM_COUNT), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
     };
   }
 
@@ -1298,10 +1287,6 @@ export class WebGPUBackend implements SimBackend {
       this.liftK = new Float32Array(nxy);
       this.frontDist = new Float32Array(nxy);
     }
-    if (this.upglideAmp.length !== nxy) {
-      this.upglideAmp = new Float32Array(nxy);
-      this.columnStable = new Float32Array(nxy);
-    }
     const tog = getToggles();
     const hold = tog.enableSynoptic || tog.enableFronts;
     if (!hold) {
@@ -1314,8 +1299,6 @@ export class WebGPUBackend implements SimBackend {
           this.qvEnv[base + ij] = qv;
         }
       }
-      this.upglideAmp.fill(0);
-      this.columnStable.fill(0);
       return;
     }
     fillSynopticEnvironment(
@@ -1328,31 +1311,6 @@ export class WebGPUBackend implements SimBackend {
       this.liftK,
       this.frontDist,
     );
-    const stable = new Uint8Array(nxy);
-    frontalUpglideAmplitude(
-      g,
-      f.theta0,
-      f.qv0,
-      this.thetaEnv,
-      this.qvEnv,
-      f.p0,
-      this.fieldsExner(),
-      this.liftK,
-      this.frontDist,
-      this.upglideAmp,
-      stable,
-    );
-    for (let ij = 0; ij < nxy; ij++) this.columnStable[ij] = stable[ij];
-  }
-
-  private fieldsExner(): Float32Array {
-    if (this.exnerScratch.length !== this.grid.nz) {
-      this.exnerScratch = new Float32Array(this.grid.nz);
-    }
-    for (let k = 0; k < this.grid.nz; k++) {
-      this.exnerScratch[k] = exnerFromP(this.fields.p0[k]);
-    }
-    return this.exnerScratch;
   }
 
   private uploadBalancedEnvironment(): void {
@@ -1360,16 +1318,6 @@ export class WebGPUBackend implements SimBackend {
     this.refreshBalancedEnvironment();
     this.writeBuffer(this.b.thetaEnv, this.thetaEnv);
     this.writeBuffer(this.b.qvEnv, this.qvEnv);
-    this.writeBuffer(this.b.upglideAmp, this.upglideAmp);
-    this.writeBuffer(this.b.columnStable, this.columnStable);
-  }
-
-  /** Pads carry mix eps, flags, and the w-face switch for one spike-mix pass. */
-  private setMixSpikeUniforms(eps: number, flags: number, wFaces: boolean, bite: number): void {
-    const slot = new Float32Array([eps, flags, 0, wFaces ? 1 : 0]);
-    this.dev().queue.writeBuffer(this.b!.uniforms, 28 * 4, slot.buffer, slot.byteOffset, slot.byteLength);
-    const biteSlot = new Float32Array([bite]);
-    this.dev().queue.writeBuffer(this.b!.uniforms, 22 * 4, biteSlot.buffer, biteSlot.byteOffset, biteSlot.byteLength);
   }
 
   private uploadFields(fields: SimFields, g: Grid3D, b: NonNullable<typeof this.b>): void {
@@ -1389,14 +1337,6 @@ export class WebGPUBackend implements SimBackend {
     ensureBalancedWind(fields);
     this.writeBuffer(b.uBal, fields.uBal!);
     this.writeBuffer(b.vBal, fields.vBal!);
-    this.writeBuffer(b.thetaNext, fields.theta);
-    this.writeBuffer(b.qvNext, fields.qv);
-    this.writeBuffer(b.qcNext, fields.qc);
-    this.writeBuffer(b.qrNext, fields.qr);
-    this.writeBuffer(b.qiNext, fields.qi);
-    this.writeBuffer(b.qsNext, fields.qs);
-    this.writeBuffer(b.qgNext, fields.qg);
-    this.writeBuffer(b.qhNext, fields.qh);
     this.writeBuffer(b.uNext, fields.u);
     this.writeBuffer(b.vNext, fields.v);
     this.writeBuffer(b.wNext, fields.w);
@@ -1428,9 +1368,7 @@ export class WebGPUBackend implements SimBackend {
     this.dev().queue.writeBuffer(this.b!.packUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
 
-  private setUniforms(g: Grid3D, dt: number, extra?: Partial<{
-    slowDt: number;
-  }>): void {
+  private setUniforms(g: Grid3D, dt: number): void {
     const adv = getAdvanced();
     const syn = getActiveSynoptic();
     const lat =
@@ -1442,7 +1380,7 @@ export class WebGPUBackend implements SimBackend {
     u[0] = g.nx; u[1] = g.ny; u[2] = g.nz;
     u[3] = g.dx; u[4] = g.dy; u[5] = g.dz;
     u[6] = 1 / g.dx; u[7] = 1 / g.dy; u[8] = 1 / g.dz;
-    u[9] = dt; u[10] = 1 / Math.max(1e-6, dt); u[11] = G;
+    u[9] = dt; u[10] = 1 / Math.max(1e-6, dt); u[11] = G * adv.buoyancyScale;
     u[12] = g.nx + 1; u[13] = g.ny + 1; u[14] = g.nz + 1;
     u[15] = g.nx * g.ny;
     u[16] = Math.cos(ff * dt);
@@ -1452,14 +1390,17 @@ export class WebGPUBackend implements SimBackend {
     const tau = Math.max(2, adv.profileNudgeTau) * 3600;
     u[20] = 1 - Math.exp(-dt / tau);
     u[21] = this.getSolarStatus().sunFrac;
-    const mix = adv.horizMixing;
-    const biteRate = 0.07 + 0.05 * mix;
-    u[22] = Math.min(0.55, 1 - Math.exp(-biteRate * dt));
+    // Same turbulence coefficients as applySmagorinsky on the CPU.
+    const visc = Math.max(0.05, adv.viscosityScale);
+    const cs2 = (CS * Math.cbrt(g.dx * g.dy * g.dz)) ** 2;
+    const nuH = cs2 * Math.max(0.05, adv.horizMixing) * visc;
+    const nuCap = (NU_CAP_FRAC * Math.min(g.dx, g.dy) ** 2) / Math.max(dt, 1e-3);
+    u[22] = Math.min(nuCap, nuH * 0.02);
     u[23] = Math.min(2, Math.max(1, Math.floor(Math.min(g.nx, g.ny) / 32)));
     u[24] = Math.min(g.nz - 1, Math.ceil(3500 / Math.max(g.dz, 1)));
-    u[25] = extra?.slowDt ?? 0;
-    u[26] = 0.000012 * Math.max(0.2, adv.swHeating);
-    u[27] = 0.000008 * Math.max(0.2, adv.lwLandCooling);
+    u[25] = getToggles().enableColdPool ? adv.coldPoolStrength : 0;
+    u[26] = nuH;
+    u[27] = cs2 * Math.max(0.05, adv.vertMixing) * visc;
     this.coarseNx = Math.max(1, Math.ceil(g.nx / 2));
     this.coarseNy = Math.max(1, Math.ceil(g.ny / 2));
     u[28] = this.coarseNx;
@@ -1470,19 +1411,6 @@ export class WebGPUBackend implements SimBackend {
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
 
-  /** CPU Smagorinsky uses a mild Laplacian on u and v. mixAmt carries ν for that pass. */
-  private setMomentumDiffusionUniforms(g: Grid3D, dt: number): void {
-    this.setUniforms(g, dt);
-    const adv = getAdvanced();
-    const mixH = Math.max(0.05, adv.horizMixing) * Math.max(0.05, adv.viscosityScale);
-    const delta = Math.cbrt(g.dx * g.dy * g.dz);
-    const nu0 = 0.12 * 0.12 * delta * delta * mixH;
-    const nuCap = (0.08 * Math.min(g.dx, g.dy) * Math.min(g.dx, g.dy)) / Math.max(dt, 1e-3);
-    const nuMom = Math.min(nuCap, nu0 * 0.02);
-    const slot = new Float32Array([nuMom]);
-    this.dev().queue.writeBuffer(this.b!.uniforms, 22 * 4, slot.buffer, slot.byteOffset, slot.byteLength);
-  }
-
   private setMicroDt(dt: number): void {
     const u = new Float32Array(2);
     u[0] = dt;
@@ -1490,9 +1418,14 @@ export class WebGPUBackend implements SimBackend {
     this.dev().queue.writeBuffer(this.b!.microUniforms, 9 * 4, u.buffer, u.byteOffset, u.byteLength);
   }
 
-  private buildPipelines(_g: Grid3D): void {
+  /**
+   * Compile every kernel. Resolves with the first error, or null.
+   * Slow drivers take many seconds, and a kernel dispatched before it has
+   * compiled does nothing, so callers must wait for this before stepping.
+   */
+  private async buildPipelines(): Promise<string | null> {
     const d = this.dev();
-    this.shaderModules = [];
+    const jobs: Promise<string | null>[] = [];
     this.unifLayout = d.device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } }],
     });
@@ -1511,28 +1444,26 @@ export class WebGPUBackend implements SimBackend {
       const uLayout = usePack ? this.packUnifLayout! : this.unifLayout!;
       const pipelineLayout = d.device.createPipelineLayout({ bindGroupLayouts: [uLayout, layout] });
       const module = d.device.createShaderModule({ code: spec.wgsl });
-      this.shaderModules.push({ key, module });
-      this.pipe.set(key, d.device.createComputePipeline({ layout: pipelineLayout, compute: { module, entryPoint: spec.entry } }));
+      jobs.push(
+        d.device
+          .createComputePipelineAsync({
+            layout: pipelineLayout,
+            compute: { module, entryPoint: spec.entry },
+          })
+          .then(
+            (pipeline) => {
+              this.pipe.set(key, pipeline);
+              return null;
+            },
+            async (err: unknown) => {
+              const info = await module.getCompilationInfo();
+              const msg = info.messages.find((m) => m.type === "error");
+              return `${key}: ${msg?.message ?? (err instanceof Error ? err.message : String(err))}`;
+            },
+          ),
+      );
     }
-  }
-
-  private async validateShaders(pipelineScope: Promise<GPUError | null>): Promise<void> {
-    const errors: string[] = [];
-    for (const { key, module } of this.shaderModules) {
-      const info = await module.getCompilationInfo();
-      for (const msg of info.messages) {
-        if (msg.type === "error") {
-          errors.push(`${key}: ${msg.message}`);
-        }
-      }
-    }
-    const pipeErr = await pipelineScope;
-    if (pipeErr) errors.push(pipeErr.message);
-    if (errors.length) {
-      this.shaderError = errors[0];
-      this.initError = `WebGPU shader error: ${errors[0]}`;
-      this.ready = false;
-    }
+    return (await Promise.all(jobs)).find((e) => e !== null) ?? null;
   }
 
   private bindGroup(storageBuffers: GPUBuffer[], layout: GPUBindGroupLayout): GPUBindGroup {
@@ -1568,14 +1499,14 @@ export class WebGPUBackend implements SimBackend {
     this.b = b;
     this.uploadFields(this.fields, grid, this.b);
     this.uploadBalancedEnvironment();
-    this.pipe.clear();
-    this.storLayout.clear();
-    this.shaderError = null;
     this.uncapturedErrors = [];
-    this.dev().device.pushErrorScope("validation");
-    this.buildPipelines(grid);
-    const pipelineScope = this.dev().device.popErrorScope();
-    this.shadersReady = this.validateShaders(pipelineScope);
+    this.pipelinesBuilt ??= this.buildPipelines();
+    this.shadersReady = this.pipelinesBuilt.then((error) => {
+      if (!error) return;
+      this.shaderError = error;
+      this.initError = `WebGPU shader error: ${error}`;
+      this.ready = false;
+    });
     const d = this.dev();
     this.unifBG = d.device.createBindGroup({
       layout: this.unifLayout!,
@@ -1589,6 +1520,10 @@ export class WebGPUBackend implements SimBackend {
       layout: this.unifLayout!,
       entries: [{ binding: 0, resource: { buffer: b.microUniforms, offset: 0, size: this.byteLen(UNIFORM_COUNT) } }],
     });
+    this.surfUnifBG = d.device.createBindGroup({
+      layout: this.unifLayout!,
+      entries: [{ binding: 0, resource: { buffer: b.surfUniforms, offset: 0, size: this.byteLen(UNIFORM_COUNT) } }],
+    });
     this.packDirty = true;
     this.packCache = null;
     this.mapCache = null;
@@ -1601,6 +1536,8 @@ export class WebGPUBackend implements SimBackend {
     this.stepCount = 0;
     this.groundEast = 0;
     this.groundNorth = 0;
+    this.slowClock = 0;
+    this.restartGround();
     initFromSounding(this.grid, sounding, this.fields, opts);
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
@@ -1702,7 +1639,33 @@ export class WebGPUBackend implements SimBackend {
     this.radiation.solarHour = ((this.radiation.solarHour % 24) + 24) % 24;
   }
   setSolarHour(hour: number): void {
-    this.radiation.solarHour = ((hour % 24) + 24) % 24;
+    const next = ((hour % 24) + 24) % 24;
+    const gap = Math.abs(next - this.radiation.solarHour);
+    // Jumping the clock puts the ground where that hour would have it.
+    if (Math.min(gap, 24 - gap) > 0.5) this.restartGround();
+    this.radiation.solarHour = next;
+  }
+
+  /** Zero skin temperature tells the kernel to rebuild the ground. */
+  private restartGround(): void {
+    if (!this.b) return;
+    const g = this.grid;
+    this.writeBuffer(this.b.ground, new Float32Array(g.nx * g.ny * GROUND_STRIDE));
+  }
+
+  /** Ground state per column (layout in surfaceEnergyWgsl.ts), for tests. */
+  async readGround(): Promise<Float32Array> {
+    const d = this.dev();
+    const bytes = this.byteLen(this.grid.nx * this.grid.ny * GROUND_STRIDE);
+    const rb = d.createReadbackBuffer(bytes);
+    const enc = d.device.createCommandEncoder();
+    enc.copyBufferToBuffer(this.b!.ground, 0, rb, 0, bytes);
+    d.queue.submit([enc.finish()]);
+    await rb.mapAsync(GPUMapMode.READ);
+    const out = new Float32Array(rb.getMappedRange()).slice();
+    rb.unmap();
+    rb.destroy();
+    return out;
   }
   getSolarStatus(): SolarStatus {
     return solarStatus(this.radiation);
@@ -1743,7 +1706,7 @@ export class WebGPUBackend implements SimBackend {
     const postIters = useMg ? 8 : 24;
     const coarseIters = 12;
 
-    this.setUniforms(g, h, { slowDt: 0 });
+    this.setUniforms(g, h);
     let enc = d.device.createCommandEncoder();
     let pass = enc.beginComputePass();
     let passOpen = true;
@@ -1833,7 +1796,9 @@ export class WebGPUBackend implements SimBackend {
       dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
 
       if (!isHydrostatic && tog.enableBuoyancy) {
-        dispatch("buoyancy", g.nx, g.ny, 1, "buoyancy", [b.theta, b.qv, b.qc, b.qr, b.thetaEnv, b.qvEnv, b.w]);
+        dispatch("buoyancy", g.nx, g.ny, 1, "buoyancy", [
+          b.theta, b.qv, b.qc, b.qr, b.thetaEnv, b.qvEnv, b.w, b.coldPack,
+        ]);
       }
 
       dispatch("coriolis", Math.max(g.nx + 1, g.nx), Math.max(g.ny + 1, g.ny), g.nz, "coriolis", [b.u, b.v, b.uBal, b.vBal]);
@@ -1860,66 +1825,8 @@ export class WebGPUBackend implements SimBackend {
       }
       dispatch("lids", g.nx, g.ny, 1, "lids", [b.w]);
 
-      if (!isHydrostatic) {
-        // CPU does this after the projection. Without it the frontal wind
-        // nudge becomes a draft that condensation then unlocks across the
-        // domain, and the cloud never clears.
-        dispatch("frontalDraft", g.nx, g.ny, 1, "frontalDraft", [
-          b.theta, b.thetaEnv, b.w, b.upglideAmp, b.columnStable,
-        ]);
-        dispatch("dampPhantomU", g.nx + 1, g.ny, g.nz, "dampPhantomU", [
-          b.u, b.v, b.theta, b.thetaEnv, b.upglideAmp, b.columnStable, b.uNext,
-        ]);
-        dispatch("dampPhantomV", g.nx, g.ny + 1, g.nz, "dampPhantomV", [
-          b.u, b.v, b.theta, b.thetaEnv, b.upglideAmp, b.columnStable, b.vNext,
-        ]);
-        copy1d(b.uNext, b.u, g.nu, "dampU");
-        copy1d(b.vNext, b.v, g.nv, "dampV");
-
-        const mix = adv.horizMixing;
-        if (mix > 0) {
-          const biteRate = 0.07 + 0.05 * mix;
-          const bite = Math.min(0.55, 1 - Math.exp(-biteRate * h));
-          flushPass();
-          this.setUniforms(g, h);
-          reopenPass();
-          const mixField = (
-            src: GPUBuffer,
-            dst: GPUBuffer,
-            env: GPUBuffer,
-            count: number,
-            nzg: number,
-            eps: number,
-            flags: number,
-            wFaces: boolean,
-            tag: string,
-          ) => {
-            flushPass();
-            this.setMixSpikeUniforms(eps, flags, wFaces, bite);
-            reopenPass();
-            dispatch("mixSpike", g.nx, g.ny, nzg, `mixSpike:${tag}`, [src, env, dst]);
-            copy1d(dst, src, count, tag);
-          };
-          mixField(b.theta, b.thetaNext, b.thetaEnv, g.n, g.nz, 0.35, 2, false, "mixTh");
-          mixField(b.qv, b.qvNext, b.qvEnv, g.n, g.nz, 2e-5, 3, false, "mixQv");
-          mixField(b.qc, b.qcNext, b.thetaEnv, g.n, g.nz, 1e-5, 1, false, "mixQc");
-          mixField(b.qr, b.qrNext, b.thetaEnv, g.n, g.nz, 1e-5, 1, false, "mixQr");
-          mixField(b.qi, b.qiNext, b.thetaEnv, g.n, g.nz, 1e-6, 1, false, "mixQi");
-          mixField(b.qs, b.qsNext, b.thetaEnv, g.n, g.nz, 1e-6, 1, false, "mixQs");
-          mixField(b.qg, b.qgNext, b.thetaEnv, g.n, g.nz, 1e-6, 1, false, "mixQg");
-          mixField(b.qh, b.qhNext, b.thetaEnv, g.n, g.nz, 1e-6, 1, false, "mixQh");
-          mixField(b.ni, b.thetaNext, b.thetaEnv, g.n, g.nz, 1, 1, false, "mixNi");
-          mixField(b.w, b.wNext, b.thetaEnv, g.nw, g.nz + 1, 0.3, 0, true, "mixW");
-          flushPass();
-          this.setUniforms(g, h);
-          reopenPass();
-          // Advection reads the packed scalars. The pack from the start of
-          // the substep is stale after the spike mix.
-          dispatch("packWarm", g.n, 1, 1, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack]);
-          dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
-        }
-      }
-
+      // As on the CPU, no drafts or wind corrections are imposed here: vertical
+      // motion comes only from momentum, buoyancy, and pressure.
       dispatch("advectScalars", g.nx, g.ny, g.nz, "advectScalars", [
         b.u, b.v, b.w, b.warmPack, b.warmPackNext, b.colThermo,
       ]);
@@ -1975,19 +1882,15 @@ export class WebGPUBackend implements SimBackend {
           b.warmPack, b.coldPack, b.w, b.colThermo,
         ]);
       }
-      dispatch("mixWarm", g.nx, g.ny, g.nz, "mixWarm", [b.warmPack, b.warmPackNext]);
-      copy1d(b.warmPackNext, b.warmPack, g.n * 4, "mix");
       if (!isHydrostatic) {
-        flushPass();
-        this.setMomentumDiffusionUniforms(g, h);
-        reopenPass();
+        dispatch("mixWarm", g.nx, g.ny, g.nz, "mixWarm", [
+          b.warmPack, b.warmPackNext, b.u, b.v, b.w,
+        ]);
+        copy1d(b.warmPackNext, b.warmPack, g.n * 4, "mix");
         dispatch("diffuseU", g.nx + 1, g.ny, g.nz, "diffuseU", [b.u, b.uNext]);
         dispatch("diffuseV", g.nx, g.ny + 1, g.nz, "diffuseV", [b.v, b.vNext]);
         copy1d(b.uNext, b.u, g.nu, "diffU");
         copy1d(b.vNext, b.v, g.nv, "diffV");
-        flushPass();
-        this.setUniforms(g, h);
-        reopenPass();
       }
       // Nonhydrostatic CPU does not overwrite the boundary faces after the
       // projection. A hard edge write puts divergence back into the wind,
@@ -2007,13 +1910,23 @@ export class WebGPUBackend implements SimBackend {
       const slowDt = this.slowClock;
       this.slowClock = 0;
       flushPass();
-      this.setUniforms(g, h, { slowDt });
+      this.setUniforms(g, h);
+      this.writeBuffer(
+        b.surfUniforms,
+        packSurfaceUniforms(
+          g, surfaceForcing(this.radiation), slowDt,
+          Math.max(0, adv.clearSkyCooling), this.frameU, this.frameV,
+        ),
+      );
       reopenPass();
       dispatch("packWarm", g.n, 1, 1, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack]);
       dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
-      dispatch("slowPhysics", g.nx, g.ny, 1, "slowPhysics", [
-        b.warmPack, b.coldPack, b.colThermo, b.landMask,
-      ]);
+      dispatch("surfaceEnergy", g.nx, g.ny, 1, "surfaceEnergy", [
+        b.warmPack, b.coldPack, b.colThermo, b.landMask, b.ground, b.u, b.v, b.rainAccum,
+      ], this.surfUnifBG!);
+      dispatch("surfaceDrag", g.nx + 1, g.ny + 1, 1, "surfaceDrag", [
+        b.u, b.v, b.ground,
+      ], this.surfUnifBG!);
       dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
     }
     flushPass();

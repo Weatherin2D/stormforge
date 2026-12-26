@@ -63,7 +63,6 @@ export interface SampledCover extends ResolvedCover {
 const TERRAIN_FRACTION = 0.4;
 const OPEN_LEVELS = 8;
 const RELAX_W_S = 60;
-const RELAX_SST_S = 1800;
 
 let editorWater: Float32Array | null = null;
 let drawH: Float32Array | null = null;
@@ -446,7 +445,9 @@ export function coverAlbedo(kind: number, soil: number, veg: number): number {
 /** Smooth water, smoother bare ground, rougher forest. Metres. */
 export function coverRoughness(kind: number, veg: number): number {
   if (kind >= 0.5) return 0.0002;
-  return 0.01 + 0.8 * clamp01(veg);
+  // Sparse grass is a few centimetres; only dense cover reaches forest values.
+  const v = clamp01(veg);
+  return 0.01 + 0.8 * v * v;
 }
 
 export function buildHeights(
@@ -582,7 +583,6 @@ export function relaxFactor(dt: number, tau: number): number {
 }
 
 export const TERRAIN_TAU = RELAX_W_S;
-export const SST_TAU = RELAX_SST_S;
 
 function smooth(num: number, den: number): number {
   const t = num / den;

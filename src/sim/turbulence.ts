@@ -9,11 +9,11 @@ import { getActiveSynoptic } from "./synoptic";
 
 const OMEGA = 7.2921e-5;
 /** Smagorinsky constant — kept modest so thermals are not diffused away. */
-const CS = 0.12;
+export const CS = 0.12;
 /** Scalar Prandtl number (>1 → weaker θ/qv mixing than momentum). */
-const PR = 3;
+export const PR = 3;
 /** Cap on eddy viscosity so a strong updraft cannot self-smother. */
-const NU_CAP_FRAC = 0.08; // × dx²/dt scale applied per call via dt
+export const NU_CAP_FRAC = 0.08; // × dx²/dt scale applied per call via dt
 
 /** Coriolis parameter from latitude (radians north positive). */
 export function coriolisF(latitudeDeg: number, scale = 1): number {

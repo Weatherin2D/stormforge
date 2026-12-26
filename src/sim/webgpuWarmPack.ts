@@ -8,6 +8,8 @@
  * one vec4 per level (p0, exner, rho0, unused).
  */
 
+import { NU_CAP_FRAC, PR } from "./turbulence";
+
 const packedParams = /* wgsl */ `
 struct Params {
   nx: f32, ny: f32, nz: f32,
@@ -17,8 +19,8 @@ struct Params {
   nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
   nxny: f32,
   corA: f32, corB: f32, sponge: f32, qvFloor: f32,
-  profileRate: f32, sunFrac: f32, mixAmt: f32, rim: f32,
-  kFloor: f32, slowDt: f32, swHeat: f32, lwCool: f32,
+  profileRate: f32, sunFrac: f32, nuMom: f32, rim: f32,
+  kFloor: f32, coldPool: f32, nuH: f32, nuV: f32,
   _pad0: f32, _pad1: f32, _pad2: f32, _pad3: f32,
 };
 @group(0) @binding(0) var<uniform> par: Params;
@@ -146,7 +148,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let qs = max(1e-6, mixr(esat(T), p));
     let excess = q - qs;
     if (excess > 0.0) {
-      if (!(c < 1e-6 && excess < 8e-5)) {
+      if (!(c < 1e-6 && excess < 0.003 * qs)) {
         let dqs_dT = (qs * LV) / (461.5 * max(T, 1.0) * max(T, 1.0));
         let dT_dq = (LV / CP) * (th / max(T, 1.0)) * ex;
         let denom = max(0.2, 1.0 + dqs_dT * dT_dq);
@@ -1043,10 +1045,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
+/** Smagorinsky mixing of θ and qv, as applySmagorinsky does on the CPU. */
 export const mixWarmWgsl = /* wgsl */ `
 ${packedParams}
 @group(1) @binding(0) var<storage, read> warm: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read_write> warmOut: array<vec4<f32>>;
+@group(1) @binding(2) var<storage, read> u: array<f32>;
+@group(1) @binding(3) var<storage, read> v: array<f32>;
+@group(1) @binding(4) var<storage, read> w: array<f32>;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -1057,73 +1063,32 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let ny = i32(par.ny);
   let nz = i32(par.nz);
   if (i >= nx || j >= ny || k >= nz) { return; }
-  let cid = i + nx * (j + ny * k);
-  let ip = min(i + 1, nx - 1);
-  let im = max(i - 1, 0);
-  let jp = min(j + 1, ny - 1);
-  let jm = max(j - 1, 0);
+  let nxy = nx * ny;
+  let cid = i + nx * j + nxy * k;
+  let uid = i + (nx + 1) * (j + ny * k);
+  let vid = i + nx * (j + (ny + 1) * k);
+  let du = (u[uid + 1] - u[uid]) * par.invDx;
+  let dv = (v[vid + nx] - v[vid]) * par.invDy;
+  let dw = (w[cid + nxy] - w[cid]) * par.invDz;
+  let strain = sqrt(2.0 * (du * du + dv * dv + dw * dw) + 1e-12);
+  let dMin = min(par.dx, par.dy);
+  let cap = ${NU_CAP_FRAC} * dMin * dMin / max(par.dt, 1e-3);
+  let kh = min(cap, par.nuH * strain) / ${PR.toFixed(1)};
+  let kv = min(cap, par.nuV * strain) / ${PR.toFixed(1)};
   let c = warm[cid];
-  let avg = 0.25 * (
-    warm[ip + nx * (j + ny * k)] + warm[im + nx * (j + ny * k)] +
-    warm[i + nx * (jp + ny * k)] + warm[i + nx * (jm + ny * k)]
-  );
-  let bite = par.mixAmt;
-  warmOut[cid] = c + (avg - c) * bite;
-}
-`;
-
-export const slowPhysicsWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read_write> warm: array<vec4<f32>>;
-@group(1) @binding(1) var<storage, read> cold: array<vec4<f32>>;
-@group(1) @binding(2) var<storage, read> colThermo: array<vec4<f32>>;
-@group(1) @binding(3) var<storage, read> landMask: array<f32>;
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  if (i >= nx || j >= ny) { return; }
-  let dt = par.slowDt;
-  let sun = par.sunFrac;
-  let land = landMask[i + j * nx];
-  var lwp = 0.0;
-  var cloudTop = -1;
-  for (var k: i32 = 0; k < nz; k = k + 1) {
-    let cid = i + nx * (j + ny * k);
-    let ww = warm[cid];
-    let cld = cold[cid];
-    let hyd = ww.z + cld.x + 0.5 * cld.y;
-    if (hyd > 5e-5) {
-      lwp = lwp + hyd * colThermo[k].z * par.dz;
-      cloudTop = k;
-    }
-  }
-  let heat = par.swHeat * sun * land * dt;
-  let cool = par.lwCool * (1.0 - 0.65 * sun) * dt;
-  let kHeat = min(nz - 1, max(1, i32(ceil(800.0 / max(par.dz, 1.0)))));
-  for (var k: i32 = 0; k < kHeat; k = k + 1) {
-    let cid = i + nx * (j + ny * k);
-    var ww = warm[cid];
-    let fade = 1.0 - f32(k) / f32(kHeat);
-    ww.x = ww.x + heat * fade - cool * fade * 0.35;
-    warm[cid] = ww;
-  }
-  if (cloudTop >= 1 && lwp > 1e-4) {
-    let tau = min(8.0, 0.15 * lwp * 1000.0);
-    let coolTop = 0.002 * dt * (1.0 - exp(-tau));
-    for (var dk: i32 = 0; dk <= 3; dk = dk + 1) {
-      let k = cloudTop - dk;
-      if (k < 1) { break; }
-      let cid = i + nx * (j + ny * k);
-      var ww = warm[cid];
-      ww.x = ww.x - coolTop * exp(-f32(dk) * 1.2);
-      warm[cid] = ww;
-    }
-  }
+  let west = warm[select(cid, cid - 1, i > 0)].xy;
+  let east = warm[select(cid, cid + 1, i < nx - 1)].xy;
+  let south = warm[select(cid, cid - nx, j > 0)].xy;
+  let north = warm[select(cid, cid + nx, j < ny - 1)].xy;
+  let below = warm[select(cid, cid - nxy, k > 0)].xy;
+  let above = warm[select(cid, cid + nxy, k < nz - 1)].xy;
+  // Differences, not sums, so f32 keeps its digits.
+  let flux =
+    kh * par.invDx * par.invDx * ((east - c.xy) - (c.xy - west)) +
+    kh * par.invDy * par.invDy * ((north - c.xy) - (c.xy - south)) +
+    kv * par.invDz * par.invDz * ((above - c.xy) - (c.xy - below));
+  let mixed = c.xy + flux * par.dt;
+  warmOut[cid] = vec4<f32>(mixed.x, max(0.0, mixed.y), c.z, c.w);
 }
 `;
 
@@ -1384,319 +1349,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   // nonzero residual at the Jacobi solution and the coarse correction
   // kept adding pressure back into the wind.
   resid[idc] = rhs[idc] - sum + diag * p[idc];
-}
-`;
-
-/**
- * After projection, restore the gentle frontal upglide and pull a phantom
- * draft on a stable frontal column back to that upglide. Matches
- * applyFrontalUpglide + relaxStableDrafts. A real warm core (θ anomaly
- * above 4.5 K) is left alone so the init bubble can still grow.
- */
-export const frontalDraftWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> theta: array<f32>;
-@group(1) @binding(1) var<storage, read> thetaEnv: array<f32>;
-@group(1) @binding(2) var<storage, read_write> w: array<f32>;
-@group(1) @binding(3) var<storage, read> upglideAmp: array<f32>;
-@group(1) @binding(4) var<storage, read> columnStable: array<f32>;
-
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  if (i >= nx || j >= ny) { return; }
-  let ij = i + nx * j;
-  let amp = upglideAmp[ij];
-  if (!(amp > 0.0)) { return; }
-  let stable = columnStable[ij] > 0.5;
-  let nxy = nx * ny;
-  let depth = 2800.0;
-  for (var k: i32 = 1; k < nz; k = k + 1) {
-    let z = f32(k) * par.dz;
-    if (z > 8000.0) { break; }
-    let shape = sin(3.14159265 * min(1.0, z / 6000.0)) * exp(-z / depth);
-    let wid = i + nx * (j + ny * k);
-    if (stable) {
-      let below = ij + (k - 1) * nxy;
-      let above = ij + min(nz - 1, k) * nxy;
-      let anomaly = max(abs(theta[below] - thetaEnv[below]), abs(theta[above] - thetaEnv[above]));
-      // Spare only a real warm-core thermal. A 1–2 K frontal anomaly stays
-      // damped, otherwise the line unlocks into domain-wide convection.
-      if (anomaly <= 4.5) {
-        w[wid] = amp * shape;
-        continue;
-      }
-    }
-    let aim = amp * shape;
-    if (aim < 0.01) { continue; }
-    let wk = w[wid];
-    if (wk < aim && wk > -0.5) {
-      w[wid] = wk + (aim - wk) * 0.2;
-    }
-  }
-}
-`;
-
-/**
- * Bleed convergent wind on stable frontal columns. Each face gathers the
- * correction from the cells on either side, so the write does not race.
- * Matches dampPhantomConvergence on a flat domain.
- */
-export const dampPhantomUWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> u: array<f32>;
-@group(1) @binding(1) var<storage, read> v: array<f32>;
-@group(1) @binding(2) var<storage, read> theta: array<f32>;
-@group(1) @binding(3) var<storage, read> thetaEnv: array<f32>;
-@group(1) @binding(4) var<storage, read> upglideAmp: array<f32>;
-@group(1) @binding(5) var<storage, read> columnStable: array<f32>;
-@group(1) @binding(6) var<storage, read_write> uOut: array<f32>;
-
-fn frontalCell(i: i32, j: i32, nx: i32, ny: i32, nz: i32) -> bool {
-  if (i < 1 || i > nx - 2 || j < 1 || j > ny - 2) { return false; }
-  let ij = i + nx * j;
-  if (columnStable[ij] < 0.5 || !(upglideAmp[ij] > 0.0)) { return false; }
-  let nxy = nx * ny;
-  let kMax = min(nz, 12);
-  var anom = 0.0;
-  for (var k: i32 = 0; k < kMax; k = k + 1) {
-    let d = abs(theta[ij + k * nxy] - thetaEnv[ij + k * nxy]);
-    if (d > anom) { anom = d; }
-  }
-  return anom <= 4.5;
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let face = i32(id.x);
-  let j = i32(id.y);
-  let k = i32(id.z);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  let nu = i32(par.nxPlus1);
-  if (face > nx || j >= ny || k >= nz) { return; }
-  let uid = face + nu * (j + ny * k);
-  var next = u[uid];
-  let bleed = 0.55;
-  // Left cell's right face is this face: subtract adjX.
-  if (frontalCell(face - 1, j, nx, ny, nz)) {
-    let du = (u[face + nu * (j + ny * k)] - u[(face - 1) + nu * (j + ny * k)]) * par.invDx;
-    let dv = (v[(face - 1) + nx * ((j + 1) + ny * k)] - v[(face - 1) + nx * (j + ny * k)]) * par.invDy;
-    let div = du + dv;
-    if (div < -1.0e-5) {
-      let adjX = bleed * 0.5 * div * par.dx;
-      next = next - adjX;
-    }
-  }
-  // Right cell's left face is this face: add adjX.
-  if (frontalCell(face, j, nx, ny, nz)) {
-    let du = (u[(face + 1) + nu * (j + ny * k)] - u[face + nu * (j + ny * k)]) * par.invDx;
-    let dv = (v[face + nx * ((j + 1) + ny * k)] - v[face + nx * (j + ny * k)]) * par.invDy;
-    let div = du + dv;
-    if (div < -1.0e-5) {
-      let adjX = bleed * 0.5 * div * par.dx;
-      next = next + adjX;
-    }
-  }
-  uOut[uid] = next;
-}
-`;
-
-export const dampPhantomVWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> u: array<f32>;
-@group(1) @binding(1) var<storage, read> v: array<f32>;
-@group(1) @binding(2) var<storage, read> theta: array<f32>;
-@group(1) @binding(3) var<storage, read> thetaEnv: array<f32>;
-@group(1) @binding(4) var<storage, read> upglideAmp: array<f32>;
-@group(1) @binding(5) var<storage, read> columnStable: array<f32>;
-@group(1) @binding(6) var<storage, read_write> vOut: array<f32>;
-
-fn frontalCell(i: i32, j: i32, nx: i32, ny: i32, nz: i32) -> bool {
-  if (i < 1 || i > nx - 2 || j < 1 || j > ny - 2) { return false; }
-  let ij = i + nx * j;
-  if (columnStable[ij] < 0.5 || !(upglideAmp[ij] > 0.0)) { return false; }
-  let nxy = nx * ny;
-  let kMax = min(nz, 12);
-  var anom = 0.0;
-  for (var k: i32 = 0; k < kMax; k = k + 1) {
-    let d = abs(theta[ij + k * nxy] - thetaEnv[ij + k * nxy]);
-    if (d > anom) { anom = d; }
-  }
-  return anom <= 4.5;
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let face = i32(id.y);
-  let k = i32(id.z);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  let nv = i32(par.nyPlus1);
-  if (i >= nx || face > ny || k >= nz) { return; }
-  let vid = i + nx * (face + nv * k);
-  var next = v[vid];
-  let bleed = 0.55;
-  if (frontalCell(i, face - 1, nx, ny, nz)) {
-    let du = (u[(i + 1) + (nx + 1) * ((face - 1) + ny * k)] - u[i + (nx + 1) * ((face - 1) + ny * k)]) * par.invDx;
-    let dv = (v[i + nx * (face + nv * k)] - v[i + nx * ((face - 1) + nv * k)]) * par.invDy;
-    let div = du + dv;
-    if (div < -1.0e-5) {
-      let adjY = bleed * 0.5 * div * par.dy;
-      next = next - adjY;
-    }
-  }
-  if (frontalCell(i, face, nx, ny, nz)) {
-    let du = (u[(i + 1) + (nx + 1) * (face + ny * k)] - u[i + (nx + 1) * (face + ny * k)]) * par.invDx;
-    let dv = (v[i + nx * ((face + 1) + nv * k)] - v[i + nx * (face + nv * k)]) * par.invDy;
-    let div = du + dv;
-    if (div < -1.0e-5) {
-      let adjY = bleed * 0.5 * div * par.dy;
-      next = next + adjY;
-    }
-  }
-  vOut[vid] = next;
-}
-`;
-
-/**
- * Hand a one-column spike's excess to the weaker neighbors.
- * mixAmt is the bite. Pads carry eps, flags, and whether this is a w face.
- * Flags: 1 = clamp at zero, 2 = subtract the balanced environment first.
- */
-export const mixSpikeWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> field: array<f32>;
-@group(1) @binding(1) var<storage, read> env: array<f32>;
-@group(1) @binding(2) var<storage, read_write> fieldOut: array<f32>;
-
-fn sampleVal(i: i32, j: i32, k: i32, nx: i32, ny: i32, useEnv: bool) -> f32 {
-  let id = i + nx * (j + ny * k);
-  if (useEnv) { return field[id] - env[id]; }
-  return field[id];
-}
-
-fn isSpike(i: i32, j: i32, k: i32, nx: i32, ny: i32, eps: f32, useEnv: bool) -> bool {
-  let c = sampleVal(i, j, k, nx, ny, useEnv);
-  if (abs(c) < eps) { return false; }
-  var sum = 0.0;
-  var count = 0;
-  var lowN = 0;
-  var extremum = true;
-  for (var dj: i32 = -1; dj <= 1; dj = dj + 1) {
-    let jj = j + dj;
-    if (jj < 0 || jj >= ny) { continue; }
-    for (var di: i32 = -1; di <= 1; di = di + 1) {
-      if (di == 0 && dj == 0) { continue; }
-      let ii = i + di;
-      if (ii < 0 || ii >= nx) { continue; }
-      let v = sampleVal(ii, jj, k, nx, ny, useEnv);
-      sum = sum + v;
-      count = count + 1;
-      if (c > 0.0) {
-        if (v > c) { extremum = false; }
-      } else if (v < c) {
-        extremum = false;
-      }
-      if (abs(v) < abs(c)) { lowN = lowN + 1; }
-    }
-  }
-  if (!extremum || count < 3 || lowN == 0) { return false; }
-  let avg = sum / f32(count);
-  if (abs(c) <= 1.22 * abs(avg)) { return false; }
-  return true;
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
-  let k = i32(id.z);
-  let nx = i32(par.nx);
-  let ny = i32(par.ny);
-  let nz = i32(par.nz);
-  let wFaces = par._pad3 > 0.5;
-  let kMax = select(nz, nz + 1, wFaces);
-  if (i >= nx || j >= ny || k >= kMax) { return; }
-  let idc = i + nx * (j + ny * k);
-  if (wFaces && (k < 1 || k >= nz - 1)) {
-    fieldOut[idc] = field[idc];
-    return;
-  }
-  let eps = par._pad0;
-  let flags = i32(par._pad1);
-  let nonNeg = (flags & 1) != 0;
-  let useEnv = (flags & 2) != 0;
-  let bite = par.mixAmt;
-  var next = sampleVal(i, j, k, nx, ny, useEnv);
-  if (isSpike(i, j, k, nx, ny, eps, useEnv)) {
-    var sum = 0.0;
-    var count = 0;
-    for (var dj: i32 = -1; dj <= 1; dj = dj + 1) {
-      let jj = j + dj;
-      if (jj < 0 || jj >= ny) { continue; }
-      for (var di: i32 = -1; di <= 1; di = di + 1) {
-        if (di == 0 && dj == 0) { continue; }
-        let ii = i + di;
-        if (ii < 0 || ii >= nx) { continue; }
-        sum = sum + sampleVal(ii, jj, k, nx, ny, useEnv);
-        count = count + 1;
-      }
-    }
-    let avg = sum / f32(count);
-    let xfer = bite * (next - avg);
-    next = next - xfer;
-  }
-  // Incoming share from a neighboring spike that counts this cell as low.
-  for (var dj: i32 = -1; dj <= 1; dj = dj + 1) {
-    let jj = j + dj;
-    if (jj < 0 || jj >= ny) { continue; }
-    for (var di: i32 = -1; di <= 1; di = di + 1) {
-      if (di == 0 && dj == 0) { continue; }
-      let ii = i + di;
-      if (ii < 0 || ii >= nx) { continue; }
-      if (!isSpike(ii, jj, k, nx, ny, eps, useEnv)) { continue; }
-      let nc = sampleVal(ii, jj, k, nx, ny, useEnv);
-      let here = sampleVal(i, j, k, nx, ny, useEnv);
-      if (!(abs(here) < abs(nc))) { continue; }
-      // Recompute the neighbor's low-neighbor count and share.
-      var nSum = 0.0;
-      var nCount = 0;
-      var lowN = 0;
-      for (var ndj: i32 = -1; ndj <= 1; ndj = ndj + 1) {
-        let nj = jj + ndj;
-        if (nj < 0 || nj >= ny) { continue; }
-        for (var ndi: i32 = -1; ndi <= 1; ndi = ndi + 1) {
-          if (ndi == 0 && ndj == 0) { continue; }
-          let ni = ii + ndi;
-          if (ni < 0 || ni >= nx) { continue; }
-          let nv = sampleVal(ni, nj, k, nx, ny, useEnv);
-          nSum = nSum + nv;
-          nCount = nCount + 1;
-          if (abs(nv) < abs(nc)) { lowN = lowN + 1; }
-        }
-      }
-      if (lowN == 0 || nCount < 3) { continue; }
-      let navg = nSum / f32(nCount);
-      let xfer = bite * (nc - navg);
-      next = next + xfer / f32(lowN);
-    }
-  }
-  if (nonNeg && !useEnv && next < 0.0) { next = 0.0; }
-  if (useEnv) {
-    var v = env[idc] + next;
-    if (nonNeg && v < 0.0) { v = 0.0; }
-    fieldOut[idc] = v;
-  } else {
-    fieldOut[idc] = next;
-  }
 }
 `;
 

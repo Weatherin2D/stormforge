@@ -1,0 +1,95 @@
+/**
+ * The GPU surface energy balance must match the CPU one: same ground
+ * temperature, heat and vapour flux, drag, and boundary-layer depth, by
+ * day and by night. Runs in Electron (npm run
+ * smoke-webgpu-surface).
+ */
+import { Grid3D } from "../src/sim/Grid3D";
+import type { SimFields } from "../src/sim/types";
+import { FluidSolver } from "../src/sim/FluidSolver";
+import { WebGPUBackend } from "../src/sim/WebGPUBackend";
+import { GROUND_STRIDE } from "../src/sim/surfaceEnergyWgsl";
+import { defaultSounding } from "../src/sim/thermo";
+
+function fail(msg: string): never {
+  console.error(`FAIL: ${msg}`);
+  throw new Error(msg);
+}
+
+const g = new Grid3D({
+  nx: 16, ny: 16, nz: 40, zTop: 12000, xExtent: 32000, yExtent: 32000,
+});
+const opts = {
+  bubbleStrength: 0,
+  synoptic: {
+    marine: true, latitudeDeg: 35, enabled: true, jetstream: false,
+    fronts: [], centers: [],
+  },
+};
+
+const wind = (f: SimFields, s: number) => {
+  const i = s % g.nx;
+  const j = (s - i) / g.nx;
+  return Math.hypot(
+    0.5 * (f.u[g.uIdx(i, j, 0)] + f.u[g.uIdx(i + 1, j, 0)]),
+    0.5 * (f.v[g.vIdx(i, j, 0)] + f.v[g.vIdx(i, j + 1, 0)]),
+  );
+};
+
+const gpu = new WebGPUBackend();
+await gpu.whenReady();
+if (!gpu.available) fail(`WebGPU unavailable (${gpu.initFailure ?? "unknown"})`);
+
+const bad: string[] = [];
+for (const hour of [12, 23]) {
+  // The CPU rebuild reseeds the ground mottling; the GPU then reuses it.
+  const cpu = new FluidSolver(g);
+  const rad = { latitudeDeg: 35, month: 7, solarHour: hour };
+  cpu.rebuild(g, defaultSounding(12000, 41), opts);
+  cpu.setRadiation(rad);
+  gpu.rebuild(g, defaultSounding(12000, 41), opts);
+  await gpu.whenShadersReady();
+  gpu.setRadiation(rad);
+  // One step from identical air isolates the ground code. After half an hour
+  // the wind solvers have drifted apart too, so the limits are wider.
+  let done = 0;
+  for (const [steps, slack] of [[1, 1], [15, 5]]) {
+    for (; done < steps; done++) {
+      cpu.step(120);
+      await gpu.step(120);
+    }
+  const errs = gpu.validationErrors();
+  if (errs.length) fail(errs[0]);
+  const G = await gpu.readGround();
+  await gpu.syncFields();
+  const st = cpu.surfaceState!;
+  const cols = g.nx * g.ny;
+  const rows: [string, (s: number) => number, (s: number) => number, number][] = [
+    ["skin temperature K", (s) => st.ts[s], (s) => G[s * GROUND_STRIDE], 0.3],
+    ["sensible heat W/m2", (s) => st.sh[s], (s) => G[s * GROUND_STRIDE + 4], 6],
+    ["latent heat W/m2", (s) => st.lh[s], (s) => G[s * GROUND_STRIDE + 7], 6],
+    ["drag mm/s", (s) => st.cdU[s] * 1000, (s) => G[s * GROUND_STRIDE + 6] * 1000, 1],
+    ["mixed layer m", (s) => st.zi[s], (s) => G[s * GROUND_STRIDE + 5], 60],
+    ["surface vapour g/kg", (s) => cpu.fields.qv[s] * 1000, (s) => gpu.fields.qv[s] * 1000, 0.25],
+    ["surface wind m/s", (s) => wind(cpu.fields, s), (s) => wind(gpu.fields, s), 0.3],
+    ["surface air theta K", (s) => cpu.fields.theta[s], (s) => gpu.fields.theta[s], 0.12],
+  ];
+  for (const [name, a, b, tol] of rows) {
+    let err = 0;
+    let ma = 0;
+    let mb = 0;
+    for (let s = 0; s < cols; s++) {
+      if (!Number.isFinite(b(s))) fail(`${name} is not finite`);
+      err += Math.abs(a(s) - b(s)) / cols;
+      ma += a(s) / cols;
+      mb += b(s) / cols;
+    }
+    console.log(
+      `${hour}h +${steps * 2}min ${name}: CPU ${ma.toFixed(2)} GPU ${mb.toFixed(2)} mean error ${err.toFixed(2)} (limit ${(tol * slack).toFixed(2)})`,
+    );
+    if (err > tol * slack) bad.push(`${hour}h +${steps * 2}min ${name} differs by ${err.toFixed(2)}`);
+  }
+  }
+}
+if (bad.length) fail(bad.join("; "));
+console.log("OK");

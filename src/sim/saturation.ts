@@ -17,6 +17,9 @@ import {
   saturatedEvapLimit,
 } from "./thermo";
 
+/** Supersaturation at which typical cloud nuclei turn into droplets. */
+export const ACTIVATION = 0.003;
+
 /**
  * Adjust one cell toward liquid saturation.
  * `dt` rate-limits clear-air condensation so multi-second hydrostatic
@@ -39,8 +42,8 @@ export function adjustCellSaturation(
   const excess = q - qs;
 
   if (excess > 0) {
-    // Ignore tiny supersaturation in clear air — numerical / profile noise.
-    if (c < 1e-6 && excess < 8e-5) {
+    // Clear air stays clear until droplets activate, near 100.3 % humidity.
+    if (c < 1e-6 && excess < ACTIVATION * qs) {
       return { theta: th, qv: q, qc: c };
     }
     // One Newton step: condensation heats and raises qs.

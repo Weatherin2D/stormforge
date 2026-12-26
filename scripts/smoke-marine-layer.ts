@@ -1,6 +1,8 @@
 /**
- * Cool water + moist BL + gray longwave / K-profile should produce cloud
- * near the inversion without a marine-stratus seeder.
+ * Marine stratus with no seeder. Air is well mixed under an inversion and just
+ * short of saturation at the top, as in a real marine layer. A sea a few
+ * degrees warmer than the air must moisten it into a cloud deck below the
+ * inversion. The same air over a colder sea must stay clearer.
  */
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
@@ -8,85 +10,80 @@ import { SURFACE_N } from "../src/sim/surface";
 import { defaultSounding } from "../src/sim/thermo";
 
 const g = new Grid3D({
-  nx: 24,
-  ny: 24,
+  nx: 12,
+  ny: 12,
   nz: 28,
   zTop: 4000,
   xExtent: 48000,
   yExtent: 48000,
 });
 
-// Entirely ocean surface, cool SST.
-const water = new Float32Array(SURFACE_N * SURFACE_N);
-const kind = new Float32Array(SURFACE_N * SURFACE_N);
-const waterTemp = new Float32Array(SURFACE_N * SURFACE_N);
-water.fill(1);
-kind.fill(2);
-waterTemp.fill(14);
-
+const INVERSION = 800;
 const sounding = defaultSounding(4000, 28);
-// Stable cool moist BL with an inversion.
 for (const lvl of sounding) {
-  if (lvl.z < 800) {
-    lvl.T = 285 - 0.003 * lvl.z;
-    lvl.Td = lvl.T - 1.5;
-  } else if (lvl.z < 1200) {
-    lvl.T = 286 + 0.01 * (lvl.z - 800);
-    lvl.Td = 280;
+  if (lvl.z < INVERSION) {
+    lvl.T = 286 - 0.0106 * lvl.z;
+    lvl.Td = 280.4 - 0.0019 * lvl.z;
+  } else if (lvl.z < 1500) {
+    lvl.T = 284 + 0.004 * (lvl.z - INVERSION);
+    lvl.Td = 270;
   }
 }
 
-const s = new FluidSolver(g);
-s.setRadiation({
-  enabled: true,
-  latitudeDeg: 35,
-  month: 6,
-  solarHour: 6,
-  diurnalSpeed: 15,
-});
-s.rebuild(g, sounding, {
-  bubbleStrength: 0,
-  synoptic: {
-    marine: true,
-    latitudeDeg: 35,
-    enabled: true,
-    jetstream: false,
-    fronts: [],
-    centers: [],
-  },
-  surface: { water, kind, waterTemp, sstC: 14 },
-});
-
-for (let i = 0; i < 120; i++) s.step(30);
-
-const f = s.fields;
-let cloudNearInv = 0;
-let cloudHigh = 0;
-const kInv = Math.floor(1000 / g.dz);
-for (let j = 0; j < g.ny; j++) {
-  for (let i = 0; i < g.nx; i++) {
-    for (let k = 0; k < g.nz; k++) {
-      const qc = f.qc[g.idx(i, j, k)];
-      if (k >= kInv - 2 && k <= kInv + 4) cloudNearInv = Math.max(cloudNearInv, qc);
-      if (k > kInv + 8) cloudHigh = Math.max(cloudHigh, qc);
-    }
-  }
-}
-const st = s.cloudRainStats();
-console.log(
-  JSON.stringify(
-    {
-      cloudNearInv: +cloudNearInv.toFixed(6),
-      cloudHigh: +cloudHigh.toFixed(6),
-      cloudMax: +st.cloudMax.toFixed(6),
+function run(sstC: number) {
+  const n = SURFACE_N * SURFACE_N;
+  const s = new FluidSolver(g);
+  s.setRadiation({
+    enabled: true, latitudeDeg: 35, month: 6, solarHour: 1, diurnalSpeed: 1,
+  });
+  // Pattern off: it would chill the air over any painted sea by itself.
+  s.rebuild(g, sounding, {
+    bubbleStrength: 0,
+    synoptic: {
+      marine: false, latitudeDeg: 35, enabled: false, jetstream: false,
+      fronts: [], centers: [],
     },
-    null,
-    2,
-  ),
-);
+    surface: {
+      water: new Float32Array(n).fill(1),
+      kind: new Float32Array(n).fill(2),
+      waterTemp: new Float32Array(n).fill(sstC),
+      sstC,
+    },
+  });
+  for (let i = 0; i < 120; i++) s.step(60);
+  const f = s.fields;
+  const cols = g.nx * g.ny;
+  let deck = 0;
+  let above = 0;
+  let max = 0;
+  for (let c = 0; c < cols; c++) {
+    let path = 0;
+    for (let k = 0; k < g.nz; k++) {
+      const qc = f.qc[c + k * cols];
+      const z = (k + 0.5) * g.dz;
+      if (z < INVERSION + 2 * g.dz) path += qc * f.rho0[k] * g.dz * 1000;
+      else above = Math.max(above, qc);
+      max = Math.max(max, qc);
+    }
+    deck += path / cols;
+  }
+  const st = s.surfaceState!;
+  const mean = (a: Float32Array) => a.reduce((x, y) => x + y, 0) / cols;
+  const r = { sstC, waterPath: deck, above, max, heat: mean(st.sh), evap: mean(st.lh) };
+  console.log(
+    `sea ${sstC} C: cloud water ${deck.toFixed(1)} g/m2, max ${(max * 1000).toFixed(3)} g/kg, above inversion ${(above * 1000).toFixed(3)} g/kg, heat ${r.heat.toFixed(1)} evaporation ${r.evap.toFixed(1)} W/m2`,
+  );
+  return r;
+}
 
-if (cloudNearInv <= 1e-5 && st.cloudMax <= 1e-5) {
-  console.error("FAIL: no marine-layer cloud near the inversion");
+const warm = run(17);
+const cold = run(8);
+function check(ok: boolean, msg: string): void {
+  if (ok) return;
+  console.error(`FAIL: ${msg}`);
   process.exit(2);
 }
+check(warm.waterPath > 2 && warm.max > 1e-5, "no marine-layer cloud below the inversion");
+check(warm.above < 1e-5, "cloud above the inversion");
+check(cold.waterPath < 0.7 * warm.waterPath, "a colder sea makes as much cloud");
 console.log("OK");

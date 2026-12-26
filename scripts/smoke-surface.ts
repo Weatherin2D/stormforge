@@ -184,17 +184,27 @@ waters.rebuild(waterGrid, defaultSounding(zTop, 21), {
 for (let n = 0; n < 220; n++) waters.step(2);
 const oceanTh = waters.fields.theta[waterGrid.idx(2, 4, 0)];
 const lakeTh = waters.fields.theta[waterGrid.idx(waterGrid.nx - 3, 4, 0)];
-if (!(oceanTh < lakeTh - 1.5)) {
-  fail(`cold ocean ${oceanTh.toFixed(2)} vs warm lake ${lakeTh.toFixed(2)}`);
+// Seven minutes is too short for a sea to change the air much, so check what
+// drives it: a cold sea takes heat from the air, a warm lake gives it vapour.
+const wet = waters.surfaceState!;
+const oceanS = 2 + 4 * waterGrid.nx;
+const lakeS = waterGrid.nx - 3 + 4 * waterGrid.nx;
+if (
+  !(oceanTh < lakeTh - 1) || !(wet.sh[oceanS] < -2) ||
+  !(wet.sh[lakeS] > wet.sh[oceanS] + 2) || !(wet.lh[lakeS] > wet.lh[oceanS] + 10)
+) {
+  fail(
+    `cold ocean ${oceanTh.toFixed(2)} K (heat ${wet.sh[oceanS].toFixed(1)}, vapour ${wet.lh[oceanS].toFixed(1)} W/m2) vs warm lake ${lakeTh.toFixed(2)} K (heat ${wet.sh[lakeS].toFixed(1)}, vapour ${wet.lh[lakeS].toFixed(1)} W/m2)`,
+  );
 }
 
 const soil = new Float32Array(cells);
-const veg = new Float32Array(cells);
+// Same plants everywhere, so only the soil water differs.
+const veg = new Float32Array(cells).fill(0.4);
 for (let j = 0; j < SURFACE_N; j++) {
   for (let i = Math.floor(SURFACE_N / 2); i < SURFACE_N; i++) {
     const s = i + SURFACE_N * j;
     soil[s] = 0.9;
-    veg[s] = 1;
   }
 }
 const landGrid = new Grid3D({
@@ -225,12 +235,18 @@ const dryQ = land.fields.qv[landGrid.idx(dryI, dryJ, 0)];
 const wetQ = land.fields.qv[landGrid.idx(wetI, dryJ, 0)];
 const dryHeat = dryTh - dry0;
 const wetHeat = wetTh - wet0;
-if (!(wetQ > dryQ + 0.0004) || !(wetHeat < dryHeat - 0.3)) {
+const cover = land.surfaceState!;
+const dryS = dryI + dryJ * landGrid.nx;
+const wetS = wetI + dryJ * landGrid.nx;
+if (
+  !(wetQ - wetQ0 > dryQ - dryQ0) || !(wetHeat < dryHeat) ||
+  !(cover.sh[dryS] > cover.sh[wetS] + 80) || !(cover.lh[wetS] > cover.lh[dryS] + 80)
+) {
   fail(
-    `cover heat dry ${dryHeat.toFixed(2)} wet ${wetHeat.toFixed(2)} q dry ${dryQ.toExponential(2)} wet ${wetQ.toExponential(2)} (start ${dryQ0.toExponential(2)} ${wetQ0.toExponential(2)})`,
+    `flux dry ${cover.sh[dryS].toFixed(0)}/${cover.lh[dryS].toFixed(0)} wet ${cover.sh[wetS].toFixed(0)}/${cover.lh[wetS].toFixed(0)} W/m2, cover heat dry ${dryHeat.toFixed(2)} wet ${wetHeat.toFixed(2)} q dry ${dryQ.toExponential(2)} wet ${wetQ.toExponential(2)} (start ${dryQ0.toExponential(2)} ${wetQ0.toExponential(2)})`,
   );
 }
 
 console.log(
-  `OK surface: ridge west ${west.toFixed(2)} east ${east.toFixed(2)} m/s, sea cooler by ${(landTh - seaTh).toFixed(1)} K and RH ${(seaRh * 100).toFixed(0)}%, nest boundary ${worst.toFixed(2)} K, ocean colder than lake by ${(lakeTh - oceanTh).toFixed(1)} K, forest heats ${wetHeat.toFixed(2)} K vs bare ${dryHeat.toFixed(2)} K`,
+  `OK surface: ridge west ${west.toFixed(2)} east ${east.toFixed(2)} m/s, sea cooler by ${(landTh - seaTh).toFixed(1)} K and RH ${(seaRh * 100).toFixed(0)}%, nest boundary ${worst.toFixed(2)} K, ocean colder than lake by ${(lakeTh - oceanTh).toFixed(1)} K, wet soil heats ${wetHeat.toFixed(2)} K vs dry ${dryHeat.toFixed(2)} K`,
 );
