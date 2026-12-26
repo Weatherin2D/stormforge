@@ -32,6 +32,7 @@
     "smoke-supercell-env": "tsx scripts/smoke-supercell-env.ts",
     "smoke-marine-layer": "tsx scripts/smoke-marine-layer.ts",
     "smoke-map-products": "tsx scripts/smoke-map-products.ts",
+    "smoke-map-legends": "tsx scripts/smoke-map-legends.ts",
     "smoke-inspect": "tsx scripts/smoke-inspect.ts",
     "smoke-surface": "tsx scripts/smoke-surface.ts",
     "smoke-surface-energy": "tsx scripts/smoke-surface-energy.ts",

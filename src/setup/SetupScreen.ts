@@ -142,164 +142,142 @@ export class SetupScreen {
     this.root.id = "setup-screen";
     this.root.className = "screen active";
     this.root.innerHTML = `
-      <div class="setup-workspace">
-        <header class="setup-header sf-toolbar">
-          <span class="sf-brand-mark">Stormforge</span>
-          <label class="setup-name-field">
-            Run name
-            <input id="sf-name" type="text" value="Stormforge Run" maxlength="64" />
+      <header class="setup-bar">
+        <span class="wordmark">Stormforge</span>
+        <label class="setup-bar__name">
+          <span class="sr-only">Run name</span>
+          <input id="sf-name" type="text" value="Stormforge Run" maxlength="64" title="Run name" />
+        </label>
+        <nav class="seg setup-tabs" role="tablist" aria-label="Setup sections">
+          <button type="button" role="tab" id="sf-tab-sounding" data-tab="sf-sec-sounding" aria-controls="sf-sec-sounding">Sounding</button>
+          <button type="button" role="tab" id="sf-tab-fronts" data-tab="sf-sec-fronts" aria-controls="sf-sec-fronts">Fronts</button>
+          <button type="button" role="tab" id="sf-tab-land" data-tab="sf-sec-land" aria-controls="sf-sec-land">Land and water</button>
+        </nav>
+        <div class="setup-bar__actions">
+          <button type="button" id="sf-save" title="Save sounding, fronts, land maps, and settings to a .sfz file">Save</button>
+          <label class="file-btn" title="Open a .sfz save (weather, terrain, and settings)">
+            Open
+            <input id="sf-load" type="file" accept=".sfz,.json" hidden />
           </label>
-          <fieldset class="run-mode-pills">
-            <legend class="sr-only">Mode</legend>
-            <label class="run-mode-pill">
-              <input type="radio" name="sf-runmode" value="live" checked />
-              <span>Live</span>
-            </label>
-            <label class="run-mode-pill">
-              <input type="radio" name="sf-runmode" value="batch" />
-              <span>Batch</span>
-            </label>
-          </fieldset>
-          <div class="sf-toolbar-spacer"></div>
-          <div class="setup-header-actions">
-            <button type="button" id="sf-save" title="Save sounding, fronts, land maps, and settings to a .sfz file">Save</button>
-            <label class="file-btn" title="Import a .sfz save (weather, terrain, and settings)">
-              Import
-              <input id="sf-load" type="file" accept=".sfz,.json" hidden />
-            </label>
-            <button class="primary" id="sf-start">Start simulation</button>
-          </div>
-        </header>
-        <p class="hint setup-header-hint" id="sf-start-hint">Edit the sounding, then start</p>
-        <p class="hint" id="sf-save-msg" hidden></p>
-
-        <div class="setup-shell">
-          <div class="setup-card setup-main">
-            <div class="fields">
-              <div class="setup-group">
-                <p class="setup-group-title">Domain</p>
-                <div class="field-row">
-                  <label>
-                    Scale preset
-                    <select id="sf-scale">
-                      <option value="sandbox">Sandbox (64 km)</option>
-                      <option value="mesoscale">Mesoscale (200 km)</option>
-                      <option value="continental">Continental (10,000 km)</option>
-                      <option value="custom">Custom</option>
-                    </select>
-                  </label>
-                </div>
-                <label>
-                  Domain size X (km)
-                  <input id="sf-extentx" type="range" min="0" max="1000" step="1" value="194" />
-                  <span class="hint"><span id="sf-extentx-val">64</span> km east-west</span>
-                </label>
-                <label>
-                  Domain size Y (km)
-                  <input id="sf-extenty" type="range" min="0" max="1000" step="1" value="194" />
-                  <span class="hint"><span id="sf-extenty-val">64</span> km south-north</span>
-                </label>
-                <label class="check-inline">
-                  <input id="sf-lock-square" type="checkbox" checked />
-                  Lock square domain (X = Y)
-                </label>
-                <p class="hint" id="sf-scale-hint">Scale sets physical size. Resolution sets cell count. Live physics runs on CPU.</p>
-
-                <div id="sf-batch-fields" class="batch-fields hidden">
-                  <div class="field-row">
-                    <label>
-                      Duration (sim s)
-                      <input id="sf-duration" type="number" min="30" max="7200" step="30" value="300" />
-                    </label>
-                    <label>
-                      Output every (s)
-                      <input id="sf-outint" type="number" min="1" max="120" step="1" value="5" />
-                    </label>
-                    <label>
-                      Step dt (s)
-                      <input id="sf-batchdt" type="number" min="0.5" max="600" step="0.5" value="${BATCH_FIXED_DT}" disabled />
-                    </label>
-                  </div>
-                  <p class="hint" id="sf-batch-hint">~120 frames · ~75 MB</p>
-                </div>
-
-                <div class="field-row">
-                  <label>
-                    Resolution X
-                    <input id="sf-nx" type="number" min="16" max="512" step="8" value="64" />
-                  </label>
-                  <label>
-                    Resolution Y
-                    <input id="sf-ny" type="number" min="16" max="512" step="8" value="64" />
-                  </label>
-                  <label>
-                    Resolution Z
-                    <input id="sf-nz" type="number" min="16" max="96" step="4" value="40" />
-                  </label>
-                </div>
-                <p class="hint" id="sf-domain-hint">Domain ~64x64x12 km · dx~1 km</p>
-                <label>
-                  Domain altitude (m)
-                  <input id="sf-ztop" type="range" min="5000" max="24000" step="500" value="12000" />
-                  <span class="hint"><span id="sf-ztop-val">12000</span> m</span>
-                </label>
-                <label>
-                  Warm bubble (K)
-                  <input id="sf-bubble" type="range" min="0" max="8" step="0.25" value="3" />
-                  <span class="hint"><span id="sf-bubble-val">3.0</span> K at center</span>
-                </label>
-                <label class="check-inline">
-                  <input id="sf-hydrostatic" type="checkbox" />
-                  Hydrostatic balance (recommended when dx &gt; 5 km)
-                </label>
-              </div>
-
-              <div class="setup-group">
-                <p class="setup-group-title">Sun</p>
-                <div class="field-row">
-                  <label>
-                    Latitude
-                    <input id="sf-lat" type="range" min="-60" max="60" step="1" value="-34" />
-                    <span class="hint"><span id="sf-lat-val">-34</span>°</span>
-                  </label>
-                  <label>
-                    Month
-                    <input id="sf-month" type="range" min="1" max="12" step="1" value="11" />
-                    <span class="hint"><span id="sf-month-val">Nov</span></span>
-                  </label>
-                  <label>
-                    Start hour
-                    <input id="sf-hour" type="range" min="0" max="23.75" step="0.25" value="15" />
-                    <span class="hint"><span id="sf-hour-val">15:00</span></span>
-                  </label>
-                </div>
-                <p class="hint sun-hint">Sun heats the near-surface by day; IR cools at night.</p>
-              </div>
-            </div>
-            <div id="sf-perf-warn" class="perf-warn"></div>
-          </div>
-
-          <aside class="setup-card setup-sounding">
-            <div class="setup-jump" role="navigation" aria-label="Setup sections">
-              <button type="button" data-jump="sf-sec-sounding">Sounding</button>
-              <button type="button" data-jump="sf-sec-fronts">Fronts</button>
-              <button type="button" data-jump="sf-sec-land">Land &amp; water</button>
-            </div>
-            <section id="sf-sec-sounding">
-              <h2>Sounding</h2>
-              <p class="hint setup-sounding-desc">
-                Drag temperature and dewpoint, or hodograph tips. This profile starts the domain.
-                After the run begins, applying a sounding updates only the selected edges.
-              </p>
-              ${soundingFeedMarkup("sf")}
-              <div id="sf-creator-host"></div>
-            </section>
-            <section id="sf-sec-fronts" class="fronts-embedded-host">
-              <h2>Fronts</h2>
-            </section>
-            <section id="sf-sec-land" class="terrain-host"></section>
-          </aside>
+          <button type="button" class="primary" id="sf-start">Start simulation</button>
         </div>
+      </header>
+
+      <div class="setup-body">
+        <aside class="setup-side" aria-label="Run settings">
+          <p class="hint" id="sf-save-msg" hidden></p>
+          <div id="sf-perf-warn" class="perf-warn"></div>
+
+          <section class="setup-group">
+            <h2>Area</h2>
+            <div class="seg seg--fill" id="sf-scale-buttons" role="group" aria-label="Area size">
+              <button type="button" data-scale="sandbox" title="One storm, 64 km across">64 km</button>
+              <button type="button" data-scale="mesoscale" title="A line or cluster of storms, 200 km across">200 km</button>
+              <button type="button" data-scale="continental" title="Highs, lows, and fronts, 10,000 km across">10,000 km</button>
+              <button type="button" data-scale="custom" title="Set your own size below">Custom</button>
+            </div>
+            <select id="sf-scale" hidden aria-hidden="true" tabindex="-1">
+              <option value="sandbox">Sandbox (64 km)</option>
+              <option value="mesoscale">Mesoscale (200 km)</option>
+              <option value="continental">Continental (10,000 km)</option>
+              <option value="custom">Custom</option>
+            </select>
+                <label class="slide">
+                  <span class="slide__name">East to west</span>
+                  <span class="slide__val"><span id="sf-extentx-val">64</span> km</span>
+                  <input id="sf-extentx" type="range" min="0" max="1000" step="1" value="194" />
+                </label>
+                <label class="slide">
+                  <span class="slide__name">South to north</span>
+                  <span class="slide__val"><span id="sf-extenty-val">64</span> km</span>
+                  <input id="sf-extenty" type="range" min="0" max="1000" step="1" value="194" />
+                </label>
+            <label class="check-inline">
+              <input id="sf-lock-square" type="checkbox" checked />
+              Keep it square
+            </label>
+                <label class="slide">
+                  <span class="slide__name">Height</span>
+                  <span class="slide__val"><span id="sf-ztop-val">12000</span> m</span>
+                  <input id="sf-ztop" type="range" min="5000" max="24000" step="500" value="12000" />
+                </label>
+            <div class="cells-row">
+              <span class="slide__name">Cells</span>
+              <label><span>X</span><input id="sf-nx" type="number" min="16" max="512" step="8" value="64" /></label>
+              <label><span>Y</span><input id="sf-ny" type="number" min="16" max="512" step="8" value="64" /></label>
+              <label><span>Z</span><input id="sf-nz" type="number" min="16" max="96" step="4" value="40" /></label>
+            </div>
+            <p class="hint" id="sf-domain-hint"></p>
+            <label class="check-inline" title="Recommended when cells are wider than 5 km">
+              <input id="sf-hydrostatic" type="checkbox" />
+              Hydrostatic balance, for cells over 5 km
+            </label>
+          </section>
+
+          <section class="setup-group">
+            <h2>First storm</h2>
+                <label class="slide" title="A pocket of warm air in the middle that starts the first storm">
+                  <span class="slide__name">Warm bubble</span>
+                  <span class="slide__val"><span id="sf-bubble-val">3.0</span> K</span>
+                  <input id="sf-bubble" type="range" min="0" max="8" step="0.25" value="3" />
+                </label>
+          </section>
+
+          <section class="setup-group">
+            <h2>Sun and season</h2>
+                <label class="slide" title="Negative is south of the equator">
+                  <span class="slide__name">Latitude</span>
+                  <span class="slide__val"><span id="sf-lat-val">-34</span>°</span>
+                  <input id="sf-lat" type="range" min="-60" max="60" step="1" value="-34" />
+                </label>
+                <label class="slide">
+                  <span class="slide__name">Month</span>
+                  <span class="slide__val"><span id="sf-month-val">Nov</span></span>
+                  <input id="sf-month" type="range" min="1" max="12" step="1" value="11" />
+                </label>
+                <label class="slide">
+                  <span class="slide__name">Start time</span>
+                  <span class="slide__val"><span id="sf-hour-val">15:00</span> local</span>
+                  <input id="sf-hour" type="range" min="0" max="23.75" step="0.25" value="15" />
+                </label>
+          </section>
+
+          <section class="setup-group">
+            <h2>How to run</h2>
+            <fieldset class="seg seg--fill run-mode">
+              <legend class="sr-only">Mode</legend>
+              <label><input type="radio" name="sf-runmode" value="live" checked /><span>Live</span></label>
+              <label><input type="radio" name="sf-runmode" value="batch" /><span>Record, then review</span></label>
+            </fieldset>
+            <p class="hint" id="sf-start-hint"></p>
+            <div id="sf-batch-fields" class="batch-fields hidden">
+              <div class="field-row">
+                <label>
+                  Length (s)
+                  <input id="sf-duration" type="number" min="30" max="7200" step="30" value="300" />
+                </label>
+                <label>
+                  Save every (s)
+                  <input id="sf-outint" type="number" min="1" max="120" step="1" value="5" />
+                </label>
+                <label>
+                  Step (s)
+                  <input id="sf-batchdt" type="number" min="0.5" max="600" step="0.5" value="${BATCH_FIXED_DT}" disabled />
+                </label>
+              </div>
+              <p class="hint" id="sf-batch-hint">~120 frames · ~75 MB</p>
+            </div>
+          </section>
+        </aside>
+
+        <main class="setup-work">
+          <section id="sf-sec-sounding" role="tabpanel" aria-labelledby="sf-tab-sounding">
+            <div id="sf-creator-host"></div>
+            ${soundingFeedMarkup("sf")}
+          </section>
+          <section id="sf-sec-fronts" class="fronts-embedded-host" role="tabpanel" aria-labelledby="sf-tab-fronts"></section>
+          <section id="sf-sec-land" class="terrain-host" role="tabpanel" aria-labelledby="sf-tab-land"></section>
+        </main>
       </div>
     `;
 
@@ -308,17 +286,17 @@ export class SetupScreen {
     this.terrain = new TerrainEditor();
     this.root.querySelector("#sf-sec-fronts")!.append(this.fronts.root);
     this.root.querySelector("#sf-sec-land")!.append(this.terrain.root);
-    this.root.querySelector(".setup-jump")!.addEventListener("click", (e) => {
-      const btn = (e.target as HTMLElement).closest("button[data-jump]") as HTMLButtonElement | null;
-      if (!btn?.dataset.jump) return;
-      const card = this.root.querySelector(".setup-sounding") as HTMLElement | null;
-      const target = this.root.querySelector("#" + btn.dataset.jump) as HTMLElement | null;
-      const jump = this.root.querySelector(".setup-jump") as HTMLElement | null;
-      if (!card || !target) return;
-      card.scrollTo({
-        top: Math.max(0, target.offsetTop - (jump?.offsetHeight ?? 0) - 10),
-        behavior: "smooth",
-      });
+    this.root.querySelector(".setup-tabs")!.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest("button[data-tab]") as HTMLButtonElement | null;
+      if (btn?.dataset.tab) this.showTab(btn.dataset.tab);
+    });
+    this.showTab("sf-sec-sounding");
+    const scaleSelect = this.root.querySelector("#sf-scale") as HTMLSelectElement;
+    this.root.querySelector("#sf-scale-buttons")!.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest("button[data-scale]") as HTMLButtonElement | null;
+      if (!btn?.dataset.scale) return;
+      scaleSelect.value = btn.dataset.scale;
+      scaleSelect.dispatchEvent(new Event("input"));
     });
     this.fronts.onMarine = (on) => {
       if (on) this.terrain.paintSoutheast();
@@ -515,6 +493,24 @@ export class SetupScreen {
         this.fronts.resize();
         this.terrain.resize();
       });
+    });
+  }
+
+  /** One editor at a time, each with the whole work area. */
+  private showTab(id: string): void {
+    for (const btn of this.root.querySelectorAll<HTMLElement>(".setup-tabs button")) {
+      const on = btn.dataset.tab === id;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", String(on));
+    }
+    for (const panel of this.root.querySelectorAll<HTMLElement>(".setup-work > section")) {
+      panel.classList.toggle("hidden", panel.id !== id);
+    }
+    // Canvases measure themselves, so they can only be drawn once shown.
+    requestAnimationFrame(() => {
+      this.creator?.resize();
+      this.fronts.resize();
+      this.terrain.resize();
     });
   }
 
@@ -778,12 +774,12 @@ export class SetupScreen {
     ) as HTMLButtonElement | null;
     const hint = this.root.querySelector("#sf-start-hint") as HTMLElement | null;
     if (startBtn) {
-      startBtn.textContent = batch ? "Run & review" : "Start simulation";
+      startBtn.textContent = batch ? "Record run" : "Start simulation";
     }
     if (hint) {
       hint.textContent = batch
-        ? "Uses the sounding beside this panel, then records for review"
-        : "Uses the sounding beside this panel — you can keep editing after start";
+        ? "Simulates the full length first, then plays it back. Maps show reflectivity only."
+        : "Runs as you watch. You can keep editing the sounding and fronts.";
     }
     this.updateWarn();
   }
@@ -853,6 +849,10 @@ export class SetupScreen {
 
   private updateWarn(): void {
     const v = this.readValues();
+    for (const btn of this.root.querySelectorAll<HTMLElement>("#sf-scale-buttons button")) {
+      btn.classList.toggle("active", btn.dataset.scale === v.scale);
+      btn.setAttribute("aria-pressed", String(btn.dataset.scale === v.scale));
+    }
     const grid = this.gridFromValues(v);
     const hint = this.root.querySelector("#sf-domain-hint") as HTMLElement | null;
     if (hint) {
@@ -867,7 +867,7 @@ export class SetupScreen {
         : `${Math.round(grid.dy)} m`;
       const dz = Math.round(grid.dz);
       hint.textContent =
-        `Domain ${xKm}×${yKm}×${zKm} km · Δx≈${dx} · Δy≈${dy} · Δz≈${dz} m · ${grid.cellCount().toLocaleString()} cells`;
+        `Each cell is ${dx} × ${dy} × ${dz} m. ${xKm} × ${yKm} × ${zKm} km in ${grid.cellCount().toLocaleString()} cells.`;
     }
 
     const batchHint = this.root.querySelector(

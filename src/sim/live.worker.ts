@@ -57,6 +57,8 @@ interface ViewMsg {
   wantVolume: boolean;
   map: MapProductId | null;
   winds: boolean;
+  /** Cells between wind samples. Left out for the 3D arrows. */
+  windStride?: number;
   wantSwath?: boolean;
   wantColdPool?: boolean;
   fieldMode?: OverlayField;
@@ -620,7 +622,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     const fieldsFresh = !syncable.syncFields || performance.now() - lastFieldSyncMs < 500;
     const winds =
       data.winds && (fieldsFresh || !syncable.syncFields)
-        ? sampleSurfaceWinds(shown, shownFields)
+        ? sampleSurfaceWinds(shown, shownFields, undefined, data.windStride)
         : null;
     let swath: Uint8Array | null = null;
     if (data.wantSwath && (fieldsFresh || !syncable.syncFields)) {

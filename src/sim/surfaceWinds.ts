@@ -14,17 +14,19 @@ export interface SurfaceWindSample {
 
 /**
  * Subsample cell-centered surface winds (C-grid at columnBaseK).
- * Targets ~24 samples along the longer horizontal axis.
+ * Targets ~24 samples along the longer horizontal axis, unless the caller
+ * gives the spacing in cells.
  */
 export function sampleSurfaceWinds(
   grid: Grid3D,
   fields: SimFields,
   targetPerAxis = 24,
+  cellStride?: number,
 ): SurfaceWindSample[] {
   const { nx, ny, nz } = grid;
   const stride = Math.max(
     1,
-    Math.floor(Math.max(nx, ny) / Math.max(4, targetPerAxis)),
+    cellStride ?? Math.floor(Math.max(nx, ny) / Math.max(4, targetPerAxis)),
   );
   const out: SurfaceWindSample[] = [];
   const i0 = Math.floor(stride / 2);
