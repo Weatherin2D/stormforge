@@ -323,8 +323,8 @@ export class App {
                   </label>
                   <label title="Severe-weather green cast on sky, ambient, and shafts">
                     Green hue
-                    <input id="cloud-green-hue" type="range" min="0" max="1" step="0.01" value="0.6" />
-                    <span id="cloud-green-hue-val">60%</span>
+                    <input id="cloud-green-hue" type="range" min="0" max="1" step="0.01" value="0" />
+                    <span id="cloud-green-hue-val">0%</span>
                   </label>
                 </div>
               </div>
