@@ -842,8 +842,9 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 3, readonly: false },
   ]},
   coriolis: { wgsl: coriolisWgsl, entry: "main", storage: [
-    { binding: 0, readonly: false }, { binding: 1, readonly: false },
+    { binding: 0, readonly: true }, { binding: 1, readonly: true },
     { binding: 2, readonly: true }, { binding: 3, readonly: true },
+    { binding: 4, readonly: false }, { binding: 5, readonly: false },
   ]},
   sponge: { wgsl: spongeWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: false },
@@ -1801,7 +1802,11 @@ export class WebGPUBackend implements SimBackend {
         ]);
       }
 
-      dispatch("coriolis", Math.max(g.nx + 1, g.nx), Math.max(g.ny + 1, g.ny), g.nz, "coriolis", [b.u, b.v, b.uBal, b.vBal]);
+      dispatch("coriolis", Math.max(g.nx + 1, g.nx), Math.max(g.ny + 1, g.ny), g.nz, "coriolis", [
+        b.u, b.v, b.uBal, b.vBal, b.uNext, b.vNext,
+      ]);
+      copy1d(b.uNext, b.u, g.nu, "corU");
+      copy1d(b.vNext, b.v, g.nv, "corV");
 
       dispatch("advectU", g.nx + 1, g.ny, g.nz, "advectU", [b.u, b.v, b.w, b.uNext]);
       dispatch("advectV", g.nx, g.ny + 1, g.nz, "advectV", [b.u, b.v, b.w, b.vNext]);

@@ -51,9 +51,9 @@ for (const hour of [12, 23]) {
   await gpu.whenShadersReady();
   gpu.setRadiation(rad);
   // One step from identical air isolates the ground code. After half an hour
-  // the wind solvers have drifted apart too, so the limits are wider.
+  // small differences in the wind solvers add up, so the limits are wider.
   let done = 0;
-  for (const [steps, slack] of [[1, 1], [15, 5]]) {
+  for (const [steps, slack] of [[1, 1], [15, 1.5]]) {
     for (; done < steps; done++) {
       cpu.step(120);
       await gpu.step(120);

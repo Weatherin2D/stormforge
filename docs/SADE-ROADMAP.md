@@ -107,11 +107,22 @@ minutes even over sea, is removed.
 Checks: `smoke-surface-energy` (full-day cycle), `smoke-webgpu-surface` (GPU
 against CPU), `smoke-surface`, `smoke-marine-layer`.
 
-### Stage 2: Pressure, Coriolis, and wind
+### Stage 2: Pressure, Coriolis, and wind (started)
 
-- Remove the prescribed frontal drafts, phantom damping, and spike mixing that
-  the GPU solver still applies; add ice loading to its buoyancy.
+Done on the GPU solver, to match the CPU:
+
+- imposed frontal drafts, phantom damping, and spike mixing removed;
+- blanket smoothing (about 100,000 m2/s on a 2 km grid) replaced by the CPU
+  Smagorinsky mixing of heat and vapour;
+- ice and rain loading in buoyancy;
+- the Coriolis kernel writes to its own buffers, so timing cannot change it;
+- every kernel compiles before the first step. A kernel dispatched too early did
+  nothing, and copying its stale output reset the air on every step.
+
+Still to do:
+
 - Reduce the first-order momentum advection error.
+- Check buoyant acceleration against theory on both solvers.
 
 ### Stage 3: Friction and turbulence
 

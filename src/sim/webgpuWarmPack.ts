@@ -801,10 +801,13 @@ export const coriolisWgsl = /* wgsl */ `
 ${packedParams}
 // Coriolis acts on the departure from the balanced reference wind
 // (uBal / vBal): the geostrophic flow held by the large-scale pressure field.
-@group(1) @binding(0) var<storage, read_write> u: array<f32>;
-@group(1) @binding(1) var<storage, read_write> v: array<f32>;
+@group(1) @binding(0) var<storage, read> u: array<f32>;
+@group(1) @binding(1) var<storage, read> v: array<f32>;
 @group(1) @binding(2) var<storage, read> uBal: array<f32>;
 @group(1) @binding(3) var<storage, read> vBal: array<f32>;
+// Each component reads the other, so the results need their own buffers.
+@group(1) @binding(4) var<storage, read_write> uOut: array<f32>;
+@group(1) @binding(5) var<storage, read_write> vOut: array<f32>;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -832,7 +835,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       (v[v10] - vBal[v10]) + (v[v11] - vBal[v11])
     );
     let up = u[uid] - uBal[uid];
-    u[uid] = uBal[uid] + a * up - b * vHere;
+    uOut[uid] = uBal[uid] + a * up - b * vHere;
   }
   if (i < nx && j <= ny) {
     let vid = i + nx * (j + nv * k);
@@ -847,7 +850,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       (u[u10] - uBal[u10]) + (u[u11] - uBal[u11])
     );
     let vp = v[vid] - vBal[vid];
-    v[vid] = vBal[vid] + b * uHere + a * vp;
+    vOut[vid] = vBal[vid] + b * uHere + a * vp;
   }
 }
 `;
