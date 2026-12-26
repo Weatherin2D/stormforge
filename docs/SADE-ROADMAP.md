@@ -127,19 +127,43 @@ On both solvers:
 - buoyancy and pressure reproduce the internal gravity wave period within 2 %
   (`smoke-gravity-wave`, which also runs through `electron-gpu-smoke`).
 
-### Stage 3: Friction and turbulence
+### Stage 3: Friction and turbulence (done)
 
-- Stability-dependent mixing of momentum; 2 m temperature and 10 m wind.
+On both solvers:
 
-### Stage 4: Storm convection
+- the Coriolis turn was reversed. It now turns wind right in the northern
+  hemisphere and left in the southern (`smoke-wind-direction`);
+- friction acts through the whole mixed layer with stability-dependent mixing of
+  momentum, solved implicitly. Surface wind turns toward low pressure by about
+  10 degrees by day and 30 at night, with a night-time jet above
+  (`smoke-friction`);
+- the temperature and wind maps show 2 m air and 10 m wind, found from the
+  surface-layer profile (`nearSurface.ts`), not the lowest model level.
 
-- Rain cooling, melting, cold pools, and gust fronts. `smoke-supercell-env`
-  fails until storms make a surface cold pool.
+### Stage 4: Storm convection (done)
 
-### Stage 5: Large-scale weather
+- Rain evaporation was 7.5 times too slow, and fall speed was wrong, because the
+  Kessler formulas need density in g/cm3. Both now match published values
+  (`smoke-rain`).
+- Falling rain, snow, graupel, and hail conserve water down to the ground.
+- `smoke-supercell-env` uses the Weisman and Klemp (1982) sounding for 40
+  minutes on both solvers: updrafts of 42 to 44 m/s and a cold pool.
 
-- Sea breezes and mountain winds from the real fluxes. Painted oceans still get
-  a prescribed 2.6 K chill and onshore wind (`backgroundWeights` in
-  `synoptic.ts`) whatever the sea temperature; replace it.
-- Moving highs, lows, and fronts; terrain with the follow-storm frame.
-- Energy and evaporation maps drawn from the real fluxes.
+Open: the GPU ice scheme is simpler than the CPU one. It makes no hail in this
+test and a weaker cold pool.
+
+### Stage 5: Large-scale weather (done, with open items)
+
+- Winds around drawn highs and lows follow gradient-wind balance, so they depend
+  on pressure, latitude, and map size. A high cannot exceed its physical limit,
+  so a strong high on a small map has light wind (`smoke-highs-lows`).
+- Friction, not a fixed fraction, turns air into lows and out of highs.
+- Air over a painted sea starts near that sea's temperature. The fixed 2.6 K
+  chill and onshore wind remain only for the unpainted corner sea, which has no
+  temperature.
+- Sea breezes form from the surface fluxes alone (`smoke-sea-breeze`).
+- The energy and evaporation maps show the real fluxes in W/m2.
+
+Open: the wind around a drawn low or high fades with height faster than in
+nature, drawn systems do not deepen or fill by themselves, and terrain does not
+work together with the follow-storm frame.

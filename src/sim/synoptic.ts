@@ -1,7 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
-import { marineFractionAt } from "./surface";
-import { TFromTheta, qsat } from "./thermo";
+import { marineFractionAt, seaTempAt } from "./surface";
+import { thetaFromT, TFromTheta, qsat } from "./thermo";
 
 /**
  * Drawn fronts and pressure centers laid over the 1D sounding.
@@ -1065,6 +1065,37 @@ export interface BackgroundWeights {
   dvJet: number;
 }
 
+/** Size of the map and its surface air, which the drawn pattern scales with. */
+const mapScale = { width: 320000, height: 320000, rho: 1.2, theta: 0, exner: 1 };
+
+/** Call before painting a pattern on a new grid or sounding (not for nests). */
+export function setPatternScale(
+  width: number,
+  height: number,
+  surfaceT: number,
+  surfaceP: number,
+): void {
+  mapScale.width = Math.max(1, width);
+  mapScale.height = Math.max(1, height);
+  mapScale.rho = surfaceP / (287.05 * surfaceT);
+  mapScale.exner = surfaceT / thetaFromT(surfaceT, surfaceP);
+  mapScale.theta = surfaceT / mapScale.exner;
+}
+
+const OMEGA = 7.2921e-5;
+
+/**
+ * Gradient wind speed (m/s): pressure force, Coriolis and curvature in balance
+ * on a circle of radius r. A high has a largest possible speed, f·r/2, so a
+ * strong small high is weaker than its drawn pressure alone suggests.
+ */
+export function gradientWind(low: boolean, force: number, r: number, f: number): number {
+  const half = 0.5 * f * r;
+  return low
+    ? Math.sqrt(half * half + r * force) - half
+    : half - Math.sqrt(Math.max(0, half * half - r * force));
+}
+
 export function backgroundWeights(
   setup: SynopticSetup,
   xn: number,
@@ -1088,21 +1119,27 @@ export function backgroundWeights(
 
   const hemi = setup.latitudeDeg >= 0 ? 1 : -1;
   const sigma = 0.16;
+  const fCor = Math.max(
+    1e-6,
+    2 * OMEGA * Math.abs(Math.sin((setup.latitudeDeg * Math.PI) / 180)),
+  );
   for (const c of setup.centers) {
     if (!c.enabled) continue;
     const rx = xn - c.x;
     const ry = yn - c.y;
-    const r = Math.hypot(rx, ry);
-    const g = Math.exp(-(r * r) / (2 * sigma * sigma));
-    const ring = (r / Math.max(sigma, 1e-3)) * g;
-    const spd = (c.hPa / 6) * 11 * ring;
-    const rot = (c.kind === "low" ? 1 : -1) * hemi;
-    if (r > 1e-4) {
-      w.du1600 += rot * spd * (-ry / r);
-      w.dv1600 += rot * spd * (rx / r);
-      const radial = (c.kind === "low" ? -0.28 : 0.22) * spd;
-      w.du1600 += radial * (rx / r);
-      w.dv1600 += radial * (ry / r);
+    const g = Math.exp(-(rx * rx + ry * ry) / (2 * sigma * sigma));
+    const low = c.kind === "low";
+    // Slope of the drawn pressure over the ground, as force per kg.
+    const slope = ((low ? 1 : -1) * Math.abs(c.hPa) * 100 * g) / (sigma * sigma * mapScale.rho);
+    const fx = (slope * rx) / mapScale.width;
+    const fy = (slope * ry) / mapScale.height;
+    const force = Math.hypot(fx, fy);
+    if (force > 1e-9) {
+      const radius = Math.hypot(rx * mapScale.width, ry * mapScale.height);
+      const spd = Math.min(60, gradientWind(low, force, radius, fCor));
+      // Along the isobars. Ground friction adds the drift toward low pressure.
+      w.du1600 += (hemi * spd * -fy) / force;
+      w.dv1600 += (hemi * spd * fx) / force;
     }
     w.dTheta1400 += (c.kind === "low" ? 1.6 : -1.6) * g;
   }
@@ -1115,10 +1152,18 @@ export function backgroundWeights(
         ? smoothstep((xn - 0.7) / 0.1) * smoothstep((0.3 - yn) / 0.1)
         : 0;
   if (coast > 0) {
-    w.dTheta450 += coast * -2.6;
+    const sea = painted !== null ? seaTempAt(xn, yn) : null;
     w.qPull450 += coast * 0.55;
-    w.du450 += coast * -5;
-    w.dv450 += coast * 5;
+    if (sea !== null && mapScale.theta > 0) {
+      // Air over open sea settles close to the water temperature.
+      const gap = (sea + 273.15) / mapScale.exner - mapScale.theta;
+      w.dTheta450 += coast * Math.max(-8, Math.min(4, 0.8 * gap));
+    } else {
+      // The unpainted corner sea has no water temperature.
+      w.dTheta450 += coast * -2.6;
+      w.du450 += coast * -5;
+      w.dv450 += coast * 5;
+    }
   }
 
   if (setup.jetstream) {

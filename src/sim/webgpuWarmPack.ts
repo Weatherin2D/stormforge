@@ -22,6 +22,7 @@ struct Params {
   profileRate: f32, sunFrac: f32, nuMom: f32, rim: f32,
   kFloor: f32, coldPool: f32, nuH: f32, nuV: f32,
   _pad0: f32, _pad1: f32, _pad2: f32, _pad3: f32,
+  autoc: f32, qcrit: f32, accr: f32, evapRain: f32, rainFall: f32,
 };
 @group(0) @binding(0) var<uniform> par: Params;
 `;
@@ -179,6 +180,9 @@ struct Params {
   dt: f32, invDt: f32, g: f32,
   nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
   nxny: f32,
+  _a: vec4<f32>, _b: vec4<f32>, _c: vec4<f32>, _d: vec4<f32>,
+  // User settings, as on the CPU.
+  autoc: f32, qcrit: f32, accr: f32, evapRain: f32, rainFall: f32,
 };
 @group(0) @binding(0) var<uniform> par: Params;
 @group(1) @binding(0) var<storage, read> p0: array<f32>;
@@ -206,10 +210,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nz = i32(par.nz);
   if (i >= nx || j >= ny) { return; }
   let dt = par.dt;
-  let autoc = 0.001;
-  let qcrit = 0.0005;
-  let accr = 1.15;
-  let evapRain = 1.0;
+  let autoc = par.autoc;
+  let qcrit = par.qcrit;
+  let accr = par.accr;
+  let evapRain = par.evapRain;
   let LV = 2.5e6;
   let CP = 1004.0;
   for (var k: i32 = 0; k < nz; k = k + 1) {
@@ -231,17 +235,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       }
     }
     if (c > 0.0 && r > 0.0) {
-      let ac = min(c, accr * c * r * dt);
+      let ac = min(c, accr * c * pow(r, 0.875) * dt);
       c = c - ac;
       r = r + ac;
     }
     if (r > 0.0 && q < qs) {
       // Klemp-Wilhelmson bulk evaporation (matches Microphysics.ts).
       let rhoK = rho0[k];
-      let rq = max(1e-9, rhoK * r);
+      let rhoCgs = 1e-3 * rhoK;
+      let rq = max(1e-12, rhoCgs * r);
       let vent = 1.6 + 124.9 * pow(rq, 0.2046);
-      let evRate = ((1.0 - q / qs) * vent * pow(rq, 0.525)) / (rhoK * (5.4e5 + 2.55e8 / (p * qs)));
-      let ev = min(min(r, qs - q), evRate * evapRain * dt);
+      let evRate = ((1.0 - q / qs) * vent * pow(rq, 0.525)) / (rhoCgs * (5.4e5 + 2.55e8 / (p * qs)));
+      var ev = min(min(r, qs - q), evRate * evapRain * dt);
+      // Evaporation cools the air, which then holds less (saturatedEvapLimit).
+      let cooled = mixr(esat(T - (LV / CP) * ev), p);
+      if (q + ev > cooled) { ev = clamp(cooled - q, 0.0, ev); }
       r = r - ev;
       q = q + ev;
       th = th - (LV / CP) * ev * (th / max(T, 1.0));
@@ -259,8 +267,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var r = max(0.0, qr[idc]);
     if (r < 1e-9) { continue; }
     let rho = rho0[kFall];
-    let bulk = max(1e-6, rho * r);
-    let vt = min(12.0, 14.0 * pow(bulk / 1e-3, 0.125));
+    let vt = 36.34 * par.rainFall * pow(1e-3 * rho * r, 0.1364) * sqrt(1.2 / rho);
     let fall = min(48.0, vt * dt / max(par.dz, 1.0));
     let kDest = f32(kFall) - fall;
     qr[idc] = 0.0;
@@ -270,16 +277,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       qr[idc] = r * (1.0 - min(1.0, fall));
     } else if (kDest <= 0.0) {
       // Falls through to the ground this step: lands in the lowest cell.
-      qr[i + nx * j] = qr[i + nx * j] + r;
+      qr[i + nx * j] = qr[i + nx * j] + r * rho / rho0[0];
     } else {
       let k0 = i32(floor(kDest));
       let k1 = min(nz - 1, k0 + 1);
       let fz = kDest - f32(k0);
       let id0 = i + nx * (j + ny * k0);
-      qr[id0] = qr[id0] + r * (1.0 - fz);
+      // Same mass in denser air is a smaller ratio.
+      qr[id0] = qr[id0] + r * (1.0 - fz) * rho / rho0[k0];
       if (k1 != k0) {
         let id1 = i + nx * (j + ny * k1);
-        qr[id1] = qr[id1] + r * fz;
+        qr[id1] = qr[id1] + r * fz * rho / rho0[k1];
       }
     }
   }
@@ -527,31 +535,37 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (k > 0) {
       let below = i + nx * (j + ny * (k - 1));
       var belowC = cold[below];
+      let thin = rho / max(0.1, colThermo[k - 1].z);
       if (snow > 1e-9) {
         let vt = min(2.5, 1.4 * pow(max(1e-6, rho * snow) / 1e-3, 0.1));
         let flux = min(snow, snow * vt * dt / dz);
         snow = snow - flux;
-        belowC.y = belowC.y + flux;
+        belowC.y = belowC.y + flux * thin;
       }
       if (graup > 1e-9) {
         let vt = min(8.0, 4.0 * pow(max(1e-6, rho * graup) / 1e-3, 0.15));
         let flux = min(graup, graup * vt * dt / dz);
         graup = graup - flux;
-        belowC.z = belowC.z + flux;
+        belowC.z = belowC.z + flux * thin;
       }
       if (hail > 1e-9) {
         let vt = min(25.0, 12.0 * pow(max(1e-6, rho * hail) / 1e-3, 0.18));
         let flux = min(hail, hail * vt * dt / dz);
         hail = hail - flux;
-        belowC.w = belowC.w + flux;
+        belowC.w = belowC.w + flux * thin;
       }
       if (ice > 1e-8) {
         let vt = min(0.6, 0.35);
         let flux = min(ice, ice * vt * dt / dz);
         ice = ice - flux;
-        belowC.x = belowC.x + flux;
+        belowC.x = belowC.x + flux * thin;
       }
       cold[below] = belowC;
+    } else {
+      // Ice reaching the ground leaves the air instead of piling up in it.
+      snow = snow * (1.0 - min(1.0, 1.4 * dt / dz));
+      graup = graup * (1.0 - min(1.0, 4.0 * dt / dz));
+      hail = hail * (1.0 - min(1.0, 12.0 * dt / dz));
     }
 
     warm[idc] = vec4<f32>(th, max(0.0, q), max(0.0, c), max(0.0, r));
@@ -1203,10 +1217,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let cid = i + nx * j;
   let r = max(0.0, qr[cid]);
   let rho = rho0[0];
-  let mm = r * rho * par.dz;
+  // Landed rain is the flux through the ground, ρ·qr·v (kg/m²/s = mm/s).
+  let flux = rho * r * 36.34 * par.rainFall * pow(1e-3 * rho * r, 0.1364) * sqrt(1.2 / rho);
   let s = i + j * nx;
-  rainAccum[s] = rainAccum[s] + mm * min(1.0, par.dt / 8.0) * 0.15;
-  precipRate[s] = select(0.0, (mm / max(par.dt, 1e-3)) * 3600.0, par.dt > 0.0);
+  rainAccum[s] = rainAccum[s] + flux * par.dt;
+  precipRate[s] = flux * 3600.0;
 }
 `;
 

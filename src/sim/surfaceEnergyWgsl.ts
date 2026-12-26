@@ -18,6 +18,8 @@ import {
 } from "./surfaceEnergy";
 
 export const GROUND_STRIDE = 8;
+/** Floats per column in the ground buffer: the state, then K for the wind. */
+export const GROUND_FLOATS = GROUND_STRIDE + PBL_MAX_LEVELS;
 
 /** Uniform block for both surface kernels (32 floats). */
 export function packSurfaceUniforms(
@@ -331,6 +333,7 @@ fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
       loc = l * l * sqrt(S2) * q * q;
     }
     K = min(1000.0, max(K, loc) * sp.mixAmt) + 0.1;
+    ground[nxny * ${GROUND_STRIDE} + ij + n * nxny] = K;
     let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * dt / (dz * dz);
     cc[n] = m / colThermo[n].z;
     a[n + 1] = m / colThermo[n + 1].z;
@@ -428,17 +431,52 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-/** Friction on the lowest wind faces, relative to the ground. */
+/** Drag at the ground, mixed upward by the eddies (mixWind on the CPU). */
 export const surfaceDragWgsl = /* wgsl */ `
 ${params}
 @group(1) @binding(0) var<storage, read_write> u: array<f32>;
 @group(1) @binding(1) var<storage, read_write> v: array<f32>;
 @group(1) @binding(2) var<storage, read> ground: array<f32>;
+@group(1) @binding(3) var<storage, read> colThermo: array<vec4<f32>>;
 
-fn cdU(i: i32, j: i32) -> f32 {
-  let ii = clamp(i, 0, i32(sp.nx) - 1);
-  let jj = clamp(j, 0, i32(sp.ny) - 1);
-  return ground[(ii + jj * i32(sp.nx)) * ${GROUND_STRIDE} + 6];
+const LEVELS = ${PBL_MAX_LEVELS};
+var<private> x: array<f32, LEVELS>;
+
+fn cell(i: i32, j: i32) -> i32 {
+  return clamp(i, 0, i32(sp.nx) - 1) + clamp(j, 0, i32(sp.ny) - 1) * i32(sp.nx);
+}
+
+/** Solves x, one column of wind faces between cells a and b. */
+fn mixColumn(N: i32, a: i32, b: i32, frame: f32) {
+  let nxny = i32(sp.nx) * i32(sp.ny);
+  let kBase = nxny * ${GROUND_STRIDE};
+  let drag = 0.5 * (ground[a * ${GROUND_STRIDE} + 6] + ground[b * ${GROUND_STRIDE} + 6]) * sp.dt / sp.dz;
+  var diag: array<f32, LEVELS>;
+  var up: array<f32, LEVELS>;
+  var lo = 0.0;
+  x[0] = x[0] - drag * frame;
+  for (var n = 0; n < N; n = n + 1) {
+    var c = 0.0;
+    var next = 0.0;
+    if (n < N - 1) {
+      let K = 0.5 * (ground[kBase + a + n * nxny] + ground[kBase + b + n * nxny]);
+      let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * sp.dt / (sp.dz * sp.dz);
+      c = m / colThermo[n].z;
+      next = m / colThermo[n + 1].z;
+    }
+    up[n] = c;
+    diag[n] = 1.0 + lo + c + select(0.0, drag, n == 0);
+    if (n > 0) {
+      let w = lo / diag[n - 1];
+      diag[n] = diag[n] - w * up[n - 1];
+      x[n] = x[n] + w * x[n - 1];
+    }
+    lo = next;
+  }
+  for (var n = N - 1; n >= 0; n = n - 1) {
+    if (n < N - 1) { x[n] = x[n] + up[n] * x[n + 1]; }
+    x[n] = x[n] / diag[n];
+  }
 }
 
 @compute @workgroup_size(16, 16)
@@ -447,15 +485,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let j = i32(gid.y);
   let nx = i32(sp.nx);
   let ny = i32(sp.ny);
+  let N = min(min(i32(sp.nz), LEVELS), i32(ceil(4500.0 / sp.dz)) + 1);
   if (i <= nx && j < ny) {
     let id = i + (nx + 1) * j;
-    let r = 0.5 * (cdU(i - 1, j) + cdU(i, j)) * sp.dt / sp.dz;
-    u[id] = (u[id] - r * sp.frameU) / (1.0 + r);
+    let layer = (nx + 1) * ny;
+    for (var n = 0; n < N; n = n + 1) { x[n] = u[id + n * layer]; }
+    mixColumn(N, cell(i - 1, j), cell(i, j), sp.frameU);
+    for (var n = 0; n < N; n = n + 1) { u[id + n * layer] = x[n]; }
   }
   if (i < nx && j <= ny) {
     let id = i + nx * j;
-    let r = 0.5 * (cdU(i, j - 1) + cdU(i, j)) * sp.dt / sp.dz;
-    v[id] = (v[id] - r * sp.frameV) / (1.0 + r);
+    let layer = nx * (ny + 1);
+    for (var n = 0; n < N; n = n + 1) { x[n] = v[id + n * layer]; }
+    mixColumn(N, cell(i, j - 1), cell(i, j), sp.frameV);
+    for (var n = 0; n < N; n = n + 1) { v[id + n * layer] = x[n]; }
   }
 }
 `;

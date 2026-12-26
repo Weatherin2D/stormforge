@@ -125,5 +125,22 @@ if (!(Math.abs(du - (u0 + 5)) > 0.5)) {
   console.error("FAIL: perturbation no longer feels Coriolis");
   fail = true;
 }
+// Moving air turns right in the northern hemisphere and left in the southern.
+for (const lat of [40, -40]) {
+  f.u.set(f.uBal!);
+  f.v.set(f.vBal!);
+  for (let i = 0; i < f.u.length; i++) f.u[i] += 5;
+  for (let t = 0; t < 60; t++) applyCoriolis(g, f, dt, lat);
+  const north = f.v[vid] - f.vBal![vid];
+  console.log(`eastward push at ${lat}: northward part ${north.toFixed(2)} m/s after 1 h`);
+  if (!(lat > 0 ? north < -1 : north > 1)) {
+    console.error("FAIL: Coriolis turns the wind the wrong way for this hemisphere");
+    fail = true;
+  }
+  // The drawn pattern's latitude wins, so switch it for the southern pass.
+  s.rebuild(g, defaultSounding(12000, 25), {
+    bubbleStrength: 0, synoptic: { ...setup, latitudeDeg: -40 },
+  });
+}
 if (fail) process.exit(1);
 console.log("OK");

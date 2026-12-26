@@ -1671,8 +1671,8 @@ function packSurfaceT(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const th = f.theta[grid.idx(i, j, k)];
-      const tC = TFromTheta(th, f.p0[k]) - 273.15;
+      const tK = f.t2m ? f.t2m[i + j * nx] : TFromTheta(f.theta[grid.idx(i, j, k)], f.p0[k]);
+      const tC = tK - 273.15;
       tempToRgba(tC, out, mapPix(i, j, nx, ny));
     }
   }
@@ -1697,10 +1697,9 @@ function packWindSpeed(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const spd = Math.hypot(
-        grid.uCenter(f.u, i, j, k),
-        grid.vCenter(f.v, i, j, k),
-      );
+      const spd = f.wind10
+        ? f.wind10[i + j * nx]
+        : Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k));
       speedToRgba(spd, out, mapPix(i, j, nx, ny));
     }
   }

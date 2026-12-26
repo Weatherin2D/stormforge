@@ -9,7 +9,7 @@ import {
   InitOptions,
 } from "./InitFromSounding";
 import { stepMicrophysics } from "./Microphysics";
-import { SoundingLevel, G, TFromTheta, exnerFromP, qsat } from "./thermo";
+import { SoundingLevel, G, TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
 import {
   defaultBoundarySoundings,
@@ -23,6 +23,7 @@ import {
   getActiveSynoptic,
   advanceSynoptic,
   setActiveSynoptic,
+  setPatternScale,
 } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import { applySynopticPattern } from "./synopticForcing";
@@ -58,6 +59,7 @@ import {
   orographicW,
   relaxFactor,
   oceanMaskOf,
+  oceanTempOf,
   sampleCover,
   setActiveWater,
   TERRAIN_TAU,
@@ -365,7 +367,7 @@ export class FluidSolver implements SimBackend {
     this.groundNorth = 0;
     this.lastBubbleOpts = { ...opts };
     this.allocWork();
-    this.prepareSurface(opts.surface);
+    this.prepareSurface(opts.surface, sounding);
     initFromSounding(grid, sounding, this.fields, opts);
     this.installBoundarySoundings(sounding, opts);
     this.finishSurface(opts.surface, sounding, opts);
@@ -383,7 +385,7 @@ export class FluidSolver implements SimBackend {
     this.slowClock = 0;
     const synoptic = opts.synoptic ?? this.lastBubbleOpts.synoptic;
     this.lastBubbleOpts = { ...opts, synoptic };
-    this.prepareSurface(this.lastBubbleOpts.surface);
+    this.prepareSurface(this.lastBubbleOpts.surface, sounding);
     initFromSounding(this.grid, sounding, this.fields, this.lastBubbleOpts);
     this.installBoundarySoundings(sounding, this.lastBubbleOpts);
     this.finishSurface(this.lastBubbleOpts.surface, sounding, this.lastBubbleOpts);
@@ -2465,9 +2467,14 @@ export class FluidSolver implements SimBackend {
   }
 
   /** Column-max reflectivity (legacy name for 3D radar plane). */
-  private prepareSurface(spec: SurfaceSpec | null | undefined): void {
+  private prepareSurface(
+    spec: SurfaceSpec | null | undefined,
+    sounding: SoundingLevel[],
+  ): void {
     if (this.nestChild) return;
-    setActiveWater(oceanMaskOf(spec ?? null));
+    setActiveWater(oceanMaskOf(spec), oceanTempOf(spec));
+    const sfc = interpolateProfile(sounding, 0);
+    setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p);
   }
 
   private finishSurface(

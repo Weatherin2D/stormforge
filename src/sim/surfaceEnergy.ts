@@ -27,6 +27,7 @@ import {
   sunDirection,
   type RadiationOptions,
 } from "./SurfaceRadiation";
+import { updateNearSurface } from "./nearSurface";
 
 export const SIGMA = 5.670374e-8;
 /** Longwave emissivity of soil, plants, and water. */
@@ -78,6 +79,8 @@ export interface SurfaceState {
   zi: Float32Array;
   /** Surface drag Cd·|U| (m/s). */
   cdU: Float32Array;
+  /** Eddy diffusivity at the top face of each cell (m²/s), for the wind. */
+  km: Float32Array;
 }
 
 export interface SurfaceContext {
@@ -200,11 +203,12 @@ export function louis(rib: number, cn: number, zOverZ0: number, k: number): numb
   return k > 2.5 ? 1 / (1 + 2 * b * rib * s) : 1 / (1 + (2 * b * rib) / s);
 }
 
-export function createSurfaceState(n: number): SurfaceState {
+export function createSurfaceState(n: number, nz: number): SurfaceState {
   const a = () => new Float32Array(n);
   return {
     ts: a(), t2: a(), soil: a(), rain: a(), sh: a(), lh: a(),
     rnet: a(), swDown: a(), zi: a(), cdU: a(),
+    km: new Float32Array(n * nz),
   };
 }
 
@@ -509,7 +513,7 @@ export function initSurfaceState(
   ctx: SurfaceContext,
 ): SurfaceState {
   const { nx, ny, nz, dz } = grid;
-  const st = createSurfaceState(nx * ny);
+  const st = createSurfaceState(nx * ny, grid.nz);
   const F = surfaceForcing(ctx.radiation);
   st.rain.set(f.rainAccum);
   for (let j = 0; j < ny; j++) {
@@ -578,6 +582,7 @@ function mixColumn(
   z1: number,
   dt: number,
   mix: number,
+  km: Float32Array,
 ): number {
   const { nx, ny, nz, dz } = grid;
   const N = Math.min(nz - k0, PBL_MAX_LEVELS, Math.ceil(PBL_MAX_DEPTH / dz) + 1);
@@ -648,6 +653,7 @@ function mixColumn(
       loc = l * l * Math.sqrt(S2) * r * r;
     }
     K = Math.min(1000, Math.max(K, loc) * mix) + 0.1;
+    km[id] = K;
     const m = (f.rho0w[k + 1] * K * dt) / (dz * dz);
     pblC[n] = m / f.rho0[k];
     pblA[n + 1] = m / f.rho0[k + 1];
@@ -722,42 +728,95 @@ export function stepSurfaceEnergy(
         f.qv[id] = Math.max(0, f.qv[id] + (flux.e * h) / mass);
         st.zi[s] = mixColumn(
           grid, f, i, j, k0, flux.h, flux.e, col.rho, flux.cdU,
-          Math.sqrt(col.wind2), col.z1, h, F.mix,
+          Math.sqrt(col.wind2), col.z1, h, F.mix, st.km,
         );
       }
     }
   }
-  applySurfaceDrag(grid, f, dt, ctx, st);
+  mixWind(grid, f, dt, ctx, st);
+  updateNearSurface(
+    grid, f, (s) => ({ ts: st.ts[s], sh: st.sh[s], lh: st.lh[s], cdU: st.cdU[s] }),
+    ctx.openK, ctx.frameU ?? 0, ctx.frameV ?? 0,
+  );
 }
 
-/** Quadratic drag on the lowest open faces, relative to the ground. */
-function applySurfaceDrag(
+/**
+ * Friction: drag at the ground, carried up by the same eddies that carry heat.
+ * Without the second part only the lowest level slows and the wind above never
+ * feels the surface. Implicit, so momentum leaves only through the ground.
+ */
+function mixWind(
   grid: Grid3D,
   f: SimFields,
   dt: number,
   ctx: SurfaceContext,
   st: SurfaceState,
 ): void {
-  const { nx, ny, nz, dz } = grid;
-  const fu = ctx.frameU ?? 0;
-  const fv = ctx.frameV ?? 0;
-  const open = (s: number) => (ctx.openK ? Math.min(nz - 1, ctx.openK[s]) : 0);
+  const { nx, ny } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i <= nx; i++) {
-      const a = Math.max(0, i - 1) + j * nx;
-      const b = Math.min(nx - 1, i) + j * nx;
-      const id = grid.uIdx(i, j, Math.max(open(a), open(b)));
-      const r = (0.5 * (st.cdU[a] + st.cdU[b]) * dt) / dz;
-      f.u[id] = (f.u[id] - r * fu) / (1 + r);
+      mixWindColumn(
+        grid, f, f.u, grid.uIdx(i, j, 0), (nx + 1) * ny,
+        Math.max(0, i - 1) + j * nx, Math.min(nx - 1, i) + j * nx,
+        dt, ctx, st, ctx.frameU ?? 0,
+      );
     }
   }
   for (let j = 0; j <= ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const a = i + Math.max(0, j - 1) * nx;
-      const b = i + Math.min(ny - 1, j) * nx;
-      const id = grid.vIdx(i, j, Math.max(open(a), open(b)));
-      const r = (0.5 * (st.cdU[a] + st.cdU[b]) * dt) / dz;
-      f.v[id] = (f.v[id] - r * fv) / (1 + r);
+      mixWindColumn(
+        grid, f, f.v, grid.vIdx(i, j, 0), nx * (ny + 1),
+        i + Math.max(0, j - 1) * nx, i + Math.min(ny - 1, j) * nx,
+        dt, ctx, st, ctx.frameV ?? 0,
+      );
     }
+  }
+}
+
+/** One column of wind faces between cells `a` and `b`. */
+function mixWindColumn(
+  grid: Grid3D,
+  f: SimFields,
+  wind: Float32Array,
+  base: number,
+  layer: number,
+  a: number,
+  b: number,
+  dt: number,
+  ctx: SurfaceContext,
+  st: SurfaceState,
+  frame: number,
+): void {
+  const { nx, ny, nz, dz } = grid;
+  const nxny = nx * ny;
+  const open = (s: number) => (ctx.openK ? Math.min(nz - 1, ctx.openK[s]) : 0);
+  const k0 = Math.max(open(a), open(b));
+  const N = Math.min(nz - k0, PBL_MAX_LEVELS, Math.ceil(PBL_MAX_DEPTH / dz) + 1);
+  const drag = (0.5 * (st.cdU[a] + st.cdU[b]) * dt) / dz;
+  pblA[0] = 0;
+  for (let n = 0; n < N; n++) {
+    const k = k0 + n;
+    pblTh[n] = wind[base + k * layer];
+    pblC[n] = 0;
+    if (n === N - 1) break;
+    const K = 0.5 * (st.km[a + k * nxny] + st.km[b + k * nxny]);
+    const m = (f.rho0w[k + 1] * K * dt) / (dz * dz);
+    pblC[n] = m / f.rho0[k];
+    pblA[n + 1] = m / f.rho0[k + 1];
+  }
+  // Still ground moves at −frame when the grid follows a storm.
+  pblTh[0] -= drag * frame;
+  for (let n = 0; n < N; n++) {
+    pblB[n] = 1 + pblA[n] + pblC[n] + (n === 0 ? drag : 0);
+    if (n > 0) {
+      const w = pblA[n] / pblB[n - 1];
+      pblB[n] -= w * pblC[n - 1];
+      pblTh[n] += w * pblTh[n - 1];
+    }
+  }
+  for (let n = N - 1; n >= 0; n--) {
+    if (n < N - 1) pblTh[n] += pblC[n] * pblTh[n + 1];
+    pblTh[n] /= pblB[n];
+    wind[base + (k0 + n) * layer] = pblTh[n];
   }
 }

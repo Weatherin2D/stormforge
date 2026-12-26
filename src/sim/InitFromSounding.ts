@@ -35,6 +35,12 @@ export interface SimFields {
   snowAccum: Float32Array;
   /** Physical snow depth from snow sedimentation, metres (nx·ny). */
   snowDepth: Float32Array;
+  /** 2 m temperature (K) and 10 m wind over the ground (m/s), once running. */
+  t2m?: Float32Array;
+  wind10?: Float32Array;
+  /** Surface sensible and latent heat flux, upward (W/m²), once running. */
+  shf?: Float32Array;
+  lhf?: Float32Array;
   /** Surface hail accumulation, mm liquid equivalent (nx·ny). */
   hailAccum: Float32Array;
   /** Hailstones that have reached the ground, per square metre (nx·ny). */
@@ -283,6 +289,10 @@ export function initFromSounding(
   fields.rainAccum.fill(0);
   fields.snowAccum.fill(0);
   fields.snowDepth.fill(0);
+  fields.t2m = undefined;
+  fields.wind10 = undefined;
+  fields.shf = undefined;
+  fields.lhf = undefined;
   fields.hailAccum.fill(0);
   fields.hailCount.fill(0);
   fields.hailDiam.fill(0);

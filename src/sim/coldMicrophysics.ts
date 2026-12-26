@@ -18,6 +18,7 @@ import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { CP, LV, RV, esatFast, mixingRatio } from "./thermo";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
+import { sediment } from "./sediment";
 
 export const LF = 3.34e5;
 export const LS = LV + LF;
@@ -715,63 +716,6 @@ function saturationAdjustMixed(
 /** Fall speed of a cloud-ice crystal, m/s (small, so a constant is enough). */
 const ICE_FALL_SPEED = 0.15;
 
-/**
- * Move one species down one substep. Returns nothing; surface loss goes to
- * `accum` in mm liquid equivalent.
- */
-function sediment(
-  grid: Grid3D,
-  f: SimFields,
-  field: Float32Array,
-  scratch: Float32Array,
-  dt: number,
-  accum: Float32Array | null,
-  speed: (value: number, rho: number, i: number, j: number, k: number) => number,
-  onGround?: (ij: number, q: number, rho: number, mm: number) => void,
-): void {
-  const { nx, ny, nz, dz } = grid;
-  const nxny = nx * ny;
-  scratch.fill(0);
-  for (let k = 0; k < nz; k++) {
-    const rho = f.rho0[k];
-    const kBase = k * nxny;
-    for (let j = 0; j < ny; j++) {
-      const jBase = kBase + j * nx;
-      for (let i = 0; i < nx; i++) {
-        const id = jBase + i;
-        const remain = field[id];
-        if (remain <= 0) continue;
-        const cells = Math.min(
-          48,
-          (speed(remain, rho, i, j, k) * dt) / Math.max(dz, 1),
-        );
-        if (cells <= 0) {
-          scratch[id] += remain;
-          continue;
-        }
-        const kDest = k - cells;
-        if (kDest <= 0) {
-          if (accum) {
-            const mm = remain * rho * dz;
-            const ij = i + j * nx;
-            accum[ij] += mm;
-            if (dt > 0) f.precipRate[ij] += (mm / dt) * 3600;
-            onGround?.(ij, remain, rho, mm);
-          }
-          continue;
-        }
-        const k0 = Math.floor(kDest);
-        const k1 = Math.min(nz - 1, k0 + 1);
-        const fz = kDest - k0;
-        const ij = i + j * nx;
-        scratch[ij + k0 * nxny] += remain * (1 - fz);
-        if (k1 !== k0) scratch[ij + k1 * nxny] += remain * fz;
-      }
-    }
-  }
-  field.set(scratch);
-}
-
 /** Extra crystals made by rime splintering and shattering raindrops. */
 function secondaryIce(
   f: SimFields,
@@ -967,10 +911,10 @@ export function stepColdMicrophysics(
     dt,
     f.hailAccum,
     (q, rho) => hailFallSpeed(q, rho),
-    (ij, q, rho) => {
+    (ij, q, rho, _mm, share) => {
       const dMm = hailMaxDiameter(q, rho) * 1000;
       if (dMm > f.hailDiam[ij]) f.hailDiam[ij] = Math.min(150, dMm);
-      const stones = hailConcentration(q, rho) * grid.dz;
+      const stones = hailConcentration(q, rho) * grid.dz * share;
       if (stones > 0) f.hailCount[ij] += stones;
     },
   );

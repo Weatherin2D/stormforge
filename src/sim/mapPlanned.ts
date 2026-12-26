@@ -2,6 +2,8 @@
  * Packers for formerly-planned 2D views that can be built from live solver fields.
  * Catalog rows gain a productId once their formula/assumptions are honest.
  */
+import { coriolisF } from "./turbulence";
+import { getActiveSynoptic } from "./synoptic";
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { columnBaseK } from "./surface";
@@ -318,7 +320,7 @@ export function packPlannedProduct(
           const dudy =
             (uCenter(f, grid, i, jp, ks) - uCenter(f, grid, i, jm, ks)) /
             (2 * dy);
-          const fCor = 1e-4; // mid-lat proxy
+          const fCor = coriolisF(getActiveSynoptic().latitudeDeg);
           paintDiv((dvdx - dudy + fCor) * 1e5, 20, out, o);
           break;
         }
@@ -464,11 +466,11 @@ export function packPlannedProduct(
           break;
         }
         case "energybal":
-        case "et": {
-          const sens = Math.max(-5, Math.min(15, th - f.theta0[ks])) * sun;
-          paintDiv(sens, 8, out, o);
+          paintDiv(f.shf?.[i + j * nx] ?? 0, 400, out, o);
           break;
-        }
+        case "et":
+          paintDiv(f.lhf?.[i + j * nx] ?? 0, 600, out, o);
+          break;
         case "efield": {
           // Column charge magnitude as a soft E-field proxy.
           let peak = 0;
@@ -598,7 +600,7 @@ export const PLANNED_PRODUCT_META: Record<
   precipeff: { title: "Precip eff", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
   fallspd: { title: "Fall speed", units: "m/s", ticks: ["0", "15", "30"], min: 0, max: 30, legend: "scalar" },
   thundel: { title: "Thunder delay", units: "s", ticks: ["0", "30", "60"], min: 0, max: 60, legend: "scalar" },
-  energybal: { title: "Energy bal", units: "K", ticks: ["-8", "0", "8"], min: -8, max: 8, legend: "diverging" },
+  energybal: { title: "Sensible heat", units: "W/m²", ticks: ["-400", "0", "400"], min: -400, max: 400, legend: "diverging" },
   staticstab: { title: "Stability", units: "10⁻⁴ s⁻²", ticks: ["-5", "0", "5"], min: -5, max: 5, legend: "diverging" },
   efield: { title: "E-field proxy", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
   seabreeze: { title: "Sea breeze", units: "—", ticks: ["0", "1", "3"], min: 0, max: 3, legend: "scalar" },
@@ -613,6 +615,6 @@ export const PLANNED_PRODUCT_META: Record<
   stormmode: { title: "Storm mode", units: "class", ticks: ["0", "1", "2", "3"], min: 0, max: 3, legend: "scalar" },
   frontogen: { title: "Frontogenesis", units: "—", ticks: ["-2", "0", "2"], min: -2, max: 2, legend: "diverging" },
   pv: { title: "PV", units: "PVU", ticks: ["-5", "0", "5"], min: -5, max: 5, legend: "diverging" },
-  et: { title: "ET proxy", units: "K", ticks: ["-8", "0", "8"], min: -8, max: 8, legend: "diverging" },
+  et: { title: "Evaporation heat", units: "W/m²", ticks: ["-600", "0", "600"], min: -600, max: 600, legend: "diverging" },
   masserr: { title: "Mass residual", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
 };

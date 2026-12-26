@@ -50,9 +50,10 @@ export function applyCoriolis(
   ensureBalancedWind(f);
   const ub = f.uBal!;
   const vb = f.vBal!;
-  // Semi-implicit (u,v) rotation over dt keeps |f|dt from overshooting.
+  // An exact rotation keeps |f|dt from overshooting. +y is north, so du/dt = f·v
+  // and dv/dt = −f·u: clockwise in the northern hemisphere.
   const a = Math.cos(ff * dt);
-  const b = Math.sin(ff * dt);
+  const b = -Math.sin(ff * dt);
 
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {

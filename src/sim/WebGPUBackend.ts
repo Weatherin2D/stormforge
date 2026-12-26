@@ -36,10 +36,12 @@ import {
   buildLandMask,
   advanceSolarHour,
 } from "./SurfaceRadiation";
-import { exnerFromP } from "./thermo";
+import { exnerFromP, interpolateProfile } from "./thermo";
 import { CS, NU_CAP_FRAC } from "./turbulence";
 import { sampleWindWgsl } from "./advection";
-import { getActiveSynoptic, advanceSynoptic, setActiveSynoptic, fillSynopticEnvironment } from "./synoptic";
+import { ACCRETION } from "./Microphysics";
+import { updateNearSurface } from "./nearSurface";
+import { getActiveSynoptic, advanceSynoptic, setActiveSynoptic, setPatternScale, fillSynopticEnvironment } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import {
   defaultBoundarySoundings,
@@ -93,6 +95,7 @@ import {
 } from "./webgpuWarmPack";
 import { surfaceForcing } from "./surfaceEnergy";
 import {
+  GROUND_FLOATS,
   GROUND_STRIDE,
   packSurfaceUniforms,
   surfaceDragWgsl,
@@ -105,7 +108,7 @@ const TILE_Y = 16;
 const G = 9.81;
 
 /** Uniform block: 32 f32s = 128 bytes (16-aligned). */
-const UNIFORM_COUNT = 32;
+const UNIFORM_COUNT = 40;
 const COPY_TILE = 64;
 
 // ── WGSL kernels ──────────────────────────────────────────────────────────
@@ -792,6 +795,7 @@ const KERNELS: Record<string, KernelSpec> = {
   ]},
   surfaceDrag: { wgsl: surfaceDragWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true },
   ]},
   mapRefl: { wgsl: mapReflWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
@@ -1096,7 +1100,7 @@ export class WebGPUBackend implements SimBackend {
       resid: mk(g.n, "resid")!,
       coarseZero: mk(Math.max(1, Math.ceil(g.nx / 2) * Math.ceil(g.ny / 2) * g.nz), "coarseZero")!,
       surfReadback: d.createReadbackBuffer(this.byteLen(colCount)),
-      ground: mk(colCount * GROUND_STRIDE, "ground")!,
+      ground: mk(colCount * GROUND_FLOATS, "ground")!,
       surfUniforms: d.createBuffer(this.byteLen(UNIFORM_COUNT), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
     };
   }
@@ -1299,7 +1303,7 @@ export class WebGPUBackend implements SimBackend {
     u[12] = g.nx + 1; u[13] = g.ny + 1; u[14] = g.nz + 1;
     u[15] = g.nx * g.ny;
     u[16] = Math.cos(ff * dt);
-    u[17] = Math.sin(ff * dt);
+    u[17] = -Math.sin(ff * dt);
     u[18] = adv.spongeStrength;
     u[19] = Math.max(0.05, Math.min(0.6, adv.qvFloorFrac));
     const tau = Math.max(2, adv.profileNudgeTau) * 3600;
@@ -1322,6 +1326,12 @@ export class WebGPUBackend implements SimBackend {
     u[29] = this.coarseNy;
     u[30] = g.dx * 2;
     u[31] = g.dy * 2;
+    const pace = Math.max(0.2, adv.microphysicsPace);
+    u[32] = 0.001 * adv.autocRate * pace;
+    u[33] = 0.0005 * adv.qcrit;
+    u[34] = ACCRETION * adv.accrRate * pace;
+    u[35] = adv.evapRain * pace;
+    u[36] = adv.rainFallPhys;
     this.dev().queue.writeBuffer(this.b!.uniforms, 0, u.buffer, u.byteOffset, u.byteLength);
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
@@ -1399,6 +1409,8 @@ export class WebGPUBackend implements SimBackend {
     this.slowClock = 0;
     this.gpuStepped = false;
     this.peakWind = 25;
+    const sfc = interpolateProfile(sounding, 0);
+    setPatternScale(grid.nx * grid.dx, grid.ny * grid.dy, sfc.T, sfc.p);
     initFromSounding(grid, sounding, this.fields, opts);
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
@@ -1453,6 +1465,8 @@ export class WebGPUBackend implements SimBackend {
     this.groundNorth = 0;
     this.slowClock = 0;
     this.restartGround();
+    const sfc = interpolateProfile(sounding, 0);
+    setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p);
     initFromSounding(this.grid, sounding, this.fields, opts);
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
@@ -1844,7 +1858,7 @@ export class WebGPUBackend implements SimBackend {
         b.warmPack, b.coldPack, b.colThermo, b.landMask, b.ground, b.u, b.v, b.rainAccum,
       ], this.surfUnifBG!);
       dispatch("surfaceDrag", g.nx + 1, g.ny + 1, 1, "surfaceDrag", [
-        b.u, b.v, b.ground,
+        b.u, b.v, b.ground, b.colThermo,
       ], this.surfUnifBG!);
       dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
     }
@@ -2112,6 +2126,17 @@ export class WebGPUBackend implements SimBackend {
       for (let i = 0; i < g.nx; i++) {
         this.fields.w[g.wIdx(i, j, 0)] = 0;
         this.fields.w[g.wIdx(i, j, g.nz)] = 0;
+      }
+    }
+    if (this.radiation.enabled && this.stepCount > 0) {
+      const gr = await this.readGround();
+      const o = GROUND_STRIDE;
+      if (gr[0] > 1) {
+        updateNearSurface(
+          g, this.fields,
+          (s) => ({ ts: gr[s * o], sh: gr[s * o + 4], lh: gr[s * o + 7], cdU: gr[s * o + 6] }),
+          null, this.frameU, this.frameV,
+        );
       }
     }
     this.gpuStepped = false;
