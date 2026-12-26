@@ -11,7 +11,7 @@ import {
 } from "./sim/Grid3D";
 import { stableOuterDt } from "./sim/FluidSolver";
 import { LiveMeta } from "./sim/LiveMeta";
-import type { LightningCandidate, LightningStrike } from "./sim/FluidSolver";
+import type { LightningCandidate, LightningKind, LightningStrike } from "./sim/FluidSolver";
 import type { SimBackend } from "./sim/SimBackend";
 import { LiveBridge, LiveState } from "./sim/LiveBridge";
 import { CloudRainRenderer } from "./render/CloudRainRenderer";
@@ -130,6 +130,12 @@ export class App {
   private showSurfaceWinds = false;
   /** Rain/snow particles in the 3D view. */
   private showDroplets = true;
+  /** Walk pace, sound and speaker-safe bass; kept here so a new renderer picks them up. */
+  private walkPace = false;
+  private soundOn = false;
+  private speakerSafe = true;
+  private soundVolume = 0.75;
+  private wxHudMs = 0;
   /** Accumulated precip swath on the ground. */
   private showSwath = false;
   /** Cold-pool shade on the ground. */
@@ -157,6 +163,8 @@ export class App {
   private live: LiveBridge | null = null;
   private liveDebt = 0;
   private liveVolumeAsk = 0;
+  /** Last time the drops asked for the sim's wind (ms). */
+  private liveRainWindAsk = 0;
   /** Last time we asked the worker for surface winds (ms). */
   private liveWindsAsk = 0;
   private liveWindStride = 0;
@@ -284,11 +292,22 @@ export class App {
               <h3>Camera</h3>
               <button type="button" id="btn-follow-storm" class="sf-chip" title="Move the domain with the storm so it stays in view">Follow storm</button>
               <button type="button" id="btn-teleport" class="sf-chip" title="Open the map and click to move">Teleport</button>
+              <button type="button" id="btn-walk" class="sf-chip" title="Slow walking pace with footsteps, to get right up close to the rain. Shift jogs. (F)">Walk pace</button>
+              <button type="button" id="btn-to-rain" class="sf-chip" title="Drop to the ground at the heaviest rain in the domain">Go to rain</button>
+              <h3>Sound</h3>
+              <button type="button" id="btn-sound" class="sf-chip" title="Rain, wind, hail and thunder, made live from the storm (N)">Sound</button>
+              <button type="button" id="btn-speaker-safe" class="sf-chip active" title="Cuts deep bass small speakers cannot play and limits peaks, so they do not crackle. Turn off for headphones or a subwoofer.">Speaker-safe bass</button>
+              <label class="sim-layers__field" title="Sound volume">
+                <span>Volume</span>
+                <input type="range" id="rng-volume" min="0" max="100" value="75" />
+              </label>
             </div>
           </details>
           <div class="sim-status" id="viewport-hint">
             <span id="look-hint">Drag to look · scroll to zoom</span>
             <span id="player-where">0.0 km E · 0.0 km N · 2 m</span>
+            <span id="wx-hud" class="wx-hud"></span>
+            <span id="thunder-hud" class="wx-hud wx-hud--thunder" hidden></span>
           </div>
           <div class="crosshair" id="view-crosshair" aria-hidden="true"></div>
           <div id="teleport-panel" class="teleport-panel hidden">
@@ -439,6 +458,39 @@ export class App {
                     <span id="cloud-green-hue-val">0%</span>
                   </label>
                 </div>
+              </div>
+            </details>
+
+            <details class="menu-section" id="menu-section-strike">
+              <summary>Test lightning</summary>
+              <div class="menu-section-body">
+                <label class="sim-speed">
+                  Type
+                  <select id="strike-kind" title="Kind of flash to fire at the storm">
+                    <option value="random">Random</option>
+                    <option value="negcg">Cloud-to-ground (negative)</option>
+                    <option value="poscg">Cloud-to-ground (positive)</option>
+                    <option value="ribbon">Ribbon / multi-stroke</option>
+                    <option value="bead">Bead lightning</option>
+                    <option value="anvil">Anvil crawler to ground</option>
+                    <option value="ic">Intra-cloud</option>
+                    <option value="ca">Cloud-to-air</option>
+                    <option value="spider">Spider crawler</option>
+                    <option value="sprite">Sprite</option>
+                  </select>
+                </label>
+                <label class="pause-time-label" title="Pick a random strength for each flash">
+                  <input id="strike-auto" type="checkbox" checked />
+                  Auto strength
+                </label>
+                <div class="cloud-tune">
+                  <label title="Strength sets the colour, thickness and brightness of the flash">
+                    Strength
+                    <input id="strike-strength" type="range" min="0" max="1" step="0.01" value="0.6" disabled />
+                    <span id="strike-strength-val">60%</span>
+                  </label>
+                </div>
+                <button type="button" id="btn-strike" title="Fire a flash at the heaviest rain, or ahead of you when it is dry">⚡ Strike now</button>
               </div>
             </details>
 
@@ -901,6 +953,9 @@ export class App {
       q("#btn-coldpool").classList.toggle("active", this.showColdPool);
       q("#btn-vortex").classList.toggle("active", this.showVortex);
       q("#btn-follow-storm")?.classList.toggle("active", this.followStorm);
+      q("#btn-walk")?.classList.toggle("active", this.walkPace);
+      q("#btn-sound")?.classList.toggle("active", this.soundOn);
+      q("#btn-speaker-safe")?.classList.toggle("active", this.speakerSafe);
       q("#btn-radar3d").classList.toggle("active", this.showRadar3d);
       this.syncViewSwitch();
       q("#btn-winds").classList.toggle("active", this.showSurfaceWinds);
@@ -997,6 +1052,42 @@ export class App {
       this.solver?.setFollowStorm(this.followStorm);
       this.live?.followStorm(this.followStorm);
       syncViewToggles();
+    });
+    const setWalk = (on: boolean) => {
+      this.walkPace = on;
+      this.renderer?.setWalkMode(on);
+      syncViewToggles();
+    };
+    const setSound = (on: boolean) => {
+      // Browsers only start sound from a click or key press, which is what calls this.
+      this.soundOn = this.renderer ? this.renderer.setSoundEnabled(on) : false;
+      syncViewToggles();
+    };
+    q("#btn-walk")?.addEventListener("click", () => setWalk(!this.walkPace));
+    q("#btn-sound")?.addEventListener("click", () => setSound(!this.soundOn));
+    q("#btn-speaker-safe")?.addEventListener("click", () => {
+      this.speakerSafe = !this.speakerSafe;
+      this.renderer?.setSpeakerSafe(this.speakerSafe);
+      syncViewToggles();
+    });
+    q("#rng-volume")?.addEventListener("input", (e) => {
+      this.soundVolume = Math.min(1, Math.max(0, Number((e.target as HTMLInputElement).value) / 100));
+      this.renderer?.setSoundVolume(this.soundVolume);
+    });
+    q("#btn-to-rain")?.addEventListener("click", () => {
+      const core = this.renderer?.rainCoreNormalised();
+      if (!core || !this.renderer) return;
+      this.renderer.teleportTo(core.xn, core.yn, 2);
+      this.refreshPlayerHud();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code !== "KeyF" && e.code !== "KeyN") return;
+      if (!this.simScreen.classList.contains("active")) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest("input, textarea, select")) return;
+      if (e.code === "KeyF") setWalk(!this.walkPace);
+      else setSound(!this.soundOn);
     });
     q("#sel-field").addEventListener("change", () => {
       const v = (q("#sel-field") as HTMLSelectElement).value;
@@ -1119,6 +1210,18 @@ export class App {
     lightningFreqEl.addEventListener("input", () => {
       this.lightningFreq = Number(lightningFreqEl.value);
       (q("#lightning-freq-val") as HTMLElement).textContent = Math.round(this.lightningFreq * 100) + "%";
+    });
+    const strikeAuto = q("#strike-auto") as HTMLInputElement;
+    const strikeStrength = q("#strike-strength") as HTMLInputElement;
+    strikeAuto.addEventListener("change", () => {
+      strikeStrength.disabled = strikeAuto.checked;
+    });
+    strikeStrength.addEventListener("input", () => {
+      (q("#strike-strength-val") as HTMLElement).textContent = Math.round(Number(strikeStrength.value) * 100) + "%";
+    });
+    q("#btn-strike").addEventListener("click", () => {
+      const kind = (q("#strike-kind") as HTMLSelectElement).value as LightningKind | "random";
+      this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value));
     });
     const liveHour = q("#live-hour") as HTMLInputElement;
     const liveLat = q("#live-lat") as HTMLInputElement;
@@ -1319,6 +1422,43 @@ export class App {
       spot.textContent = place;
       this.drawTeleportMap();
     }
+    this.refreshWeatherHud();
+  }
+
+  /** Rain, hail, wind and the last thunder, a few times a second. */
+  private refreshWeatherHud(): void {
+    if (!this.renderer) return;
+    const now = performance.now();
+    if (now - this.wxHudMs < 250) return;
+    this.wxHudMs = now;
+    const h = this.renderer.weatherHud();
+    const dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+    const wind =
+      h.windMs < 0.5
+        ? "calm"
+        : `wind ${h.windMs.toFixed(0)} m/s from ${dirs[Math.round(h.windFromDeg / 22.5) % 16]}`;
+    const precip =
+      h.vis < 0.03
+        ? h.nearRain
+          ? `dry here · rain ${h.nearRain.km < 10 ? h.nearRain.km.toFixed(1) : h.nearRain.km.toFixed(0)} km ${dirs[Math.round(h.nearRain.deg / 22.5) % 16]} (Go to rain)`
+          : "dry here"
+        : h.rate < 0.05
+          ? "drizzle"
+          : `${h.dbz.toFixed(0)} dBZ · ${h.rate < 10 ? h.rate.toFixed(1) : h.rate.toFixed(0)} mm/h` +
+            (h.hailCm > 0 ? ` · hail ${h.hailCm.toFixed(1)} cm` : "");
+    const wxEl = this.simScreen.querySelector("#wx-hud");
+    if (wxEl) wxEl.textContent = `${precip} · ${wind}`;
+    const thEl = this.simScreen.querySelector("#thunder-hud") as HTMLElement | null;
+    if (thEl) {
+      const t = h.thunder;
+      const show = !!t && t.age < 30 + t.len;
+      thEl.hidden = !show;
+      if (show && t) {
+        const through =
+          t.rain > 0.6 ? " · through rain" : t.cloud > 1.2 ? " · through cloud" : "";
+        thEl.textContent = `⚡ ${t.name} · ${t.rmin.toFixed(1)} km · ${t.alt.toFixed(1)} km up · heard ${t.delay.toFixed(1)} s after the flash${through}`;
+      }
+    }
   }
 
   private syncSunUi(fromSolver = true): void {
@@ -1327,6 +1467,7 @@ export class App {
     const st = this.solver.getSolarStatus();
     const sun = sunDirection(rad.latitudeDeg, rad.month, rad.solarHour);
     this.renderer?.setSun(st.sunFrac, sun);
+    this.renderer?.setSunPhase(rad.solarHour < 12);
     const g = this.solver.grid;
     const anvilK = Math.min(
       g.nz - 1,
@@ -1336,6 +1477,7 @@ export class App {
       this.solver.fields.u0[anvilK],
       this.solver.fields.v0[anvilK],
     );
+    this.renderer?.setSurfaceWind(this.solver.fields.u0[0], this.solver.fields.v0[0]);
     const clockEl = this.simScreen.querySelector("#sun-clock") as HTMLElement;
     clockEl.textContent = `${st.clock} · ${st.label}`;
     this.radar2d?.setLatitude(rad.latitudeDeg);
@@ -1684,6 +1826,17 @@ export class App {
     this.radar2d.setWindsVisible(false);
     this.renderer.setWindsVisible(false);
     this.renderer.setDropletsVisible(this.showDroplets);
+    // The mouse wheel zooms; keep the Field of view setting following it.
+    this.renderer.onFovChange = (fov) => {
+      setAdvanced({ fov });
+      this.advancedSync?.syncFromStore();
+    };
+    this.renderer.setWalkMode(this.walkPace);
+    this.renderer.setSpeakerSafe(this.speakerSafe);
+    this.renderer.setSoundVolume(this.soundVolume);
+    if (this.soundOn) this.soundOn = this.renderer.setSoundEnabled(true);
+    this.simScreen.querySelector("#btn-sound")?.classList.toggle("active", this.soundOn);
+    this.simScreen.querySelector("#btn-walk")?.classList.toggle("active", this.walkPace);
     this.applyAdvancedSettings();
     this.mapBucket = -1;
     this.mapPackedProduct = null;
@@ -2686,8 +2839,15 @@ export class App {
         (pictureFirst || (viewDue && !catchingUp)) &&
         (pictureFirst || this.liveLastKind === "step" || !physicsDue)
       ) {
+        // The wind arrows ask for winds; the drops and hail also take the sim's wind at the viewer,
+        // riding along with each cloud pack so it costs no extra trips to the worker.
+        const rainWinds =
+          this.showDroplets &&
+          !this.showRadar2d &&
+          (wantVolume || pictureFirst) &&
+          now - this.liveRainWindAsk >= 1200;
         const packWinds =
-          this.showSurfaceWinds && (windsDue || wantVolume || map !== null);
+          (this.showSurfaceWinds && (windsDue || wantVolume || map !== null)) || rainWinds;
         const packOverlay = overlayDue || (wantVolume && overlayOn);
         const probe =
           this.showRadar2d && this.radar2d && (inspectDue || map !== null)
@@ -2715,7 +2875,8 @@ export class App {
         ) {
           this.liveLastKind = "view";
           if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
-          if (packWinds) {
+          if (rainWinds) this.liveRainWindAsk = now;
+          if (packWinds && this.showSurfaceWinds) {
             this.liveWindsAsk = now;
             this.liveWindStride = this.radar2d?.windStride() ?? 0;
           }

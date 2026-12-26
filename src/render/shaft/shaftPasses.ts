@@ -350,9 +350,27 @@ void main() {
 const composeFragment = /* glsl */ `${bloomHead}
 uniform sampler2D uBloom;
 uniform float uAmount;
+uniform float uSmooth;
 void main() {
   vec2 uv = gl_FragCoord.xy * uTexel;
-  o = vec4(texture(uSrc, uv).rgb + texture(uBloom, uv).rgb * uAmount, 1.0);
+  vec3 c = texture(uSrc, uv).rgb;
+  if (uSmooth > 0.001) {
+    // The cloud march jitters each ray by a pixel pattern; on thin cloud that shows as a checker mesh
+    // that reads as foil. Where a pixel differs only a little from its 3x3 neighbourhood the grain is
+    // averaged away; real edges (bolts, rims, the horizon) differ a lot and stay sharp.
+    vec2 tx = uTexel;
+    vec3 n1 = texture(uSrc, uv + vec2(tx.x, 0.0)).rgb + texture(uSrc, uv - vec2(tx.x, 0.0)).rgb
+      + texture(uSrc, uv + vec2(0.0, tx.y)).rgb + texture(uSrc, uv - vec2(0.0, tx.y)).rgb;
+    vec3 n2 = texture(uSrc, uv + tx).rgb + texture(uSrc, uv - tx).rgb
+      + texture(uSrc, uv + vec2(tx.x, -tx.y)).rgb + texture(uSrc, uv + vec2(-tx.x, tx.y)).rgb;
+    vec3 m = (4.0 * c + 2.0 * n1 + n2) * 0.0625;
+    vec3 dv = abs(c - m);
+    float d = max(dv.r, max(dv.g, dv.b));
+    // Near-white pixels (lightning channels, bright rims) are left alone.
+    float prot = smoothstep(0.88, 0.98, min(c.r, min(c.g, c.b)));
+    c = mix(c, m, uSmooth * (1.0 - smoothstep(0.08, 0.3, d)) * (1.0 - prot));
+  }
+  o = vec4(c + texture(uBloom, uv).rgb * uAmount, 1.0);
 }
 `;
 
@@ -385,6 +403,7 @@ export class ShaftBloom {
     uBloom: { value: this.a.texture },
     uTexel: { value: new THREE.Vector2() },
     uAmount: { value: 0 },
+    uSmooth: { value: 0.85 },
   });
 
   setSize(w: number, h: number): void {
@@ -395,6 +414,11 @@ export class ShaftBloom {
     this.b.setSize(qw, qh);
     this.blur.uniforms.uTexel.value.set(1 / qw, 1 / qh);
     this.compose.uniforms.uTexel.value.set(1 / w, 1 / h);
+  }
+
+  /** 0..1: how much of the march's pixel grain is averaged away (0 = off). */
+  setSmooth(v: number): void {
+    this.compose.uniforms.uSmooth.value = Math.min(1, Math.max(0, v));
   }
 
   /** Blurs the bright parts of the scene picture and draws both to the canvas. */

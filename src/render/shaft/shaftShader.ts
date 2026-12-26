@@ -59,6 +59,10 @@ uniform float uTime;
 uniform float uFall;
 /** Phase of the close-up rain streaks, seconds (holds still while paused). */
 uniform float uStreak;
+/** How far rain leans per unit of height, east (x) and south (z): wind / fall speed. */
+uniform vec2 uLean;
+/** 1 draws the old painted close-up streaks; 0 leaves close-up rain to the particle layer. */
+uniform float uPaint;
 uniform float uDens;
 uniform float uRain;
 uniform float uExp;
@@ -236,9 +240,10 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     // the shaft falls back to its mean extinction.
     float rainDetail = fine ? 1.0 - smoothstep(3.6, 5.2, gLod) : 0.0;
     if (rainDetail > 0.04) {
-      float rx = pl.x + 0.12 * pl.y;
-      float cu = textureLod(uDet, vec3(rx * 0.2, (pl.y + uFall) * 0.012, pl.z * 0.2), max(gLod - 2.0, 0.0)).g;
-      float st = textureLod(uDet, vec3(rx * 0.31, (pl.y + uFall) * 0.028, pl.z * 0.31), max(gLod - 2.1, 0.0)).a;
+      float rx = pl.x + uLean.x * pl.y;
+      float rzz = pl.z + uLean.y * pl.y;
+      float cu = textureLod(uDet, vec3(rx * 0.2, (pl.y + uFall) * 0.012, rzz * 0.2), max(gLod - 2.0, 0.0)).g;
+      float st = textureLod(uDet, vec3(rx * 0.31, (pl.y + uFall) * 0.028, rzz * 0.31), max(gLod - 2.1, 0.0)).a;
       float streak = (0.3 + 1.1 * smoothstep(0.3, 0.8, cu)) * (0.2 + 1.6 * st * st);
       r = rain * uRain * mix(0.6, streak, rainDetail) + mist;
     } else {
@@ -563,7 +568,7 @@ void main() {
   float nr = 0.0;
   if (tf > tn && te > tn) {
     float dt = max((te - tn) / float(uSteps), 0.22 * U);
-    float t = tn + dt * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float t = tn + dt * (0.15 + 0.7 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))));
     vec3 S = sunC();
     vec3 amb = ambC();
     float cs = dot(rd, uSun);
@@ -571,8 +576,9 @@ void main() {
     vec2 tuP = vec2(0.0);
     // Sunlit air: light shafts between clouds, glow toward the sun.
     vec3 airC = S * (hg(cs, 0.65) * 0.9 + 0.02) * 0.0022 * uHaze;
-    float ph0 = mix(hg(cs, 0.86), hg(cs, -0.3), 0.22)
-      * (1.0 + 2.2 * pow(max(cs, 0.0), 9.0) * (1.0 - smoothstep(0.0, 0.4, uSun.y)));
+    // A softer forward lobe (g 0.8, more back-scatter): a tight one reads as polished silver edges.
+    float ph0 = mix(hg(cs, 0.8), hg(cs, -0.3), 0.3)
+      * (1.0 + 1.5 * pow(max(cs, 0.0), 9.0) * (1.0 - smoothstep(0.0, 0.4, uSun.y)));
     float ph1 = mix(hg(cs, 0.4), hg(cs, -0.15), 0.25);
     float ph2 = mix(hg(cs, 0.2), hg(cs, -0.075), 0.25);
     float rph = hg(cs, 0.72) * 0.9 + 0.0239;
@@ -648,7 +654,7 @@ void main() {
         if (sc > 0.004) {
           vec3 att = mix(vec3(1.0), vec3(1.35, 1.0, 1.12), G);
           vec3 e1 = exp(-tau * 1.3 * att);
-          Lc = ph0 * e1 + 0.55 * ph1 * sqrt(e1) + 0.3 * ph2 * sqrt(sqrt(e1));
+          Lc = ph0 * e1 + 0.75 * ph1 * sqrt(e1) + 0.5 * ph2 * sqrt(sqrt(e1));
         }
         // Cloud overhead and at 45 deg = how much sky this point sees.
         vec3 kk = SC * uDens * 1.4 * mix(vec3(1.0), vec3(1.55, 1.0, 1.15), G);
@@ -661,11 +667,13 @@ void main() {
         float ee = uSun.y + sqrt(2.0 * hU * U / EARTH_R);
         vec3 Sv = (uSun.y > 0.46) ? S : sunCol(ee);
         float pd = mix(1.0, 1.0 - exp(-sc * 2.2), 0.65);
-        // Puff cores catch light; crevices stay dark.
+        // Puff cores catch light; crevices stay dark. Relief shading is strong on the puffy towers and
+        // weak on the base, where a ribbed highlight reads as hammered metal instead of vapour.
+        float rel = mix(0.2, 0.55, smoothstep(0.1, 1.5, hU - uBase));
         vec3 Lcl = (Sv * Lc * v * pd + am * 1.5)
           * mix(vec3(1.0), vec3(0.88, 1.03, 0.86), G * smoothstep(0.4, 3.5, tau))
-          * mix(1.15, 0.62, cre)
-          * (1.0 + 0.7 * clamp(bmp, -0.35, 0.35))
+          * mix(1.12, 0.7, cre)
+          * (1.0 + rel * clamp(bmp, -0.3, 0.3))
           * mix(vec3(1.0), vec3(0.8, 0.92, 1.18), smoothstep(1.5, 6.0, tau));
         vec3 Lrn = (Sv * exp(-tau * 0.7) * rph * v + am * 0.9)
           * mix(vec3(1.0), vec3(0.86, 1.03, 0.87), G);
@@ -716,7 +724,7 @@ void main() {
   vec2 vq = uv / vec2(uRes.x / uRes.y, 1.0);
   c *= 1.0 - 0.2 * dot(vq, vq);
   c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 2.0 / 255.0;
-  if (nr > 0.02) {
+  if (nr > 0.02 && uPaint > 0.5) {
     // Up-close rain: bright streaks by day, near-invisible at night, lit by lightning.
     float rs = rainStreaks(gl_FragCoord.xy, nr) * clamp(nr * 1.2, 0.0, 1.0);
     float flash = 0.0;
