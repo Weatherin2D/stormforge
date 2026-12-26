@@ -100,7 +100,7 @@ export interface SimBackend {
   /**
    * Replace the synoptic pattern (fronts, highs/lows) of the running
    * simulation without restarting it. The difference between the old and
-   * new pattern is applied once (θ, moisture, geostrophic + steering wind);
+   * new pattern is applied once (θ, moisture, geostrophic wind);
    * there is no per-step front relaxation.
    */
   setSynoptic(setup: SynopticSetup): void;

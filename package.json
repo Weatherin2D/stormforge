@@ -29,6 +29,8 @@
     "smoke-density-current": "tsx scripts/smoke-density-current.ts",
     "smoke-synoptic-low": "tsx scripts/smoke-synoptic-low.ts",
     "smoke-wind-direction": "tsx scripts/smoke-wind-direction.ts",
+    "smoke-storm-placement": "tsx scripts/smoke-storm-placement.ts",
+    "smoke-storm-exit": "tsx scripts/smoke-storm-exit.ts",
     "smoke-supercell-env": "tsx scripts/smoke-supercell-env.ts",
     "smoke-marine-layer": "tsx scripts/smoke-marine-layer.ts",
     "smoke-map-products": "tsx scripts/smoke-map-products.ts",

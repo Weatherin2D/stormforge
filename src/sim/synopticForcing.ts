@@ -1,8 +1,6 @@
 import { Grid3D } from "./Grid3D";
 import {
-  ensureBalancedWind,
-  shiftBalancedWind,
-  type SimFields,
+  ensureBalancedWind,  type SimFields,
 } from "./InitFromSounding";
 import { TFromTheta, qsat } from "./thermo";
 import {
@@ -501,21 +499,6 @@ export function applySynopticPattern(
         }
       }
     }
-  }
-
-  // Uniform steering wind from the new pattern's moveSpeed (m/s eastward).
-  const steerNew =
-    newSetup.move && newSetup.moveSpeed
-      ? (Math.max(0, newSetup.moveSpeed) * 1000) / 3600
-      : 0;
-  const steerOld =
-    oldSetup.move && oldSetup.moveSpeed
-      ? (Math.max(0, oldSetup.moveSpeed) * 1000) / 3600
-      : 0;
-  const dSteer = steerNew - steerOld;
-  if (Math.abs(dSteer) > 1e-3) {
-    for (let i = 0; i < f.u.length; i++) f.u[i] += dSteer;
-    shiftBalancedWind(f, dSteer, 0);
   }
 }
 

@@ -1,7 +1,7 @@
 /**
- * With the synoptic-model feed on, a cold front on the west edge has to
- * change the sounding that enters there. With the feed off, the same edge
- * keeps the stored sounding.
+ * A cold front on the west edge has to change the air that enters there, as
+ * long as nobody has edited that edge or the synoptic-model feed is on. An
+ * edited edge with the feed off keeps its own sounding.
  */
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
@@ -58,9 +58,19 @@ s.rebuild(g, sounding, {
   boundaries: defaultBoundarySoundings(sounding),
 });
 
+const untouched = sampleBoundaryInflow(0, 8, g.nx, g.ny, 1, 8, 0);
+const edited = defaultBoundarySoundings(sounding);
+edited.west = edited.west.map((l) => ({ ...l, T: l.T + 0.01 }));
+s.setBoundarySoundings(edited);
+
 const plain = sampleBoundaryInflow(0, 8, g.nx, g.ny, 1, 8, 0);
 if (!plain) {
   console.error("FAIL: west inflow was not sampled");
+  process.exit(2);
+}
+
+if (!untouched || !(untouched.theta < plain.theta - 2)) {
+  console.error("FAIL: the drawn front did not reach an unedited edge", untouched?.theta, plain.theta);
   process.exit(2);
 }
 
