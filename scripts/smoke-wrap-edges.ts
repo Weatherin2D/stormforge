@@ -5,7 +5,7 @@
  * grow exactly like one that starts in the middle. A storm also has to leave through
  * one side and carry on from the other, and a map that follows it has to keep it near
  * the middle. Runs on the CPU, or on the GPU in Electron. Name a part (same, cross,
- * ground, tornado, track, air, follow) to run only that one.
+ * ground, tornado, track, fronts, air, follow) to run only that one.
  */
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
@@ -15,7 +15,8 @@ import { StormFollower, findCells } from "../src/sim/stormFollow";
 import { overGround } from "../src/sim/groundWinds";
 import { sampleColumn } from "../src/sim/inspect";
 import type { SimFields } from "../src/sim/types";
-import { createFields } from "../src/sim/InitFromSounding";
+import { createFields, initFromSounding } from "../src/sim/InitFromSounding";
+import { defaultSynoptic } from "../src/sim/synoptic";
 import { TornadoSystem, findSwirls } from "../src/sim/tornado";
 import { weismanKlemp } from "./weisman-klemp";
 
@@ -323,6 +324,20 @@ if (wanted("track")) {
   }
 }
 
+if (wanted("fronts")) {
+  // A wrapped run keeps its drawn fronts in the setup but switches them off. None of
+  // them may be left in the starting air.
+  const grid = new Grid3D({ nx: 24, ny: 24, nz: 20, zTop: 12000, xExtent: 48000, yExtent: 48000, wrap: true });
+  const f = createFields(grid);
+  initFromSounding(grid, weismanKlemp(12000, 0), f, { bubbleStrength: 0, synoptic: { ...defaultSynoptic(), enabled: false } });
+  let apart = 0;
+  for (let c = 0; c < grid.n; c++) {
+    const k = Math.floor(c / 576);
+    apart = Math.max(apart, Math.abs(f.theta[c] - f.theta0[k]), 1000 * Math.abs(f.qv[c] - f.qv0[k]));
+  }
+  check(apart < 1e-3, `fronts that are switched off leave no trace in the starting air (${apart.toFixed(3)} K or g/kg)`);
+}
+
 if (wanted("air")) {
   // Two hours of storms. Air away from them has to stay like the sounding it came from,
   // and a sounding must show the wind over the ground however the map moves.
@@ -347,15 +362,17 @@ if (wanted("air")) {
     const a = Float64Array.from({ length: n * n }, (_, c) => at(c)).sort();
     return a[a.length >> 1];
   };
+  const shape: string[] = [];
   let warm = 0;
   let dry = 0;
   let blown = 0;
   for (let k = 0; k < g.nz && (k + 0.5) * g.dz < 12000; k++) {
+    if (k % 3 === 0) shape.push((middle((c) => f.theta[c + n * n * k]) - f.theta0[k]).toFixed(1));
     warm = Math.max(warm, Math.abs(middle((c) => f.theta[c + n * n * k]) - f.theta0[k]));
     dry = Math.max(dry, Math.abs(middle((c) => f.qv[c + n * n * k]) - f.qv0[k]) * 1000);
     blown = Math.max(blown, Math.abs(middle((c) => g.uCenter(f.u, c % n, Math.floor(c / n), k)) - f.u0[k]));
   }
-  console.log(`     after two hours: ${warm.toFixed(1)} K, ${dry.toFixed(1)} g/kg, ${blown.toFixed(1)} m/s from the start`);
+  console.log(`     after two hours: ${warm.toFixed(1)} K, ${dry.toFixed(1)} g/kg, ${blown.toFixed(1)} m/s from the start (warmer by ${shape.join(" ")} K upwards)`);
   check(warm < 4 && dry < 3 && blown < 5, "the air of a wrapped map stays like its sounding");
 }
 
