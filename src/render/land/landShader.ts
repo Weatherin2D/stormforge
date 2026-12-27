@@ -11,6 +11,19 @@ uniform sampler2D uLand;
 uniform vec4 uLandK;
 /** Most steps along a ray. */
 uniform int uLandN;
+/** R distance to the shore (m, above 0 in water), G how green the ground is, B share under trees. */
+uniform sampler2D uLandB;
+/** Repeating noise, four layers with evenly spread values. The plants read the same sheet. */
+uniform sampler2D uGrain;
+/** x: air temperature at the lowest ground, deg C; y: how far single trees are drawn, m; z: 1 while time runs. */
+uniform vec4 uClim;
+/** xy: wind at the viewer east and south, m/s; zw: how far it has carried the gusts, m. */
+uniform vec4 uWind;
+
+/** Noise with one repeat every size metres, no finer than the pixel. */
+vec4 grm(vec2 p, float size, float foot) {
+  return textureLod(uGrain, p / size, max(log2(max(foot, 1e-3) * 256.0 / size), 0.0));
+}
 
 vec4 landAt(vec2 xz) {
   vec2 size = uBoxMax.xz - uBoxMin.xz;
@@ -20,6 +33,24 @@ vec4 landAt(vec2 xz) {
   // Hills run out past the edge of the map; sea and plants just carry on.
   l.r *= 1.0 - smoothstep(0.0, uLandK.z, length((uv - c) * size));
   return l;
+}
+
+vec4 landBAt(vec2 xz) {
+  return textureLod(uLandB, clamp((xz - uBoxMin.xz) / (uBoxMax.xz - uBoxMin.xz), 0.0, 1.0), 0.0);
+}
+
+/** Distance to the shore, m, above 0 in water. The line itself wanders a little, as LandMap.shoreAt does. */
+float shoreAt(vec2 xz, float foot) {
+  float d = landBAt(xz).r;
+  if (abs(d) > 400.0) return d;
+  return d + (grm(xz, 640.0, foot).r - 0.5) * 60.0 + (grm(xz, 90.0, foot).g - 0.5) * 7.0;
+}
+
+/** 1 under trees, 0 in the open. Same rule as treesHere() for the plants. */
+float woodAt(vec2 p, float share, float foot) {
+  if (share < 0.01) return 0.0;
+  float n = 0.55 * grm(p, 2300.0, foot).r + 0.45 * grm(p, 370.0, foot).g;
+  return smoothstep(0.93 - share, 1.09 - share, n);
 }
 
 /** Distance to the ground along a ray, 1e9 when it never gets there. */
@@ -73,7 +104,25 @@ float landHit(vec3 ro, vec3 rd) {
 }
 `;
 
-/** Shape, shadow and colour of the painted ground. Needs nz() and the light helpers. */
+/** What the ground and the plants on it agree on. */
+export const GROWTH_GLSL = /* glsl */ `
+/** Share of the light that finds its way through the leaves: shade with bright flecks. */
+float canopyLight(vec2 p, float foot) {
+  return 0.34 + 0.75 * smoothstep(0.62, 0.86, 0.5 * grm(p, 19.0, foot).g + 0.5 * grm(p, 7.0, foot).r);
+}
+/** Grass from straw to deep green; in the cold it turns to moss, sedge and rust-red heath. */
+vec3 grassColour(float hot, float cold, float m, float g3, float mid) {
+  vec3 straw = mix(vec3(0.235, 0.200, 0.098), vec3(0.290, 0.212, 0.090), hot);
+  vec3 lush = mix(vec3(0.082, 0.132, 0.036), vec3(0.058, 0.122, 0.026), hot);
+  vec3 grass = mix(straw, lush, smoothstep(0.20, 0.62, m));
+  vec3 heath = mix(vec3(0.130, 0.118, 0.056), vec3(0.120, 0.064, 0.040), smoothstep(0.62, 0.85, g3));
+  grass = mix(grass, mix(heath, vec3(0.085, 0.100, 0.040), smoothstep(0.4, 0.8, m)), cold * 0.9);
+  // Patches of other growth, and darker hollows.
+  return grass * mix(vec3(1.0), vec3(0.80, 0.90, 0.74), smoothstep(0.45, 0.85, g3)) * (0.78 + 0.44 * mid);
+}
+`;
+
+/** Shape, shadow and colour of the painted ground. Needs the light helpers. */
 export const LAND_SHADE_GLSL = /* glsl */ `
 /** Slope of the ground, with fine relief that fades before it could shimmer. foot: size of a pixel there, m. */
 vec3 landNormal(vec2 p, float foot, float water) {
@@ -87,10 +136,11 @@ vec3 landNormal(vec2 p, float foot, float water) {
     // Gullies and ledges too small for the map.
     float k1 = 1.0 - smoothstep(20.0, 70.0, foot);
     float k2 = 1.0 - smoothstep(5.0, 18.0, foot);
-    float n0 = nz(vec3(p * 0.012, 71.0)) * k1 + 0.35 * nz(vec3(p * 0.05, 72.0)) * k2;
-    float nx = nz(vec3((p + vec2(9.0, 0.0)) * 0.012, 71.0)) * k1 + 0.35 * nz(vec3((p + vec2(9.0, 0.0)) * 0.05, 72.0)) * k2;
-    float nzz = nz(vec3((p + vec2(0.0, 9.0)) * 0.012, 71.0)) * k1 + 0.35 * nz(vec3((p + vec2(0.0, 9.0)) * 0.05, 72.0)) * k2;
-    d += vec2(nx - n0, nzz - n0) * steep * 3.2;
+    float a = 9.0;
+    float n0 = k1 * grm(p, 330.0, foot).g + 0.35 * k2 * grm(p, 80.0, foot).b;
+    float nx = k1 * grm(p + vec2(a, 0.0), 330.0, foot).g + 0.35 * k2 * grm(p + vec2(a, 0.0), 80.0, foot).b;
+    float nzz = k1 * grm(p + vec2(0.0, a), 330.0, foot).g + 0.35 * k2 * grm(p + vec2(0.0, a), 80.0, foot).b;
+    d += vec2(nx - n0, nzz - n0) * steep * 2.2;
   }
   return normalize(vec3(-d.x, 1.0, -d.y));
 }
@@ -113,61 +163,82 @@ float landSun(vec3 p) {
   return smoothstep(0.0, 1.0, clamp(lit, 0.0, 1.0));
 }
 
-/** Ground colour from what is painted here. alb comes in as plain farmland. */
-vec3 landColour(vec3 alb, float grit, vec3 gp, vec4 l, vec3 n, float foot, out float snow) {
+/**
+ * Ground colour from the climate: how warm it is here, how green (soil, plants and the air's own
+ * damp), what is painted on it and how steep it lies. d: distance to the shore, m (below 0 on land);
+ * wetTo: how far up the sand the waves reach.
+ */
+vec3 groundColour(vec3 gp, vec4 l, vec4 b, float d, float wetTo, vec3 n, float foot, float dist, out float snow) {
   vec2 p = gp.xz;
   float h = gp.y - uBoxMin.y;
   float steep = 1.0 - n.y;
-  float broad = nz(vec3(p * 0.0016, 81.0));
-  float mid = mix(nz(vec3(p * 0.014, 82.0)), 0.5, smoothstep(25.0, 80.0, foot));
-  float fine = mix(nz(vec3(p * 0.11, 83.0)), 0.5, smoothstep(3.0, 10.0, foot));
-  // Nobody ploughs a hillside: fields give way to open grass.
-  vec3 grass = mix(vec3(0.155, 0.150, 0.068), vec3(0.088, 0.125, 0.045), clamp(l.b * 1.1 + (broad - 0.5) * 0.7 + 0.1, 0.0, 1.0));
-  grass *= (0.72 + 0.34 * mid + 0.22 * fine) * grit;
-  float wild = max(smoothstep(0.012, 0.05, steep), smoothstep(120.0, 420.0, h));
-  alb = mix(alb, grass, wild);
-  // Wet soil is darker and greener.
-  alb *= mix(vec3(1.0), vec3(0.70, 0.86, 0.72), l.b * 0.8);
-  // High ground turns brown and stony, steep ground is bare rock.
-  alb = mix(alb, vec3(0.165, 0.140, 0.098) * (0.7 + 0.6 * mid), smoothstep(1300.0, 2300.0, h + (broad - 0.5) * 700.0) * 0.85);
-  vec3 rock = mix(vec3(0.105, 0.097, 0.090), vec3(0.205, 0.190, 0.172), mid) * (0.75 + 0.5 * fine) * grit;
-  float bare = smoothstep(0.10, 0.24, steep + (mid - 0.5) * 0.09 + smoothstep(1500.0, 3000.0, h) * 0.05);
-  alb = mix(alb, rock, bare);
-  // Plants: grass and scrub first, then clumps of trees that close up into forest.
-  float trees = smoothstep(1.02 - l.g * 1.05, 1.22 - l.g * 1.05, mid * 0.55 + broad * 0.3 + fine * 0.35) * smoothstep(0.05, 0.25, l.g);
-  trees *= 1.0 - smoothstep(0.24, 0.36, steep);
-  float crown = mix(nz(vec3(p * 0.16, 84.0)), 0.5, smoothstep(3.0, 9.0, foot));
-  vec3 leaf = mix(vec3(0.014, 0.027, 0.013), vec3(0.052, 0.074, 0.030), crown * (0.55 + 0.45 * mid)) * (0.8 + 0.4 * broad) * grit;
-  // Under the trees it is grass and litter, not a flat dark sheet.
-  leaf = mix(leaf + 0.35 * grass, leaf, smoothstep(0.05, 0.6, foot));
-  alb = mix(alb, mix(alb, vec3(0.085, 0.115, 0.042) * grit, 0.6), smoothstep(0.02, 0.5, l.g) * (1.0 - bare));
-  alb = mix(alb, leaf, trees);
-  // Sand along flat shores.
-  float beach = smoothstep(0.10, 0.34, l.a + (mid - 0.5) * 0.14) * (1.0 - smoothstep(0.05, 0.14, steep));
-  alb = mix(alb, vec3(0.32, 0.275, 0.195) * (0.86 + 0.28 * fine), beach);
+  float g1 = grm(p, 5200.0, foot).r;
+  float g2 = grm(p, 900.0, foot).g;
+  float g3 = grm(p, 150.0, foot).b;
+  float g4 = grm(p, 23.0, foot).a;
+  float g5 = grm(p.yx, 2.9, foot).a;
+  float mid = 0.5 * g2 + 0.5 * g3;
+  float g6 = mix(grm(p, 0.75, foot).g, 0.5, smoothstep(0.02, 0.07, foot));
+  float grit = (0.72 + 0.56 * g4) * (0.78 + 0.44 * g5) * (0.74 + 0.52 * g6);
+  float warm = uClim.x - 0.0065 * h + (g2 - 0.5) * 2.0;
+  float hot = smoothstep(17.0, 28.0, warm);
+  float cold = 1.0 - smoothstep(1.0, 9.0, warm);
+  float m = clamp(b.g + (g2 - 0.5) * 0.22 + (g3 - 0.5) * 0.12 - steep * 0.5, 0.0, 1.0);
+
+  // Bare earth: brown loam, yellow to red sand where it is hot, grey stones where it is cold.
+  vec3 soil = mix(vec3(0.175, 0.130, 0.085), mix(vec3(0.345, 0.245, 0.140), vec3(0.330, 0.165, 0.085), smoothstep(0.35, 0.8, g1)), hot);
+  soil = mix(soil, vec3(0.150, 0.138, 0.120), cold);
+  float sandy = hot * (1.0 - smoothstep(0.10, 0.30, m)) * (1.0 - smoothstep(0.03, 0.12, steep));
+  if (sandy > 0.01) {
+    // Wind ripples in the sand, with long low dunes behind them.
+    float dune = sin(p.x * 0.021 + p.y * 0.012 + 9.0 * g2 + 4.0 * g3);
+    soil *= 1.0 + 0.13 * dune * sandy;
+    float rk = 1.0 - smoothstep(0.03, 0.14, foot);
+    if (rk > 0.0) soil *= 1.0 + 0.16 * sandy * rk * sin(p.x * 26.0 + p.y * 15.0 + 22.0 * g4 + 7.0 * g5);
+  }
+  soil *= 0.8 + 0.4 * mid;
+
+  vec3 grass = grassColour(hot, cold, m, g3, mid);
+  float cover = smoothstep(0.02, 0.34, m + (g3 - 0.5) * 0.22 + (g4 - 0.5) * 0.24);
+  vec3 alb = mix(soil, grass, cover) * grit;
+  // Waterlogged ground is dark, with standing water between the tussocks.
+  float bog = smoothstep(0.80, 1.0, m) * (1.0 - smoothstep(0.02, 0.06, steep));
+  alb = mix(alb, alb * vec3(0.55, 0.62, 0.52), bog * smoothstep(0.35, 0.7, g4));
+
+  // High ground turns stony, steep ground is bare rock; desert rock is red and banded.
+  alb = mix(alb, mix(soil, vec3(0.165, 0.150, 0.128), 0.7) * (0.7 + 0.6 * mid) * grit, smoothstep(9.0, 1.0, warm) * smoothstep(900.0, 1900.0, h + (g2 - 0.5) * 600.0) * 0.85);
+  vec3 rock = mix(vec3(0.108, 0.100, 0.093), vec3(0.205, 0.190, 0.172), g3);
+  float arid = hot * (1.0 - smoothstep(0.15, 0.4, m));
+  rock = mix(rock, mix(vec3(0.250, 0.125, 0.070), vec3(0.330, 0.205, 0.125), 0.5 + 0.5 * sin(h * 0.11 + 5.0 * g3)), arid);
+  rock = mix(rock, rock * vec3(0.72, 0.86, 0.66), smoothstep(0.5, 0.9, m) * 0.7);
+  float bare = smoothstep(0.10, 0.24, steep + (mid - 0.5) * 0.10 + smoothstep(1500.0, 3000.0, h) * 0.05);
+  alb = mix(alb, rock * grit, bare);
+
+  // Under trees: litter close by, where the trees themselves are drawn; closed crowns further off.
+  float wood = woodAt(p, b.b, foot) * (1.0 - smoothstep(0.20, 0.34, steep));
+  if (wood > 0.0) {
+    vec3 leaf = mix(vec3(0.034, 0.056, 0.019), vec3(0.018, 0.033, 0.016), cold);
+    leaf = mix(leaf, mix(vec3(0.070, 0.074, 0.030), vec3(0.024, 0.056, 0.014), smoothstep(0.3, 0.6, m)), hot);
+    float crown = grm(p, 95.0, foot).a;
+    leaf *= (0.6 + 1.4 * crown) * (0.8 + 0.4 * g2);
+    vec3 litter = mix(vec3(0.088, 0.064, 0.036), grass, 0.35) * grit * canopyLight(p, foot);
+    float gone = smoothstep(uClim.y * 0.62, uClim.y * 0.95, dist);
+    alb = mix(alb, mix(litter, leaf, gone), wood * mix(0.8, 1.0, gone));
+  }
+
+  // Sand along flat shores, shingle in the cold; the waves keep its edge wet and dark.
+  float wide = mix(10.0, 65.0, grm(p, 2900.0, foot).b) * (1.0 - smoothstep(0.03, 0.12, steep)) + wetTo;
+  float beach = smoothstep(-wide - 6.0, -wide + 6.0, d + (g4 - 0.5) * 8.0) * (1.0 - bare);
+  vec3 sand = mix(mix(vec3(0.315, 0.265, 0.185), vec3(0.390, 0.335, 0.245), hot), vec3(0.150, 0.145, 0.138) * (0.6 + 0.8 * g5), cold);
+  sand *= (0.84 + 0.16 * g4 + 0.16 * g5) * (0.86 + 0.28 * g6) * (1.0 + 0.04 * sin(d * 0.9 + 6.0 * g3));
+  sand *= mix(vec3(1.0), vec3(0.46, 0.45, 0.46), smoothstep(-wetTo * 1.25 - 1.5, -wetTo * 0.7, d));
+  alb = mix(alb, sand, beach);
+
   // Snow lies above the freezing level, and slides off the steepest faces.
   float hu = h / max(uUnit, 1.0);
-  snow = smoothstep(uFreeze + 0.15, uFreeze + 0.75, hu + (mid - 0.5) * 0.6 + (broad - 0.5) * 0.4)
-    * smoothstep(250.0, 700.0, h) * (1.0 - smoothstep(0.20, 0.36, steep + (fine - 0.5) * 0.08));
-  alb = mix(alb, mix(vec3(0.60, 0.635, 0.70), leaf * 2.0 + 0.08, trees * 0.5), snow);
+  snow = smoothstep(uFreeze + 0.15, uFreeze + 0.75, hu + (g3 - 0.5) * 0.6 + (g1 - 0.5) * 0.4)
+    * smoothstep(250.0, 700.0, h) * (1.0 - smoothstep(0.20, 0.36, steep + (g4 - 0.5) * 0.08));
+  alb = mix(alb, mix(vec3(0.60, 0.635, 0.70), vec3(0.14, 0.16, 0.14), wood * 0.5), snow);
   return alb;
-}
-
-/** Slope of the waves at p for a wind-ruffled lake or sea; long swell far off, ripples close by. */
-vec2 waveSlope(vec2 p, float foot) {
-  vec2 s = vec2(0.0);
-  float a = 0.055;
-  float f = 0.045;
-  for (int i = 0; i < uN4; i++) {
-    float k = a * (1.0 - smoothstep(0.12, 0.45, foot * f));
-    if (k > 0.0) {
-      vec3 q = vec3(p * f + vec2(uTime * 0.35, uTime * 0.21) * float(i + 1) * 0.5, 91.0 + float(i));
-      s += k * vec2(nz(q) - 0.5, nz(q + vec3(31.7, 11.3, 0.0)) - 0.5);
-    }
-    a *= 0.95;
-    f *= 3.1;
-    p = mat2(0.8, 0.6, -0.6, 0.8) * p;
-  }
-  return s;
 }
 `;

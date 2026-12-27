@@ -9,10 +9,43 @@
 import * as THREE from "three";
 import { SURFACE_N, heightCap, resolveEditorCover, type NestRect, type SurfaceSpec } from "../../sim/surface";
 import { layeredNoise, ridgedNoise } from "../../sim/landShapes";
+import { grainAt } from "./grain";
 
 const SIZE = 512;
+/** Distances to the shore are kept up to this far, m. */
+const SHORE_REACH = 4000;
 /** Beyond the edge of the map hills run out over this share of its width. */
 const RUN_OUT = 0.22;
+
+/** The air over the land when the run starts. */
+export interface LandClimate {
+  /** Air temperature at the lowest ground, deg C. */
+  tempC: number;
+  /** Relative humidity there, 0 to 1. */
+  humidity: number;
+}
+
+export const MILD: LandClimate = { tempC: 20, humidity: 0.65 };
+
+/** Air cools by this much per metre up a mountain, deg C. */
+export const COOLING = 0.0065;
+
+/** How green the ground is, 0 desert to 1 soaked: damp soil and plants count most, humid air helps. */
+export function greenness(soil: number, veg: number, climate: LandClimate): number {
+  const air = Math.min(1, Math.max(0, (climate.humidity - 0.25) / 0.5));
+  return Math.min(1, 0.34 * air + 0.75 * soil + 0.3 * veg);
+}
+
+const ease = (a: number, b: number, v: number) => {
+  const t = Math.min(1, Math.max(0, (v - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+
+/** Share of the ground under trees for painted plants, ground this high and air this warm. */
+export function treeShare(veg: number, height: number, climate: LandClimate): number {
+  const warm = climate.tempC - COOLING * height;
+  return ease(0.12, 0.85, veg) * ease(-1, 5, warm);
+}
 
 export interface LandBox {
   spanX: number;
@@ -29,6 +62,9 @@ function curve(a: number, b: number, c: number, d: number, t: number): number {
 
 export class LandMap {
   readonly texture: THREE.DataTexture;
+  /** R: distance to the shore, m (water above 0, land below). G: how green the ground is. B: share under trees. */
+  readonly cover: THREE.DataTexture;
+  readonly hasWater: boolean;
   /** Highest ground, m. */
   readonly top: number;
   /** How far hills reach past the edge of the map, m. */
@@ -36,8 +72,14 @@ export class LandMap {
   /** Size of one texel, m. */
   readonly texel: number;
   private readonly data: Float32Array<ArrayBuffer>;
+  private readonly extra: Float32Array<ArrayBuffer>;
 
-  constructor(spec: SurfaceSpec, box: LandBox, part: Pick<NestRect, "x0" | "y0" | "x1" | "y1"> | null) {
+  constructor(
+    spec: SurfaceSpec,
+    box: LandBox,
+    part: Pick<NestRect, "x0" | "y0" | "x1" | "y1"> | null,
+    readonly climate: LandClimate = MILD,
+  ) {
     const S = SIZE;
     const n = SURFACE_N;
     const cover = resolveEditorCover(spec);
@@ -92,6 +134,16 @@ export class LandMap {
       }
     }
     this.data = data;
+    this.extra = new Float32Array(new ArrayBuffer(S * S * 16));
+    const shore = shoreDistance(data, S, box.spanX / S, box.spanZ / S);
+    let wetAny = false;
+    for (let q = 0; q < S * S; q++) {
+      this.extra[q * 4] = shore[q];
+      this.extra[q * 4 + 1] = greenness(data[q * 4 + 2], data[q * 4 + 1], climate);
+      this.extra[q * 4 + 2] = treeShare(data[q * 4 + 1], data[q * 4], climate);
+      if (shore[q] > 0) wetAny = true;
+    }
+    this.hasWater = wetAny;
     this.top = top;
     this.box = box;
     this.runOut = RUN_OUT * Math.min(box.spanX, box.spanZ);
@@ -101,11 +153,16 @@ export class LandMap {
     t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
     t.needsUpdate = true;
     this.texture = t;
+    const e = new THREE.DataTexture(this.extra, S, S, THREE.RGBAFormat, THREE.FloatType);
+    e.minFilter = e.magFilter = THREE.LinearFilter;
+    e.wrapS = e.wrapT = THREE.ClampToEdgeWrapping;
+    e.needsUpdate = true;
+    this.cover = e;
   }
 
   private readonly box: LandBox;
 
-  private sample(x: number, z: number, channel: number): number {
+  private sample(x: number, z: number, channel: number, from = this.data): number {
     const S = SIZE;
     const clip = (v: number) => Math.min(S - 1.001, Math.max(0, v));
     const fx = clip((x / this.box.spanX + 0.5) * S - 0.5);
@@ -114,7 +171,7 @@ export class LandMap {
     const l = Math.floor(fz);
     const u = fx - i;
     const v = fz - l;
-    const at = (a: number, b: number) => this.data[(a + S * b) * 4 + channel];
+    const at = (a: number, b: number) => from[(a + S * b) * 4 + channel];
     return (at(i, l) * (1 - u) + at(i + 1, l) * u) * (1 - v) + (at(i, l + 1) * (1 - u) + at(i + 1, l + 1) * u) * v;
   }
 
@@ -123,13 +180,87 @@ export class LandMap {
     return this.sample(x, z, 0);
   }
 
+  inside(x: number, z: number): boolean {
+    return Math.abs(x) < this.box.spanX / 2 && Math.abs(z) < this.box.spanZ / 2;
+  }
+
+  /** Distance to the shore, m: above 0 in water, below 0 on land. */
+  shoreAt(x: number, z: number): number {
+    const d = this.sample(x, z, 0, this.extra);
+    // The line wanders a little between the texels, as in the shader.
+    return Math.abs(d) > 400 ? d : d + (grainAt(x / 640, z / 640, 0) - 0.5) * 60 + (grainAt(x / 90, z / 90, 1) - 0.5) * 7;
+  }
+
   isWater(x: number, z: number): boolean {
-    return this.sample(x, z, 3) > 0.5;
+    return this.shoreAt(x, z) > 0;
+  }
+
+  /** How green the ground is, 0 to 1. */
+  greenAt(x: number, z: number): number {
+    return this.sample(x, z, 1, this.extra);
+  }
+
+  /** 1 in a wood, 0 in the open: the same rule the ground shader draws woodland by. */
+  woodAt(x: number, z: number): number {
+    const share = this.treesAt(x, z);
+    if (share < 0.01) return 0;
+    const n = 0.55 * grainAt(x / 2300, z / 2300, 0) + 0.45 * grainAt(x / 370, z / 370, 1);
+    return ease(0.93 - share, 1.09 - share, n);
+  }
+
+  /** Share of the ground under trees, 0 to 1. */
+  treesAt(x: number, z: number): number {
+    return this.sample(x, z, 2, this.extra);
+  }
+
+  /** Air temperature at the ground, deg C. */
+  warmthAt(x: number, z: number): number {
+    return this.climate.tempC - COOLING * this.heightAt(x, z);
   }
 
   dispose(): void {
     this.texture.dispose();
+    this.cover.dispose();
   }
+}
+
+/** Distance in metres from every texel to the line where the water share passes one half. */
+export function shoreDistance(data: Float32Array, S: number, dx: number, dz: number): Float32Array {
+  const d = new Float32Array(S * S).fill(SHORE_REACH);
+  const w = (i: number, l: number) => data[(Math.min(S - 1, Math.max(0, i)) + S * Math.min(S - 1, Math.max(0, l))) * 4 + 3] - 0.5;
+  for (let l = 0; l < S; l++) {
+    for (let i = 0; i < S; i++) {
+      const v = w(i, l);
+      const near = [w(i - 1, l), w(i + 1, l), w(i, l - 1), w(i, l + 1)];
+      if (!near.some((q) => q > 0 !== v > 0)) continue;
+      // Next to the shore: value over slope.
+      const g = Math.hypot((near[1] - near[0]) / (2 * dx), (near[3] - near[2]) / (2 * dz));
+      d[i + S * l] = Math.min(Math.abs(v) / Math.max(g, 1e-6), Math.hypot(dx, dz));
+    }
+  }
+  // Spread outward: each texel is one step further than its neighbours, measured square to the shore.
+  const relax = (i: number, l: number) => {
+    const q = i + S * l;
+    const a = Math.min(i > 0 ? d[q - 1] : SHORE_REACH, i < S - 1 ? d[q + 1] : SHORE_REACH);
+    const b = Math.min(l > 0 ? d[q - S] : SHORE_REACH, l < S - 1 ? d[q + S] : SHORE_REACH);
+    let v = Math.min(a + dx, b + dz);
+    const sum = 1 / (dx * dx) + 1 / (dz * dz);
+    const mean = (a / (dx * dx) + b / (dz * dz)) / sum;
+    const root = mean * mean - ((a * a) / (dx * dx) + (b * b) / (dz * dz) - 1) / sum;
+    if (root >= 0) {
+      const t = mean + Math.sqrt(root);
+      if (t >= Math.max(a, b)) v = Math.min(v, t);
+    }
+    if (v < d[q]) d[q] = v;
+  };
+  for (let pass = 0; pass < 2; pass++) {
+    for (let l = 0; l < S; l++) for (let i = 0; i < S; i++) relax(i, l);
+    for (let l = 0; l < S; l++) for (let i = S - 1; i >= 0; i--) relax(i, l);
+    for (let l = S - 1; l >= 0; l--) for (let i = 0; i < S; i++) relax(i, l);
+    for (let l = S - 1; l >= 0; l--) for (let i = S - 1; i >= 0; i--) relax(i, l);
+  }
+  for (let l = 0; l < S; l++) for (let i = 0; i < S; i++) if (w(i, l) <= 0) d[i + S * l] *= -1;
+  return d;
 }
 
 /** Anything in the spec that the 3D view should draw. */

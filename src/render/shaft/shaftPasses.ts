@@ -524,6 +524,9 @@ void main() {
     }
   }
   vec3 cur = cs / ws;
+  // Waves near by move too far between frames to average.
+  float waves = depth < 0.0 ? 1.0 - smoothstep(0.3, 3.0, -depth) : 0.0;
+  depth = abs(depth);
   m1 /= 9.0;
   vec3 sig = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
 
@@ -542,7 +545,7 @@ void main() {
   float n = min(h.a * 32.0, 31.0);
   // In flat areas (rain curtains, veils) anything that varies between neighbouring rays is march
   // grain, so the local mean is the better sample; most of all while there is little history.
-  float flatK = 1.0 - smoothstep(0.015, 0.06, max(sig.r, max(sig.g, sig.b)));
+  float flatK = (1.0 - smoothstep(0.015, 0.06, max(sig.r, max(sig.g, sig.b)))) * (1.0 - 0.85 * waves);
   cur = mix(cur, m1, flatK * mix(0.9, 0.45, smoothstep(2.0, 12.0, n)));
   sig += flatK * 0.01;
   // Local range of the new frame; looser while the view is still, so the average can settle.
@@ -552,6 +555,7 @@ void main() {
   vec3 dv = abs(hc - h.rgb);
   n *= 1.0 - 0.85 * smoothstep(0.02, 0.16, max(dv.r, max(dv.g, dv.b)));
   float a = max(1.0 / (n + 1.0), mix(mix(0.055, 0.035, flatK), 0.28, uFlash));
+  a = max(a, mix(0.30, 0.65, smoothstep(0.08, 0.01, depth)) * waves);
   a *= mix(1.0, mix(0.35, 1.0, wMax), smoothstep(1.0, 5.0, n));
   o = vec4(mix(hc, cur, a), min(n + 1.0, 31.0) / 32.0);
 }

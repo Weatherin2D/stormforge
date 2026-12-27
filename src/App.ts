@@ -38,6 +38,7 @@ import {
 } from "./sim/SurfaceRadiation";
 import { MAP_PRODUCTS, MapProductId, paintLegend } from "./sim/mapProducts";
 import { sampleSurfaceWinds } from "./sim/surfaceWinds";
+import { MILD, type LandClimate } from "./render/land/LandMap";
 import { FrameStore } from "./sim/FrameStore";
 import { asSimSpeed, downloadSave, parseSave, StormforgeSave } from "./sim/SaveFile";
 import type { SimSpeed } from "./sim/SaveFile";
@@ -950,6 +951,8 @@ export class App {
       };
       this.solver.reset(levels, opts);
       this.live?.reset(levels, opts);
+      // Warmer or drier air changes what grows on the painted land.
+      this.syncLand();
       this.radar2d?.restart();
       this.refreshSoundingFeedStatus();
       if (this.followStorm) {
@@ -1822,7 +1825,17 @@ export class App {
   /** Gives the 3D view the painted land again, after its grid or the part it shows has changed. */
   private syncLand(part: NestRect | null = this.landPart): void {
     this.landPart = part;
-    this.renderer?.setLand(this.surfaceOf(this.pendingSetup), part);
+    this.renderer?.setLand(this.surfaceOf(this.pendingSetup), part, this.landClimate());
+  }
+
+  /** Warmth and dampness of the air at the ground, which decide what the painted land looks like. */
+  private landClimate(): LandClimate {
+    const low = this.sounding?.reduce((a, b) => (b.z < a.z ? b : a));
+    if (!low) return MILD;
+    const t = low.T - 273.15;
+    const td = Math.min(t, low.Td - 273.15);
+    const vapour = (c: number) => Math.exp((17.625 * c) / (243.04 + c));
+    return { tempC: t, humidity: vapour(td) / vapour(t) };
   }
 
   /** Painted land stays where it is, so the 3D area cannot travel with the storm over it. */
@@ -2411,6 +2424,7 @@ export class App {
           out.set(frame.radar);
         });
       }
+      this.renderer.setSimTime(frame.t);
       this.renderer.render();
     }
 
@@ -3064,7 +3078,7 @@ export class App {
         // The wind arrows ask for winds; the drops and hail also take the sim's wind at the viewer,
         // riding along with each cloud pack so it costs no extra trips to the worker.
         const rainWinds =
-          this.showDroplets &&
+          (this.showDroplets || this.landIsPainted()) &&
           !this.showRadar2d &&
           (wantVolume || pictureFirst) &&
           now - this.liveRainWindAsk >= 1200;
@@ -3157,6 +3171,7 @@ export class App {
         this.renderer.setDropletsVisible(this.showDroplets);
         this.renderer.setRadarVisible(this.showRadar3d);
         this.renderer.setWindsVisible(this.showSurfaceWinds);
+        this.renderer.setSimTime(this.solver.time);
         this.renderer.render();
       }
 

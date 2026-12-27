@@ -194,7 +194,7 @@ void main() {
   vec3 rd = normalize(uB * vec3(uv * uTanHalfFov, 1.0) + 1e-5);
   vec3 ro = uCam;
   // Distance to the ground, hills included, from the land pass.
-  float te = texelFetch(uHazeSky, ivec2(gl_FragCoord.xy), 0).a;
+  float te = abs(texelFetch(uHazeSky, ivec2(gl_FragCoord.xy), 0).a);
   te = te < 2.9e4 ? te * uUnit : 1e9;
   float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
   vec3 amb = ambC();
