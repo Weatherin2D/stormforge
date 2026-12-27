@@ -47,6 +47,8 @@
     "smoke-map-legends": "tsx scripts/smoke-map-legends.ts",
     "smoke-inspect": "tsx scripts/smoke-inspect.ts",
     "smoke-surface": "tsx scripts/smoke-surface.ts",
+    "smoke-land": "tsx scripts/smoke-land.ts",
+    "smoke-sea": "tsx scripts/smoke-sea.ts",
     "smoke-surface-energy": "tsx scripts/smoke-surface-energy.ts",
     "smoke-wind-transport": "tsx scripts/smoke-wind-transport.ts",
     "smoke-gravity-wave": "tsx scripts/smoke-gravity-wave.ts",

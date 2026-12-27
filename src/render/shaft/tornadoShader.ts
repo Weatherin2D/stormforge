@@ -187,11 +187,15 @@ vec4 torMarch(int i, vec3 roW, vec3 rd, float te, float jit, vec3 amb, vec3 S, o
   return vec4(col, T);
 }
 
+uniform sampler2D uHazeSky;
+
 void main() {
   vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
   vec3 rd = normalize(uB * vec3(uv * uTanHalfFov, 1.0) + 1e-5);
   vec3 ro = uCam;
-  float te = rd.y < -1e-4 ? (uBoxMin.y - ro.y) / rd.y : 1e9;
+  // Distance to the ground, hills included, from the land pass.
+  float te = abs(texelFetch(uHazeSky, ivec2(gl_FragCoord.xy), 0).a);
+  te = te < 2.9e4 ? te * uUnit : 1e9;
   float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
   vec3 amb = ambC();
   amb = mix(amb, dot(amb, vec3(0.25, 0.6, 0.15)) * vec3(0.94, 1.0, 1.09), 0.8);
