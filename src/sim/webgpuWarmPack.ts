@@ -48,7 +48,7 @@ ${packedParams}
 @group(1) @binding(3) var<storage, read> qr: array<f32>;
 @group(1) @binding(4) var<storage, read_write> warm: array<vec4<f32>>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
   let n = i32(arrayLength(&warm));
@@ -65,7 +65,7 @@ ${packedParams}
 @group(1) @binding(3) var<storage, read_write> qc: array<f32>;
 @group(1) @binding(4) var<storage, read_write> qr: array<f32>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
   let n = i32(arrayLength(&warm));
@@ -86,7 +86,7 @@ ${packedParams}
 @group(1) @binding(3) var<storage, read> qh: array<f32>;
 @group(1) @binding(4) var<storage, read_write> cold: array<vec4<f32>>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
   let n = i32(arrayLength(&cold));
@@ -103,7 +103,7 @@ ${packedParams}
 @group(1) @binding(3) var<storage, read_write> qg: array<f32>;
 @group(1) @binding(4) var<storage, read_write> qh: array<f32>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
   let n = i32(arrayLength(&cold));
@@ -348,7 +348,7 @@ fn hailByte(qh: f32) -> u32 {
   return u32(x);
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let dnx = i32(par.dnx);
   let dny = i32(par.dny);
@@ -1067,7 +1067,7 @@ ${packedParams}
 @group(1) @binding(0) var<storage, read> src: array<f32>;
 @group(1) @binding(1) var<storage, read_write> dst: array<f32>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let idx = i32(id.x);
   let n = i32(arrayLength(&src));

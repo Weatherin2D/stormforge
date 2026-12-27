@@ -35,14 +35,16 @@ import {
 } from "../sim/SaveFile";
 
 export type RunMode = "live" | "batch";
-export type SimScale = "sandbox" | "mesoscale" | "continental" | "custom";
+export type SimScale = "storm" | "sandbox" | "mesoscale" | "continental" | "custom";
 
-/** Preset physical domain sizes (km). Resolution (nx/ny) stays independent. */
+/** Preset physical domain sizes (km). Those with cells set the resolution as well. */
 const SCALE_PRESETS: Record<
   Exclude<SimScale, "custom">,
-  { extentKm: number; hydrostatic: boolean }
+  { extentKm: number; hydrostatic: boolean; cells?: { n: number; nz: number } }
 > = {
-  sandbox: { extentKm: 64, hydrostatic: false },
+  // Fine enough for the grid to hold a rotating updraft and the lowered cloud under it.
+  storm: { extentKm: 48, hydrostatic: false, cells: { n: 96, nz: 56 } },
+  sandbox: { extentKm: 64, hydrostatic: false, cells: { n: 64, nz: 40 } },
   mesoscale: { extentKm: 200, hydrostatic: false },
   continental: { extentKm: 10000, hydrostatic: true },
 };
@@ -175,13 +177,15 @@ export class SetupScreen {
           <section class="setup-group">
             <h2>Area</h2>
             <div class="seg seg--fill" id="sf-scale-buttons" role="group" aria-label="Area size">
-              <button type="button" data-scale="sandbox" title="One storm, 64 km across">64 km</button>
+              <button type="button" data-scale="storm" title="One storm in detail, 48 km across on 500 m cells: wall clouds and sculpted updrafts. Runs slower. With a fast graphics card, set 144 cells below for even more.">48 km fine</button>
+              <button type="button" data-scale="sandbox" title="One storm, 64 km across on 1 km cells. Fast.">64 km</button>
               <button type="button" data-scale="mesoscale" title="A line or cluster of storms, 200 km across">200 km</button>
               <button type="button" data-scale="continental" title="Highs, lows, and fronts, 10,000 km across">10,000 km</button>
               <button type="button" data-scale="custom" title="Set your own size below">Custom</button>
             </div>
             <select id="sf-scale" hidden aria-hidden="true" tabindex="-1">
-              <option value="sandbox">Sandbox (64 km)</option>
+              <option value="storm">Storm in detail (48 km)</option>
+              <option value="sandbox" selected>Sandbox (64 km)</option>
               <option value="mesoscale">Mesoscale (200 km)</option>
               <option value="continental">Continental (10,000 km)</option>
               <option value="custom">Custom</option>
@@ -318,6 +322,9 @@ export class SetupScreen {
     this.terrain.onMarine = (on) => this.fronts.setMarine(on);
 
     this.creator = new SoundingCreator();
+    this.creator.setHemisphere(
+      Number((this.root.querySelector("#sf-lat") as HTMLInputElement).value) < 0 ? "S" : "N",
+    );
     this.sounding = this.creator.getLevels();
     this.creator.onChange = (levels) => {
       this.sounding = levels;
@@ -370,6 +377,7 @@ export class SetupScreen {
         if (id === "sf-lat") {
           const v = (this.root.querySelector("#sf-lat") as HTMLInputElement).value;
           (this.root.querySelector("#sf-lat-val") as HTMLElement).textContent = v;
+          this.creator.setHemisphere(Number(v) < 0 ? "S" : "N");
         }
         if (id === "sf-month") {
           const v = Number(
@@ -554,6 +562,7 @@ export class SetupScreen {
       "#sf-scale",
     ) as HTMLSelectElement).value;
     const scale = (
+      scaleRaw === "storm" ||
       scaleRaw === "mesoscale" ||
       scaleRaw === "continental" ||
       scaleRaw === "custom"
@@ -659,6 +668,7 @@ export class SetupScreen {
     }
 
     const scale: SimScale =
+      v.scale === "storm" ||
       v.scale === "mesoscale" ||
       v.scale === "continental" ||
       v.scale === "custom" ||
@@ -721,6 +731,7 @@ export class SetupScreen {
 
     this.creator.setZTop(v.zTop);
     this.creator.setLevels(v.sounding);
+    this.creator.setHemisphere(v.latitudeDeg < 0 ? "S" : "N");
     this.sounding = this.creator.getLevels();
     const edges = (v.edgeTargets ?? []).filter((edge) => isDomainEdge(edge));
     this.soundingFeed?.setState({
@@ -841,6 +852,14 @@ export class SetupScreen {
         "#sf-hydrostatic",
       ) as HTMLInputElement;
       hydro.checked = preset.hydrostatic;
+      if (preset.cells) {
+        const put = (id: string, n: number) => {
+          (this.root.querySelector(id) as HTMLInputElement).value = String(n);
+        };
+        put("#sf-nx", preset.cells.n);
+        put("#sf-ny", preset.cells.n);
+        put("#sf-nz", preset.cells.nz);
+      }
       delete hydro.dataset.userTouched;
     }
     this.suggestHydrostatic();

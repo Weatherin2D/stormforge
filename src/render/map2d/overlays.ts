@@ -434,11 +434,40 @@ const EF_COLORS = ["#7fd4ff", "#6fe07a", "#ffe14d", "#ff9a3d", "#ff4d4d", "#ff5d
 
 /** Tornado paths and where each tornado is, in map coordinates from the south-west. */
 export interface TornadoOverlay {
-  tracks: { t: number; x: number; y: number; ef: number }[][];
-  now: { x: number; y: number; ef: number; onGround: boolean }[];
+  tracks: {
+    spin: 1 | -1;
+    onGround: boolean;
+    /** Clock time of touchdown and of lifting. */
+    from: string;
+    to: string;
+    /** `w`: width of the damage as a share of the map. */
+    points: { t: number; x: number; y: number; ef: number; w: number }[];
+  }[];
+  now: { x: number; y: number; ef: number; onGround: boolean; spin: 1 | -1 }[];
 }
 
-/** Paths coloured by strength, with a marker on each tornado. `until` cuts them off for a replay, and labels stay left of `right`. */
+/** A curved arrow that turns the way the tornado does, seen from above (north is up). */
+function spinArrow(ctx: CanvasRenderingContext2D, x: number, y: number, spin: 1 | -1): void {
+  const r = 5;
+  const acw = spin > 0;
+  const a0 = -0.4;
+  const a1 = acw ? a0 - 4.6 : a0 + 4.6;
+  const ex = x + r * Math.cos(a1);
+  const ey = y + r * Math.sin(a1);
+  const dir = a1 + (acw ? -1 : 1) * (Math.PI / 2);
+  for (const [colour, w] of [[HALO, 4], [INK, 1.6]] as const) {
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.arc(x, y, r, a0, a1, acw);
+    ctx.moveTo(ex - 4.5 * Math.cos(dir - 0.6), ey - 4.5 * Math.sin(dir - 0.6));
+    ctx.lineTo(ex, ey);
+    ctx.lineTo(ex - 4.5 * Math.cos(dir + 0.6), ey - 4.5 * Math.sin(dir + 0.6));
+    ctx.stroke();
+  }
+}
+
+/** Paths as wide as the damage and coloured by strength, with a marker on each tornado. `until` cuts them off for a replay, and labels stay left of `right`. */
 export function drawTornadoes(
   ctx: CanvasRenderingContext2D,
   toPx: (x: number, y: number) => [number, number],
@@ -447,17 +476,23 @@ export function drawTornadoes(
   right: number,
 ): void {
   const marks = until === null ? [...overlay.now] : [];
+  /** Where each path starts and stops, with its time. */
+  const ends: [number, number, string][] = [];
   ctx.save();
   ctx.lineCap = "round";
   for (const track of overlay.tracks) {
-    const pts = until === null ? track : track.filter((p) => p.t <= until);
+    const pts = until === null ? track.points : track.points.filter((p) => p.t <= until);
     if (!pts.length) continue;
     const px = pts.map((p) => toPx(p.x, 1 - p.y));
-    for (const pass of [0, 1]) {
-      ctx.lineWidth = pass ? 2.5 : 5;
+    const scale = Math.abs(toPx(1, 0)[0] - toPx(0, 0)[0]);
+    // First a dark outline, then the damage, then a thin line along the middle.
+    for (const pass of [0, 1, 2]) {
       for (let n = 0; n < px.length; n++) {
         const [ax, ay] = px[Math.max(0, n - 1)];
-        ctx.strokeStyle = pass ? EF_COLORS[Math.max(0, pts[n].ef)] : HALO;
+        const wide = Math.max(3, pts[n].w * scale);
+        if (pass === 2 && wide < 7) break;
+        ctx.lineWidth = pass === 0 ? wide + 2.5 : pass === 1 ? wide : 1.5;
+        ctx.strokeStyle = pass === 1 ? EF_COLORS[Math.max(0, pts[n].ef)] : HALO;
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(px[n][0], px[n][1]);
@@ -466,12 +501,32 @@ export function drawTornadoes(
     }
     // In a replay a tornado is on the ground while its path is still growing.
     const last = pts[pts.length - 1];
-    if (until !== null && until - last.t < 60) marks.push({ ...last, onGround: true });
+    const live = until === null ? track.onGround : pts.length < track.points.length;
+    if (until !== null && live) marks.push({ ...last, onGround: true, spin: track.spin });
+    // Next to the tornado itself the time would run into its label.
+    const now = toPx(last.x, 1 - last.y);
+    const clear = !live || Math.hypot(now[0] - px[0][0], now[1] - px[0][1]) > 46;
+    ends.push([...px[0], clear ? track.from : ""]);
+    // Only a path long enough on screen has room for both times.
+    const far = Math.hypot(px[px.length - 1][0] - px[0][0], px[px.length - 1][1] - px[0][1]);
+    if (!live) ends.push([...px[px.length - 1], far > 46 ? track.to : ""]);
   }
   ctx.font = "600 12px Segoe UI, sans-serif";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
+  ctx.font = "500 11px Segoe UI, sans-serif";
+  for (const [x, y, time] of ends) {
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, 2 * Math.PI);
+    ctx.fillStyle = INK;
+    ctx.fill();
+    ctx.strokeStyle = HALO;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    if (time) haloText(ctx, time, x + 6 + ctx.measureText(time).width > right ? x - 6 - ctx.measureText(time).width : x + 6, y + 9);
+  }
+  ctx.font = "600 12px Segoe UI, sans-serif";
   for (const m of marks) {
     const [x, y] = toPx(m.x, 1 - m.y);
     const s = m.onGround ? 8 : 6;
@@ -491,8 +546,10 @@ export function drawTornadoes(
     ctx.lineWidth = 1.5;
     ctx.stroke();
     const label = m.onGround ? `EF${Math.max(0, m.ef)}` : "funnel";
-    const wide = ctx.measureText(label).width;
-    haloText(ctx, label, x + s + 5 + wide > right ? x - s - 5 - wide : x + s + 5, y - s);
+    const wide = ctx.measureText(label).width + 18;
+    const at = x + s + 5 + wide > right ? x - s - 5 - wide : x + s + 5;
+    spinArrow(ctx, at + 6, y - s, m.spin);
+    haloText(ctx, label, at + 16, y - s);
   }
   ctx.restore();
 }

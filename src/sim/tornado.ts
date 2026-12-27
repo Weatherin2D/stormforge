@@ -12,12 +12,15 @@
  *              until turbulence stops it.
  *   ceiling    The wind cannot pass a limit set by how strong the storm is. A
  *              storm with more spin than that makes a wider tornado instead.
+ *   roof       A tornado hangs from the low cloud of its storm. Its foot stays
+ *              close under that cloud, and it dies when the cloud is gone.
  *   death      Without inflow under an updraft the supply stops: the core
  *              shrinks to a rope, leans over in the outflow and dies.
  *
  * Nothing here is random. A storm without low-level rotation never makes one.
  */
 import { getAdvanced, getToggles } from "./AdvancedSettings";
+import { HOLD_ON, MAX_ROOF, ROOF_REACH, cloudRoof, type RoofMap } from "./cloudRoof";
 import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import { columnBaseK } from "./surface";
@@ -50,6 +53,8 @@ export interface TornadoState {
   onGround: boolean;
   /** Seconds since touchdown. */
   age: number;
+  /** Share of the horizon around it that rain hides, 0 to 1. */
+  rain: number;
 }
 
 export interface TrackPoint {
@@ -63,6 +68,14 @@ export interface TrackPoint {
 
 export interface TornadoTrack {
   id: number;
+  /** 1 turned anticlockwise seen from above, -1 clockwise. */
+  spin: 1 | -1;
+  /** Strongest wind (m/s), widest damage and distance along the ground (m). */
+  peakWind: number;
+  maxWidth: number;
+  length: number;
+  onGround: boolean;
+  /** Storm time of touchdown is the first point's, and of lifting the last one's. */
   points: TrackPoint[];
 }
 
@@ -113,10 +126,18 @@ function swathFactor(wind: number): number {
 const MAX_CELL = 3000;
 /** Angular momentum near the ground a storm needs before a vortex starts, m²/s. */
 const GENESIS_SPIN = 5500;
-/** 2 to 5 km updraft helicity that marks a rotating storm, m²/s². */
+/**
+ * 2 to 5 km updraft helicity that marks a rotating storm on 1 km cells, m²/s².
+ * Finer cells hold tighter and stronger updrafts, so the same storm scores
+ * higher there: the limit goes up as the cells get smaller.
+ */
 const ROTATING_UPDRAFT = 150;
 /** Cloud base above which the air under it is too dry and cold to be drawn up, m. */
-const MAX_BASE = 2300;
+const MAX_BASE = MAX_ROOF;
+/** How far a tornado leans at most: sideways distance from foot to cloud, as a share of the cloud base. */
+const LEAN = 0.8;
+/** How long a vortex lasts once there is no cloud over it, s. */
+const BARE_TIME = 40;
 /** Air colder than this next to the ground is too heavy to lift, K. */
 const MAX_COLD = -9;
 /** Turbulent mixing that stops the core from shrinking, m²/s. */
@@ -126,6 +147,14 @@ const START_CORE = 500;
 const GROUND_LOSS = 0.5;
 const MAX_VORTICES = 4;
 const MAX_TRACKS = 40;
+/** Seconds between two points of a path. */
+const TRACK_STEP = 10;
+/**
+ * Time a vortex takes to close the gap to the swirl that feeds it, s. The grid
+ * shows the swirl a few hundred metres off from one look to the next, and a real
+ * tornado does not jump about like that.
+ */
+const STEER = 90;
 
 /** A spot of rotating inflow at the ground under a rotating updraft. */
 export interface Swirl {
@@ -140,7 +169,9 @@ export interface Swirl {
   lift: number;
   /** Strongest updraft of the storm, m/s. */
   storm: number;
+  /** Base of the low cloud it hangs from, m above the ground. 4000 when there is none. */
   base: number;
+  /** Where it meets that cloud. */
   topX: number;
   topY: number;
   /** Mean wind of the lowest 6 km and wind next to the ground, m/s. */
@@ -148,6 +179,7 @@ export interface Swirl {
   meanV: number;
   sfcU: number;
   sfcV: number;
+  /** Updraft helicity of the storm, as it would be on cells of 1 km or its own if wider, m²/s². */
   helicity: number;
   cold: number;
 }
@@ -160,6 +192,11 @@ interface Vortex extends TornadoState {
   /** Wind next to the ground, which carries the foot away once it is dying. */
   driftU: number;
   driftV: number;
+  /** Distance still to be moved toward the swirl that feeds it, m. */
+  pullX: number;
+  pullY: number;
+  /** Seconds without low cloud over it. */
+  bare: number;
   /** Remaining seconds of a vortex the user asked for, and the wind asked for. */
   forced: number;
   forcedWind: number;
@@ -213,6 +250,7 @@ export function findSwirls(
   grid: Grid3D,
   f: SimFields,
   helicity = updraftHelicity(grid, f),
+  clouds = lowClouds(grid, f),
 ): Swirl[] {
   const { nx, ny, nz, dx, dy, dz } = grid;
   const cell = Math.max(dx, dy);
@@ -233,10 +271,11 @@ export function findSwirls(
       let sw = 0;
       let sx = 0;
       let sy = 0;
-      for (let b = -1; b <= 1; b++) {
-        for (let a = -1; a <= 1; a++) {
+      // Two cells each way, so a swirl half-way between two rows is not put on either of them.
+      for (let b = -2; b <= 2; b++) {
+        for (let a = -2; a <= 2; a++) {
           const z = Math.max(0, spinLow[grid.nearI(i + a) + nx * grid.nearJ(j + b)] * spin);
-          if (z > zeta * spin) isPeak = false;
+          if (z > zeta * spin && Math.max(Math.abs(a), Math.abs(b)) < 2) isPeak = false;
           sw += z * z;
           sx += z * z * a;
           sy += z * z * b;
@@ -257,6 +296,7 @@ export function findSwirls(
           }
         }
       }
+      uh /= Math.max(1, 1000 / cell);
       if (uh < ROTATING_UPDRAFT * 0.5) continue;
       let storm = 0;
       for (let k = 0; k < nz; k++) storm = Math.max(storm, f.w[core + nx * ny * k]);
@@ -270,26 +310,17 @@ export function findSwirls(
       const momentum = Math.max(inner.swirl * spin * radius, outer.swirl * spin * radius * 1.5);
       if (momentum <= 0) continue;
 
-      // The updraft just above it, and which way the funnel leans to reach it.
+      // The updraft just above it.
       const k1 = Math.min(nz - 1, kg + Math.max(1, Math.round(1000 / dz)));
       const reach = Math.max(1, Math.round(1500 / cell));
       let lift = 0;
-      let lx = 0;
-      let ly = 0;
-      let lw = 0;
       for (let b = -reach; b <= reach; b++) {
         for (let a = -reach; a <= reach; a++) {
           const ii = grid.nearI(i + a);
           const jj = grid.nearJ(j + b);
-          const w = Math.max(0, f.w[ii + nx * (jj + ny * k1)]);
-          lift = Math.max(lift, w);
-          lw += w;
-          lx += w * a * dx;
-          ly += w * b * dy;
+          lift = Math.max(lift, f.w[ii + nx * (jj + ny * k1)]);
         }
       }
-      const lean = lw > 0 ? Math.hypot(lx, ly) / lw : 0;
-      const k = lean > 0 ? Math.min(1, 600 / lean) / lw : 0;
 
       let meanU = 0;
       let meanV = 0;
@@ -300,18 +331,19 @@ export function findSwirls(
       }
       const x = (fi + 0.5) * dx;
       const y = (fj + 0.5) * dy;
+      const roof = cloudRoof(clouds, x, y);
+      const foot = roof ? footUnder(roof, x, y) : { x, y };
       found.push({
-        x,
-        y,
+        ...foot,
         spin,
         momentum,
         radius,
         inflow: Math.max(inner.inward, outer.inward),
         lift,
         storm,
-        base: cloudBase(grid, f, i, j, kg),
-        topX: x + lx * k,
-        topY: y + ly * k,
+        base: roof?.base ?? 4000,
+        topX: roof?.x ?? x,
+        topY: roof?.y ?? y,
         meanU,
         meanV,
         sfcU: grid.uCenter(f.u, i, j, kg),
@@ -372,19 +404,32 @@ function ring(
   return { swirl, inward };
 }
 
-/** Lowest rising cloud within 5 km of a column, m above the ground. */
-function cloudBase(g: Grid3D, f: SimFields, i: number, j: number, kg: number): number {
-  const near = Math.max(2, Math.round(5000 / Math.max(g.dx, g.dy)));
-  const top = Math.min(g.nz - 1, kg + Math.ceil(4000 / g.dz));
-  for (let k = kg; k <= top; k++) {
-    for (let b = j - near; b <= j + near; b++) {
-      for (let a = i - near; a <= i + near; a++) {
-        const id = g.idx(g.nearI(a), g.nearJ(b), k);
-        if (f.qc[id] > 1.5e-4 && f.w[id] > 0) return Math.max(250, (k - kg) * g.dz);
+/** Base of the lowest cloud at least 500 m deep in every column, m above the ground, or -1. */
+export function lowClouds(g: Grid3D, f: SimFields): RoofMap {
+  const { nx, ny, nz, dx, dy, dz } = g;
+  const base = new Float32Array(nx * ny).fill(-1);
+  const deep = Math.max(1, Math.ceil(500 / dz));
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const kg = columnBaseK(nx, i, j);
+      const top = Math.min(nz - 1, kg + Math.ceil(MAX_ROOF / dz) + deep);
+      let run = 0;
+      for (let k = kg; k <= top; k++) {
+        run = f.qc[i + nx * (j + ny * k)] > 1.5e-4 ? run + 1 : 0;
+        if (run < deep) continue;
+        base[i + nx * j] = Math.max(250, (k + 1 - run - kg) * dz);
+        break;
       }
     }
   }
-  return 4000;
+  return { nx, ny, dx, dy, base, wrap: g.wrap };
+}
+
+/** The point nearest to x, y that a tornado under this cloud can stand on. */
+function footUnder(roof: { x: number; y: number; base: number }, x: number, y: number): { x: number; y: number } {
+  const far = Math.hypot(x - roof.x, y - roof.y);
+  const k = far > 0 ? Math.min(1, (LEAN * roof.base) / far) : 0;
+  return { x: roof.x + (x - roof.x) * k, y: roof.y + (y - roof.y) * k };
 }
 
 export interface MapFrame {
@@ -457,11 +502,13 @@ export class TornadoSystem {
     this.extentY = extent?.y ?? grid.yExtent;
     const dt = Math.min(120, Math.max(1, time - this.lastSeen));
     this.lastSeen = time;
+    const clouds = lowClouds(grid, fields);
     if (!getToggles().enableTornadoes) {
       this.vortices = this.vortices.filter((s) => s.forced > 0);
+      this.hang(clouds, frame, dt);
       return;
     }
-    const swirls = findSwirls(grid, fields, helicity).map((s) => ({
+    const swirls = findSwirls(grid, fields, helicity, clouds).map((s) => ({
       ...s,
       x: s.x + frame.east,
       y: s.y + frame.north,
@@ -505,6 +552,33 @@ export class TornadoSystem {
       ) continue;
       this.vortices.push(this.make(c));
     }
+    this.hang(clouds, frame, dt);
+  }
+
+  /** Hold every vortex to the cloud over it. Without cloud it starts to die. */
+  private hang(clouds: RoofMap, frame: MapFrame, dt: number): void {
+    for (const s of this.vortices) {
+      const x = s.topX - frame.east;
+      const y = s.topY - frame.north;
+      // A finer grid inside the map says nothing about storms outside it.
+      if (!clouds.wrap && (x < 0 || y < 0 || x > clouds.nx * clouds.dx || y > clouds.ny * clouds.dy)) continue;
+      const roof = cloudRoof(clouds, x, y, ROOF_REACH, HOLD_ON);
+      if (!roof) {
+        s.bare += dt;
+        if (s.bare > BARE_TIME) s.stage = "dying";
+        continue;
+      }
+      s.bare = 0;
+      if (s.feed) continue;
+      const ease = 1 - Math.exp(-dt / 40);
+      s.topX += ease * (roof.x - x);
+      s.topY += ease * (roof.y - y);
+      s.base += ease * (roof.base - s.base);
+      if (s.stage === "dying") continue;
+      const foot = footUnder({ x: s.topX, y: s.topY, base: s.base }, s.x, s.y);
+      s.pullX = foot.x - s.x;
+      s.pullY = foot.y - s.y;
+    }
   }
 
   private make(c: Swirl): Vortex {
@@ -525,23 +599,40 @@ export class TornadoSystem {
       stage: "forming",
       onGround: false,
       age: 0,
+      rain: 0,
       momentum: c.momentum * GROUND_LOSS * 0.6,
       feed: c,
       starved: 0,
+      bare: 0,
       driftU: c.sfcU,
       driftV: c.sfcV,
+      pullX: 0,
+      pullY: 0,
       forced: 0,
       forcedWind: 0,
     };
   }
 
-  /** Put a 15 minute tornado under the strongest updraft, whatever the weather. */
-  force(grid: Grid3D, f: SimFields, wind: number, frame: MapFrame = STILL): void {
+  /**
+   * Put a 15 minute tornado under the strongest updraft that has low cloud, whatever
+   * the weather. Returns false when the map has no low cloud for it to hang from.
+   * It turns the way that storm turns, or as `usual` when the storm does not
+   * rotate, unless `spin` says otherwise.
+   */
+  force(
+    grid: Grid3D,
+    f: SimFields,
+    wind: number,
+    frame: MapFrame = STILL,
+    usual: 1 | -1 = 1,
+    spin?: 1 | -1,
+  ): boolean {
     const { nx, ny, nz, dx, dy, dz } = grid;
+    const clouds = lowClouds(grid, f);
     const k3 = Math.min(nz - 1, Math.round(3000 / dz));
     let i = nx >> 1;
     let j = ny >> 1;
-    let best = 1;
+    let best = 0;
     for (let b = 3; b < ny - 3; b++) {
       for (let a = 3; a < nx - 3; a++) {
         // A storm about to blow off the map would take the tornado with it.
@@ -550,14 +641,16 @@ export class TornadoSystem {
         const roomX = (u > 0 ? nx - a : a) * dx - 600 * Math.abs(u);
         const roomY = (v > 0 ? ny - b : b) * dy - 600 * Math.abs(v);
         const stays = frame.wrap || Math.min(roomX, roomY) > 0;
-        const w = f.w[grid.wIdx(a, b, k3)] * (stays ? 1 : 0.2);
-        if (w > best) {
+        const w = Math.max(0.1, f.w[grid.wIdx(a, b, k3)]) * (stays ? 1 : 0.2);
+        if (w > best && cloudRoof(clouds, (a + 0.5) * dx, (b + 0.5) * dy, ROOF_REACH / 2)) {
           best = w;
           i = a;
           j = b;
         }
       }
     }
+    const roof = best > 0 ? cloudRoof(clouds, (i + 0.5) * dx, (j + 0.5) * dy) : null;
+    if (!roof) return false;
     const kg = columnBaseK(nx, i, j);
     const k6 = Math.min(nz - 1, kg + Math.round(6000 / dz));
     let meanU = 0;
@@ -566,20 +659,20 @@ export class TornadoSystem {
       meanU += grid.uCenter(f.u, i, j, k) / (k6 - kg + 1);
       meanV += grid.vCenter(f.v, i, j, k) / (k6 - kg + 1);
     }
-    const x = (i + 0.5) * dx + frame.east;
-    const y = (j + 0.5) * dy + frame.north;
+    // A little off to the side, as if the inflow held its foot back.
+    const foot = footUnder(roof, roof.x - 250, roof.y - 150);
     const s = this.make({
-      x,
-      y,
-      spin: 1,
+      x: foot.x + frame.east,
+      y: foot.y + frame.north,
+      spin: spin ?? stormSpin(grid, f, i, j) ?? usual,
       momentum: 0,
       radius: 2000,
       inflow: 0,
       lift: 0,
       storm: 0,
-      base: Math.min(1500, cloudBase(grid, f, i, j, kg)),
-      topX: x + 250,
-      topY: y + 150,
+      base: roof.base,
+      topX: roof.x + frame.east,
+      topY: roof.y + frame.north,
       meanU,
       meanV,
       sfcU: grid.uCenter(f.u, i, j, kg),
@@ -596,6 +689,7 @@ export class TornadoSystem {
     this.extentY = Math.max(this.extentY === Infinity ? 0 : this.extentY, frame.north + grid.yExtent);
     if (this.vortices.length >= MAX_VORTICES) this.vortices.shift();
     this.vortices.push(s);
+    return true;
   }
 
   /** Carry every vortex forward to a storm time. */
@@ -630,11 +724,16 @@ export class TornadoSystem {
     s.y += y;
     s.topY += y;
     // Its path carries on from the other side, not in a line across the map.
-    if (s.onGround) this.startTrack(s.id);
+    if (!s.onGround) return;
+    const old = this.tracks.filter((r) => r.id === s.id).pop();
+    if (old) old.onGround = false;
+    this.startTrack(s);
   }
 
-  private startTrack(id: number): void {
-    this.tracks.push({ id, points: [] });
+  private startTrack(s: Vortex): void {
+    this.tracks.push({
+      id: s.id, spin: s.spin, peakWind: 0, maxWidth: 0, length: 0, onGround: true, points: [],
+    });
     if (this.tracks.length > MAX_TRACKS) this.tracks.shift();
   }
 
@@ -664,8 +763,11 @@ export class TornadoSystem {
 
     s.topX += s.u * h;
     s.topY += s.v * h;
-    s.x += s.u * h;
-    s.y += s.v * h;
+    const pull = 1 - Math.exp(-h / STEER);
+    s.x += s.u * h + s.pullX * pull;
+    s.y += s.v * h + s.pullY * pull;
+    s.pullX *= 1 - pull;
+    s.pullY *= 1 - pull;
     // While it dies the foot is swept off in the outflow and the top stays with the storm.
     if (s.stage === "dying" && Math.hypot(s.topX - s.x, s.topY - s.y) < 1.4 * s.base) {
       s.x += (s.driftU - s.u) * 0.4 * h;
@@ -677,26 +779,36 @@ export class TornadoSystem {
     if (!s.onGround && s.stage !== "dying" && s.wind >= DAMAGING_WIND) {
       s.onGround = true;
       s.stage = "mature";
-      this.startTrack(s.id);
+      this.startTrack(s);
     } else if (s.onGround && s.wind < 0.75 * DAMAGING_WIND) {
       s.onGround = false;
       s.stage = "dying";
+      this.mark(s, t, true);
     }
     s.width = s.onGround ? 2 * s.core * swathFactor(s.wind) : 0;
     if (!s.onGround) return;
     s.age += h;
     s.peakWind = Math.max(s.peakWind, s.wind);
-    const points = this.tracks.filter((r) => r.id === s.id).pop()?.points;
-    const last = points?.[points.length - 1];
-    if (points && (!last || t - last.t >= 20)) {
-      points.push({
-        t,
-        x: s.x + this.frame.groundEast,
-        y: s.y + this.frame.groundNorth,
-        wind: s.wind,
-        width: s.width,
-      });
-    }
+    this.mark(s, t, false);
+  }
+
+  /** Add to the path a vortex leaves on the ground. `end` closes it. */
+  private mark(s: Vortex, t: number, end: boolean): void {
+    const track = this.tracks.filter((r) => r.id === s.id).pop();
+    if (!track) return;
+    track.peakWind = Math.max(track.peakWind, s.wind);
+    track.maxWidth = Math.max(track.maxWidth, s.width);
+    const last = track.points[track.points.length - 1];
+    if (last && !end && t - last.t < TRACK_STEP) return;
+    const p = {
+      t,
+      x: s.x + this.frame.groundEast,
+      y: s.y + this.frame.groundNorth,
+      wind: s.wind,
+      width: end ? 0 : s.width,
+    };
+    if (last) track.length += Math.hypot(p.x - last.x, p.y - last.y);
+    track.points.push(p);
   }
 
   report(): TornadoReport {
@@ -720,28 +832,50 @@ export class TornadoSystem {
           stage: s.stage,
           onGround: s.onGround,
           age: s.age,
+          rain: s.rain,
         })),
-      tracks: this.tracks,
+      tracks: this.tracks.map((r) => ({
+        ...r,
+        onGround: this.vortices.some((s) => s.id === r.id && s.onGround),
+      })),
     };
   }
+}
+
+/** Which way the updraft over a column turns, or null when it hardly does. */
+function stormSpin(g: Grid3D, f: SimFields, i: number, j: number): 1 | -1 | null {
+  const uh = updraftHelicity(g, f);
+  const near = Math.max(1, Math.round(3000 / Math.max(g.dx, g.dy)));
+  let best = 0;
+  for (let b = Math.max(0, j - near); b <= Math.min(g.ny - 1, j + near); b++) {
+    for (let a = Math.max(0, i - near); a <= Math.min(g.nx - 1, i + near); a++) {
+      const h = uh[a + g.nx * b];
+      if (Math.abs(h) > Math.abs(best)) best = h;
+    }
+  }
+  return Math.abs(best) < 30 ? null : best > 0 ? 1 : -1;
 }
 
 /** Pull a vortex toward the swirl that feeds it without making it jump. */
 function follow(s: Vortex, c: Swirl, dt: number): void {
   const ex = c.x - s.x;
   const ey = c.y - s.y;
-  s.x += 0.3 * ex;
-  s.y += 0.3 * ey;
-  s.u += (0.06 * ex) / dt;
-  s.v += (0.06 * ey) / dt;
+  s.pullX = ex;
+  s.pullY = ey;
+  // Damped so that it settles on the storm's motion without swinging past it.
+  const learn = Math.min(0.25, dt / (4 * STEER)) / STEER;
+  s.u += learn * ex;
+  s.v += learn * ey;
   const speed = Math.hypot(s.u, s.v);
   if (speed > 35) {
     s.u *= 35 / speed;
     s.v *= 35 / speed;
   }
-  s.topX += 0.3 * (c.topX - s.topX);
-  s.topY += 0.3 * (c.topY - s.topY);
-  if (c.base < 4000) s.base += 0.25 * (c.base - s.base);
+  if (c.base <= MAX_BASE) {
+    s.topX += 0.3 * (c.topX - s.topX);
+    s.topY += 0.3 * (c.topY - s.topY);
+    s.base += 0.25 * (c.base - s.base);
+  }
   s.driftU = c.sfcU;
   s.driftV = c.sfcV;
 }

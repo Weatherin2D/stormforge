@@ -146,8 +146,11 @@ export class App {
   private showFronts3d = true;
   /** Mesocyclone vortex rings. */
   private showTornadoes = true;
+  private tornadoLogKey = "";
   /** Domain Galilean frame follows estimated storm motion. */
   private followStorm = false;
+  /** Until when to say that a tornado had no cloud to hang from, ms. */
+  private tornadoRefusedUntil = 0;
   /** 3D scalar field overlay mode. */
   private fieldMode: OverlayField = "off";
   private mapProduct: MapProductId = "refl";
@@ -276,7 +279,7 @@ export class App {
               <h3>Sky</h3>
               <button type="button" id="btn-clouds" class="sf-chip active" title="3D cloud volume">Clouds</button>
               <button type="button" id="btn-droplets" class="sf-chip active" title="Rain and snow particles">Rain and snow</button>
-              <button type="button" id="btn-tornadoes" class="sf-chip active" title="Funnels, debris and wall clouds under rotating storms">Tornadoes</button>
+              <button type="button" id="btn-tornadoes" class="sf-chip active" title="Funnels, debris and damage paths under rotating storms">Tornadoes</button>
               <h3>Ground</h3>
               <button type="button" id="btn-radar3d" class="sf-chip" title="Radar plane in the 3D view">Radar</button>
               <button type="button" id="btn-winds" class="sf-chip" title="Surface wind arrows">Wind arrows</button>
@@ -501,8 +504,9 @@ export class App {
             </details>
 
             <details class="menu-section" id="menu-section-tornado">
-              <summary>Test tornado</summary>
+              <summary>Tornadoes</summary>
               <div class="menu-section-body">
+                <ol id="tornado-log" class="tornado-log"><li class="tornado-log__none">None so far.</li></ol>
                 <label class="sim-speed">
                   Strength
                   <select id="tornado-strength" title="Class on the enhanced Fujita scale">
@@ -514,7 +518,15 @@ export class App {
                     <option value="95">EF5 · 95 m/s</option>
                   </select>
                 </label>
-                <button type="button" id="btn-make-tornado" title="Drop a tornado under the strongest updraft for about 15 minutes of storm time, whatever the weather">Make a tornado</button>
+                <label class="sim-speed">
+                  Direction
+                  <select id="tornado-spin" title="Seen from above">
+                    <option value="" selected>As the storm turns</option>
+                    <option value="1">Anticlockwise</option>
+                    <option value="-1">Clockwise</option>
+                  </select>
+                </label>
+                <button type="button" id="btn-make-tornado" title="Drop a tornado under the strongest updraft for about 15 minutes of storm time. It needs a cloud to hang from">Make a tornado</button>
               </div>
             </details>
 
@@ -1093,7 +1105,12 @@ export class App {
       if (this.renderer?.goToTornado()) this.refreshPlayerHud();
     });
     q("#btn-make-tornado").addEventListener("click", () => {
-      this.live?.tornado(Number((q("#tornado-strength") as HTMLSelectElement).value));
+      if (this.live) this.live.onTornadoRefused = () => (this.tornadoRefusedUntil = performance.now() + 8000);
+      const spin = Number((q("#tornado-spin") as HTMLSelectElement).value);
+      this.live?.tornado(
+        Number((q("#tornado-strength") as HTMLSelectElement).value),
+        spin === 0 ? undefined : spin > 0 ? 1 : -1,
+      );
     });
     q("#btn-follow-storm")?.addEventListener("click", () => {
       this.followStorm = !this.followStorm;
@@ -1514,12 +1531,16 @@ export class App {
     if (goBtn) goBtn.disabled = !tor;
     if (torEl) {
       torEl.hidden = !tor;
+      if (!tor && performance.now() < this.tornadoRefusedUntil) {
+        torEl.hidden = false;
+        torEl.textContent = "No tornado yet: there is no low cloud for it to hang from";
+      }
       if (tor) {
         const s = tor.state;
         const at = `${(tor.dist / 1000).toFixed(1)} km ${dirs[Math.round(tor.deg / 22.5) % 16]}`;
         const width = s.width < 1000 ? `${Math.round(s.width / 10) * 10} m` : `${(s.width / 1000).toFixed(1)} km`;
         torEl.textContent = s.onGround
-          ? `🌪 Tornado EF${Math.max(0, efClass(s.wind))} · ${s.wind.toFixed(0)} m/s · ${width} wide · ${at}`
+          ? `🌪 Tornado EF${Math.max(0, efClass(s.wind))} · ${s.wind.toFixed(0)} m/s · ${width} wide · ${s.spin > 0 ? "anticlockwise" : "clockwise"}${s.rain >= 0.6 ? " · rain-wrapped" : ""} · ${at}`
           : `Funnel cloud · ${at}`;
       }
     }
@@ -2648,6 +2669,15 @@ export class App {
         },
         st.cloudMax,
         st.rainMax,
+        false,
+        st.air,
+        st.rainWrap && this.solver
+          ? {
+              patches: st.rainWrap,
+              west: st.nest ? Math.min(st.nest.x0, st.nest.x1) * this.solver.grid.xExtent : 0,
+              south: st.nest ? Math.min(st.nest.y0, st.nest.y1) * this.solver.grid.yExtent : 0,
+            }
+          : null,
       );
     }
     if (st.map && st.mapId && this.radar2d && this.showRadar2d) {
@@ -2715,23 +2745,65 @@ export class App {
       n ? Math.min(n.x0, n.x1) * xExtent : 0,
       n ? Math.min(n.y0, n.y1) * yExtent : 0,
     );
+    this.renderer.setTornadoPaths(
+      report.tracks,
+      st.frameEast + (n ? Math.min(n.x0, n.x1) * xExtent : 0),
+      st.frameNorth + (n ? Math.min(n.y0, n.y1) * yExtent : 0),
+    );
+    this.listTornadoes(report, st);
     // Paths are fixed to the ground, and the map can travel over it.
     this.radar2d?.setTornadoes({
-      tracks: report.tracks.map((track) =>
-        track.points.map((p) => ({
-          t: p.t,
-          x: (p.x - st.frameEast) / xExtent,
-          y: (p.y - st.frameNorth) / yExtent,
-          ef: efClass(p.wind),
+      tracks: report.tracks
+        .filter((track) => track.points.length > 0)
+        .map((track) => ({
+          spin: track.spin,
+          onGround: track.onGround,
+          from: clockAt(st, track.points[0].t),
+          to: clockAt(st, track.points[track.points.length - 1].t),
+          points: track.points.map((p) => ({
+            t: p.t,
+            x: (p.x - st.frameEast) / xExtent,
+            y: (p.y - st.frameNorth) / yExtent,
+            ef: efClass(p.wind),
+            w: p.width / xExtent,
+          })),
         })),
-      ),
       now: report.active.map((s) => ({
         x: s.x / xExtent,
         y: s.y / yExtent,
         ef: efClass(s.wind),
         onGround: s.onGround,
+        spin: s.spin,
       })),
     });
+  }
+
+  /** The storm's tornadoes so far, newest first, in the Tornadoes menu. */
+  private listTornadoes(report: TornadoReport, st: LiveState): void {
+    const list = this.simScreen.querySelector("#tornado-log");
+    if (!list) return;
+    const rows = [...report.tracks].reverse().filter((r) => r.points.length > 0).map((r) => {
+      const from = r.points[0].t;
+      const to = r.onGround ? st.time : r.points[r.points.length - 1].t;
+      const wide = Math.round(r.maxWidth / 10) * 10;
+      return [
+        `EF${Math.max(0, efClass(r.peakWind))} · ${clockAt(st, from)} · ${r.onGround ? "on the ground now" : `${Math.max(1, Math.round((to - from) / 60))} min`}`,
+        `${(r.length / 1000).toFixed(1)} km long, ${wide} m wide, ${r.peakWind.toFixed(0)} m/s, ${r.spin > 0 ? "anticlockwise" : "clockwise"}`,
+      ];
+    });
+    const key = JSON.stringify(rows);
+    if (key === this.tornadoLogKey) return;
+    this.tornadoLogKey = key;
+    list.replaceChildren(
+      ...(rows.length ? rows : [["None so far.", ""]]).map(([head, rest]) => {
+        const li = document.createElement("li");
+        const b = document.createElement("b");
+        b.textContent = head;
+        li.append(b, rest);
+        if (!rest) li.className = "tornado-log__none";
+        return li;
+      }),
+    );
   }
 
   private queueStrikes(strikes: LightningStrike[], windowSec: number): void {
@@ -3079,4 +3151,10 @@ export class App {
       this.refreshPlayerHud();
     }
   };
+}
+
+/** Clock time of a storm time near the state's own, as 15:04. */
+function clockAt(st: LiveState, t: number): string {
+  const min = Math.floor((((st.solarHour * 3600 - (st.time - t)) / 60) % 1440 + 1440) % 1440);
+  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
 }
