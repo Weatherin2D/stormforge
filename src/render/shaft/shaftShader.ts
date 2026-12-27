@@ -226,8 +226,10 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   // mammatus lobes under the anvil, long wind-combed rolls along the low base.
   if (uMamma > 0.01 && pl.y > 0.6) {
     float hi = smoothstep(uBase + 1.8, uBase + 3.4, pl.y);
-    vec3 mq = mix(vec3(pl.x * 0.085 + pl.z * 0.05, 0.3, pl.z * 0.23 - pl.x * 0.06), vec3(pl.x * 0.29, 0.62, pl.z * 0.29), hi);
-    vec4 m = textureLod(uDet, mq, max(gLod - 3.0, 0.0));
+    float ml = max(gLod - 3.0, 0.0);
+    vec4 m = vec4(0.0);
+    if (hi < 1.0) m = textureLod(uDet, vec3(pl.x * 0.085 + pl.z * 0.05, 0.3, pl.z * 0.23 - pl.x * 0.06), ml);
+    if (hi > 0.0) m = mix(m, textureLod(uDet, vec3(pl.x * 0.29, 0.62, pl.z * 0.29), ml), hi);
     float lobe = 1.0 - m.g;
     lobe = 1.0 - lobe * lobe * 1.6 + (m.b - 0.5) * 0.25;
     float amp = mix(0.24, 0.62, hi) * uMamma * smoothstep(0.6, 1.4, pl.y) * (1.0 - smoothstep(12.0, 13.0, pl.y));
@@ -245,7 +247,13 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   if (cloud > 0.004) {
     // Cirrus altitude: thin ice, fibres stretched along the wind.
     float ice = smoothstep(11.7, 12.1, pl.y);
-    vec3 q = pl * mix(vec3(1.0), vec3(mix(0.5, 0.15, ice), 1.0, 1.0), smoothstep(8.0, 10.0, pl.y)) + w;
+    // Stretched patterns are blended as finished noise. Easing the stretch itself in would shear the
+    // pattern, more so the further from the map centre, into tight folds that look like beaten metal.
+    bool high = pl.y > 11.0;
+    // Shadow samples take the stronger of the two; only what is seen needs the blend.
+    float layK = high ? ice : smoothstep(8.6, 9.4, pl.y);
+    if (!fine) layK = step(0.5, layK);
+    float ragY = 1.0;
     // bz: 1 at or below the cloud base, 0 well above it.
     float bz = 1.0 - smoothstep(0.1, 1.5, pl.y - uBase);
     float rag = 0.0;
@@ -261,29 +269,45 @@ void dens(vec3 p, bool fine, out float c, out float r) {
       rag = mix(rag, 0.45, lowS);
       silk *= 1.0 - lowS;
       // Ragged: features stretched vertically into hanging tatters.
-      q.y *= mix(1.0, 0.5, rag * bz);
+      ragY = mix(1.0, 0.5, rag * bz);
     }
-    vec4 d1 = textureLod(uDet, q * 0.31, max(gLod - 2.1, 0.0));
-    q += (d1.rgb - 0.5) * 0.55;
-    float e = 1.0 - (d1.g * 0.6 + d1.b * 0.28 + d1.a * 0.12);
-    float dn = 0.75 + 0.6 * (d1.r - 0.5);
-    if (fine) {
-      // Outer shell: shredded fibres stretched along the wind and sheared with height.
-      float edge = (1.0 - smoothstep(0.12, 0.55, cloud)) * min(uWisp, 1.0);
-      vec3 qf = mix(q, vec3(q.x + 0.35 * q.y, q.y * 2.2, q.z * 1.4), edge);
-      vec4 d2 = textureLod(uDet, qf * 1.35, gLod);
-      vec4 d3 = textureLod(uDet, (qf + uSun * 0.04) * 1.35, gLod);
-      float e2 = 1.0 - (d2.g * 0.5 + d2.b * 0.3 + d2.a * 0.2);
-      float e3 = 1.0 - (d3.g * 0.5 + d3.b * 0.3 + d3.a * 0.2);
-      gB = e3 - e2;
-      e2 = mix(e2, min(e2 * 1.25 + 0.06, 1.0), edge);
-      e = e * 0.5 + e2 * 0.5;
-      // Close to a cloud: one finer octave of cauliflower, gone before it could alias.
-      float nearK = 1.0 - smoothstep(0.2, 1.8, gLod);
-      if (nearK > 0.02) {
-        vec4 d4 = textureLod(uDet, qf * 4.9 + 0.37, gLod + 1.6);
-        e += (0.52 - (d4.g * 0.5 + d4.b * 0.32 + d4.a * 0.18)) * 0.42 * nearK;
+    float edge = fine ? max((1.0 - smoothstep(0.12, 0.55, cloud)) * min(uWisp, 1.0) * 1.2 - 0.1, 0.0) : 0.0;
+    edge = min(edge, 1.0);
+    float e = 0.0;
+    float dn = 0.0;
+    for (int k = 0; k < uN2; k++) {
+      float lw = k == 0 ? 1.0 - layK : layK;
+      if (lw <= 0.0) continue;
+      float sx = k == 0 ? (high ? 0.5 : 1.0) : (high ? 0.15 : 0.5);
+      vec3 q = vec3(pl.x * sx, uBase + (pl.y - uBase) * ragY, pl.z) + w;
+      vec4 d1 = textureLod(uDet, q * 0.31, max(gLod - 2.1, 0.0));
+      q += (d1.rgb - 0.5) * 0.55;
+      float ek = 1.0 - (d1.g * 0.6 + d1.b * 0.28 + d1.a * 0.12);
+      dn += lw * (0.75 + 0.6 * (d1.r - 0.5));
+      if (fine) {
+        const vec4 OCT = vec4(0.0, 0.5, 0.3, 0.2);
+        float e2 = 0.0;
+        if (edge < 1.0) {
+          e2 = 1.0 - dot(textureLod(uDet, q * 1.35, gLod), OCT);
+          float e3 = 1.0 - dot(textureLod(uDet, (q + uSun * 0.04) * 1.35, gLod), OCT);
+          gB += lw * (e3 - e2) * (1.0 - edge);
+        }
+        if (edge > 0.0) {
+          // Outer shell: shredded fibres stretched along the wind and sheared with height.
+          float ew = 1.0 - dot(textureLod(uDet, vec3(q.x + 0.35 * q.y, q.y * 2.2, q.z * 1.4) * 1.35, gLod), OCT);
+          e2 = mix(e2, min(ew * 1.25 + 0.06, 1.0), edge);
+        }
+        ek = ek * 0.5 + e2 * 0.5;
+        // Close to a cloud: one finer octave of cauliflower, gone before it could alias.
+        float nearK = 1.0 - smoothstep(0.2, 1.8, gLod);
+        if (nearK > 0.02) {
+          vec4 d4 = textureLod(uDet, q * 4.9 + 0.37, gLod + 1.6);
+          ek += (0.52 - (d4.g * 0.5 + d4.b * 0.32 + d4.a * 0.18)) * 0.42 * nearK;
+        }
       }
+      e += lw * ek;
+    }
+    if (fine) {
       gUp = clamp((cloud - cloudOf(pack(wuv + vec3(0.0, 0.013, 0.0), 1.0))) * 5.0, -1.0, 1.0);
     }
     e *= 0.95;
@@ -906,8 +930,9 @@ void main() {
       col += T * air * dtU;
       if (t < 2.5 * U) nr += sr * dtU;
       if (ext > 0.002) {
-        // Rain-dominated steps reuse the last light probe.
-        bool rr = sr > sc * 1.5 && (i % 3) != 0;
+        // Rain-dominated steps mostly reuse the last light probe. Never the first after clear air:
+        // the last probe was then far away or not taken at all, and rain in deep shade would shine like metal.
+        bool rr = !emp && sr > sc * 1.5 && (i % 3) != 0;
         if (!rr) {
           tauP = ltau(p);
           tuP = lightVol((p - uBoxMin) / span).yz;
