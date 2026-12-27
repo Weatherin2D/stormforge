@@ -1,0 +1,53 @@
+# Working on Stormforge
+
+Notes for anyone (person or agent) changing the code. `README.md` says what the app is and how it is laid out.
+
+## Work outside synced folders
+
+OneDrive, virus scanners and search indexers read every file that changes. In a synced folder they slow
+down each build and test several times over, and `node_modules` alone is tens of thousands of files.
+Clone the repository to a plain local folder (for example `C:\dev\stormforge`) and work there. Git
+carries the changes; `node_modules`, `dist` and `release` never need syncing.
+
+## Checking a change
+
+| What | Command |
+| --- | --- |
+| Types (`src` only) | `npx tsc --noEmit` |
+| Tests that fit the change | `npm run smoke-all -- thermo rain` (words from the script names) |
+| All processor tests, several at a time | `npm run smoke-all` |
+| Graphics-card tests, in one window | `npm run smoke-all -- --gpu` |
+
+`smoke-all` bundles every test once into the temp folder, runs them side by side and prints one line per
+test. Prefer it to starting `tsx scripts/...` once per test: most of that time goes into loading sources.
+
+- Tests must not end with an unconditional `process.exit`.
+- Test scripts use an empty front list, so also try a change in the app with its default setup.
+
+## Two solvers, one physics
+
+`FluidSolver.ts` (processor: painted land, coarse maps, no WebGPU) and `WebGPUBackend.ts` (graphics card:
+flat storm-scale maps) must stay the same model. Change both together and run `smoke-webgpu-surface`.
+
+- New kernels must honour the wrap flag (`grid.wrap`, `par.wrap`).
+- Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), and integer `%` in
+  shared neighbour helpers.
+- For a change that should only be faster, compare the fields bit by bit before and after. Fix
+  `Math.random` first: the land mask is drawn at random on every rebuild.
+
+## What makes it slow
+
+- The 3D view and the physics share one graphics card. Every trip from the worker to the card and back
+  waits behind the frame being drawn, so read results back together, in one trip.
+- In the 3D view nearly all time goes into the ray march (`src/render/shaft/shaftShader.ts`). With
+  "Sharpen over time" on, slower cards trace one ray of every 2×2 block per frame and `shaftPasses.ts`
+  puts the round of four together. Anything in the shader that depends on the pixel must use
+  `wholePixel()` and `uRes * uGrid`, not `gl_FragCoord` and `uRes`.
+- In the processor solver, work a face or a level out once and use it for all its cells, and allocate
+  nothing per cell.
+- Graphics timings drift with heat and with whatever else is running. Let the old and new version take
+  turns inside one run, frame by frame, instead of comparing two runs.
+
+## Publishing
+
+A push to `master` publishes the live site.

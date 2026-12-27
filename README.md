@@ -28,6 +28,16 @@ npm run dev
 
 Then open the URL Vite prints (usually `http://127.0.0.1:5173`).
 
+### Tests
+
+```bash
+npm run smoke-all                  # every processor test, several at a time
+npm run smoke-all -- thermo rain   # only tests with these words in their name
+npm run smoke-all -- --gpu         # the graphics-card tests, in one window
+```
+
+Clone to a plain local folder, not one that OneDrive or a similar service syncs: syncing makes builds and tests several times slower. `CLAUDE.md` has more notes for working on the code.
+
 ## Product flow
 
 1. **Home** — branded landing with **Launch**

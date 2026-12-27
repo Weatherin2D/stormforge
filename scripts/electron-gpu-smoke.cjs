@@ -1,36 +1,38 @@
 /**
  * Host WebGPU smoke inside Electron so navigator.gpu exists.
- * Bundles scripts/smoke-webgpu.ts (or the script named on the command line), opens a hidden window, and fails if the
- * device is missing or the run does not form cloud.
+ * Bundles scripts/smoke-webgpu.ts (or the scripts named on the command line) and runs them one after
+ * another in one hidden window. Fails if the device is missing or a run does not form cloud.
  */
 const { app, BrowserWindow } = require("electron");
 const { spawnSync } = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
+process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = "1";
 app.commandLine.appendSwitch("force_high_performance_gpu");
 app.commandLine.appendSwitch("ignore-gpu-blocklist");
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 app.commandLine.appendSwitch("enable-features", "Vulkan,WebGPU");
 
 const root = path.join(__dirname, "..");
-const script = process.argv.slice(2).find((a) => a.startsWith("smoke-")) ?? "smoke-webgpu";
-const outDir = path.join(root, ".smoke-gpu");
-const bundle = path.join(outDir, `${script}.js`);
-const html = path.join(outDir, `${script}.html`);
+const named = process.argv.slice(2).filter((a) => a.startsWith("smoke-"));
+const scripts = named.length ? named : ["smoke-webgpu"];
+// Outside the project: it may sit in a synced folder, and two runs must not share one profile.
+const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "stormforge-gpu-"));
+app.setPath("userData", path.join(outDir, "profile"));
 
 function bundleSmoke() {
-  fs.mkdirSync(outDir, { recursive: true });
   const esbuild = path.join(root, "node_modules", "esbuild", "bin", "esbuild");
   const node = process.env.npm_node_execpath || "node";
   const result = spawnSync(
     node,
     [
       esbuild,
-      path.join(root, "scripts", `${script}.ts`),
+      ...scripts.map((s) => path.join(root, "scripts", `${s}.ts`)),
       "--bundle",
       "--format=esm",
-      `--outfile=${bundle}`,
+      `--outdir=${outDir}`,
       "--platform=browser",
     ],
     { cwd: root, encoding: "utf8" },
@@ -38,16 +40,46 @@ function bundleSmoke() {
   if (result.status !== 0) {
     console.error(result.stdout || "");
     console.error(result.stderr || "esbuild failed");
-    process.exit(1);
+    app.exit(1);
+    return false;
   }
-  fs.writeFileSync(
-    html,
-    `<!doctype html><html><body><script type="module" src="./${script}.js"></script></body></html>`,
-  );
+  for (const s of scripts) {
+    fs.writeFileSync(
+      path.join(outDir, `${s}.html`),
+      `<!doctype html><html><body><script type="module" src="./${s}.js"></script></body></html>`,
+    );
+  }
+  return true;
+}
+
+/** Resolves with null when the test passed, else with what went wrong. */
+function run(win, script) {
+  return new Promise((resolve) => {
+    const finish = (problem) => {
+      clearTimeout(timer);
+      win.webContents.removeListener("console-message", onMessage);
+      win.webContents.removeListener("did-fail-load", onFail);
+      resolve(problem);
+    };
+    const onMessage = (_e, _level, message) => {
+      const text = typeof message === "string" ? message : String(message);
+      console.log(text);
+      if (text === "OK") finish(null);
+      else if (text.startsWith("FAIL:")) finish(text);
+      else if (/Error while parsing WGSL|Invalid ComputePipeline|Invalid ShaderModule|Invalid CommandBuffer/.test(text)) {
+        finish(`FAIL: ${text.slice(0, 400)}`);
+      }
+    };
+    const onFail = (_e, code, desc) => finish(`FAIL: smoke page failed to load (${code} ${desc})`);
+    const timer = setTimeout(() => finish("FAIL: WebGPU smoke timed out"), 600000);
+    win.webContents.on("console-message", onMessage);
+    win.webContents.on("did-fail-load", onFail);
+    win.loadFile(path.join(outDir, `${script}.html`)).catch(() => {});
+  });
 }
 
 app.whenReady().then(async () => {
-  bundleSmoke();
+  if (!bundleSmoke()) return;
   const win = new BrowserWindow({
     show: false,
     width: 320,
@@ -58,28 +90,15 @@ app.whenReady().then(async () => {
       nodeIntegration: false,
     },
   });
-
-  let settled = false;
-  const finish = (code, msg) => {
-    if (settled) return;
-    settled = true;
-    if (msg) (code === 0 ? console.log : console.error)(msg);
-    app.exit(code);
-  };
-
-  win.webContents.on("console-message", (_e, _level, message) => {
-    const text = typeof message === "string" ? message : String(message);
-    console.log(text);
-    if (text === "OK") finish(0);
-    if (text.startsWith("FAIL:")) finish(1, text);
-    if (/Error while parsing WGSL|Invalid ComputePipeline|Invalid ShaderModule|Invalid CommandBuffer/.test(text)) {
-      finish(1, `FAIL: ${text.slice(0, 400)}`);
+  const failed = [];
+  for (const script of scripts) {
+    const t0 = Date.now();
+    const problem = await run(win, script);
+    if (problem) {
+      failed.push(script);
+      console.error(problem);
     }
-  });
-  win.webContents.on("did-fail-load", (_e, code, desc) => {
-    finish(1, `FAIL: smoke page failed to load (${code} ${desc})`);
-  });
-
-  await win.loadFile(html);
-  setTimeout(() => finish(1, "FAIL: WebGPU smoke timed out"), 600000);
+    if (scripts.length > 1) console.log(`${problem ? "FAIL" : "ok"} ${script} ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+  }
+  app.exit(failed.length ? 1 : 0);
 });
