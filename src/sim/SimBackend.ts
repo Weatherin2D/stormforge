@@ -137,7 +137,11 @@ export interface SimBackend {
   frameOffset(): { east: number; north: number };
   /** Speed of the map over the ground, m/s. */
   frameVelocity(): { u: number; v: number };
-  step(dt: number): void;
+  /**
+   * `submitted` runs once the card has been given the whole step, before it is done, so that
+   * whatever is read back next can wait for the card together with it. Only GPU solvers call it.
+   */
+  step(dt: number, submitted?: () => void): void;
   respawnBubble(opts?: Partial<InitOptions>): void;
   packVolumeRGBA(out: Uint8Array): void;
   /** Where the air came from and how near it is to forming cloud, for the 3D view. */

@@ -48,6 +48,8 @@ interface StepMsg {
   type: "step";
   dt: number;
   wall: number;
+  /** The 3D picture is asked for right after this step. */
+  viewNext?: boolean;
 }
 
 interface FlashMsg {
@@ -331,6 +333,8 @@ let handling = false;
 let lightningPaused = false;
 let batchCancel = false;
 let lastFieldSyncMs = 0;
+/** lastFieldSyncMs of the fields the lightning map was last made from. */
+let lightningSync = -1;
 
 async function maybeSyncFields(force: boolean): Promise<void> {
   if (!solver) return;
@@ -340,6 +344,18 @@ async function maybeSyncFields(force: boolean): Promise<void> {
   if (!force && now - lastFieldSyncMs < 450) return;
   await syncable.syncFields();
   lastFieldSyncMs = now;
+}
+
+/** What the next picture needs, already on its way from the graphics card. */
+let ahead: Promise<unknown> | null = null;
+
+function readAhead(): void {
+  const s = solver as (LiveSolver & { syncDisplay?: () => Promise<void> }) | null;
+  if (!s?.syncDisplay) return;
+  ahead = Promise.all([s.syncDisplay(), maybeSyncFields(false)]).catch((err) => {
+    // The picture asks again for whatever did not arrive.
+    console.error("Stormforge read-ahead failed", err);
+  });
 }
 
 async function runWorkerBatch(
@@ -415,6 +431,7 @@ self.onmessage = (ev: MessageEvent) => {
 
 function publishLightningMap(): void {
   if (!solver) return;
+  lightningSync = lastFieldSyncMs;
   const live = asLive(solver) as ReturnType<typeof asLive> & {
     sampleDisplayLightning?: () => unknown[];
   };
@@ -464,6 +481,11 @@ async function handleMessage(msg: unknown): Promise<void> {
       }
     | { type: "batchCancel" };
 
+  if (ahead) {
+    const coming = ahead;
+    ahead = null;
+    await coming;
+  }
   if (data.type === "stormSettings") {
     setAdvanced({ tornadoStrength: data.tornadoStrength, hailLimitCm: data.hailLimitCm });
     setToggles({ enableTornadoes: data.enableTornadoes });
@@ -586,7 +608,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       // One outer dt at the selected time rate. Solvers CFL-split inside step;
       // do not batch repeated outer steps here to fake speed.
       if (data.dt > 1e-6) {
-        const result = solver.step(data.dt) as void | Promise<void>;
+        const result = solver.step(data.dt, data.viewNext ? readAhead : undefined) as void | Promise<void>;
         if (result && typeof (result as Promise<void>).then === "function") {
           await result;
         }
@@ -602,7 +624,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       });
       const gpuish = solver as LiveSolver & { syncFields?: () => Promise<void> };
       if (!gpuish.syncFields) publishLightningMap();
-      else if (performance.now() - lastFieldSyncMs < 450) publishLightningMap();
+      else if (!ahead && performance.now() - lastFieldSyncMs < 450) publishLightningMap();
     } catch (err) {
       console.error("Stormforge step failed", err);
       publish({
@@ -676,10 +698,9 @@ async function handleMessage(msg: unknown): Promise<void> {
     const forLightning = !!syncable.syncFields && !lightningPaused && data.wantVolume;
     // A map read from the CPU copy must show this moment, not the last refresh.
     const now = needFields && (inspect || !!live.getNestInfo() || (!!data.map && cpuMaps));
-    const before = lastFieldSyncMs;
     // Both reads travel together, so the picture waits for the graphics card once.
     await Promise.all([syncable.syncDisplay?.(), maybeSyncFields(now)]);
-    if (forLightning && lastFieldSyncMs !== before) publishLightningMap();
+    if (forLightning && lastFieldSyncMs !== lightningSync) publishLightningMap();
 
     live.prepareView();
     watchStorms(data.wantVolume);

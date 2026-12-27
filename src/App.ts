@@ -167,6 +167,8 @@ export class App {
   /** Live physics, off the render thread. */
   private live: LiveBridge | null = null;
   private liveDebt = 0;
+  /** When the worker was last given work, ms. */
+  private liveFedAt = 0;
   /** Storm seconds simulated since the last picture was asked for. */
   private liveSinceView = 0;
   private liveVolumeAsk = 0;
@@ -1669,6 +1671,7 @@ export class App {
     };
     this.solver.setRadiation(radiation);
     this.liveDebt = 0;
+    this.liveFedAt = performance.now();
     this.liveSinceView = 0;
     this.liveDth = null;
     this.liveCloud = null;
@@ -2734,6 +2737,7 @@ export class App {
     this.showTornadoReport(st.tornadoes, st);
     this.syncSunUi(true);
     this.updateStatsLine(false);
+    this.feedLive();
   }
 
   private showTornadoReport(report: TornadoReport, st: LiveState): void {
@@ -2907,6 +2911,161 @@ export class App {
     this.raf = 0;
   }
 
+  /**
+   * Gives the worker its next job: a step, or a picture of where the storm is now. Called with every
+   * frame, and again as soon as the worker answers, so a slow picture does not hold up the physics.
+   */
+  private feedLive(): void {
+    const live = this.live;
+    if (!live || !this.solver || this.paused || this.sessionMode !== "live") return;
+    const now = performance.now();
+    // What the storm is owed since the last call; a hitch is cut short by maxDebt below.
+    const wall = Math.min(0.25, Math.max(0, now - this.liveFedAt) / 1000);
+    this.liveFedAt = now;
+    const g = this.solver.grid;
+    const cells = (g.nx | 0) * (g.ny | 0) * (g.nz | 0);
+    const rate = Math.max(1e-6, this.simSpeed);
+    // Speed is sim-seconds per wall-second. Short backlog at 1× keeps the
+    // average near realtime; high rates may bank more catch-up.
+    const maxDebt = this.simSpeedDebtCap();
+    this.liveDebt = Math.min(maxDebt, this.liveDebt + wall);
+    const owed = this.liveDebt * rate;
+    // Constant small steps: a higher speed runs them more often, and only up to
+    // what the machine can do. The solver CFL-splits inside each one.
+    const interval = pictureInterval(g.xExtent, g.yExtent);
+    const simDt = stepLength(rate, interval);
+    const owesPicture = pictureOwed(this.liveSinceView, simDt, interval);
+    // Pack the 3D volume less often as the grid grows. Physics is a
+    // separate message, so a pack never stretches a step.
+    const volumeMs =
+      cells > 1_000_000
+        ? 400
+        : cells > 700_000
+          ? 300
+          : cells > 300_000
+            ? 150
+            : cells > 180_000
+              ? 100
+              : 50;
+    const wantVolume =
+      this.showClouds &&
+      !this.showRadar2d &&
+      (owesPicture || now - this.liveVolumeAsk >= volumeMs) &&
+      // Asked halfway through the current fade so the next pack is already
+      // waiting when it ends, instead of after the picture has stopped.
+      (this.renderer?.volumeWantsNext(owesPicture) ?? true);
+    const map =
+      this.showRadar2d && this.radar2d
+        ? this.radar2d.nextMap(this.outputBucket(this.solver.time))
+        : !this.showRadar2d && this.showRadar3d && this.mapRefreshDue("refl")
+          ? "refl"
+          : null;
+    const windsMs = cells > 180_000 ? 200 : 80;
+    const windsDue =
+      this.showSurfaceWinds && now - this.liveWindsAsk >= windsMs;
+    const overlayOn =
+      !this.showRadar2d &&
+      (this.showSwath ||
+        this.showColdPool ||
+        this.fieldMode !== "off");
+    const overlayDue = overlayOn && now - this.liveOverlayAsk >= volumeMs;
+    const inspectDue =
+      !!this.showRadar2d &&
+      !!this.radar2d &&
+      this.radar2d.inspectGeneration() !== this.inspectSentGen;
+    const viewDue =
+      wantVolume || map !== null || windsDue || overlayDue || inspectDue;
+    // Physics waits for the picture it owes, but not for one that never comes.
+    const holdForPicture =
+      owesPicture &&
+      (map !== null ||
+        (this.showClouds && !this.showRadar2d && now - this.liveVolumeAsk < 1000));
+    const physicsDue = owed >= simDt * 0.999 && !holdForPicture;
+    // Prefer physics while behind the selected rate — but never block the
+    // view while the worker is busy, or realtime can deadlock.
+    // A solver that cannot hold the rate stays "behind" forever; without a
+    // guard the picture would starve while the sim (and sun) race ahead.
+    const pictureStarved =
+      this.showClouds &&
+      !this.showRadar2d &&
+      now - this.liveVolumeAsk >= Math.max(500, volumeMs * 4);
+    const catchingUp =
+      !live.busy &&
+      this.liveDebt > maxDebt * 0.6 &&
+      physicsDue &&
+      !pictureStarved;
+    const pictureFirst =
+      this.showClouds &&
+      !this.showRadar2d &&
+      !this.liveVolumeSeen &&
+      this.liveLastKind !== "view";
+    if (
+      (pictureFirst || (viewDue && !catchingUp)) &&
+      (pictureFirst || this.liveLastKind === "step" || !physicsDue)
+    ) {
+      // The wind arrows ask for winds; the drops and hail also take the sim's wind at the viewer,
+      // riding along with each cloud pack so it costs no extra trips to the worker.
+      const rainWinds =
+        this.showDroplets &&
+        !this.showRadar2d &&
+        (wantVolume || pictureFirst) &&
+        now - this.liveRainWindAsk >= 1200;
+      const packWinds =
+        (this.showSurfaceWinds && (windsDue || wantVolume || map !== null)) || rainWinds;
+      const packOverlay = overlayDue || (wantVolume && overlayOn);
+      const probe =
+        this.showRadar2d && this.radar2d && (inspectDue || map !== null)
+          ? this.radar2d.probeRequest()
+          : null;
+      const section =
+        this.showRadar2d && this.radar2d && (inspectDue || map !== null)
+          ? this.radar2d.sectionRequest()
+          : null;
+      if (
+        live.view({
+          wantVolume: wantVolume || pictureFirst,
+          map,
+          winds: packWinds,
+          windStride: this.showRadar2d ? this.radar2d?.windStride() : undefined,
+          wantSwath: packOverlay && this.showSwath,
+          wantColdPool: packOverlay && this.showColdPool,
+          fieldMode:
+            packOverlay && this.fieldMode !== "off" ? this.fieldMode : "off",
+          mapDomain: this.radar2d?.mapDomain() ?? "parent",
+          probe,
+          section,
+        })
+      ) {
+        this.liveLastKind = "view";
+        if (wantVolume || pictureFirst || map !== null) this.liveSinceView = 0;
+        if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
+        if (rainWinds) this.liveRainWindAsk = now;
+        if (packWinds && this.showSurfaceWinds) {
+          this.liveWindsAsk = now;
+          this.liveWindStride = this.radar2d?.windStride() ?? 0;
+        }
+        if (packOverlay) this.liveOverlayAsk = now;
+        if (inspectDue && this.radar2d) {
+          this.inspectSentGen = this.radar2d.inspectGeneration();
+        }
+      }
+    } else if (
+      physicsDue &&
+      live.step({
+        dt: simDt,
+        viewNext:
+          this.showClouds &&
+          !this.showRadar2d &&
+          pictureOwed(this.liveSinceView + simDt, simDt, interval),
+      })
+    ) {
+      this.liveDebt = Math.max(0, this.liveDebt - simDt / rate);
+      this.liveSinceView += simDt;
+      this.lightningWall = 0;
+      this.liveLastKind = "step";
+    }
+  }
+
   private loop = (ts: number): void => {
     this.raf = requestAnimationFrame(this.loop);
     const dtMs = Math.min(50, ts - this.lastTs);
@@ -2936,8 +3095,6 @@ export class App {
       return;
     }
 
-    // One hitch must not dump a huge backlog onto the worker — that is what
-    // made every resolution crawl after the speed catch-up change.
     const wall = Math.min(0.05, Math.max(0, dtMs) / 1000);
     // A late pack lets the clouds keep drifting, but never while paused.
     this.renderer?.setVolumeExtrapolation(!this.paused);
@@ -2951,6 +3108,7 @@ export class App {
     if (this.solver) {
       this.lightningWall = Math.min(0.3, this.lightningWall + wall);
     }
+    if (!this.solver || this.paused) this.liveFedAt = performance.now();
     if (this.solver && !this.paused) {
       const live = this.ensureLive();
       // Only replace a worker that actually died. A slow first rebuild is still working.
@@ -2965,140 +3123,7 @@ export class App {
         live.rebuild(this.livePayload);
         if (this.followStorm) live.followStorm(true);
       }
-      const g = this.solver.grid;
-      const cells = (g.nx | 0) * (g.ny | 0) * (g.nz | 0);
-      const rate = Math.max(1e-6, this.simSpeed);
-      // Speed is sim-seconds per wall-second. Short backlog at 1× keeps the
-      // average near realtime; high rates may bank more catch-up.
-      const maxDebt = this.simSpeedDebtCap();
-      this.liveDebt = Math.min(maxDebt, this.liveDebt + wall);
-      const owed = this.liveDebt * rate;
-      // Constant small steps: a higher speed runs them more often, and only up to
-      // what the machine can do. The solver CFL-splits inside each one.
-      const interval = pictureInterval(g.xExtent, g.yExtent);
-      const simDt = stepLength(rate, interval);
-      const owesPicture = pictureOwed(this.liveSinceView, simDt, interval);
-      const now = performance.now();
-      // Pack the 3D volume less often as the grid grows. Physics is a
-      // separate message, so a pack never stretches a step.
-      const volumeMs =
-        cells > 1_000_000
-          ? 400
-          : cells > 700_000
-            ? 300
-            : cells > 300_000
-              ? 150
-              : cells > 180_000
-                ? 100
-                : 50;
-      const wantVolume =
-        this.showClouds &&
-        !this.showRadar2d &&
-        (owesPicture || now - this.liveVolumeAsk >= volumeMs) &&
-        // Asked halfway through the current fade so the next pack is already
-        // waiting when it ends, instead of after the picture has stopped.
-        (this.renderer?.volumeWantsNext(owesPicture) ?? true);
-      const map =
-        this.showRadar2d && this.radar2d
-          ? this.radar2d.nextMap(this.outputBucket(this.solver.time))
-          : !this.showRadar2d && this.showRadar3d && this.mapRefreshDue("refl")
-            ? "refl"
-            : null;
-      const windsMs = cells > 180_000 ? 200 : 80;
-      const windsDue =
-        this.showSurfaceWinds && now - this.liveWindsAsk >= windsMs;
-      const overlayOn =
-        !this.showRadar2d &&
-        (this.showSwath ||
-          this.showColdPool ||
-          this.fieldMode !== "off");
-      const overlayDue = overlayOn && now - this.liveOverlayAsk >= volumeMs;
-      const inspectDue =
-        !!this.showRadar2d &&
-        !!this.radar2d &&
-        this.radar2d.inspectGeneration() !== this.inspectSentGen;
-      const viewDue =
-        wantVolume || map !== null || windsDue || overlayDue || inspectDue;
-      // Physics waits for the picture it owes, but not for one that never comes.
-      const holdForPicture =
-        owesPicture &&
-        (map !== null ||
-          (this.showClouds && !this.showRadar2d && now - this.liveVolumeAsk < 1000));
-      const physicsDue = owed >= simDt * 0.999 && !holdForPicture;
-      // Prefer physics while behind the selected rate — but never block the
-      // view while the worker is busy, or realtime can deadlock.
-      // A solver that cannot hold the rate stays "behind" forever; without a
-      // guard the picture would starve while the sim (and sun) race ahead.
-      const pictureStarved =
-        this.showClouds &&
-        !this.showRadar2d &&
-        now - this.liveVolumeAsk >= Math.max(500, volumeMs * 4);
-      const catchingUp =
-        !live.busy &&
-        this.liveDebt > maxDebt * 0.6 &&
-        physicsDue &&
-        !pictureStarved;
-      const pictureFirst =
-        this.showClouds &&
-        !this.showRadar2d &&
-        !this.liveVolumeSeen &&
-        this.liveLastKind !== "view";
-      if (
-        (pictureFirst || (viewDue && !catchingUp)) &&
-        (pictureFirst || this.liveLastKind === "step" || !physicsDue)
-      ) {
-        // The wind arrows ask for winds; the drops and hail also take the sim's wind at the viewer,
-        // riding along with each cloud pack so it costs no extra trips to the worker.
-        const rainWinds =
-          this.showDroplets &&
-          !this.showRadar2d &&
-          (wantVolume || pictureFirst) &&
-          now - this.liveRainWindAsk >= 1200;
-        const packWinds =
-          (this.showSurfaceWinds && (windsDue || wantVolume || map !== null)) || rainWinds;
-        const packOverlay = overlayDue || (wantVolume && overlayOn);
-        const probe =
-          this.showRadar2d && this.radar2d && (inspectDue || map !== null)
-            ? this.radar2d.probeRequest()
-            : null;
-        const section =
-          this.showRadar2d && this.radar2d && (inspectDue || map !== null)
-            ? this.radar2d.sectionRequest()
-            : null;
-        if (
-          live.view({
-            wantVolume: wantVolume || pictureFirst,
-            map,
-            winds: packWinds,
-            windStride: this.showRadar2d ? this.radar2d?.windStride() : undefined,
-            wantSwath: packOverlay && this.showSwath,
-            wantColdPool: packOverlay && this.showColdPool,
-            fieldMode:
-              packOverlay && this.fieldMode !== "off" ? this.fieldMode : "off",
-            mapDomain: this.radar2d?.mapDomain() ?? "parent",
-            probe,
-            section,
-          })
-        ) {
-          this.liveLastKind = "view";
-          if (wantVolume || pictureFirst || map !== null) this.liveSinceView = 0;
-          if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
-          if (rainWinds) this.liveRainWindAsk = now;
-          if (packWinds && this.showSurfaceWinds) {
-            this.liveWindsAsk = now;
-            this.liveWindStride = this.radar2d?.windStride() ?? 0;
-          }
-          if (packOverlay) this.liveOverlayAsk = now;
-          if (inspectDue && this.radar2d) {
-            this.inspectSentGen = this.radar2d.inspectGeneration();
-          }
-        }
-      } else if (physicsDue && live.step({ dt: simDt })) {
-        this.liveDebt = Math.max(0, this.liveDebt - simDt / rate);
-        this.liveSinceView += simDt;
-        this.lightningWall = 0;
-        this.liveLastKind = "step";
-      }
+      this.feedLive();
     } else if (
       this.paused &&
       this.showRadar2d &&

@@ -289,7 +289,7 @@ export class LiveBridge {
    * Advance physics by `dt` simulation seconds. Speed is applied on the UI
    * thread as a time rate; the worker takes one outer step and CFL-splits.
    */
-  step(payload: { dt: number; wall?: number }): boolean {
+  step(payload: { dt: number; wall?: number; viewNext?: boolean }): boolean {
     if (this.busy || !this.ready) return false;
     this.busy = true;
     this.worker.postMessage({ type: "step", ...payload });

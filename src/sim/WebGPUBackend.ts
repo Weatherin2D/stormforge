@@ -1652,7 +1652,7 @@ export class WebGPUBackend implements SimBackend {
     this.kernelsSettled = true;
   }
 
-  async step(dt: number): Promise<void> {
+  async step(dt: number, submitted?: () => void): Promise<void> {
     await this.whenShadersReady();
     if (!this.available || !this.b || !this.pipe.size || dt <= 0) return;
     if (!this.kernelsSettled) await this.settleKernels();
@@ -1944,7 +1944,7 @@ export class WebGPUBackend implements SimBackend {
 
     // Waits for the step to finish, and measures the winds the next one needs, in
     // one round trip: each trip queues behind a drawn frame.
-    await this.reduceWinds();
+    const winds = this.reduceWinds();
 
     const advanced = h * sub;
     this.time += advanced;
@@ -1959,19 +1959,25 @@ export class WebGPUBackend implements SimBackend {
     if (this.followStorm) {
       this.groundEast += this.frameU * advanced;
       this.groundNorth += this.frameV * advanced;
-      if (this.follower.due(this.time)) {
-        const lift = this.colLift;
-        const d = this.follower.steer(this.time, g, (ij) => lift[ij], this.frameVelocity(), this.frameOffset());
-        this.moveFrame(d.u, d.v);
-      }
+    }
+    this.packDirty = true;
+    this.gpuStepped = true;
+    const steer = this.followStorm && this.follower.due(this.time);
+    // A change of course alters the winds once more, so then nothing may be read ahead.
+    if (!steer) submitted?.();
+    await winds;
+    if (steer) {
+      const lift = this.colLift;
+      const d = this.follower.steer(this.time, g, (ij) => lift[ij], this.frameVelocity(), this.frameOffset());
+      this.moveFrame(d.u, d.v);
+      this.packDirty = true;
+      this.gpuStepped = true;
     }
     if (tog.enableSynoptic) {
       const at = patternStep();
       advanceSynoptic(advanced, g.xExtent);
       if (patternStep() !== at) this.uploadEdgeWinds(b);
     }
-    this.packDirty = true;
-    this.gpuStepped = true;
     if (this.fullReadback) await this.readbackFields();
   }
 
