@@ -312,6 +312,9 @@ export class CloudRainRenderer {
   private locE = 0;
   private locN = 0;
   private locInit = false;
+  /** Wind that carries rain, hail and snow, m/s east / south: steady, because a swinging one drags the whole picture sideways. */
+  private readonly rainWind = new THREE.Vector2();
+  private rainWindInit = false;
   private wx: LocalWx = DRY;
   private wxSmooth: LocalWx = { ...DRY };
   private prevCamX = NaN;
@@ -1068,6 +1071,7 @@ export class CloudRainRenderer {
     this.wfV = null;
     this.wfCols = 0;
     this.locInit = false;
+    this.rainWindInit = false;
     this.groundY = -height / 2;
     this.domainSpan = Math.max(sx, sz);
 
@@ -1471,9 +1475,8 @@ export class CloudRainRenderer {
 
   /** The wind that pushes rain and hail: off when "wind leans the rain" is off, scaled by "wind lean". */
   private precipWind(): { x: number; z: number } {
-    const w = this.windNow();
     const k = this.precip.wind ? this.precip.windLean : 0;
-    return { x: w.x * k, z: w.z * k };
+    return { x: this.rainWind.x * k, z: this.rainWind.y * k };
   }
 
   /** Builds the tornado pass in the background the first time one shows up, so the picture never stops for it. */
@@ -1506,10 +1509,12 @@ export class CloudRainRenderer {
 
     // How fast the viewer is moving (smoothed); teleports do not count.
     let speed = this.camSpeed;
+    let jumped = false;
     if (Number.isFinite(this.prevCamX) && dt > 0) {
       const step = Math.hypot(cam.x - this.prevCamX, cam.y - this.prevCamY, cam.z - this.prevCamZ);
       const inst = step / dt;
-      speed = step > 400 ? 0 : speed + (inst - speed) * (1 - Math.exp(-dt / 0.12));
+      jumped = step > 400;
+      speed = jumped ? 0 : speed + (inst - speed) * (1 - Math.exp(-dt / 0.12));
     }
     this.camSpeed = speed;
 
@@ -1526,7 +1531,9 @@ export class CloudRainRenderer {
     sm.prox += (raw.prox - sm.prox) * k;
     sm.hail = raw.hail > 0 ? raw.hail : sm.hs > 0.02 ? sm.hail : 0;
     this.wx = sm;
-    this.updateMurk(dt, agl, this.windNow().speed);
+    // Without the gusts: they would make the whole picture pulse.
+    const mean = this.windNow();
+    this.updateMurk(dt, agl, mean.speed / mean.gust);
 
     // The simulation's wind where the viewer stands, eased over about a second.
     const fw = this.fieldWind(cam.x, cam.z);
@@ -1542,14 +1549,22 @@ export class CloudRainRenderer {
       }
     }
 
-    // Rain in the shafts leans with the wind: wind speed over fall speed.
+    // What falls follows the mean wind, slowly: gusts are heard, and seen as sheets of denser rain.
     const wind = this.windNow();
+    const snap = !this.rainWindInit || jumped;
+    const kr = snap ? 1 : 1 - Math.exp(-dt / 5);
+    this.rainWind.x += (wind.x / wind.gust - this.rainWind.x) * kr;
+    this.rainWind.y += (wind.z / wind.gust - this.rainWind.y) * kr;
+    if (this.locInit || !this.wfU) this.rainWindInit = true;
+
+    // Rain in the shafts leans with the wind: wind speed over fall speed.
     const pw = this.precipWind();
     const lx = Math.max(-1.7, Math.min(1.7, 0.12 + pw.x / LEAN_FALL_MPS));
     const lz = Math.max(-1.7, Math.min(1.7, pw.z / LEAN_FALL_MPS));
-    const ke = 1 - Math.exp(-dt / 1.5);
-    this.leanNow.x += (lx - this.leanNow.x) * ke;
-    this.leanNow.y += (lz - this.leanNow.y) * ke;
+    // Kilometres up, a small change of lean moves the shaft a long way: at most 8 m/s per kilometre.
+    const top = snap ? 9 : 0.008 * dt;
+    this.leanNow.x += Math.max(-top, Math.min(top, lx - this.leanNow.x));
+    this.leanNow.y += Math.max(-top, Math.min(top, lz - this.leanNow.y));
     const u = this.presentMat.uniforms;
     (u.uLean.value as THREE.Vector2).copy(this.leanNow);
     u.uPaint.value = 0;

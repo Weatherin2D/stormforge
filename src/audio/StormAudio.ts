@@ -840,6 +840,8 @@ export class StormAudio {
   hail(Dcm: number, vin: number, dx: number, dz: number): void {
     const ctx = this.ctx;
     if (!ctx || !this.on) return;
+    // Stones land all around; the close ones are what one makes out, the rest is the roar.
+    if (RND() * (dx * dx + dz * dz) > 16) return;
     const t = this.t0();
     this.hailBudget = Math.min(45, this.hailBudget + (t - this.lastHail) * 140);
     this.lastHail = t;
