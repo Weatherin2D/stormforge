@@ -155,6 +155,9 @@ const TRACK_STEP = 10;
  * tornado does not jump about like that.
  */
 const STEER = 90;
+/** The same for a vortex that only has the cloud over it to follow, and for a foot that leans too far, s. */
+const CLOUD_STEER = 60;
+const FOOT_STEER = 30;
 
 /** A spot of rotating inflow at the ground under a rotating updraft. */
 export interface Swirl {
@@ -187,6 +190,8 @@ export interface Swirl {
 interface Vortex extends TornadoState {
   momentum: number;
   feed: Swirl | null;
+  /** Whether there was a swirl to follow at the last look, strong enough to feed it or not. */
+  led: boolean;
   /** Seconds since the storm last fed it. */
   starved: number;
   /** Wind next to the ground, which carries the foot away once it is dying. */
@@ -195,6 +200,8 @@ interface Vortex extends TornadoState {
   /** Distance still to be moved toward the swirl that feeds it, m. */
   pullX: number;
   pullY: number;
+  /** Time the pull takes, s. */
+  pullTime: number;
   /** Seconds without low cloud over it. */
   bare: number;
   /** Remaining seconds of a vortex the user asked for, and the wind asked for. */
@@ -426,9 +433,14 @@ export function lowClouds(g: Grid3D, f: SimFields): RoofMap {
 }
 
 /** The point nearest to x, y that a tornado under this cloud can stand on. */
-function footUnder(roof: { x: number; y: number; base: number }, x: number, y: number): { x: number; y: number } {
+function footUnder(
+  roof: { x: number; y: number; base: number },
+  x: number,
+  y: number,
+  lean = LEAN,
+): { x: number; y: number } {
   const far = Math.hypot(x - roof.x, y - roof.y);
-  const k = far > 0 ? Math.min(1, (LEAN * roof.base) / far) : 0;
+  const k = far > 0 ? Math.min(1, (lean * roof.base) / far) : 0;
   return { x: roof.x + (x - roof.x) * k, y: roof.y + (y - roof.y) * k };
 }
 
@@ -519,6 +531,7 @@ export class TornadoSystem {
     const taken = new Set<Swirl>();
     for (const s of this.vortices) {
       s.feed = null;
+      s.led = false;
       if (s.stage === "dying") continue;
       let best: Swirl | null = null;
       let bestD = 3000 + Math.max(grid.dx, grid.dy);
@@ -534,6 +547,7 @@ export class TornadoSystem {
       if (!best) continue;
       taken.add(best);
       if (canFeed(best, 0.6)) s.feed = best;
+      s.led = true;
       const to = this.gap(s, best);
       const x = s.x + to.x;
       const y = s.y + to.y;
@@ -570,14 +584,19 @@ export class TornadoSystem {
       }
       s.bare = 0;
       if (s.feed) continue;
+      // With no swirl to lead it, it learns the speed of the storm from its cloud.
+      if (!s.led) steer(s, roof.x - x, roof.y - y, dt, CLOUD_STEER);
       const ease = 1 - Math.exp(-dt / 40);
       s.topX += ease * (roof.x - x);
       s.topY += ease * (roof.y - y);
       s.base += ease * (roof.base - s.base);
       if (s.stage === "dying") continue;
-      const foot = footUnder({ x: s.topX, y: s.topY, base: s.base }, s.x, s.y);
+      // The updraft over a strong tornado holds it more upright.
+      const lean = LEAN * (1 - 0.5 * Math.min(1, s.wind / 60));
+      const foot = footUnder({ x: s.topX, y: s.topY, base: s.base }, s.x, s.y, lean);
       s.pullX = foot.x - s.x;
       s.pullY = foot.y - s.y;
+      s.pullTime = FOOT_STEER;
     }
   }
 
@@ -602,12 +621,14 @@ export class TornadoSystem {
       rain: 0,
       momentum: c.momentum * GROUND_LOSS * 0.6,
       feed: c,
+      led: true,
       starved: 0,
       bare: 0,
       driftU: c.sfcU,
       driftV: c.sfcV,
       pullX: 0,
       pullY: 0,
+      pullTime: STEER,
       forced: 0,
       forcedWind: 0,
     };
@@ -681,6 +702,7 @@ export class TornadoSystem {
       cold: 0,
     });
     s.feed = null;
+    s.led = false;
     s.core = 400;
     s.forced = 900;
     s.forcedWind = wind;
@@ -763,7 +785,7 @@ export class TornadoSystem {
 
     s.topX += s.u * h;
     s.topY += s.v * h;
-    const pull = 1 - Math.exp(-h / STEER);
+    const pull = 1 - Math.exp(-h / s.pullTime);
     s.x += s.u * h + s.pullX * pull;
     s.y += s.v * h + s.pullY * pull;
     s.pullX *= 1 - pull;
@@ -856,14 +878,10 @@ function stormSpin(g: Grid3D, f: SimFields, i: number, j: number): 1 | -1 | null
   return Math.abs(best) < 30 ? null : best > 0 ? 1 : -1;
 }
 
-/** Pull a vortex toward the swirl that feeds it without making it jump. */
-function follow(s: Vortex, c: Swirl, dt: number): void {
-  const ex = c.x - s.x;
-  const ey = c.y - s.y;
-  s.pullX = ex;
-  s.pullY = ey;
+/** Pick up the speed of what a vortex follows, from how far off that is. */
+function steer(s: Vortex, ex: number, ey: number, dt: number, time: number): void {
   // Damped so that it settles on the storm's motion without swinging past it.
-  const learn = Math.min(0.25, dt / (4 * STEER)) / STEER;
+  const learn = Math.min(0.25, dt / (4 * time)) / time;
   s.u += learn * ex;
   s.v += learn * ey;
   const speed = Math.hypot(s.u, s.v);
@@ -871,6 +889,14 @@ function follow(s: Vortex, c: Swirl, dt: number): void {
     s.u *= 35 / speed;
     s.v *= 35 / speed;
   }
+}
+
+/** Pull a vortex toward the swirl that feeds it. */
+function follow(s: Vortex, c: Swirl, dt: number): void {
+  s.pullX = c.x - s.x;
+  s.pullY = c.y - s.y;
+  s.pullTime = STEER;
+  steer(s, s.pullX, s.pullY, dt, STEER);
   if (c.base <= MAX_BASE) {
     s.topX += 0.3 * (c.topX - s.topX);
     s.topY += 0.3 * (c.topY - s.topY);
