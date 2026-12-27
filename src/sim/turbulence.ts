@@ -55,61 +55,54 @@ export function applyCoriolis(
   const a = Math.cos(ff * dt);
   const b = -Math.sin(ff * dt);
 
+  const { u, v } = f;
+  const nu = nx + 1;
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
+      const at = nu * (j + ny * k);
+      const row = nx * (j + (ny + 1) * k);
+      const next = row + nx;
       for (let i = 0; i <= nx; i++) {
-        if (openK) {
-          const iL = grid.nearI(i - 1);
-          const iR = grid.nearI(i);
-          if (k < openK[iL + j * nx] || k < openK[iR + j * nx]) continue;
-        }
-        const uid = grid.uIdx(i, j, k);
+        const iE = i < nx ? i : grid.nearI(i);
+        const iW = i > 0 ? i - 1 : grid.nearI(-1);
+        if (openK && (k < openK[iW + j * nx] || k < openK[iE + j * nx])) continue;
         // v at the u-face: average of surrounding v faces
-        const iC = grid.nearI(i);
-        const iW = grid.nearI(i - 1);
-        const v00 = grid.vIdx(iC, j, k);
-        const v01 = grid.vIdx(iC, j + 1, k);
-        const v10 = grid.vIdx(iW, j, k);
-        const v11 = grid.vIdx(iW, j + 1, k);
         const vHere =
           0.25 *
-          (f.v[v00] -
-            vb[v00] +
-            (f.v[v01] - vb[v01]) +
-            (f.v[v10] - vb[v10]) +
-            (f.v[v11] - vb[v11]));
-        const u0 = f.u[uid] - ub[uid];
+          (v[row + iE] - vb[row + iE] +
+            (v[next + iE] - vb[next + iE]) +
+            (v[row + iW] - vb[row + iW]) +
+            (v[next + iW] - vb[next + iW]));
+        const u0 = u[at + i] - ub[at + i];
         // Only rotate u here; v is updated on its own faces below.
-        f.u[uid] = ub[uid] + a * u0 - b * vHere;
+        u[at + i] = ub[at + i] + a * u0 - b * vHere;
       }
     }
     for (let j = 0; j <= ny; j++) {
+      const jN = grid.nearJ(j);
+      const jS = grid.nearJ(j - 1);
+      const at = nx * (j + (ny + 1) * k);
+      const rowN = nu * (jN + ny * k);
+      const rowS = nu * (jS + ny * k);
       for (let i = 0; i < nx; i++) {
-        if (openK) {
-          const jB = grid.nearJ(j - 1);
-          const jT = grid.nearJ(j);
-          if (k < openK[i + jB * nx] || k < openK[i + jT * nx]) continue;
-        }
-        const vid = grid.vIdx(i, j, k);
-        const jC = grid.nearJ(j);
-        const jS = grid.nearJ(j - 1);
-        const u00 = grid.uIdx(i, jC, k);
-        const u01 = grid.uIdx(i + 1, jC, k);
-        const u10 = grid.uIdx(i, jS, k);
-        const u11 = grid.uIdx(i + 1, jS, k);
+        if (openK && (k < openK[i + jS * nx] || k < openK[i + jN * nx])) continue;
+        const n = rowN + i;
+        const s = rowS + i;
         const uHere =
           0.25 *
-          (f.u[u00] -
-            ub[u00] +
-            (f.u[u01] - ub[u01]) +
-            (f.u[u10] - ub[u10]) +
-            (f.u[u11] - ub[u11]));
-        const v0 = f.v[vid] - vb[vid];
-        f.v[vid] = vb[vid] + b * uHere + a * v0;
+          (u[n] - ub[n] + (u[n + 1] - ub[n + 1]) + (u[s] - ub[s]) + (u[s + 1] - ub[s + 1]));
+        const v0 = v[at + i] - vb[at + i];
+        v[at + i] = vb[at + i] + b * uHere + a * v0;
       }
     }
   }
 }
+
+/** Kept between calls: a level of θ and qv, and the winds being mixed. */
+let thTmp = new Float32Array(0);
+let qvTmp = new Float32Array(0);
+let uTmp = new Float32Array(0);
+let vTmp = new Float32Array(0);
 
 /**
  * Smagorinsky mixing of momentum (faces) and scalars (cell centres).
@@ -135,120 +128,97 @@ export function applySmagorinsky(
 
   // Diffuse θ and qv weakly (Pr > 1) so buoyancy cores survive.
   const nxny = nx * ny;
-  const thTmp = new Float32Array(nxny);
-  const qvTmp = new Float32Array(nxny);
+  if (thTmp.length !== nxny) {
+    thTmp = new Float32Array(nxny);
+    qvTmp = new Float32Array(nxny);
+  }
+  const { theta, qv, u, v, w } = f;
+  const dx2 = dx * dx;
+  const dy2 = dy * dy;
+  const dz2 = dz * dz;
 
   for (let k = 0; k < nz; k++) {
-    const kFloor = openK;
+    const plane = k * nxny;
+    const up = k < nz - 1 ? nxny : 0;
+    const down = k > 0 ? nxny : 0;
     for (let j = 0; j < ny; j++) {
+      const row = j * nx;
+      const south = plane + grid.nearJ(j - 1) * nx;
+      const north = plane + grid.nearJ(j + 1) * nx;
+      const uRow = (nx + 1) * (j + ny * k);
+      const vRow = nx * (j + (ny + 1) * k);
       for (let i = 0; i < nx; i++) {
-        const id = i + j * nx;
-        if (kFloor && k < kFloor[id]) {
-          thTmp[id] = f.theta[id + k * nxny];
-          qvTmp[id] = f.qv[id + k * nxny];
+        const id = row + i;
+        const c = plane + id;
+        const th = theta[c];
+        const q = qv[c];
+        if (openK && k < openK[id]) {
+          thTmp[id] = th;
+          qvTmp[id] = q;
           continue;
         }
-        const c = id + k * nxny;
-        const iL = grid.nearI(i - 1);
-        const iR = grid.nearI(i + 1);
-        const jB = grid.nearJ(j - 1);
-        const jT = grid.nearJ(j + 1);
-        const kD = k > 0 ? k - 1 : k;
-        const kU = k < nz - 1 ? k + 1 : k;
-        const du =
-          (f.u[grid.uIdx(i + 1, j, k)] - f.u[grid.uIdx(i, j, k)]) / dx;
-        const dv =
-          (f.v[grid.vIdx(i, j + 1, k)] - f.v[grid.vIdx(i, j, k)]) / dy;
-        const dw =
-          (f.w[grid.wIdx(i, j, k + 1)] - f.w[grid.wIdx(i, j, k)]) / dz;
-        const strain = Math.sqrt(
-          2 * (du * du + dv * dv + dw * dw) + 1e-12,
-        );
+        const west = i > 0 ? c - 1 : plane + row + grid.nearI(-1);
+        const east = i < nx - 1 ? c + 1 : plane + row + grid.nearI(nx);
+        const du = (u[uRow + i + 1] - u[uRow + i]) / dx;
+        const dv = (v[vRow + nx + i] - v[vRow + i]) / dy;
+        const dw = (w[c + nxny] - w[c]) / dz;
+        const strain = Math.sqrt(2 * (du * du + dv * dv + dw * dw) + 1e-12);
         const kh = Math.min(nuCap, nu0 * strain) / PR;
         const kv = Math.min(nuCap, nuV * strain) / PR;
-        const fx =
-          (kh / (dx * dx)) *
-          (f.theta[iR + j * nx + k * nxny] -
-            2 * f.theta[c] +
-            f.theta[iL + j * nx + k * nxny]);
-        const fy =
-          (kh / (dy * dy)) *
-          (f.theta[i + jT * nx + k * nxny] -
-            2 * f.theta[c] +
-            f.theta[i + jB * nx + k * nxny]);
-        const fz =
-          (kv / (dz * dz)) *
-          (f.theta[i + j * nx + kU * nxny] -
-            2 * f.theta[c] +
-            f.theta[i + j * nx + kD * nxny]);
-        thTmp[id] = f.theta[c] + (fx + fy + fz) * dt;
+        const ax = kh / dx2;
+        const ay = kh / dy2;
+        const az = kv / dz2;
+        const fx = ax * (theta[east] - 2 * th + theta[west]);
+        const fy = ay * (theta[north + i] - 2 * th + theta[south + i]);
+        const fz = az * (theta[c + up] - 2 * th + theta[c - down]);
+        thTmp[id] = th + (fx + fy + fz) * dt;
 
-        const qx =
-          (kh / (dx * dx)) *
-          (f.qv[iR + j * nx + k * nxny] -
-            2 * f.qv[c] +
-            f.qv[iL + j * nx + k * nxny]);
-        const qy =
-          (kh / (dy * dy)) *
-          (f.qv[i + jT * nx + k * nxny] -
-            2 * f.qv[c] +
-            f.qv[i + jB * nx + k * nxny]);
-        const qz =
-          (kv / (dz * dz)) *
-          (f.qv[i + j * nx + kU * nxny] -
-            2 * f.qv[c] +
-            f.qv[i + j * nx + kD * nxny]);
-        qvTmp[id] = Math.max(0, f.qv[c] + (qx + qy + qz) * dt);
+        const qx = ax * (qv[east] - 2 * q + qv[west]);
+        const qy = ay * (qv[north + i] - 2 * q + qv[south + i]);
+        const qz = az * (qv[c + up] - 2 * q + qv[c - down]);
+        qvTmp[id] = Math.max(0, q + (qx + qy + qz) * dt);
       }
     }
-    for (let j = 0; j < ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        const id = i + j * nx;
-        f.theta[id + k * nxny] = thTmp[id];
-        f.qv[id + k * nxny] = qvTmp[id];
-      }
-    }
+    theta.set(thTmp, plane);
+    qv.set(qvTmp, plane);
   }
 
   // Momentum diffusion on u/v faces, capped.
   const nuMom = Math.min(nuCap, nu0 * 0.02); // mild background + strain handled weakly
-  const uTmp = new Float32Array(f.u.length);
-  uTmp.set(f.u);
-  const vTmp = new Float32Array(f.v.length);
-  vTmp.set(f.v);
+  if (uTmp.length !== u.length || vTmp.length !== v.length) {
+    uTmp = new Float32Array(u.length);
+    vTmp = new Float32Array(v.length);
+  }
+  uTmp.set(u);
+  vTmp.set(v);
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
+      const at = (nx + 1) * (j + ny * k);
+      const south = (nx + 1) * (grid.nearJ(j - 1) + ny * k);
+      const north = (nx + 1) * (grid.nearJ(j + 1) + ny * k);
       for (let i = grid.wrap ? 0 : 1; i < nx; i++) {
-        const iW = grid.nearI(i - 1);
-        if (openK && (k < openK[i + j * nx] || k < openK[iW + j * nx])) {
-          continue;
-        }
-        const id = grid.uIdx(i, j, k);
-        const iL = grid.uIdx(iW, j, k);
-        const iR = grid.uIdx(i + 1, j, k);
-        const jB = grid.uIdx(i, grid.nearJ(j - 1), k);
-        const jT = grid.uIdx(i, grid.nearJ(j + 1), k);
+        const iW = i > 0 ? i - 1 : grid.nearI(-1);
+        if (openK && (k < openK[i + j * nx] || k < openK[iW + j * nx])) continue;
+        const here = u[at + i];
         const lap =
-          (f.u[iR] - 2 * f.u[id] + f.u[iL]) / (dx * dx) +
-          (f.u[jT] - 2 * f.u[id] + f.u[jB]) / (dy * dy);
-        uTmp[id] = f.u[id] + nuMom * lap * dt;
+          (u[at + i + 1] - 2 * here + u[at + iW]) / dx2 +
+          (u[north + i] - 2 * here + u[south + i]) / dy2;
+        uTmp[at + i] = here + nuMom * lap * dt;
       }
     }
     for (let j = grid.wrap ? 0 : 1; j < ny; j++) {
       const jS = grid.nearJ(j - 1);
+      const at = nx * (j + (ny + 1) * k);
+      const south = nx * (jS + (ny + 1) * k);
       for (let i = 0; i < nx; i++) {
-        if (openK && (k < openK[i + j * nx] || k < openK[i + jS * nx])) {
-          continue;
-        }
-        const id = grid.vIdx(i, j, k);
-        const iL = grid.vIdx(grid.nearI(i - 1), j, k);
-        const iR = grid.vIdx(grid.nearI(i + 1), j, k);
-        const jB = grid.vIdx(i, jS, k);
-        const jT = grid.vIdx(i, j + 1, k);
+        if (openK && (k < openK[i + j * nx] || k < openK[i + jS * nx])) continue;
+        const here = v[at + i];
+        const west = at + (i > 0 ? i - 1 : grid.nearI(-1));
+        const east = at + (i < nx - 1 ? i + 1 : grid.nearI(nx));
         const lap =
-          (f.v[iR] - 2 * f.v[id] + f.v[iL]) / (dx * dx) +
-          (f.v[jT] - 2 * f.v[id] + f.v[jB]) / (dy * dy);
-        vTmp[id] = f.v[id] + nuMom * lap * dt;
+          (v[east] - 2 * here + v[west]) / dx2 +
+          (v[at + nx + i] - 2 * here + v[south + i]) / dy2;
+        vTmp[at + i] = here + nuMom * lap * dt;
       }
     }
   }

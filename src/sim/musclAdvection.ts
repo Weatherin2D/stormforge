@@ -7,7 +7,101 @@ import { SimFields } from "./InitFromSounding";
 import { TFromTheta, qsat } from "./thermo";
 import { sampleSynoptic } from "./synoptic";
 import { sampleBoundaryInflow } from "./boundarySoundings";
-import { musclFace, clampIdx, sampleWind } from "./advection";
+import { musclFace, sampleWind } from "./advection";
+
+/** Displacement of a row of faces over one step, in cells. */
+const moved = { x: new Float64Array(0), y: new Float64Array(0), z: new Float64Array(0) };
+
+/**
+ * sampleWind for faces from..to-1 of row j on level k, each reached from `moved` cells away.
+ * Points with all their neighbours on the map take a short way to the same number.
+ */
+function carryRow(
+  dst: Float32Array, src: Float32Array, n0: number, n1: number, n2: number,
+  from: number, to: number, j: number, k: number, px: number, py: number,
+): void {
+  const { x: mx, y: my, z: mz } = moved;
+  const at = n0 * (j + n1 * k);
+  const n01 = n0 * n1;
+  const xEnd = (px || n0) - 2;
+  const yEnd = (py || n1) - 2;
+  const top = n2 - 1;
+  const lastK = n2 > 2 ? n2 - 2 : 0;
+  for (let i = from; i < to; i++) {
+    const x = i - mx[i];
+    const y = j - my[i];
+    const z = k - mz[i];
+    if (!(x >= 1 && x < xEnd && y >= 1 && y < yEnd && z === z)) {
+      dst[at + i] = sampleWind(src, n0, n1, n2, x, y, z, px, py);
+      continue;
+    }
+    const zz = z > top ? top : z > 0 ? z : 0;
+    const i1 = x | 0;
+    const j1 = y | 0;
+    const kz = zz | 0;
+    const k1 = kz > lastK ? lastK : kz;
+    const fx = x - i1;
+    const fy = y - j1;
+    const fz = zz - k1;
+    const wx0 = (-fx * (fx - 1) * (fx - 2)) / 6;
+    const wx1 = ((fx + 1) * (fx - 1) * (fx - 2)) / 2;
+    const wx2 = (-(fx + 1) * fx * (fx - 2)) / 2;
+    const wx3 = ((fx + 1) * fx * (fx - 1)) / 6;
+    const wy0 = (-fy * (fy - 1) * (fy - 2)) / 6;
+    const wy1 = ((fy + 1) * (fy - 1) * (fy - 2)) / 2;
+    const wy2 = (-(fy + 1) * fy * (fy - 2)) / 2;
+    const wy3 = ((fy + 1) * fy * (fy - 1)) / 6;
+
+    // The level below, straight lines only.
+    let p = i1 + n0 * j1 + n01 * (k1 > 0 ? k1 - 1 : 0);
+    let a1 = src[p];
+    let a2 = src[p + n0];
+    let l1 = a1 + (src[p + 1] - a1) * fx;
+    let l2 = a2 + (src[p + n0 + 1] - a2) * fx;
+    let sum = ((-fz * (fz - 1) * (fz - 2)) / 6) * (l1 + (l2 - l1) * fy);
+
+    p = i1 + n0 * j1 + n01 * k1;
+    a1 = src[p];
+    let b1 = src[p + 1];
+    a2 = src[p + n0];
+    let b2 = src[p + n0 + 1];
+    let lo = Math.min(Math.min(a1, b1), Math.min(a2, b2));
+    let hi = Math.max(Math.max(a1, b1), Math.max(a2, b2));
+    let s = src[p - n0];
+    let n = src[p + 2 * n0];
+    sum +=
+      (((fz + 1) * (fz - 1) * (fz - 2)) / 2) *
+      (wy0 * (s + (src[p - n0 + 1] - s) * fx) +
+        wy1 * (wx0 * src[p - 1] + wx1 * a1 + wx2 * b1 + wx3 * src[p + 2]) +
+        wy2 * (wx0 * src[p + n0 - 1] + wx1 * a2 + wx2 * b2 + wx3 * src[p + n0 + 2]) +
+        wy3 * (n + (src[p + 2 * n0 + 1] - n) * fx));
+
+    p = i1 + n0 * j1 + n01 * (k1 < top ? k1 + 1 : top);
+    a1 = src[p];
+    b1 = src[p + 1];
+    a2 = src[p + n0];
+    b2 = src[p + n0 + 1];
+    lo = Math.min(lo, Math.min(Math.min(a1, b1), Math.min(a2, b2)));
+    hi = Math.max(hi, Math.max(Math.max(a1, b1), Math.max(a2, b2)));
+    s = src[p - n0];
+    n = src[p + 2 * n0];
+    sum +=
+      ((-(fz + 1) * fz * (fz - 2)) / 2) *
+      (wy0 * (s + (src[p - n0 + 1] - s) * fx) +
+        wy1 * (wx0 * src[p - 1] + wx1 * a1 + wx2 * b1 + wx3 * src[p + 2]) +
+        wy2 * (wx0 * src[p + n0 - 1] + wx1 * a2 + wx2 * b2 + wx3 * src[p + n0 + 2]) +
+        wy3 * (n + (src[p + 2 * n0 + 1] - n) * fx));
+
+    p = i1 + n0 * j1 + n01 * (k1 + 2 < top ? k1 + 2 : top);
+    a1 = src[p];
+    a2 = src[p + n0];
+    l1 = a1 + (src[p + 1] - a1) * fx;
+    l2 = a2 + (src[p + n0 + 1] - a2) * fx;
+    sum += (((fz + 1) * fz * (fz - 1)) / 6) * (l1 + (l2 - l1) * fy);
+
+    dst[at + i] = Math.min(hi, Math.max(lo, sum));
+  }
+}
 
 /** Carry the face winds along the flow (semi-Lagrangian, see sampleWind). */
 export function musclAdvectVelocity(
@@ -21,53 +115,48 @@ export function musclAdvectVelocity(
   useEdgeSoundings = true,
 ): void {
   const g = grid;
-  const { nx, ny, nz, dx, dy, dz } = g;
+  const { nx, ny, nz, dx, dy, dz, wrap } = g;
+  const { u, v, w } = f;
   const cx = dt / dx;
   const cy = dt / dy;
   const cz = dt / dz;
-  const wrap = g.wrap;
   const px = wrap ? nx : 0;
   const py = wrap ? ny : 0;
+  const nxny = nx * ny;
+  if (moved.x.length !== nx + 1) {
+    moved.x = new Float64Array(nx + 1);
+    moved.y = new Float64Array(nx + 1);
+    moved.z = new Float64Array(nx + 1);
+  }
+  const { x: mx, y: my, z: mz } = moved;
 
   // --- u ---
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
-      for (let i = 0; i <= nx; i++) {
-        const id = g.uIdx(i, j, k);
-        const iL = g.nearI(i - 1);
-        const iR = g.nearI(i);
-        if (openK) {
-          if (k < openK[iL + j * nx] || k < openK[iR + j * nx]) {
-            tmpU[id] = 0;
-            continue;
-          }
+      const at = (nx + 1) * (j + ny * k);
+      const vRow = nx * (j + (ny + 1) * k);
+      const wRow = nx * j + nxny * k;
+      for (let i = wrap ? 0 : 1, end = wrap ? nx : nx - 1; i <= end; i++) {
+        const iL = i > 0 ? i - 1 : nx - 1;
+        const iR = i < nx ? i : 0;
+        const vc = 0.25 * (v[vRow + iL] + v[vRow + iR] + v[vRow + nx + iL] + v[vRow + nx + iR]);
+        const wc = 0.25 * (w[wRow + iL] + w[wRow + iR] + w[wRow + nxny + iL] + w[wRow + nxny + iR]);
+        mx[i] = u[at + i] * cx;
+        my[i] = vc * cy;
+        mz[i] = wc * cz;
+      }
+      carryRow(tmpU, u, nx + 1, ny, nz, wrap ? 0 : 1, wrap ? nx + 1 : nx, j, k, px, py);
+      if (!wrap) {
+        // openEdges() sets the real edge wind; carry the old value to it.
+        for (let i = 0; i <= nx; i += nx) {
+          tmpU[at + i] = useEdgeSoundings
+            ? u[at + i]
+            : f.u0[k] + sampleSynoptic(i === 0 ? 0 : 1, j / Math.max(1, ny - 1), (k + 0.5) * dz).du;
         }
-        const uc = f.u[id];
-        const vc =
-          0.25 *
-          (f.v[g.vIdx(iL, j, k)] +
-            f.v[g.vIdx(iR, j, k)] +
-            f.v[g.vIdx(iL, j + 1, k)] +
-            f.v[g.vIdx(iR, j + 1, k)]);
-        const wc =
-          0.25 *
-          (f.w[g.wIdx(iL, j, k)] +
-            f.w[g.wIdx(iR, j, k)] +
-            f.w[g.wIdx(iL, j, k + 1)] +
-            f.w[g.wIdx(iR, j, k + 1)]);
-
-        if (!wrap && (i === 0 || i === nx)) {
-          const yn = j / Math.max(1, ny - 1);
-          // openEdges() sets the real edge wind; carry the old value to it.
-          const base = useEdgeSoundings
-            ? f.u[id]
-            : f.u0[k] + sampleSynoptic(i === 0 ? 0 : 1, yn, (k + 0.5) * dz).du;
-          tmpU[id] = base;
-        } else {
-          tmpU[id] = sampleWind(
-            f.u, nx + 1, ny, nz,
-            i - uc * cx, j - vc * cy, k - wc * cz, px, py,
-          );
+      }
+      if (openK) {
+        for (let i = 0; i <= nx; i++) {
+          if (k < openK[g.nearI(i - 1) + j * nx] || k < openK[g.nearI(i) + j * nx]) tmpU[at + i] = 0;
         }
       }
     }
@@ -76,77 +165,57 @@ export function musclAdvectVelocity(
   // --- v ---
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j <= ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        const id = g.vIdx(i, j, k);
-        const jB = g.nearJ(j - 1);
-        const jT = g.nearJ(j);
-        if (openK) {
-          if (k < openK[i + jB * nx] || k < openK[i + jT * nx]) {
-            tmpV[id] = 0;
-            continue;
-          }
+      const at = nx * (j + (ny + 1) * k);
+      const jB = g.nearJ(j - 1);
+      const jT = g.nearJ(j);
+      if (!wrap && (j === 0 || j === ny)) {
+        for (let i = 0; i < nx; i++) {
+          tmpV[at + i] = useEdgeSoundings
+            ? v[at + i]
+            : f.v0[k] + sampleSynoptic(i / Math.max(1, nx - 1), j === 0 ? 0 : 1, (k + 0.5) * dz).dv;
         }
-        const vc = f.v[id];
-        const uc =
-          0.25 *
-          (f.u[g.uIdx(i, jB, k)] +
-            f.u[g.uIdx(i + 1, jB, k)] +
-            f.u[g.uIdx(i, jT, k)] +
-            f.u[g.uIdx(i + 1, jT, k)]);
-        const wc =
-          0.25 *
-          (f.w[g.wIdx(i, jB, k)] +
-            f.w[g.wIdx(i, jT, k)] +
-            f.w[g.wIdx(i, jB, k + 1)] +
-            f.w[g.wIdx(i, jT, k + 1)]);
-
-        if (!wrap && (j === 0 || j === ny)) {
-          const xn = i / Math.max(1, nx - 1);
-          const base = useEdgeSoundings
-            ? f.v[id]
-            : f.v0[k] + sampleSynoptic(xn, j === 0 ? 0 : 1, (k + 0.5) * dz).dv;
-          tmpV[id] = base;
-        } else {
-          tmpV[id] = sampleWind(
-            f.v, nx, ny + 1, nz,
-            i - uc * cx, j - vc * cy, k - wc * cz, px, py,
-          );
+      } else {
+        const uB = (nx + 1) * (jB + ny * k);
+        const uT = (nx + 1) * (jT + ny * k);
+        const wB = nx * jB + nxny * k;
+        const wT = nx * jT + nxny * k;
+        for (let i = 0; i < nx; i++) {
+          const uc = 0.25 * (u[uB + i] + u[uB + i + 1] + u[uT + i] + u[uT + i + 1]);
+          const wc = 0.25 * (w[wB + i] + w[wT + i] + w[wB + nxny + i] + w[wT + nxny + i]);
+          mx[i] = uc * cx;
+          my[i] = v[at + i] * cy;
+          mz[i] = wc * cz;
+        }
+        carryRow(tmpV, v, nx, ny + 1, nz, 0, nx, j, k, px, py);
+      }
+      if (openK) {
+        for (let i = 0; i < nx; i++) {
+          if (k < openK[i + jB * nx] || k < openK[i + jT * nx]) tmpV[at + i] = 0;
         }
       }
     }
   }
 
   // --- w ---
-  for (let k = 0; k <= nz; k++) {
+  tmpW.fill(0, 0, nxny);
+  tmpW.fill(0, nz * nxny, (nz + 1) * nxny);
+  for (let k = 1; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
+      const at = nx * j + nxny * k;
+      const uHi = (nx + 1) * (j + ny * k);
+      const uLo = uHi - (nx + 1) * ny;
+      const vHi = nx * (j + (ny + 1) * k);
+      const vLo = vHi - nx * (ny + 1);
       for (let i = 0; i < nx; i++) {
-        const id = g.wIdx(i, j, k);
-        if (k === 0 || k === nz) {
-          tmpW[id] = 0;
-          continue;
-        }
-        if (openK && k < openK[i + j * nx]) {
-          tmpW[id] = 0;
-          continue;
-        }
-        const wc = f.w[id];
-        const uc =
-          0.25 *
-          (f.u[g.uIdx(i, j, k - 1)] +
-            f.u[g.uIdx(i + 1, j, k - 1)] +
-            f.u[g.uIdx(i, j, k)] +
-            f.u[g.uIdx(i + 1, j, k)]);
-        const vc =
-          0.25 *
-          (f.v[g.vIdx(i, j, k - 1)] +
-            f.v[g.vIdx(i, j + 1, k - 1)] +
-            f.v[g.vIdx(i, j, k)] +
-            f.v[g.vIdx(i, j + 1, k)]);
-
-        tmpW[id] = sampleWind(
-            f.w, nx, ny, nz + 1,
-            i - uc * cx, j - vc * cy, k - wc * cz, px, py,
-          );
+        const uc = 0.25 * (u[uLo + i] + u[uLo + i + 1] + u[uHi + i] + u[uHi + i + 1]);
+        const vc = 0.25 * (v[vLo + i] + v[vLo + nx + i] + v[vHi + i] + v[vHi + nx + i]);
+        mx[i] = uc * cx;
+        my[i] = vc * cy;
+        mz[i] = w[at + i] * cz;
+      }
+      carryRow(tmpW, w, nx, ny, nz + 1, 0, nx, j, k, px, py);
+      if (openK) {
+        for (let i = 0; i < nx; i++) if (k < openK[i + j * nx]) tmpW[at + i] = 0;
       }
     }
   }
@@ -158,9 +227,75 @@ export function musclAdvectVelocity(
 }
 
 /**
+ * Values on a row of n cell faces (see musclFace): a and b are the cells on either side, aL and bR the
+ * ones beyond them, all as places in src where the row begins. o is where the row goes in out.
+ */
+function faceRow(
+  out: Float64Array, o: number, src: Float32Array,
+  aL: number, a: number, b: number, bR: number,
+  vel: Float32Array, v: number, n: number,
+): void {
+  for (let i = 0; i < n; i++) {
+    const pa = src[a + i];
+    const pb = src[b + i];
+    const mid = pb - pa;
+    let from: number;
+    let dl: number;
+    let dr: number;
+    const along = vel[v + i] >= 0;
+    if (along) {
+      from = pa;
+      dl = pa - src[aL + i];
+      dr = mid;
+    } else {
+      from = pb;
+      dl = mid;
+      dr = src[bR + i] - pb;
+    }
+    if (!(dl * dr <= 0)) {
+      let s = 0.5 * (dl + dr);
+      const lim = 2 * (Math.abs(dl) < Math.abs(dr) ? dl : dr);
+      if (s > 0 ? s >= lim : s <= lim) s = lim;
+      from = along ? from + 0.5 * s : from - 0.5 * s;
+    }
+    out[o + i] = from;
+  }
+}
+
+/** Kept between calls, for the grid they were last used on. */
+const work = {
+  /** Faces along x, one row. */
+  x: new Float64Array(0),
+  /** Faces south and north of a row. */
+  y: new Float64Array(0),
+  /** Faces on top of the level below, one level; and the level each row of it belongs to. */
+  below: new Float64Array(0),
+  belowK: new Int32Array(0),
+  /** Faces on top of a row. */
+  z: new Float64Array(0),
+  /** Rows that hold anything at all. */
+  any: new Uint8Array(0),
+};
+
+function workFor(nx: number, ny: number, nz: number): typeof work {
+  if (work.below.length !== nx * ny || work.any.length !== ny * nz || work.z.length !== nx) {
+    work.x = new Float64Array(nx + 1);
+    work.y = new Float64Array(2 * nx);
+    work.below = new Float64Array(nx * ny);
+    work.belowK = new Int32Array(ny);
+    work.z = new Float64Array(nx);
+    work.any = new Uint8Array(ny * nz);
+  }
+  return work;
+}
+
+/**
  * Flux-form MUSCL advection of θ, qv, and all condensate species.
  * Lateral inflow uses the edge sounding plus the synoptic perturbation.
  * Condensate is zero on inflow. Nest grids keep the domain base state.
+ *
+ * Every face is worked out once and serves the cells on both its sides, and rows without a trace of a
+ * condensate anywhere near stay empty without being looked at.
  */
 export function musclAdvectScalars(
   grid: Grid3D,
@@ -183,28 +318,10 @@ export function musclAdvectScalars(
   const g = grid;
   const { nx, ny, nz, dx, dy, dz } = g;
   const nxny = nx * ny;
-  const fields = [
-    f.theta,
-    f.qv,
-    f.qc,
-    f.qr,
-    f.qi,
-    f.qs,
-    f.qg,
-    f.qh,
-    f.ni,
-  ];
-  const outs = [
-    tmp.th,
-    tmp.qv,
-    tmp.qc,
-    tmp.qr,
-    tmp.qi,
-    tmp.qs,
-    tmp.qg,
-    tmp.qh,
-    tmp.ni,
-  ];
+  const { u, v, w } = f;
+  const fields = [f.theta, f.qv, f.qc, f.qr, f.qi, f.qs, f.qg, f.qh, f.ni];
+  const outs = [tmp.th, tmp.qv, tmp.qc, tmp.qr, tmp.qi, tmp.qs, tmp.qg, tmp.qh, tmp.ni];
+  const { x: fx, y: fy, below, belowK, z: fz, any } = workFor(nx, ny, nz);
 
   for (let s = 0; s < fields.length; s++) {
     const src = fields[s];
@@ -212,139 +329,181 @@ export function musclAdvectScalars(
     const isTheta = s === 0;
     const isQv = s === 1;
     const isCondensate = s >= 2;
+    let empty = false;
+    if (isCondensate) {
+      empty = true;
+      for (let r = 0; r < ny * nz; r++) {
+        let some = 0;
+        for (let id = r * nx, end = id + nx; id < end; id++) {
+          if (src[id] !== 0) {
+            some = 1;
+            break;
+          }
+        }
+        any[r] = some;
+        if (some) empty = false;
+      }
+    }
+    if (empty) {
+      dst.fill(0);
+      continue;
+    }
+    belowK.fill(-1);
 
     for (let k = 0; k < nz; k++) {
-      const th0 = f.theta0[k];
-      const qv0 = f.qv0[k];
+      const base = isTheta ? f.theta0[k] : isQv ? f.qv0[k] : 0;
       // Air density at the faces below and above, relative to this level.
       const rho = f.rho0[k];
       const rD = (0.5 * (rho + f.rho0[Math.max(0, k - 1)])) / rho;
       const rU = (0.5 * (rho + f.rho0[Math.min(nz - 1, k + 1)])) / rho;
+      const kD1 = k > 0 ? k - 1 : 0;
+      const kD2 = k > 1 ? k - 2 : 0;
+      const kU1 = k + 1 < nz ? k + 1 : nz - 1;
+      const kU2 = k + 2 < nz ? k + 2 : nz - 1;
+      const plane = k * nxny;
+      /** The row whose north faces are in the second half of fy. */
+      let southOf = -1;
+      let lower = 0;
+      let upper = nx;
       for (let j = 0; j < ny; j++) {
-        for (let i = 0; i < nx; i++) {
-          const id = i + j * nx + k * nxny;
-          const kFloor = openK ? openK[i + j * nx] : 0;
-          if (k < kFloor) {
-            if (isTheta) dst[id] = th0;
-            else if (isQv) dst[id] = qv0;
-            else dst[id] = 0;
-            continue;
+        const row = plane + j * nx;
+        const jB = g.nearJ(j - 1);
+        const jT = g.nearJ(j + 1);
+        const jBB = g.nearJ(j - 2);
+        const jTT = g.nearJ(j + 2);
+        if (
+          isCondensate &&
+          !(any[j + k * ny] | any[jB + k * ny] | any[jT + k * ny] | any[jBB + k * ny] | any[jTT + k * ny] |
+            any[j + kD1 * ny] | any[j + kD2 * ny] | any[j + kU1 * ny] | any[j + kU2 * ny])
+        ) {
+          dst.fill(0, row, row + nx);
+          continue;
+        }
+
+        // --- faces of this row ---
+        const uRow = (nx + 1) * (j + ny * k);
+        const vRow = nx * (j + (ny + 1) * k);
+        const wRow = row;
+        fx[0] = musclFace(src[row + g.nearI(-2)], src[row + g.nearI(-1)], src[row], src[row + g.nearI(1)], u[uRow]);
+        if (nx > 3) {
+          fx[1] = musclFace(src[row + g.nearI(-1)], src[row], src[row + 1], src[row + 2], u[uRow + 1]);
+          faceRow(fx, 2, src, row, row + 1, row + 2, row + 3, u, uRow + 2, nx - 3);
+          fx[nx - 1] = musclFace(src[row + nx - 3], src[row + nx - 2], src[row + nx - 1], src[row + g.nearI(nx)], u[uRow + nx - 1]);
+        } else {
+          for (let i = 1; i < nx; i++) {
+            fx[i] = musclFace(src[row + g.nearI(i - 2)], src[row + i - 1], src[row + i], src[row + g.nearI(i + 1)], u[uRow + i]);
           }
+        }
+        fx[nx] = musclFace(src[row + g.nearI(nx - 2)], src[row + nx - 1], src[row + g.nearI(nx)], src[row + g.nearI(nx + 1)], u[uRow + nx]);
 
-          const uu =
-            0.5 * (f.u[g.uIdx(i, j, k)] + f.u[g.uIdx(i + 1, j, k)]);
-          const vv =
-            0.5 * (f.v[g.vIdx(i, j, k)] + f.v[g.vIdx(i, j + 1, k)]);
-          const ww =
-            0.5 * (f.w[g.wIdx(i, j, k)] + f.w[g.wIdx(i, j, k + 1)]);
+        const swap = lower;
+        lower = upper;
+        upper = swap;
+        if (southOf !== j) {
+          faceRow(fy, lower, src, plane + jBB * nx, plane + jB * nx, row, plane + jT * nx, v, vRow, nx);
+        }
+        faceRow(fy, upper, src, plane + jB * nx, row, plane + jT * nx, plane + jTT * nx, v, vRow + nx, nx);
+        southOf = j + 1;
 
-          const iL = g.nearI(i - 1);
-          const iR = g.nearI(i + 1);
-          const iLL = g.nearI(i - 2);
-          const iRR = g.nearI(i + 2);
-          const jB = g.nearJ(j - 1);
-          const jT = g.nearJ(j + 1);
-          const jBB = g.nearJ(j - 2);
-          const jTT = g.nearJ(j + 2);
-          const kD = Math.max(kFloor, clampIdx(k - 1, nz));
-          const kU = clampIdx(k + 1, nz);
-          const kDD = Math.max(kFloor, clampIdx(k - 2, nz));
-          const kUU = clampIdx(k + 2, nz);
-
-          const idL = iL + j * nx + k * nxny;
-          const idR = iR + j * nx + k * nxny;
-          const idLL = iLL + j * nx + k * nxny;
-          const idRR = iRR + j * nx + k * nxny;
-          const idB = i + jB * nx + k * nxny;
-          const idT = i + jT * nx + k * nxny;
-          const idBB = i + jBB * nx + k * nxny;
-          const idTT = i + jTT * nx + k * nxny;
-          const idD = i + j * nx + kD * nxny;
-          const idU = i + j * nx + kU * nxny;
-          const idDD = i + j * nx + kDD * nxny;
-          const idUU = i + j * nx + kUU * nxny;
-
-          // Advective form −u·∇φ (MUSCL face states) so residual divergence
-          // cannot source θ/qv. Condensate uses flux form for positivity, and the
-          // fluxes carry air mass so its ratio does not thin as it rises.
-          const uL = f.u[g.uIdx(i, j, k)];
-          const uR = f.u[g.uIdx(i + 1, j, k)];
-          const vB = f.v[g.vIdx(i, j, k)];
-          const vT = f.v[g.vIdx(i, j + 1, k)];
-          const wD = f.w[g.wIdx(i, j, k)];
-          const wU = f.w[g.wIdx(i, j, k + 1)];
-
-          const fxL = musclFace(src[idLL], src[idL], src[id], src[idR], uL);
-          const fxR = musclFace(src[idL], src[id], src[idR], src[idRR], uR);
-          const fyB = musclFace(src[idBB], src[idB], src[id], src[idT], vB);
-          const fyT = musclFace(src[idB], src[id], src[idT], src[idTT], vT);
-          const fzD = musclFace(src[idDD], src[idD], src[id], src[idU], wD);
-          const fzU = musclFace(src[idD], src[id], src[idU], src[idUU], wU);
-
-          let tend: number;
-          if (isCondensate) {
-            tend =
-              -((uR * fxR - uL * fxL) / dx +
-                (vT * fyT - vB * fyB) / dy +
-                (rU * wU * fzU - rD * wD * fzD) / dz);
-          } else {
-            // −u·∇φ ≈ −[u(φR−φL)/dx + …]
-            tend =
-              -(uu * (fxR - fxL) / dx +
-                vv * (fyT - fyB) / dy +
-                ww * (fzU - fzD) / dz);
-          }
-
-          // Edge inflow: replace with the sounding feeding that edge.
-          const inflow = useEdgeSoundings && !g.wrap
-            ? sampleBoundaryInflow(i, j, nx, ny, k, uu, vv)
-            : null;
-          const onEdge = i === 0 || i === nx - 1 || j === 0 || j === ny - 1;
-          const legacyInflow =
-            !useEdgeSoundings &&
-            !g.wrap &&
-            onEdge &&
-            ((uu < 0 && i === 0) ||
-              (uu > 0 && i === nx - 1) ||
-              (vv < 0 && j === 0) ||
-              (vv > 0 && j === ny - 1));
-          if (inflow || legacyInflow) {
-            const xn = i / Math.max(1, nx - 1);
-            const yn = j / Math.max(1, ny - 1);
-            // Manual edge soundings enter as stored. The synoptic model
-            // sounding already includes the local pattern. Nest edges keep
-            // the older base-state plus synoptic inflow.
-            const syn = inflow
-              ? { dTheta: 0, qScale: 1 }
-              : sampleSynoptic(xn, yn, (k + 0.5) * dz);
-            const thBase = inflow ? inflow.theta : th0;
-            const qvBase = inflow ? inflow.qv : qv0;
-            if (isTheta) {
-              dst[id] = thBase + syn.dTheta;
-            } else if (isQv) {
-              const th = thBase + syn.dTheta;
-              const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * 0.98;
-              dst[id] = Math.min(cap, Math.max(0, qvBase * syn.qScale));
-            } else {
-              dst[id] = 0;
+        const col = j * nx;
+        const known = belowK[j] === k - 1 && k > 0;
+        if (openK) {
+          // The ground may stand anywhere, and nothing below it counts.
+          for (let i = 0; i < nx; i++) {
+            const floor = openK[col + i];
+            if (k < floor) continue;
+            const id = row + i;
+            const d1 = col + i + Math.max(floor, kD1) * nxny;
+            const u1 = col + i + kU1 * nxny;
+            if (!known) {
+              below[col + i] = musclFace(src[col + i + Math.max(floor, kD2) * nxny], src[d1], src[id], src[u1], w[wRow + i]);
+            } else if (k === floor) {
+              below[col + i] = src[id];
             }
-          } else {
-            let next = src[id] + tend * dt;
-            if (isCondensate || isQv) next = Math.max(0, next);
-            dst[id] = next;
+            fz[i] = musclFace(src[d1], src[id], src[u1], src[col + i + kU2 * nxny], w[wRow + nxny + i]);
+          }
+        } else {
+          if (!known) {
+            faceRow(below, col, src, col + kD2 * nxny, col + kD1 * nxny, row, col + kU1 * nxny, w, wRow, nx);
+          }
+          faceRow(fz, 0, src, col + kD1 * nxny, row, col + kU1 * nxny, col + kU2 * nxny, w, wRow + nxny, nx);
+        }
+        belowK[j] = k;
+
+        // --- cells ---
+        if (isCondensate) {
+          // Flux form keeps it positive, and the fluxes carry air mass so its ratio does not thin as it rises.
+          for (let i = 0; i < nx; i++) {
+            if (openK && k < openK[col + i]) {
+              dst[row + i] = 0;
+              continue;
+            }
+            const up = fz[i];
+            const tend =
+              -((u[uRow + i + 1] * fx[i + 1] - u[uRow + i] * fx[i]) / dx +
+                (v[vRow + nx + i] * fy[upper + i] - v[vRow + i] * fy[lower + i]) / dy +
+                (rU * w[wRow + nxny + i] * up - rD * w[wRow + i] * below[col + i]) / dz);
+            const next = src[row + i] + tend * dt;
+            dst[row + i] = next <= 0 ? 0 : next;
+            below[col + i] = up;
+          }
+        } else {
+          // Advective form −u·∇φ, so residual divergence cannot source θ/qv.
+          for (let i = 0; i < nx; i++) {
+            if (openK && k < openK[col + i]) {
+              dst[row + i] = base;
+              continue;
+            }
+            const uu = 0.5 * (u[uRow + i] + u[uRow + i + 1]);
+            const vv = 0.5 * (v[vRow + i] + v[vRow + nx + i]);
+            const ww = 0.5 * (w[wRow + i] + w[wRow + nxny + i]);
+            const up = fz[i];
+            const tend =
+              -(uu * (fx[i + 1] - fx[i]) / dx +
+                vv * (fy[upper + i] - fy[lower + i]) / dy +
+                ww * (up - below[col + i]) / dz);
+            const next = src[row + i] + tend * dt;
+            dst[row + i] = isQv && next <= 0 ? 0 : next;
+            below[col + i] = up;
           }
         }
       }
     }
   }
 
-  f.theta.set(tmp.th);
-  f.qv.set(tmp.qv);
-  f.qc.set(tmp.qc);
-  f.qr.set(tmp.qr);
-  f.qi.set(tmp.qi);
-  f.qs.set(tmp.qs);
-  f.qg.set(tmp.qg);
-  f.qh.set(tmp.qh);
-  f.ni.set(tmp.ni);
+  if (!g.wrap) {
+    // Edge inflow: replace with the sounding feeding that edge.
+    for (let k = 0; k < nz; k++) {
+      for (let j = 0; j < ny; j++) {
+        const inner = j > 0 && j < ny - 1;
+        for (let i = 0; i < nx; i += inner && nx > 1 && i === 0 ? nx - 1 : 1) {
+          if (openK && k < openK[i + j * nx]) continue;
+          const id = i + j * nx + k * nxny;
+          const uu = 0.5 * (u[g.uIdx(i, j, k)] + u[g.uIdx(i + 1, j, k)]);
+          const vv = 0.5 * (v[g.vIdx(i, j, k)] + v[g.vIdx(i, j + 1, k)]);
+          const inflow = useEdgeSoundings ? sampleBoundaryInflow(i, j, nx, ny, k, uu, vv) : null;
+          const legacyInflow =
+            !useEdgeSoundings &&
+            ((uu < 0 && i === 0) ||
+              (uu > 0 && i === nx - 1) ||
+              (vv < 0 && j === 0) ||
+              (vv > 0 && j === ny - 1));
+          if (!inflow && !legacyInflow) continue;
+          // Manual edge soundings enter as stored. The synoptic model
+          // sounding already includes the local pattern. Nest edges keep
+          // the older base-state plus synoptic inflow.
+          const syn = inflow
+            ? { dTheta: 0, qScale: 1 }
+            : sampleSynoptic(i / Math.max(1, nx - 1), j / Math.max(1, ny - 1), (k + 0.5) * dz);
+          const th = (inflow ? inflow.theta : f.theta0[k]) + syn.dTheta;
+          const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * 0.98;
+          outs[0][id] = th;
+          outs[1][id] = Math.min(cap, Math.max(0, (inflow ? inflow.qv : f.qv0[k]) * syn.qScale));
+          for (let s = 2; s < outs.length; s++) outs[s][id] = 0;
+        }
+      }
+    }
+  }
+
+  for (let s = 0; s < fields.length; s++) fields[s].set(outs[s]);
 }

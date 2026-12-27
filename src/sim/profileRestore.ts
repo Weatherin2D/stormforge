@@ -1,7 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import { getAdvanced } from "./AdvancedSettings";
-import { TFromTheta, qsat } from "./thermo";
+import { exnerFromP, qsat } from "./thermo";
 
 /**
  * Soft restore toward the init sounding without killing initiation.
@@ -26,6 +26,8 @@ export function restoreProfile(g: Grid3D, f: SimFields, dt: number): void {
     if (rate < 1e-9) continue;
     const th0 = f.theta0[k];
     const qv0 = f.qv0[k];
+    const p = f.p0[k];
+    const exner = exnerFromP(p);
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const id = g.idx(i, j, k);
@@ -44,13 +46,12 @@ export function restoreProfile(g: Grid3D, f: SimFields, dt: number): void {
         }
 
         // Remoisten only dry, unsaturated air — never push RH toward 100%.
-        const qsLoc = Math.max(
-          1e-6,
-          qsat(TFromTheta(f.theta[id], f.p0[k]), f.p0[k]),
-        );
-        if (f.qv[id] < qv0 * 0.85 && f.qv[id] < 0.75 * qsLoc) {
-          const target = Math.min(qv0, 0.8 * qsLoc);
-          f.qv[id] += (target - f.qv[id]) * rate;
+        if (f.qv[id] < qv0 * 0.85) {
+          const qsLoc = Math.max(1e-6, qsat(f.theta[id] * exner, p));
+          if (f.qv[id] < 0.75 * qsLoc) {
+            const target = Math.min(qv0, 0.8 * qsLoc);
+            f.qv[id] += (target - f.qv[id]) * rate;
+          }
         }
         if (f.qv[id] < 0) f.qv[id] = 0;
       }

@@ -10,7 +10,7 @@ import {
   InitOptions,
 } from "./InitFromSounding";
 import { stepMicrophysics } from "./Microphysics";
-import { SoundingLevel, G, TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
+import { SoundingLevel, G, TFromTheta, belowSaturation, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
 import {
   defaultBoundarySoundings,
@@ -846,6 +846,10 @@ export class FluidSolver implements SimBackend {
     this.nestFollowOverride = on;
   }
 
+  /** Virtual θ of the level below, of the air and of its surroundings. */
+  private thvBelow = new Float64Array(0);
+  private thvBelow0 = new Float64Array(0);
+
   /** Virtual-θ buoyancy + condensate loading on interior w-faces. */
   private applyBuoyancy(dt: number): void {
     const { nx, ny, nz } = this.grid;
@@ -858,44 +862,40 @@ export class FluidSolver implements SimBackend {
 
     const envTh = this.balanced.theta;
     const envQ = this.balanced.qv;
+    const { theta, qv, qc: cloud, qr: rain, qi, qs, qg, qh, w } = f;
+    const nxny = nx * ny;
+    if (this.thvBelow.length !== nxny) {
+      this.thvBelow = new Float64Array(nxny);
+      this.thvBelow0 = new Float64Array(nxny);
+    }
+    const below = this.thvBelow;
+    const below0 = this.thvBelow0;
+    for (let s = 0; s < nxny; s++) {
+      below[s] = theta[s] * (1 + 0.608 * qv[s]);
+      below0[s] = envTh[s] * (1 + 0.608 * envQ[s]);
+    }
     for (let k = 1; k < nz; k++) {
-      for (let j = 0; j < ny; j++) {
-        for (let i = 0; i < nx; i++) {
-          // Face k sits between cells k-1 and k; skip until both are free air.
-          if (open && k <= open[i + j * nx]) continue;
-          const ida = this.grid.idx(i, j, k - 1);
-          const idb = this.grid.idx(i, j, k);
-          const thv0 =
-            0.5 *
-            (envTh[ida] * (1 + 0.608 * envQ[ida]) +
-              envTh[idb] * (1 + 0.608 * envQ[idb]));
-          const tha = f.theta[ida];
-          const thb = f.theta[idb];
-          const qva = f.qv[ida];
-          const qvb = f.qv[idb];
-          const thv =
-            0.5 *
-            (tha * (1 + 0.608 * qva) + thb * (1 + 0.608 * qvb));
-          const qc = 0.5 * (f.qc[ida] + f.qc[idb]);
-          const qr = 0.5 * (f.qr[ida] + f.qr[idb]);
-          const cold =
-            0.5 *
-            (f.qi[ida] +
-              f.qi[idb] +
-              f.qs[ida] +
-              f.qs[idb] +
-              f.qg[ida] +
-              f.qg[idb] +
-              f.qh[ida] +
-              f.qh[idb]);
-          const buoy =
-            g *
-            ((thv - thv0) / Math.max(1, thv0) -
-              qc -
-              qr * coldPool -
-              cold * coldPool);
-          f.w[this.grid.wIdx(i, j, k)] += buoy * dt;
-        }
+      const up = k * nxny;
+      for (let s = 0; s < nxny; s++) {
+        const idb = up + s;
+        const here = theta[idb] * (1 + 0.608 * qv[idb]);
+        const here0 = envTh[idb] * (1 + 0.608 * envQ[idb]);
+        const thv0 = 0.5 * (below0[s] + here0);
+        const thv = 0.5 * (below[s] + here);
+        below[s] = here;
+        below0[s] = here0;
+        // Face k sits between cells k-1 and k; skip until both are free air.
+        if (open && k <= open[s]) continue;
+        const ida = idb - nxny;
+        const qc = 0.5 * (cloud[ida] + cloud[idb]);
+        const qr = 0.5 * (rain[ida] + rain[idb]);
+        const cold =
+          0.5 *
+          (qi[ida] + qi[idb] + qs[ida] + qs[idb] + qg[ida] + qg[idb] + qh[ida] + qh[idb]);
+        const buoy =
+          g * ((thv - thv0) / Math.max(1, thv0) - qc - qr * coldPool - cold * coldPool);
+        // Face k lies at the same place as cell k.
+        w[idb] += buoy * dt;
       }
     }
   }
@@ -1694,23 +1694,22 @@ export class FluidSolver implements SimBackend {
     for (let k = 0; k < nz; k++) {
       const qFloor =
         k <= kFloorMax ? Math.max(1e-6, f.qv0[k] * floorFrac) : 0;
-      for (let j = 0; j < ny; j++) {
-        for (let i = 0; i < nx; i++) {
-          const id = g.idx(i, j, k);
+      const p = f.p0[k];
+      const exner = exnerFromP(p);
+      for (let id = k * nx * ny, end = id + nx * ny; id < end; id++) {
+        // Ceiling vs local T — never use sounding qs or warm bubbles cannot
+        // hold the moisture they need to condense into towers.
+        const T = f.theta[id] * exner;
+        if (!belowSaturation(f.qv[id], T, p, 1)) {
+          const qsLoc = Math.max(1e-6, qsat(T, p));
+          if (f.qv[id] > qsLoc * 1.05) f.qv[id] = qsLoc * 1.05;
+        }
+        if (qFloor > 0 && f.qv[id] < qFloor) {
           const hydro =
             f.qc[id] + f.qr[id] + f.qi[id] + f.qs[id] + f.qg[id] + f.qh[id];
-          // Ceiling vs local T — never use sounding qs or warm bubbles cannot
-          // hold the moisture they need to condense into towers.
-          const qsLoc = Math.max(
-            1e-6,
-            qsat(TFromTheta(f.theta[id], f.p0[k]), f.p0[k]),
-          );
-          if (f.qv[id] > qsLoc * 1.05) f.qv[id] = qsLoc * 1.05;
-          if (qFloor > 0 && hydro < 5e-4 && f.qv[id] < qFloor) {
-            f.qv[id] = qFloor;
-          }
-          if (f.qv[id] < 0) f.qv[id] = 0;
+          if (hydro < 5e-4) f.qv[id] = qFloor;
         }
+        if (f.qv[id] < 0) f.qv[id] = 0;
       }
     }
   }
@@ -1896,6 +1895,7 @@ export class FluidSolver implements SimBackend {
     const T_REV = 258.15;
     const T_MELT = 273.15;
     const CAP = S.chargeCap;
+    let charged = false;
 
     for (let k = 0; k < nz; k++) {
       const p = f.p0[k];
@@ -1931,8 +1931,16 @@ export class FluidSolver implements SimBackend {
             }
           }
           q[id] = c;
+          if (c !== 0) charged = true;
         }
       }
+    }
+    if (!charged) {
+      // No charge anywhere, so there is none to carry about.
+      const fade = Math.exp(-dt / Math.max(60, S.flashDecay));
+      this.chargeCol.fill(0);
+      for (let ij = 0; ij < nx * ny; ij++) this.flash[ij] *= fade;
+      return;
     }
 
     const u = f.u;
