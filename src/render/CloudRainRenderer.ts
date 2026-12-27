@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
+import { GpuTimer } from "./gpuTimer";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
 import { isCgKind, type LightningKind } from "../sim/FluidSolver";
@@ -217,6 +218,13 @@ export class CloudRainRenderer {
   /** The most the resolution may be (the Cloud resolution setting); auto resolution works below it. */
   private resMax = 0.5;
   private autoRes = false;
+  /** Each frame draws one ray of every grid x grid block; blended over that many frames they are the whole picture. */
+  private grid = 2;
+  /** Set by tests: keep the grid as it is. */
+  gridFixed = false;
+  private marchTimer: GpuTimer | null = null;
+  /** Measurements in a row that call for the other grid. */
+  private gridVotes = 0;
   private frameMsEma = 16;
   private frameCount = 0;
   private bloomAmt = BLOOM;
@@ -425,6 +433,8 @@ export class CloudRainRenderer {
         uLV: { value: this.lightVol.texture },
         uLVPrev: { value: this.lightVolPrev.texture },
         uRes: { value: this.resVec },
+        uGrid: { value: 1 },
+        uCell: { value: this.bloom.cell },
         uJit: { value: this.bloom.jitter },
         uDither: { value: 0 },
         uMoonK: { value: 1 },
@@ -588,8 +598,9 @@ export class CloudRainRenderer {
     const h = Math.max(2, this.container.clientHeight | 0);
     const full = Math.min(window.devicePixelRatio || 1, 2);
     const dpr = full * this.resScale;
-    const bw = Math.max(2, Math.floor(w * dpr));
-    const bh = Math.max(2, Math.floor(h * dpr));
+    const g = this.temporal ? this.grid : 1;
+    const bw = Math.max(2, Math.round((w * dpr) / g));
+    const bh = Math.max(2, Math.round((h * dpr) / g));
     // The clouds march at the reduced size; the finished picture is built up at screen resolution.
     const od = Math.max(dpr, Math.min(full, 1.5));
     const ow = Math.max(2, Math.floor(w * od));
@@ -597,7 +608,8 @@ export class CloudRainRenderer {
     this.renderer.setPixelRatio(1);
     if (this.outVec.x !== ow || this.outVec.y !== oh) this.renderer.setSize(ow, oh, false);
     this.outVec.set(ow, oh);
-    this.bloom.setSize(bw, bh, ow, oh);
+    this.bloom.setSize(bw, bh, ow, oh, g);
+    this.presentMat.uniforms.uGrid.value = g;
     this.bolts.setSize(ow, oh);
     const canvas = this.renderer.domElement;
     canvas.style.width = "100%";
@@ -1544,7 +1556,7 @@ export class CloudRainRenderer {
     u.uUnit.value = this.unit;
     u.uRes.value = this.resVec;
     if (!this.ready) return;
-    this.bloom.nextFrame(this.temporal);
+    this.bloom.nextFrame(this.temporal, u.uGrid.value as number);
     u.uDither.value = this.bloom.dither;
     this.uploadFlashes();
     this.tornadoes.update(dt, Math.max(this.unit, 1), (x, z) => this.cloudRoofAt(x, z), this.camera.position.x, this.camera.position.z);
@@ -1562,7 +1574,11 @@ export class CloudRainRenderer {
       this.renderer.render(this.tornadoScene, this.presentCam);
     }
     this.renderer.setRenderTarget(this.bloom.scene);
+    this.marchTimer ??= new GpuTimer(this.renderer.getContext() as WebGL2RenderingContext, 20);
+    this.marchTimer.begin();
     this.renderer.render(this.presentScene, this.presentCam);
+    const marchMs = this.marchTimer.end();
+    if (marchMs !== null) this.chooseGrid(marchMs);
     let flash = 0;
     if (this.lightningOn) for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i]);
     this.bloom.accumulate(this.renderer, {
@@ -1584,6 +1600,20 @@ export class CloudRainRenderer {
     } else this.bolts.active = false;
     this.bloom.present(this.renderer, this.bloomAmt, this.bolts.active ? this.bolts.target.texture : null);
     this.drawNearField(dt);
+  }
+
+  /**
+   * A graphics card with room to spare traces every ray in every frame; others share them out over a
+   * round of frames. The rays, and so the finished picture, are the same either way.
+   */
+  private chooseGrid(marchMs: number): void {
+    if (this.gridFixed || !this.temporal) return;
+    const want = this.grid === 1 ? (marchMs > 9 ? 2 : 1) : marchMs * this.grid * this.grid < 6 ? 1 : 2;
+    this.gridVotes = want === this.grid ? 0 : this.gridVotes + 1;
+    if (this.gridVotes < 4) return;
+    this.gridVotes = 0;
+    this.grid = want;
+    this.resize();
   }
 
   /**

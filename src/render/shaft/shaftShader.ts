@@ -90,6 +90,9 @@ uniform float uAirShare;
 uniform sampler3D uLV;
 uniform sampler3D uLVPrev;
 uniform vec2 uRes;
+/** Each frame draws one pixel of every uGrid x uGrid block; uCell says which. The blocks together make the whole picture. */
+uniform float uGrid;
+uniform vec2 uCell;
 /** Sub-pixel offset of this frame's rays, pixels; the resolve pass knows it and builds a sharper picture from many. */
 uniform vec2 uJit;
 /** 0..1, changes every frame: moves the march's grain so it averages out. */
@@ -167,6 +170,11 @@ float gE = 0.5;
 float gSn = 0.0;
 /** Density falls upward here: the surface is open to skylight. */
 float gUp = 0.0;
+
+/** This pixel's place in the whole picture. */
+vec2 wholePixel() {
+  return (gl_FragCoord.xy - 0.5) * uGrid + uCell + 0.5;
+}
 
 float hash(vec3 p) {
   p = fract(p * 0.3183099 + 0.1);
@@ -526,7 +534,7 @@ vec3 bowAt(float a) {
 
 float sampleLod(float dist, float U) {
   // Pixel footprint grows with distance and field of view.
-  return log2(max((max(dist, 0.2 * U) / U) * 2.0 * uTanHalfFov / uRes.y / 0.0154, 1.0));
+  return log2(max((max(dist, 0.2 * U) / U) * 2.0 * uTanHalfFov / (uRes.y * uGrid) / 0.0154, 1.0));
 }
 
 float vis(float y) {
@@ -707,7 +715,7 @@ vec3 landAlbedo(vec2 q, float dist) {
 /** Grass, tussocks and bare soil near the viewer, from metres down to blades; each scale fades before it aliases. */
 ${DAMAGE_PATH_GLSL}
 vec3 nearGround(vec3 a, vec2 m, float dist, float slope) {
-  float foot = dist * 2.0 * uTanHalfFov / uRes.y / sqrt(max(slope, 0.004));
+  float foot = dist * 2.0 * uTanHalfFov / (uRes.y * uGrid) / sqrt(max(slope, 0.004));
   float k0 = 1.0 - smoothstep(4.0, 14.0, foot);
   float k1 = 1.0 - smoothstep(0.5, 2.0, foot);
   float k2 = 1.0 - smoothstep(0.08, 0.4, foot);
@@ -823,7 +831,7 @@ void main() {
     // Ground stays damp where rain has fallen.
     wet = max(wet, 0.45 * smoothstep(0.03, 0.6, cv.r));
     // Hail: single white stones up close, a white carpet further off.
-    float foot = tg * 2.0 * uTanHalfFov / uRes.y / sqrt(max(-rd.y, 0.004));
+    float foot = tg * 2.0 * uTanHalfFov / (uRes.y * uGrid) / sqrt(max(-rd.y, 0.004));
     if (cv.a > 0.01) {
       vec2 hq = gp.xz * 16.0;
       vec2 hc = floor(hq);
@@ -972,7 +980,7 @@ void main() {
     float dt = max((te - tn) / float(uSteps), 0.22 * U);
     // The pattern itself moves every frame, so its shape averages out too. A ray that starts inside
     // rain or cloud takes half steps from the first one, and must be offset by half steps as well.
-    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
+    float ign = fract(52.9829189 * fract(dot(wholePixel() + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
     float inside = bk.a;
     float t = tn + dt * inside * ign;
     vec3 S = sunC();
@@ -1177,7 +1185,7 @@ void main() {
   // Lens vignette.
   vec2 vq = uv / vec2(uRes.x / uRes.y, 1.0);
   c *= 1.0 - 0.2 * dot(vq, vq);
-  c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 2.0 / 255.0;
+  c += (fract(sin(dot(wholePixel(), vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 2.0 / 255.0;
   if (nr > 0.02 && uPaint > 0.5) {
     // Up-close rain: bright streaks by day, near-invisible at night, lit by lightning.
     float rs = rainStreaks(gl_FragCoord.xy, nr) * clamp(nr * 1.2, 0.0, 1.0);

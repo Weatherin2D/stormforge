@@ -192,7 +192,7 @@ void main() {
   vec3 rd = normalize(uB * vec3(uv * uTanHalfFov, 1.0) + 1e-5);
   vec3 ro = uCam;
   float te = rd.y < -1e-4 ? (uBoxMin.y - ro.y) / rd.y : 1e9;
-  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
+  float ign = fract(52.9829189 * fract(dot(wholePixel() + floor(uDither * 997.0) * vec2(5.588238, 2.137), vec2(0.06711056, 0.00583715))));
   vec3 amb = ambC();
   amb = mix(amb, dot(amb, vec3(0.25, 0.6, 0.15)) * vec3(0.94, 1.0, 1.09), 0.8);
   vec3 S = sunC();

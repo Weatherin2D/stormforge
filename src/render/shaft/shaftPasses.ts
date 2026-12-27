@@ -358,10 +358,9 @@ out vec4 o;
 
 const brightFragment = /* glsl */ `${bloomHead}
 void main() {
-  ivec2 at = ivec2(gl_FragCoord.xy) * 4;
   vec3 s = vec3(0.0);
   for (int j = 0; j < 4; j++) {
-    for (int i = 0; i < 4; i++) s += texelFetch(uSrc, at + ivec2(i, j), 0).rgb;
+    for (int i = 0; i < 4; i++) s += texture(uSrc, (gl_FragCoord.xy + (vec2(i, j) - 1.5) * 0.25) * uTexel).rgb;
   }
   s /= 16.0;
   float m = max(max(s.r, s.g), s.b);
@@ -473,6 +472,10 @@ uniform vec3 uMove;
 uniform float uKeep;
 /** 1 while lightning lights the scene: follow it at once. */
 uniform float uFlash;
+/** Each frame brings one ray of every uGrid x uGrid block. */
+uniform float uGrid;
+/** Sub-pixel shift the rays of the whole picture share now, in its own pixels. */
+uniform vec2 uShift;
 
 /** Catmull-Rom history lookup (5 taps): stays sharp while the camera moves. */
 vec4 histAt(vec2 uv) {
@@ -507,7 +510,8 @@ void main() {
   vec3 m2 = vec3(0.0);
   vec3 cs = vec3(0.0);
   float ws = 0.0;
-  float wMax = 0.0;
+  vec3 csW = vec3(0.0);
+  float wsW = 0.0;
   float depth = 3e4;
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
@@ -515,15 +519,18 @@ void main() {
       vec4 s = texelFetch(uSrc, clamp(at, ivec2(0), hi), 0);
       vec2 d = vec2(at) + 0.5 - q;
       float w = exp(-dot(d, d) * 2.6);
+      csW += s.rgb * w;
+      wsW += w;
+      // The same by distance in pixels of the whole picture: only rays that fell on this spot count.
+      w = exp(-dot(d, d) * uGrid * uGrid * 2.6);
       cs += s.rgb * w;
       ws += w;
-      wMax = max(wMax, w);
       m1 += s.rgb;
       m2 += s.rgb * s.rgb;
       if (i == 0 && j == 0) depth = s.a;
     }
   }
-  vec3 cur = cs / ws;
+  vec3 cur = csW / wsW;
   m1 /= 9.0;
   vec3 sig = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
 
@@ -534,26 +541,58 @@ void main() {
   bool ok = uKeep > 0.5 && pv.z > 0.0 && all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)));
   if (!ok) {
     cur = mix(cur, m1, 0.9 * (1.0 - smoothstep(0.015, 0.06, max(sig.r, max(sig.g, sig.b)))));
-    o = vec4(cur, 1.0 / 32.0);
+    o = vec4(cur, (uGrid > 1.5 ? 0.3 / (uGrid * uGrid) : 1.0) / 32.0);
     return;
   }
   float px = length((puv - suv) / uTexel);
   vec4 h = px < 0.02 ? texelFetch(uHist, ivec2(gl_FragCoord.xy), 0) : histAt(puv);
   float n = min(h.a * 32.0, 31.0);
+  float flash = uFlash;
+  if (uGrid > 1.5 && uFlash > 0.0) {
+    // Few rays arrive per frame, too few to redraw the picture at every flicker. So the old one takes
+    // on the change of light around each spot at once, and keeps its detail.
+    vec3 was = vec3(0.0);
+    for (int j = -1; j <= 1; j++) {
+      for (int i = -1; i <= 1; i++) was += texture(uHist, puv + (vec2(ic + ivec2(i, j)) + 0.5 - q) / uLow).rgb;
+    }
+    vec3 change = m1 - was / 9.0;
+    vec3 size = abs(change);
+    // Nine rays cannot tell a small change from their own grain.
+    float grain = 0.006 + 0.4 * max(sig.r, max(sig.g, sig.b));
+    h.rgb = max(h.rgb + change * smoothstep(grain, 2.0 * grain, max(size.r, max(size.g, size.b))), 0.0);
+    flash = 0.0;
+  }
   // In flat areas (rain curtains, veils) anything that varies between neighbouring rays is march
   // grain, so the local mean is the better sample; most of all while there is little history.
   float flatK = 1.0 - smoothstep(0.015, 0.06, max(sig.r, max(sig.g, sig.b)));
-  cur = mix(cur, m1, flatK * mix(0.9, 0.45, smoothstep(2.0, 12.0, n)));
+  // How much of a whole frame's rays this spot got now; the frames of one round add up to 1.
+  float got = 1.0;
+  vec3 mean = m1;
+  if (uGrid > 1.5) {
+    // The nine rays lie further apart here: weighed by distance they average over the same area.
+    mean = csW / wsW;
+    // Until every spot has had rays of its own, those further off help out.
+    float help = 0.06 * (1.0 - smoothstep(0.5, 2.0, n));
+    ws += wsW * help;
+    cur = (cs + csW * help) / max(ws, 1e-6);
+    got = ws / 1.2083;
+  }
+  cur = mix(cur, mean, flatK * mix(0.9, 0.45, smoothstep(2.0, 12.0, n)));
   sig += flatK * 0.01;
   // Local range of the new frame; looser while the view is still, so the average can settle.
-  float gam = mix(mix(1.1, 2.6, exp(-px * 1.5)), 0.8, uFlash);
+  float gam = mix(mix(1.1, 2.6, exp(-px * 1.5)), 0.8, flash);
   vec3 lim = sig * gam + 0.004;
   vec3 hc = clamp(h.rgb, m1 - lim, m1 + lim);
   vec3 dv = abs(hc - h.rgb);
-  n *= 1.0 - 0.85 * smoothstep(0.02, 0.16, max(dv.r, max(dv.g, dv.b)));
-  float a = max(1.0 / (n + 1.0), mix(mix(0.055, 0.035, flatK), 0.28, uFlash));
-  a *= mix(1.0, mix(0.35, 1.0, wMax), smoothstep(1.0, 5.0, n));
-  o = vec4(mix(hc, cur, a), min(n + 1.0, 31.0) / 32.0);
+  n *= pow(1.0 - 0.85 * smoothstep(0.02, 0.16, max(dv.r, max(dv.g, dv.b))), 1.0 / (uGrid * uGrid));
+  // Distance to the nearest ray of the whole picture.
+  vec2 near = fract(suv * uLow * uGrid - uShift) - 0.5;
+  // A round takes longer than one whole frame would, and each frame of a moving view softens the old
+  // picture a little, so a round counts for more: the picture then looks back over the same time.
+  float quick = uGrid > 1.5 ? 1.5 + 1.5 * smoothstep(0.02, 0.6, px) : 1.0;
+  float a = max(got / (n + got), got * mix(mix(0.055, 0.035, flatK) * quick, 0.28, flash));
+  a *= mix(1.0, mix(0.35, 1.0, exp(-dot(near, near) * 2.6)), smoothstep(1.0, 5.0, n));
+  o = vec4(mix(hc, cur, min(a, 1.0)), min(n + got, 31.0) / 32.0);
 }
 `;
 
@@ -568,6 +607,13 @@ export interface ResolveInputs {
   /** False shows the plain frame (temporal smoothing off). */
   on: boolean;
 }
+
+/** Order in which the pixels of a block are drawn: each as far from the last as can be. */
+const CELLS: Record<number, [number, number][]> = {
+  1: [[0, 0]],
+  2: [[0, 0], [1, 1], [1, 0], [0, 1]],
+  3: [[0, 0], [1, 1], [2, 2], [1, 0], [2, 1], [0, 2], [2, 0], [0, 1], [1, 2]],
+};
 
 /** Radical inverse: an evenly spread sub-pixel sequence. */
 function halton(i: number, b: number): number {
@@ -617,6 +663,8 @@ export class ShaftBloom {
   private readonly prevTan = new THREE.Vector2(1, 1);
   /** This frame's sub-pixel ray offset, pixels of the march. */
   readonly jitter = new THREE.Vector2();
+  /** Which pixel of each block this frame draws. */
+  readonly cell = new THREE.Vector2();
   dither = 0;
   private readonly resolve = new Pass(resolveFragment, {
     uSrc: { value: this.scene.texture },
@@ -631,6 +679,8 @@ export class ShaftBloom {
     uMove: { value: new THREE.Vector3() },
     uKeep: { value: 0 },
     uFlash: { value: 0 },
+    uGrid: { value: 1 },
+    uShift: { value: new THREE.Vector2() },
   });
   private readonly a = colorTarget();
   private readonly b = colorTarget(THREE.HalfFloatType);
@@ -661,10 +711,10 @@ export class ShaftBloom {
     return this.scene.textures[1];
   }
 
-  /** w, h: size of the march; ow, oh: size of the finished picture. */
-  setSize(w: number, h: number, ow = w, oh = h): void {
-    const qw = Math.max(1, w >> 2);
-    const qh = Math.max(1, h >> 2);
+  /** w, h: size of the march; ow, oh: size of the finished picture; grid: the march draws one pixel of every grid x grid block. */
+  setSize(w: number, h: number, ow = w, oh = h, grid = 1): void {
+    const qw = Math.max(1, (w * grid) >> 2);
+    const qh = Math.max(1, (h * grid) >> 2);
     this.back.setSize(w, h);
     this.scene.setSize(w, h);
     this.a.setSize(qw, qh);
@@ -672,6 +722,8 @@ export class ShaftBloom {
     this.g.setSize(qw, qh);
     this.shrink.uniforms.uTexel.value.set(1 / qw, 1 / qh);
     this.blur.uniforms.uTexel.value.set(1 / qw, 1 / qh);
+    this.bright.uniforms.uTexel.value.set(1 / qw, 1 / qh);
+    this.resolve.uniforms.uGrid.value = grid;
     this.compose.uniforms.uTexel.value.set(1 / ow, 1 / oh);
     this.resolve.uniforms.uTexel.value.set(1 / ow, 1 / oh);
     this.resolve.uniforms.uLow.value.set(w, h);
@@ -692,13 +744,21 @@ export class ShaftBloom {
   }
 
   /** Call before the march: picks this frame's ray offset. */
-  nextFrame(on: boolean): void {
-    this.frame = (this.frame + 1) % 4096;
+  nextFrame(on: boolean, grid = 1): void {
+    this.frame = (this.frame + 1) % 36864;
+    const shift = this.resolve.uniforms.uShift.value as THREE.Vector2;
     if (on) {
-      const k = (this.frame % 32) + 1;
-      this.jitter.set(halton(k, 2) - 0.5, halton(k, 3) - 0.5);
-      this.dither = (this.frame * 0.61803399) % 1;
+      // A round of grid x grid frames traces the rays of one whole picture, then the shift moves on.
+      const round = Math.floor(this.frame / (grid * grid));
+      const [cx, cy] = CELLS[grid][this.frame % (grid * grid)];
+      const k = (round % 32) + 1;
+      shift.set(halton(k, 2) - 0.5, halton(k, 3) - 0.5);
+      this.cell.set(cx, cy);
+      this.jitter.set((cx + 0.5 + shift.x) / grid - 0.5, (cy + 0.5 + shift.y) / grid - 0.5);
+      this.dither = (round * 0.61803399) % 1;
     } else {
+      shift.set(0, 0);
+      this.cell.set(0, 0);
       this.jitter.set(0, 0);
       this.dither = 0;
     }
@@ -735,6 +795,7 @@ export class ShaftBloom {
   /** Blurs the bright parts of the scene picture and draws both to the canvas. */
   present(renderer: THREE.WebGLRenderer, amount: number, bolts: THREE.Texture | null = null): void {
     renderer.setRenderTarget(this.a);
+    this.bright.uniforms.uSrc.value = this.hist.texture;
     this.bright.draw(renderer);
     this.blur.uniforms.uSrc.value = this.a.texture;
     this.blur.uniforms.uDir.value.set(1, 0);
