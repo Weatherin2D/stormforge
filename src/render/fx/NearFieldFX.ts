@@ -29,17 +29,17 @@ const LIGHT_BOOST = 500;
 const ALOFT_AT = 10;
 /** Height of the viewer over the particle floor while aloft, m (half the drop box). */
 const ALOFT_REF = 13;
-const NRM = 7200;
+const NRM = 9600;
 /** Snowflakes, and the half-width / height (m) of the box they drift in. */
-const NSN = 7000;
+const NSN = 9000;
 const SNR = 11;
 const SNH = 10;
 /** Every third raindrop falls in this wider ring (m), so heavy rain has depth behind the near drops. */
 const BOXF = 46;
-const HM = 700;
+const HM = 1000;
 const LM = 1800;
-const CM = 520;
-const RM = 260;
+const CM = 1000;
+const RM = 600;
 /** Floats per instance: aP(4) aV(4) aA(2) aS(2). */
 const STR = 12;
 /** Half-width (m) and height (m) of the box of rain around the camera. */
@@ -82,6 +82,8 @@ export interface FxFrame {
   wx: LocalWx;
   /** Particle density multiplier (1 = the full look). */
   density: number;
+  /** 0..1 how violent it is here: 0 for ordinary rain, 1 in the core of a severe storm or a blizzard. */
+  force: number;
   /** Rain drops, splashes and ripples on / off. */
   rainOn: boolean;
   /** Snowflakes on / off, and the depth of snow lying here, m. */
@@ -121,7 +123,7 @@ void main(){
   if(ch.z<.08)ch=mix(ch,ct,(.08-ch.z)/(ct.z-ch.z));
   if(ct.z<.08)ct=mix(ct,ch,(.08-ct.z)/(ch.z-ct.z));
   float k=uH*.5/uTN;vec2 ph=ch.xy/ch.z*k,pt=ct.xy/ct.z*k;
-  float zm=max(.5*(ch.z+ct.z),.1),wt=aP.w/zm*k,mn=vT<.5?1.3:(vT>2.5?1.7:2.3),wpx=max(wt,mn);vPx=wpx;vA*=mix(vT<.5?.4:.65,1.,clamp(wt/mn,0.,1.));
+  float zm=max(.5*(ch.z+ct.z),.1),wt=aP.w/zm*k,mn=vT<.5?1.3:(vT>2.5?1.7:2.3),wpx=max(vT<.5||vT>2.5&&aV.w>.004?min(wt,uH*.0045):wt,mn);vPx=wpx;vA*=mix(vT<.5?.4:.65,1.,clamp(wt/mn,0.,1.));
   vec2 d=ph-pt;float len=length(d);vec2 dn=len>1e-3?d/len:vec2(0.,-1.),nr=vec2(-dn.y,dn.x);
   vec2 pe=tail<.5?ph+dn*wpx*.5:pt-dn*wpx*.5;pe+=nr*side*wpx*.5;
   vLw=len/wpx;vDn=dn;vC=vec2(side*.5,tail<.5?-.5:vLw+.5);
@@ -488,16 +490,18 @@ export class NearFieldFX {
     const rprox = ss(0.006, 0.05, lw.rr);
     const P_fx = f.density;
     const op = f.opacity;
+    const force = clamp(f.force, 0, 1);
 
     // ---------- rain ----------
     const lv = clamp(lw.vis, 0, 1);
     const want =
       !f.rainOn || lw.vis < 0.01 || rprox < 0.01
         ? 0
-        : Math.floor(Math.min(NRM, (50 + 5000 * Math.pow(lv, 1.3) + LIGHT_BOOST * ss(0.02, 0.12, lv) * (1 - ss(0.3, 0.6, lv))) * 1.38 * P_fx * rprox));
+        : Math.floor(Math.min(NRM, (50 + 5000 * Math.pow(lv, 1.3) + LIGHT_BOOST * ss(0.02, 0.12, lv) * (1 - ss(0.3, 0.6, lv))) * 1.38 * (1 + 0.38 * force) * P_fx * rprox));
     if (want > this.nrAct) for (let i = this.nrAct; i < want; i++) this.newDrop(i, true);
     this.nrAct = want;
-    const vtBase = 4.6 + 3.6 * Math.sqrt(lv);
+    // A downburst drives the drops down as well as along.
+    const vtBase = 4.6 + 3.6 * Math.sqrt(lv) + 2.5 * force;
     const { rx, ry, rz, rk, rv } = this;
     for (let i = 0; i < this.nrAct; i++) {
       rx[i] += wx * rk[i] * dt;
@@ -517,7 +521,9 @@ export class NearFieldFX {
             for (let q = 0; q < n; q++) {
               const a = RND() * TAU;
               const s2 = 0.5 + RND() * 1.3;
-              this.chip(rx[i], 0.01, rz[i], Math.cos(a) * s2, 1.2 + RND() * 1.8, Math.sin(a) * s2, 0.0028, 0.2 + 0.15 * RND(), 0.45);
+              // Spray flies off downwind.
+              const bl = 0.3 * force;
+              this.chip(rx[i], 0.01, rz[i], Math.cos(a) * s2 + wx * bl, (1.2 + RND() * 1.8) * (1 + 0.35 * force), Math.sin(a) * s2 + wz * bl, 0.0028, 0.2 + 0.15 * RND(), 0.45);
             }
           }
         }
@@ -557,7 +563,7 @@ export class NearFieldFX {
     // ---------- hail ----------
     const hailOn = f.hailOn && lw.hail > 0.1 && prox > 0.08;
     if (hailOn && dt > 0) {
-      this.hailAcc += ((lw.hs * (30 + 260 * P_fx)) / (HH / 14 / Math.sqrt(Math.max(lw.hail, 0.5)))) * dt;
+      this.hailAcc += ((lw.hs * (30 + 260 * P_fx * (1 + force))) / (HH / 14 / Math.sqrt(Math.max(lw.hail, 0.5)))) * dt;
       while (this.hailAcc >= 1 && this.hail.length < HM) {
         this.hailAcc--;
         this.spawnHail(lw.hail, wx, wz);
@@ -622,7 +628,7 @@ export class NearFieldFX {
     };
     const fadeA = op;
     const fadeH = fadeA * ss(0.02, 0.25, prox);
-    const aR = (0.26 + 0.4 * lv) * fadeA * rprox;
+    const aR = (0.26 + 0.4 * lv + 0.14 * force) * fadeA * rprox;
     // Gusts drive the rain in sheets: bands of dense and thin rain sweep past with the wind.
     const wsp = Math.hypot(wx, wz);
     const sheet = ss(3, 14, wsp) * ss(0.12, 0.45, lv);
@@ -635,15 +641,18 @@ export class NearFieldFX {
       const ac = rz[i] * ux - rx[i] * uz;
       const wv = 0.6 * Math.sin(al * 0.42 + 0.9 * Math.sin(ac * 0.23)) + 0.4 * Math.sin(al * 0.17 + ac * 0.09 + 2);
       const band = 1 + sheet * 0.62 * wv;
-      put(rx[i], ry[i], rz[i], wx * rk[i], vy, wz * rk[i], this.rw[i] * (0.8 + 0.7 * lv) * f.rainSize, 0.085 * f.streak, aR * this.ra[i] * band, 0);
+      put(rx[i], ry[i], rz[i], wx * rk[i], vy, wz * rk[i], this.rw[i] * (0.8 + 0.7 * lv + 0.15 * force) * f.rainSize, 0.085 * f.streak, aR * this.ra[i] * band, 0);
     }
     const wsx = wx;
     const wsz = wz;
+    // Flakes stay flakes in a breeze and smear into lines in a gale.
+    const gale = ss(7, 24, wsp);
+    const smear = 0.0028 + 0.0065 * gale;
     // While aloft the viewer sits in the middle of the box; on the ground the flakes land on it.
     const lift = cy > 5 ? cyP - Math.min(cyP, SNH * 0.5) : 0;
     for (let i = 0; i < this.nsAct; i++) {
       const edge = 1 - ss(SNR * 0.7, SNR, Math.hypot(sx[i], sz[i]));
-      put(sx[i], sy[i] + lift, sz[i], wsx, -this.sv[i], wsz, this.sw[i], 0.0028 * f.streak, 0.92 * fadeA * Math.max(0.12, edge), 3, (i * 0.618) % 1, this.sp[i] + sT * (0.4 + (i % 5) * 0.2));
+      put(sx[i], sy[i] + lift, sz[i], wsx, -this.sv[i], wsz, this.sw[i], smear * f.streak, (0.92 - 0.5 * gale) * fadeA * Math.max(0.12, edge), 3, (i * 0.618) % 1, this.sp[i] + sT * (0.4 + (i % 5) * 0.2));
     }
     const hf = clamp(lw.hs * 5, 0, 1);
     let ns = 0;
@@ -651,7 +660,7 @@ export class NearFieldFX {
       sbuf[ns++] = x; sbuf[ns++] = z; sbuf[ns++] = a; sbuf[ns++] = r;
     };
     for (const h of this.hail) {
-      put(h.x, h.y + h.D * 0.35, h.z, h.vx, h.vy, h.vz, h.D * 1.7, 0.0007, hf * fadeH, 1, h.sd + h.clr, h.a0 + h.w * h.t);
+      put(h.x, h.y + h.D * 0.35, h.z, h.vx, h.vy, h.vz, h.D * 1.7, 0.0032, hf * fadeH, 1, h.sd + h.clr, h.a0 + h.w * h.t);
       if (!this.aloft && h.y < 1.4) shade(h.x, h.z, h.D * 1.05, Math.pow(1 - h.y / 1.4, 2) * 0.5);
     }
     for (const q of this.litter) {
