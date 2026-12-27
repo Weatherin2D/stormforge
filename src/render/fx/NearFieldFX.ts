@@ -36,8 +36,8 @@ const SNR = 11;
 const SNH = 10;
 /** Every third raindrop falls in this wider ring (m), so heavy rain has depth behind the near drops. */
 const BOXF = 46;
-const HM = 1000;
-const LM = 1800;
+const HM = 2600;
+const LM = 4000;
 const CM = 1000;
 const RM = 600;
 /** Floats per instance: aP(4) aV(4) aA(2) aS(2). */
@@ -47,7 +47,7 @@ const BOXR = 17;
 const BOXH = 26;
 /** Half-width and top (m) of the hail box. */
 const HB = 26;
-const HH = 52;
+const HH = 36;
 
 interface Hail {
   x: number; y: number; z: number;
@@ -245,6 +245,11 @@ export class NearFieldFX {
   private readonly rv = new Float32Array(NRM);
   private readonly rw = new Float32Array(NRM);
   private readonly ra = new Float32Array(NRM);
+  /** The wind each drop set out with: it keeps its slant to the ground, so a change of wind never swings them all at once. */
+  private readonly rgx = new Float32Array(NRM);
+  private readonly rgz = new Float32Array(NRM);
+  private windX = 0;
+  private windZ = 0;
   private nrAct = 0;
   private readonly hail: Hail[] = this.hailList;
   private readonly litter: Litter[] = [];
@@ -260,8 +265,9 @@ export class NearFieldFX {
   private nsAct = 0;
   private snowT = 0;
   private hailAcc = 0;
-  /** How far the rain sheets have swept along the wind, m. */
-  private sheetP = 0;
+  /** How far the rain sheets have swept east / south, m. */
+  private sheetX = 0;
+  private sheetZ = 0;
 
   constructor() {
     this.stoneBuf = new THREE.InstancedInterleavedBuffer(this.ibuf, STR, 1);
@@ -316,6 +322,8 @@ export class NearFieldFX {
 
   // ------------------------------------------------------------ particle spawn
   private newDrop(i: number, anyH: boolean): void {
+    this.rgx[i] = this.windX;
+    this.rgz[i] = this.windZ;
     const R = i % 3 === 0 ? BOXF : BOXR;
     this.rx[i] = (RND() * 2 - 1) * R;
     this.rz[i] = (RND() * 2 - 1) * R;
@@ -341,22 +349,16 @@ export class NearFieldFX {
     return Math.max(0.004, (cm / 100) * (0.38 + 0.72 * Math.pow(RND(), 1.5)));
   }
 
-  /** Landing density piles up around the viewer. */
-  private static near(): number {
-    const u = RND() * 2 - 1;
-    return Math.sign(u) * Math.pow(Math.abs(u), 4);
-  }
-
   private spawnHail(cm: number, wx: number, wz: number): void {
     const D = NearFieldFX.hailSize(cm);
     const vt = 14 * Math.sqrt(D * 100);
     this.hail.push({
-      x: NearFieldFX.near() * HB,
+      x: (RND() * 2 - 1) * HB,
       y: HH * (0.85 + 0.15 * RND()),
-      z: NearFieldFX.near() * HB,
-      vx: wx * 0.8,
-      vy: -vt * 0.85,
-      vz: wz * 0.8,
+      z: (RND() * 2 - 1) * HB,
+      vx: wx,
+      vy: -vt,
+      vz: wz,
       D,
       vt,
       b: 0,
@@ -485,6 +487,8 @@ export class NearFieldFX {
 
     const wx = f.windX;
     const wz = f.windZ;
+    this.windX = wx;
+    this.windZ = wz;
     const prox = lw.prox;
     // One smooth 0..1 "is it raining here" for ALL rain particles (drops, splashes, ripples).
     const rprox = ss(0.006, 0.05, lw.rr);
@@ -502,10 +506,10 @@ export class NearFieldFX {
     this.nrAct = want;
     // A downburst drives the drops down as well as along.
     const vtBase = 4.6 + 3.6 * Math.sqrt(lv) + 2.5 * force;
-    const { rx, ry, rz, rk, rv } = this;
+    const { rx, ry, rz, rk, rv, rgx, rgz } = this;
     for (let i = 0; i < this.nrAct; i++) {
-      rx[i] += wx * rk[i] * dt;
-      rz[i] += wz * rk[i] * dt;
+      rx[i] += rgx[i] * rk[i] * dt;
+      rz[i] += rgz[i] * rk[i] * dt;
       ry[i] -= vtBase * rv[i] * dt;
       const dx = rx[i];
       const dz = rz[i];
@@ -563,12 +567,12 @@ export class NearFieldFX {
     // ---------- hail ----------
     const hailOn = f.hailOn && lw.hail > 0.1 && prox > 0.08;
     if (hailOn && dt > 0) {
-      this.hailAcc += ((lw.hs * (30 + 260 * P_fx * (1 + force))) / (HH / 14 / Math.sqrt(Math.max(lw.hail, 0.5)))) * dt;
+      this.hailAcc += ((lw.hs * (100 + 900 * P_fx * (1 + force))) / (HH / 14 / Math.sqrt(Math.max(lw.hail, 0.5)))) * dt;
       while (this.hailAcc >= 1 && this.hail.length < HM) {
         this.hailAcc--;
         this.spawnHail(lw.hail, wx, wz);
       }
-      this.hailAcc = Math.min(this.hailAcc, 3);
+      if (this.hail.length >= HM) this.hailAcc = 0;
     }
     if ((!f.hailOn || lw.hs < 0.02 || prox < 0.03) && this.hail.length) this.hail.length = 0;
     if (!f.hailOn || prox < 0.03) this.litter.length = 0;
@@ -588,10 +592,21 @@ export class NearFieldFX {
         }
       }
     }
+    // Nearly full: the oldest stones fade out, so none has to vanish at once.
+    for (let i = this.litter.length - Math.floor(LM * 0.6); i-- > 0; ) {
+      const q = this.litter[i];
+      q.life = Math.min(q.life, q.t + 3);
+    }
     for (let i = this.litter.length - 1; i >= 0; i--) {
       const q = this.litter[i];
       q.t += dt;
-      if (q.t > q.life || q.x > HB || q.x < -HB || q.z > HB || q.z < -HB) this.litter.splice(i, 1);
+      if (q.t > q.life) {
+        this.litter.splice(i, 1);
+        continue;
+      }
+      // Walking on, the stones left behind lie ahead again: the ground stays evenly covered.
+      if (Math.abs(q.x) > HB) q.x -= 2 * HB * Math.round(q.x / (2 * HB));
+      if (Math.abs(q.z) > HB) q.z -= 2 * HB * Math.round(q.z / (2 * HB));
     }
     for (let i = this.chips.length - 1; i >= 0; i--) {
       const q = this.chips[i];
@@ -632,16 +647,15 @@ export class NearFieldFX {
     // Gusts drive the rain in sheets: bands of dense and thin rain sweep past with the wind.
     const wsp = Math.hypot(wx, wz);
     const sheet = ss(3, 14, wsp) * ss(0.12, 0.45, lv);
-    const ux = wsp > 0.1 ? wx / wsp : 1;
-    const uz = wsp > 0.1 ? wz / wsp : 0;
-    this.sheetP = (this.sheetP + wsp * dt - (f.moveX * ux + f.moveZ * uz)) % 1e5;
+    this.sheetX = (this.sheetX + wx * dt - f.moveX) % 1e5;
+    this.sheetZ = (this.sheetZ + wz * dt - f.moveZ) % 1e5;
     for (let i = 0; i < this.nrAct; i++) {
       const vy = -vtBase * rv[i];
-      const al = rx[i] * ux + rz[i] * uz - this.sheetP;
-      const ac = rz[i] * ux - rx[i] * uz;
-      const wv = 0.6 * Math.sin(al * 0.42 + 0.9 * Math.sin(ac * 0.23)) + 0.4 * Math.sin(al * 0.17 + ac * 0.09 + 2);
+      const al = rx[i] - this.sheetX;
+      const ac = rz[i] - this.sheetZ;
+      const wv = 0.6 * Math.sin(al * 0.33 + 0.9 * Math.sin(ac * 0.27)) * Math.sin(ac * 0.21 + 1) + 0.4 * Math.sin(al * 0.13 + ac * 0.15 + 2);
       const band = 1 + sheet * 0.62 * wv;
-      put(rx[i], ry[i], rz[i], wx * rk[i], vy, wz * rk[i], this.rw[i] * (0.8 + 0.7 * lv + 0.15 * force) * f.rainSize, 0.085 * f.streak, aR * this.ra[i] * band, 0);
+      put(rx[i], ry[i], rz[i], rgx[i] * rk[i], vy, rgz[i] * rk[i], this.rw[i] * (0.8 + 0.7 * lv + 0.15 * force) * f.rainSize, 0.085 * f.streak, aR * this.ra[i] * band, 0);
     }
     const wsx = wx;
     const wsz = wz;
@@ -655,17 +669,19 @@ export class NearFieldFX {
       put(sx[i], sy[i] + lift, sz[i], wsx, -this.sv[i], wsz, this.sw[i], smear * f.streak, (0.92 - 0.5 * gale) * fadeA * Math.max(0.12, edge), 3, (i * 0.618) % 1, this.sp[i] + sT * (0.4 + (i % 5) * 0.2));
     }
     const hf = clamp(lw.hs * 5, 0, 1);
+    // Stones thin out toward the edge of their box instead of stopping at a line.
+    const rim = (x: number, z: number) => 1 - ss(HB * 0.72, HB * 0.98, Math.max(Math.abs(x), Math.abs(z)));
     let ns = 0;
     const shade = (x: number, z: number, r: number, a: number) => {
       sbuf[ns++] = x; sbuf[ns++] = z; sbuf[ns++] = a; sbuf[ns++] = r;
     };
     for (const h of this.hail) {
-      put(h.x, h.y + h.D * 0.35, h.z, h.vx, h.vy, h.vz, h.D * 1.7, 0.0032, hf * fadeH, 1, h.sd + h.clr, h.a0 + h.w * h.t);
+      put(h.x, h.y + h.D * 0.35, h.z, h.vx, h.vy, h.vz, h.D * 1.7, 0.0032, hf * fadeH * rim(h.x, h.z), 1, h.sd + h.clr, h.a0 + h.w * h.t);
       if (!this.aloft && h.y < 1.4) shade(h.x, h.z, h.D * 1.05, Math.pow(1 - h.y / 1.4, 2) * 0.5);
     }
     for (const q of this.litter) {
       const k = 1 - (0.35 * q.t) / q.life;
-      const fd = Math.min(1, (q.life - q.t) / 3);
+      const fd = Math.min(1, (q.life - q.t) / 3) * rim(q.x, q.z);
       const D = q.D * k;
       put(q.x, D * 0.85, q.z, 0, 0, 0, D * 1.7, 0, fd * fadeH, 1, q.sd + q.clr, q.a0);
       shade(q.x, q.z, D * 1.1, 0.7 * fd);
