@@ -61,9 +61,8 @@ function curve(a: number, b: number, c: number, d: number, t: number): number {
 }
 
 export class LandMap {
-  readonly texture: THREE.DataTexture;
-  /** R: distance to the shore, m (water above 0, land below). G: how green the ground is. B: share under trees. */
-  readonly cover: THREE.DataTexture;
+  /** Two layers, see uLand in the shader. */
+  readonly texture: THREE.DataArrayTexture;
   readonly hasWater: boolean;
   /** Highest ground, m. */
   readonly top: number;
@@ -148,16 +147,17 @@ export class LandMap {
     this.box = box;
     this.runOut = RUN_OUT * Math.min(box.spanX, box.spanZ);
     this.texel = Math.max(box.spanX, box.spanZ) / S;
-    const t = new THREE.DataTexture(data, S, S, THREE.RGBAFormat, THREE.FloatType);
+    // Two layers of one texture: the land pass has no room for another one.
+    const both = new Float32Array(data.length * 2);
+    both.set(data);
+    both.set(this.extra, data.length);
+    const t = new THREE.DataArrayTexture(both, S, S, 2);
+    t.format = THREE.RGBAFormat;
+    t.type = THREE.FloatType;
     t.minFilter = t.magFilter = THREE.LinearFilter;
     t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
     t.needsUpdate = true;
     this.texture = t;
-    const e = new THREE.DataTexture(this.extra, S, S, THREE.RGBAFormat, THREE.FloatType);
-    e.minFilter = e.magFilter = THREE.LinearFilter;
-    e.wrapS = e.wrapT = THREE.ClampToEdgeWrapping;
-    e.needsUpdate = true;
-    this.cover = e;
   }
 
   private readonly box: LandBox;
@@ -220,7 +220,6 @@ export class LandMap {
 
   dispose(): void {
     this.texture.dispose();
-    this.cover.dispose();
   }
 }
 

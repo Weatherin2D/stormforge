@@ -5,14 +5,15 @@
 
 /** Where a ray meets the ground, and what is there. Lengths in metres. */
 export const LAND_GLSL = /* glsl */ `
-/** R height (m), G plants, B soil moisture, A water. North edge at v = 0. */
-uniform sampler2D uLand;
+/**
+ * Layer 0: R height (m), G plants, B soil moisture, A water. Layer 1: R distance to the shore (m, above
+ * 0 in water), G how green the ground is, B share under trees. North edge at v = 0.
+ */
+uniform sampler2DArray uLand;
 /** x: 1 when land is painted; y: highest ground, m; z: how far hills run past the map edge, m; w: texel, m. */
 uniform vec4 uLandK;
 /** Most steps along a ray. */
 uniform int uLandN;
-/** R distance to the shore (m, above 0 in water), G how green the ground is, B share under trees. */
-uniform sampler2D uLandB;
 /** Repeating noise, four layers with evenly spread values. The plants read the same sheet. */
 uniform sampler2D uGrain;
 /** x: air temperature at the lowest ground, deg C; y: how far single trees are drawn, m; z: 1 while time runs. */
@@ -29,14 +30,14 @@ vec4 landAt(vec2 xz) {
   vec2 size = uBoxMax.xz - uBoxMin.xz;
   vec2 uv = (xz - uBoxMin.xz) / size;
   vec2 c = clamp(uv, 0.0, 1.0);
-  vec4 l = textureLod(uLand, c, 0.0);
+  vec4 l = textureLod(uLand, vec3(c, 0.0), 0.0);
   // Hills run out past the edge of the map; sea and plants just carry on.
   l.r *= 1.0 - smoothstep(0.0, uLandK.z, length((uv - c) * size));
   return l;
 }
 
 vec4 landBAt(vec2 xz) {
-  return textureLod(uLandB, clamp((xz - uBoxMin.xz) / (uBoxMax.xz - uBoxMin.xz), 0.0, 1.0), 0.0);
+  return textureLod(uLand, vec3(clamp((xz - uBoxMin.xz) / (uBoxMax.xz - uBoxMin.xz), 0.0, 1.0), 1.0), 0.0);
 }
 
 /** Distance to the shore, m, above 0 in water. The line itself wanders a little, as LandMap.shoreAt does. */

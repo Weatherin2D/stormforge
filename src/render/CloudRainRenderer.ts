@@ -398,6 +398,11 @@ export class CloudRainRenderer {
   /** Compass bearing of that rain, degrees. */
   private roarDeg = 0;
   private roarMs = -Infinity;
+  private readonly noLand = (() => {
+    const t = new THREE.DataArrayTexture(new Uint8Array(8), 1, 1, 2);
+    t.needsUpdate = true;
+    return t;
+  })();
   private readonly noCover = (() => {
     const t = new THREE.DataTexture(new Uint8Array(4), 1, 1);
     t.needsUpdate = true;
@@ -474,10 +479,9 @@ export class CloudRainRenderer {
         uBow: { value: 1 },
         uFreeze: { value: 99 },
         uCover: { value: this.noCover },
-        uLand: { value: this.noCover },
+        uLand: { value: this.noLand },
         uLandK: { value: new THREE.Vector4() },
         uLandN: { value: 200 },
-        uLandB: { value: this.noCover },
         uGrain: { value: this.grain },
         uClim: { value: new THREE.Vector4(MILD.tempC, TREE_REACH, 0, 0) },
         uWind: { value: this.windShown },
@@ -788,9 +792,8 @@ export class CloudRainRenderer {
       : null;
     const m = this.land;
     const u = this.presentMat.uniforms;
-    u.uLand.value = m?.texture ?? this.noCover;
+    u.uLand.value = m?.texture ?? this.noLand;
     (u.uLandK.value as THREE.Vector4).set(m ? 1 : 0, m?.top ?? 0, m?.runOut ?? 1, m?.texel ?? 1);
-    u.uLandB.value = m?.cover ?? this.noCover;
     (u.uClim.value as THREE.Vector4).x = climate.tempC;
     this.sea.setLand(m, this.spanX, this.spanZ);
     this.seaStarts = 2;
