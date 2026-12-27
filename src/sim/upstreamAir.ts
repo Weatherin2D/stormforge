@@ -34,6 +34,8 @@ const N = EDGE_COLUMNS;
 export class UpstreamAir {
   /** Largest temperature swing (K) that thermals bring in with the air. */
   thermalSwing = 0;
+  /** Mean change of the air of all edges since the start, per level. */
+  mean: { theta: Float32Array; qv: Float32Array; u: Float32Array; v: Float32Array } | null = null;
   private strips = new Map<DomainEdge, Strip>();
   private grid: Grid3D;
 
@@ -69,6 +71,9 @@ export class UpstreamAir {
   step(dt: number, mapCtx: SurfaceContext, restore: boolean): void {
     const { nz } = this.grid;
     let kick = 0;
+    const mean = {
+      theta: new Float32Array(nz), qv: new Float32Array(nz), u: new Float32Array(nz), v: new Float32Array(nz),
+    };
     for (const [edge, strip] of this.strips) {
       const f = strip.fields;
       const ctx = this.edgeContext(edge, mapCtx);
@@ -95,10 +100,12 @@ export class UpstreamAir {
           change.qv[o] = f.qv[id] - f.qv0[k];
           change.u[o] = this.grid.uCenter(f.u, i, j, k) - f.u0[k];
           change.v[o] = this.grid.vCenter(f.v, i, j, k) - f.v0[k];
+          for (const key of ["theta", "qv", "u", "v"] as const) mean[key][k] += change[key][o] / (4 * N);
         }
       }
       setBoundaryEvolution(edge, change);
     }
+    this.mean = mean;
     this.thermalSwing = Math.min(this.map.dx, this.map.dy) > THERMAL_MAX_DX ? 0 : 3 * kick;
   }
 

@@ -1451,7 +1451,8 @@ export function applySynopticFeatures(
     const yn = j / yDen;
     for (let i = 0; i < nx; i++) {
       const xn = i / xDen;
-      frontGeometry(active, xn, yn, geo);
+      // A pattern that is switched off still lists its fronts.
+      if (active.enabled !== false) frontGeometry(active, xn, yn, geo);
       backgroundWeights(active, xn, yn, weights);
       for (let k = 0; k < nz; k++) {
         const z = (k + 0.5) * dz;

@@ -9,6 +9,7 @@ import { sampleSurfaceWinds, SurfaceWindSample } from "./surfaceWinds";
 import { DrawnFront, getActiveSynoptic } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
+import { overGround } from "./groundWinds";
 import type { OverlayField } from "../render/fields";
 import {
   packRainSwath,
@@ -708,7 +709,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     const fieldsFresh = !syncable.syncFields || performance.now() - lastFieldSyncMs < 500;
     const winds =
       data.winds && (fieldsFresh || !syncable.syncFields)
-        ? sampleSurfaceWinds(shown, shownFields, undefined, data.windStride)
+        ? sampleSurfaceWinds(shown, overGround(shownFields, solver.frameVelocity()), undefined, data.windStride)
         : null;
     let swath: Uint8Array | null = null;
     if (data.wantSwath && (fieldsFresh || !syncable.syncFields)) {
@@ -742,7 +743,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       }
     }
     const probe = data.probe
-      ? sampleColumn(mapped, mappedFields, data.probe.i, data.probe.j, solver.time)
+      ? sampleColumn(mapped, overGround(mappedFields, solver.frameVelocity()), data.probe.i, data.probe.j, solver.time)
       : null;
     const section = data.section
       ? sampleSection(mapped, mappedFields, data.section)

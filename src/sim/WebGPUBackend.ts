@@ -41,6 +41,8 @@ import { advectColdWgsl, advectWarmWgsl } from "./scalarAdvectionWgsl";
 import { coldMicroWgsl } from "./coldMicroWgsl";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
 import { UpstreamAir } from "./upstreamAir";
+import { freshAirTable, freshAirWgsl } from "./freshAir";
+import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
 import { CS, NU_CAP_FRAC } from "./turbulence";
 import { sampleWindWgsl } from "./advection";
@@ -570,6 +572,10 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 0, readonly: false }, { binding: 1, readonly: false },
     { binding: 2, readonly: false }, { binding: 3, readonly: false },
   ]},
+  freshAir: { wgsl: freshAirWgsl, entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: false }, { binding: 4, readonly: false }, { binding: 5, readonly: true },
+  ]},
   openEdges: { wgsl: openEdgesWgsl(packedParams), entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: false },
@@ -758,7 +764,7 @@ export class WebGPUBackend implements SimBackend {
     warmPack: GPUBuffer; warmPackNext: GPUBuffer;
     coldPack: GPUBuffer; coldPackNext: GPUBuffer;
     colThermo: GPUBuffer; colWind: GPUBuffer;
-    edgeUV: GPUBuffer; edgeFlux: GPUBuffer; landMask: GPUBuffer;
+    edgeUV: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; landMask: GPUBuffer;
     rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
     mapBuf: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
     windReadback: GPUBuffer;
@@ -954,6 +960,7 @@ export class WebGPUBackend implements SimBackend {
       colThermo: mk(g.nz * 8, "colThermo")!,
       colWind: mk(colCount * 4, "colWind")!,
       edgeUV: mk(3 * edgeCount, "edgeUV")!,
+      freshAir: mk(8 * g.nz, "freshAir")!,
       edgeFlux: mk(4 * (g.nx + g.ny), "edgeFlux")!,
       landMask: mk(colCount, "landMask")!,
       rainAccum: mk(colCount, "rainAccum")!,
@@ -1504,7 +1511,7 @@ export class WebGPUBackend implements SimBackend {
     const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.dz);
     this.frameU = m.u;
     this.frameV = m.v;
-    this.follower.reset();
+    this.follower.reset(m);
     this.applyFrameToWinds(true);
   }
 
@@ -1933,12 +1940,11 @@ export class WebGPUBackend implements SimBackend {
     if (tog.enableRadiation && this.slowClock >= 120) {
       const slowDt = this.slowClock;
       this.slowClock = 0;
-      if (!g.wrap) {
-        this.upstream?.step(
-          slowDt, { landMask: this.edgeLand, radiation: this.radiation }, tog.enableProfileNudge,
-        );
-        this.uploadEdgeWinds(b);
-      }
+      this.upstream?.step(
+        slowDt, { landMask: this.edgeLand, radiation: this.radiation }, tog.enableProfileNudge,
+      );
+      if (g.wrap) this.writeBuffer(b.freshAir, freshAirTable(g, this.fields, this.upstream?.mean ?? null, slowDt));
+      else this.uploadEdgeWinds(b);
       flushPass();
       this.setUniforms(g, h);
       this.writeBuffer(
@@ -1958,6 +1964,11 @@ export class WebGPUBackend implements SimBackend {
       dispatch("surfaceDrag", g.nx + 1, g.ny + 1, 1, "surfaceDrag", [
         b.u, b.v, b.ground, b.colThermo,
       ], this.surfUnifBG!);
+      if (g.wrap && tog.enableProfileNudge) {
+        dispatch("freshAir", g.nx + 1, g.ny + 1, g.nz, "freshAir", [
+          b.warmPack, b.coldPack, b.w, b.u, b.v, b.freshAir,
+        ]);
+      }
       if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, "joinEdges", [b.u, b.v]);
       dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
     }
@@ -1983,7 +1994,7 @@ export class WebGPUBackend implements SimBackend {
       this.groundNorth += this.frameV * advanced;
       if (this.follower.due(this.time)) {
         const lift = this.colLift;
-        const d = this.follower.steer(this.time, g, (ij) => lift[ij], this.frameVelocity());
+        const d = this.follower.steer(this.time, g, (ij) => lift[ij], this.frameVelocity(), this.frameOffset());
         this.moveFrame(d.u, d.v);
       }
     }
@@ -2377,13 +2388,13 @@ export class WebGPUBackend implements SimBackend {
       return;
     }
     if (isPlannedProduct(id)) {
-      packPlannedProduct(id, this.grid, this.fields, out, {
+      packPlannedProduct(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
         sunFrac: this.getSolarStatus().sunFrac,
         flash: this.flashField(),
       });
       return;
     }
-    packMapProductRGBA(id, this.grid, this.fields, out);
+    packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out);
   }
 
   private flashField(): Float32Array {

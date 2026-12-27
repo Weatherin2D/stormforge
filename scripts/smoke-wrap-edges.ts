@@ -5,15 +5,18 @@
  * grow exactly like one that starts in the middle. A storm also has to leave through
  * one side and carry on from the other, and a map that follows it has to keep it near
  * the middle. Runs on the CPU, or on the GPU in Electron. Name a part (same, cross,
- * ground, tornado, follow) to run only that one.
+ * ground, tornado, track, fronts, air, follow) to run only that one.
  */
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";
 import { getToggles, setToggles } from "../src/sim/AdvancedSettings";
-import { stormOffset } from "../src/sim/stormFollow";
+import { StormFollower, findCells } from "../src/sim/stormFollow";
+import { overGround } from "../src/sim/groundWinds";
+import { sampleColumn } from "../src/sim/inspect";
 import type { SimFields } from "../src/sim/types";
-import { createFields } from "../src/sim/InitFromSounding";
+import { createFields, initFromSounding } from "../src/sim/InitFromSounding";
+import { defaultSynoptic } from "../src/sim/synoptic";
 import { TornadoSystem, findSwirls } from "../src/sim/tornado";
 import { weismanKlemp } from "./weisman-klemp";
 
@@ -128,7 +131,12 @@ async function storm(sim: Sim) {
       water += (f.rho0[k] * (f.qc[id] + f.qr[id] + f.qi[id] + f.qs[id] + f.qg[id] + f.qh[id]) * g.dx * g.dy * g.dz) / 1e9;
     }
   }
-  const at = stormOffset(g, (c) => lift[c]);
+  // The main storm nearest to the middle of the map.
+  const cells = findCells(g, (c) => lift[c]);
+  const at = cells
+    .filter((c) => c.strength >= 0.4 * cells[0].strength)
+    .map((c) => ({ x: c.x - g.xExtent / 2, y: c.y - g.yExtent / 2 }))
+    .sort((a, b) => Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y))[0];
   return { x: (at?.x ?? NaN) / 1000, y: (at?.y ?? NaN) / 1000, top, water };
 }
 
@@ -245,6 +253,127 @@ if (wanted("tornado")) {
   const leap = Math.max(...paths.flatMap((r) => r.points.slice(1).map((p, i) => Math.hypot(p.x - r.points[i].x, p.y - r.points[i].y))));
   check(inside && x > 0.5 && x < 6, `a tornado goes out one side and in through the other (${x.toFixed(1)} km from the west side)`);
   check(leap < 3000, `its path has no line across the map (longest piece ${leap.toFixed(0)} m)`);
+}
+
+if (wanted("track")) {
+  // Made-up storms with known paths, seen by the tracker alone.
+  type Made = { x: number; y: number; w: number };
+  const play = (wrap: boolean, minutes: number, storms: (t: number, map: { east: number; north: number }) => Made[]) => {
+    const n = 64;
+    const g = new Grid3D({ nx: n, ny: n, nz: 4, zTop: 12000, xExtent: n * 1000, yExtent: n * 1000, wrap });
+    const follower = new StormFollower();
+    const frame = { u: 8, v: 4 };
+    const gone = { east: 0, north: 0 };
+    let far = 0;
+    let jerk = 0;
+    follower.due(0);
+    for (let t = 20; t <= minutes * 60; t += 20) {
+      gone.east += frame.u * 20;
+      gone.north += frame.v * 20;
+      const made = storms(t, gone);
+      const lift = new Float32Array(n * n);
+      const near = (d: number) => (wrap ? d - n * 1000 * Math.round(d / (n * 1000)) : d);
+      for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+          for (const s of made) {
+            const dx = near((i + 0.5) * 1000 + gone.east - s.x);
+            const dy = near((j + 0.5) * 1000 + gone.north - s.y);
+            lift[i + n * j] = Math.max(lift[i + n * j], s.w * Math.exp(-(dx * dx + dy * dy) / 4e6));
+          }
+        }
+      }
+      if (!follower.due(t)) continue;
+      const d = follower.steer(t, g, (c) => lift[c], frame, gone);
+      frame.u += d.u;
+      frame.v += d.v;
+      jerk = Math.max(jerk, Math.hypot(d.u, d.v));
+      if (t > 2400) {
+        far = Math.max(far, Math.hypot(near(made[0].x - gone.east - 32000), near(made[0].y - gone.north - 32000)));
+      }
+    }
+    return { far: far / 1000, jerk, u: frame.u, v: frame.v };
+  };
+  const main = (t: number): Made => ({ x: 26000 + 14 * t, y: 30000 + 3 * t, w: 30 + 8 * Math.sin(t / 90) });
+  for (const wrap of [false, true]) {
+    const name = wrap ? "wrapped map" : "open map";
+    const one = play(wrap, 90, (t) => [main(t)]);
+    check(one.far < 2 && Math.hypot(one.u - 14, one.v - 3) < 1, `${name}: a lone storm is held in the middle (${one.far.toFixed(1)} km off)`);
+    const busy = play(wrap, 90, (t, map) => [
+      main(t),
+      // New updrafts that pop up all round, and are stronger for a few minutes.
+      ...[0, 1, 2, 3, 4].map((q) => ({
+        x: map.east + 32000 + 20000 * Math.cos(q * 2.1 + Math.floor(t / 420) * 1.3),
+        y: map.north + 32000 + 20000 * Math.sin(q * 2.1 + Math.floor(t / 420) * 1.3),
+        w: t % 420 < 300 ? 36 : 0,
+      })),
+    ]);
+    check(busy.far < 3, `${name}: updrafts that come and go elsewhere do not pull the map away (${busy.far.toFixed(1)} km off)`);
+    const split = play(wrap, 90, (t) => [
+      { ...main(t), y: 30000 + 3 * t - 3 * Math.max(0, t - 1500) },
+      ...(t > 1500 ? [{ x: 26000 + 14 * t, y: 30000 + 3 * t + 8 * (t - 1500), w: 22 }] : []),
+    ]);
+    check(split.far < 4, `${name}: after a split the map goes with the stronger half (${split.far.toFixed(1)} km off)`);
+    const lull = play(wrap, 90, (t) => [{ ...main(t), w: t % 1200 < 240 ? 3 : 30 }]);
+    check(lull.far < 2, `${name}: a lull of four minutes does not lose the storm (${lull.far.toFixed(1)} km off)`);
+    const gone = play(wrap, 120, (t) => (t < 2000
+      ? [{ x: 40000 + 9 * t, y: 24000 + 6 * t, w: 20 }, main(t)]
+      : [{ x: 40000 + 9 * t, y: 24000 + 6 * t, w: 20 }]).map((s) => s));
+    check(Math.hypot(gone.u - 9, gone.v - 6) < 1, `${name}: when its storm dies the map takes the other one`);
+    const jerk = Math.max(one.jerk, busy.jerk, split.jerk, lull.jerk, gone.jerk);
+    check(jerk <= 0.51, `${name}: the map changes speed gently (at most ${jerk.toFixed(2)} m/s at once)`);
+  }
+}
+
+if (wanted("fronts")) {
+  // A wrapped run keeps its drawn fronts in the setup but switches them off. None of
+  // them may be left in the starting air.
+  const grid = new Grid3D({ nx: 24, ny: 24, nz: 20, zTop: 12000, xExtent: 48000, yExtent: 48000, wrap: true });
+  const f = createFields(grid);
+  initFromSounding(grid, weismanKlemp(12000, 0), f, { bubbleStrength: 0, synoptic: { ...defaultSynoptic(), enabled: false } });
+  let apart = 0;
+  for (let c = 0; c < grid.n; c++) {
+    const k = Math.floor(c / 576);
+    apart = Math.max(apart, Math.abs(f.theta[c] - f.theta0[k]), 1000 * Math.abs(f.qv[c] - f.qv0[k]));
+  }
+  check(apart < 1e-3, `fronts that are switched off leave no trace in the starting air (${apart.toFixed(3)} K or g/kg)`);
+}
+
+if (wanted("air")) {
+  // Two hours of storms. Air away from them has to stay like the sounding it came from,
+  // and a sounding must show the wind over the ground however the map moves.
+  // The surroundings run with the sun and the ground, which other parts switch off.
+  setToggles({ enableRadiation: true });
+  const n = 40;
+  const sim = await start(n, true, 4);
+  const g = sim.grid;
+  const wind = (f: SimFields) => {
+    const s = sampleColumn(g, overGround(f, sim.frameVelocity()), 2, 2, 0)!;
+    return Array.from({ length: g.nz }, (_, k) => [s.levels[6 * k + 4], s.levels[6 * k + 5]]);
+  };
+  const still = wind(await read(sim));
+  sim.setFollowStorm(true);
+  const moving = wind(await read(sim));
+  const off = Math.max(...still.map((w, k) => Math.hypot(w[0] - moving[k][0], w[1] - moving[k][1])));
+  const speed = Math.hypot(sim.frameVelocity().u, sim.frameVelocity().v);
+  check(speed > 5 && off < 0.01, `a sounding shows the same wind on a map that moves at ${speed.toFixed(0)} m/s (${off.toFixed(3)} m/s apart)`);
+  while (sim.time < 120 * 60) await sim.step(8);
+  const f = overGround(await read(sim), sim.frameVelocity());
+  const middle = (at: (c: number) => number) => {
+    const a = Float64Array.from({ length: n * n }, (_, c) => at(c)).sort();
+    return a[a.length >> 1];
+  };
+  const shape: string[] = [];
+  let warm = 0;
+  let dry = 0;
+  let blown = 0;
+  for (let k = 0; k < g.nz && (k + 0.5) * g.dz < 12000; k++) {
+    if (k % 3 === 0) shape.push((middle((c) => f.theta[c + n * n * k]) - f.theta0[k]).toFixed(1));
+    warm = Math.max(warm, Math.abs(middle((c) => f.theta[c + n * n * k]) - f.theta0[k]));
+    dry = Math.max(dry, Math.abs(middle((c) => f.qv[c + n * n * k]) - f.qv0[k]) * 1000);
+    blown = Math.max(blown, Math.abs(middle((c) => g.uCenter(f.u, c % n, Math.floor(c / n), k)) - f.u0[k]));
+  }
+  console.log(`     after two hours: ${warm.toFixed(1)} K, ${dry.toFixed(1)} g/kg, ${blown.toFixed(1)} m/s from the start (warmer by ${shape.join(" ")} K upwards)`);
+  check(warm < 4 && dry < 3 && blown < 5, "the air of a wrapped map stays like its sounding");
 }
 
 if (wanted("follow")) {

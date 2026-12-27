@@ -75,6 +75,8 @@ import { stepSlowColumnPhysics } from "./boundaryLayer";
 import { inflowThermals, openEdges } from "./openEdges";
 import { restoreProfile } from "./profileRestore";
 import { UpstreamAir } from "./upstreamAir";
+import { exchangeAir, freshAirTable } from "./freshAir";
+import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
 import { stirThermals } from "./thermals";
 import {
@@ -421,6 +423,7 @@ export class FluidSolver implements SimBackend {
       this.applyFrameToWinds(false);
       this.frameU = 0;
       this.frameV = 0;
+      if (this.child) this.child.frameU = this.child.frameV = 0;
       this.followStorm = false;
     }
   }
@@ -430,7 +433,7 @@ export class FluidSolver implements SimBackend {
     const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.dz);
     this.frameU = m.u;
     this.frameV = m.v;
-    this.follower.reset();
+    this.follower.reset(m);
     this.applyFrameToWinds(true);
   }
 
@@ -453,13 +456,13 @@ export class FluidSolver implements SimBackend {
       const base = k * nxny;
       for (let ij = 0; ij < nxny; ij++) if (w[base + ij] > lift[ij]) lift[ij] = w[base + ij];
     }
-    const d = this.follower.steer(this.time, this.grid, (ij) => lift[ij], this.frameVelocity());
+    const d = this.follower.steer(this.time, this.grid, (ij) => lift[ij], this.frameVelocity(), this.frameOffset());
     this.moveFrame(d.u, d.v);
   }
 
   /** Speed of the map over the ground, m/s. */
   frameVelocity(): { u: number; v: number } {
-    return this.followStorm ? { u: this.frameU, v: this.frameV } : { u: 0, v: 0 };
+    return { u: this.frameU, v: this.frameV };
   }
 
   getFollowStorm(): boolean {
@@ -497,7 +500,10 @@ export class FluidSolver implements SimBackend {
     for (let i = 0; i < f.u.length; i++) f.u[i] += du;
     for (let i = 0; i < f.v.length; i++) f.v[i] += dv;
     shiftBalancedWind(f, du, dv);
-    this.child?.shiftWinds(du, dv);
+    if (!this.child) return;
+    this.child.shiftWinds(du, dv);
+    this.child.frameU = this.frameU;
+    this.child.frameV = this.frameV;
   }
 
   /**
@@ -735,7 +741,11 @@ export class FluidSolver implements SimBackend {
             ctx,
             this.ground,
           );
-          if (!this.grid.wrap) this.upstream?.step(slowDt, ctx, tog.enableProfileNudge);
+          this.upstream?.step(slowDt, ctx, tog.enableProfileNudge);
+          if (this.grid.wrap && !this.nestChild && tog.enableProfileNudge) {
+            const table = freshAirTable(this.grid, this.fields, this.upstream?.mean ?? null, slowDt);
+            exchangeAir(this.grid, this.fields, table, this.openK);
+          }
           if (!isHydrostatic) {
             stirThermals(
               this.grid, this.fields, slowDt, this.ground.sh, this.ground.zi,
@@ -3069,13 +3079,13 @@ export class FluidSolver implements SimBackend {
       return;
     }
     if (isPlannedProduct(id)) {
-      packPlannedProduct(id, this.grid, this.fields, out, {
+      packPlannedProduct(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
         sunFrac: this.getSolarStatus().sunFrac,
         flash: this.flash,
       });
       return;
     }
-    packMapProductRGBA(id, this.grid, this.fields, out);
+    packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out);
   }
 
   cloudRainStats(): { cloudMax: number; rainMax: number; cloudMass: number } {
