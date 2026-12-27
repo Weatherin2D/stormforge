@@ -1,3 +1,5 @@
+import { TORNADO_GLSL, WALL_CLOUD_GLSL } from "./tornadoShader";
+
 /**
  * Fullscreen cloud & rain-shaft raymarcher, ported from the
  * "Cloud & Rain Shaft Renderer" demo (the version after Renderer13).
@@ -47,7 +49,8 @@ void main() {
 }
 `;
 
-export const shaftFragmentShader = /* glsl */ `
+/** Everything but main(): shared by the cloud march and the tornado pass. */
+const SHAFT_LIB = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
 precision highp sampler2D;
@@ -577,6 +580,15 @@ vec3 flashLightAt(vec3 p) {
   return fl;
 }
 
+${WALL_CLOUD_GLSL}`;
+
+export const tornadoFragmentShader = SHAFT_LIB + TORNADO_GLSL;
+
+export const shaftFragmentShader = SHAFT_LIB + /* glsl */ `
+/** The tornado pass: light and see-through share, and distance in metres. */
+uniform sampler2D uTorTex;
+uniform sampler2D uTorDist;
+
 void main() {
   float U = max(uUnit, 1.0);
   float G = clamp(uGreen, 0.0, 1.0);
@@ -751,8 +763,25 @@ void main() {
     // Cloudy rays take half steps, so they get half as many again.
     int maxI = uSteps + uSteps / 2;
 
+    vec4 torC = vec4(0.0, 0.0, 0.0, 1.0);
+    float torD = 1e9;
+    if (uTorN > 0) {
+      torC = texelFetch(uTorTex, ivec2(gl_FragCoord.xy), 0);
+      torD = texelFetch(uTorDist, ivec2(gl_FragCoord.xy), 0).r;
+    }
+
     for (int i = 0; i < 240; i++) {
       if (i >= maxI || t > te) break;
+      if (t >= torD) {
+        // The tornado stands between the last sample and this one.
+        col += T * torC.rgb;
+        float tw = T * (1.0 - torC.a);
+        hw += tw;
+        ht += tw * torD;
+        hy += tw * max(ro.y + rd.y * torD - uBoxMin.y, 0.0) / U;
+        T *= torC.a;
+        torD = 1e9;
+      }
       vec3 p = ro + rd * t;
       for (int k = 0; k < 4; k++) {
         if (t < boltDepth[k]) boltT[k] = T;
@@ -761,7 +790,8 @@ void main() {
       // Air light fades with distance so wide domains do not wash out.
       vec3 air = vec3(0.0);
       if (uSun.y > -0.1) air = airC * exp(-lightVol(uvp).x - t / U * 0.03) * vis(p.y);
-      if (emp && dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.002) {
+      float wall = uTorN > 0 ? torWall(toLocal(p)) * uDens : 0.0;
+      if (emp && wall <= 0.0 && dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.002) {
         // Empty block: skip ahead.
         col += T * air * (hop / U);
         tPrev = t;
@@ -772,10 +802,10 @@ void main() {
       float c, r;
       dens(p, true, c, r);
       // Extinctions below are per storm unit.
-      float sc = c * SC * uDens;
+      float sc = c * SC * uDens + wall;
       float sr = r * SR;
       float ext = sc + sr;
-      if (emp && ext > 0.12 && T > 0.85 && tPrev >= 0.0) {
+      if (emp && wall <= 0.0 && ext > 0.12 && T > 0.85 && tPrev >= 0.0) {
         // Entering a cloud: bisect back to where it starts, for crisp silhouettes.
         float lo = tPrev;
         float hi = t;
@@ -869,6 +899,14 @@ void main() {
       emp = ext <= 0.002;
       tPrev = t;
       t += dts;
+    }
+    if (torD < 1e8) {
+      col += T * torC.rgb;
+      float tw = T * (1.0 - torC.a);
+      hw += tw;
+      ht += tw * torD;
+      hy += tw * max(ro.y + rd.y * torD - uBoxMin.y, 0.0) / U;
+      T *= torC.a;
     }
   }
 

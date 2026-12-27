@@ -60,8 +60,8 @@ export class LocalWeather {
   /** The renderer's density / rain look scales, applied to sound-path optical depths. */
   dens = 1;
   rain = 1;
-  /** Largest stone shown, cm (stones scale up to this with the hail amount). */
-  hailMaxCm = 5;
+  /** Largest stone the storm drops on each column, mm (south row first). */
+  private hailMap: { nx: number; ny: number; mm: Float32Array } | null = null;
 
   /** Height of 0 deg C above the ground, m; snow only falls above it and a little way below. */
   freezeM = 1e9;
@@ -70,6 +70,27 @@ export class LocalWeather {
     this.spanX = Math.max(1, spanX);
     this.spanZ = Math.max(1, spanZ);
     this.height = Math.max(1, height);
+  }
+
+  setHail(map: { nx: number; ny: number; mm: Float32Array } | null): void {
+    this.hailMap = map && map.mm.length >= map.nx * map.ny ? map : null;
+  }
+
+  /** Largest stone at x, z in cm. Recorded runs have no size map, so the hail amount stands in. */
+  private hailCm(x: number, z: number, amount: number): number {
+    const m = this.hailMap;
+    if (!m) return 0.6 + 4.4 * Math.pow(amount, 1.2);
+    const fi = clamp((x / this.spanX + 0.5) * m.nx - 0.5, 0, m.nx - 1);
+    const fj = clamp((0.5 - z / this.spanZ) * m.ny - 0.5, 0, m.ny - 1);
+    const i = Math.min(m.nx - 2, Math.floor(fi));
+    const j = Math.min(m.ny - 2, Math.floor(fj));
+    const u = fi - i;
+    const v = fj - j;
+    const at = (a: number, b: number) => m.mm[a + b * m.nx];
+    const mm =
+      (at(i, j) * (1 - u) + at(i + 1, j) * u) * (1 - v) +
+      (at(i, j + 1) * (1 - u) + at(i + 1, j + 1) * u) * v;
+    return Math.max(0.5, mm / 10);
   }
 
   setPack(data: Uint8Array | null, nx: number, nUp: number, nz: number): void {
@@ -172,7 +193,7 @@ export class LocalWeather {
       rate,
       vis: Math.max(lvRate, lvSeen),
       hs,
-      hail: hs > 0 ? 0.6 + (this.hailMaxCm - 0.6) * Math.pow(ha, 1.2) : 0,
+      hail: hs > 0 ? this.hailCm(x, z, ha) : 0,
       prox: ss(0.012, 0.15, ha),
       snow,
     };

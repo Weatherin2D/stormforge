@@ -127,8 +127,8 @@ export interface AdvancedValues {
   rainSize: number;
   snowSize: number;
   precipStreak: number;
-  /** Largest hailstone shown, cm (the sim's hail amount scales stones up to this). */
-  hailMaxCm: number;
+  /** Largest hailstone allowed, cm. The storm's updraft sets the size below this. */
+  hailLimitCm: number;
 
   // —— Microphysics (warm + cold rates) ——
   condRate: number;
@@ -198,6 +198,8 @@ export interface AdvancedValues {
   frontForce: number;
   followStormGain: number;
   coldPoolStrength: number;
+  /** Share of a storm's low-level spin a tornado can use. 1 is realistic. */
+  tornadoStrength: number;
   /** Nest box size when auto-spawned (fraction of parent domain). */
   nestAutoFrac: number;
   /** Mild per-run land heating mottling (±amp). 0 = perfectly uniform. */
@@ -300,6 +302,8 @@ export interface AdvancedToggles {
   enableColdPool: boolean;
   enableFollowStormGain: boolean;
   enableBubbleScale: boolean;
+  /** Rotating storms make tornadoes. */
+  enableTornadoes: boolean;
   /** Recenter the nest on the storm centroid (EMA). */
   enableNestFollow: boolean;
   /** Spawn a default nest when convection appears and none was drawn. */
@@ -394,7 +398,7 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "rainSize", category: "precip", label: "Rain size", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "snowSize", category: "precip", label: "Snow size", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "precipStreak", category: "precip", label: "Streak length", min: 0.4, max: 2.5, step: 0.05, default: 1, decimals: 2 },
-  { id: "hailMaxCm", category: "precip", label: "Max hail size", min: 1, max: 8, step: 0.5, default: 5, unit: " cm", decimals: 1 },
+  { id: "hailLimitCm", category: "precip", label: "Hail size limit", min: 1, max: 20, step: 0.5, default: 20, unit: " cm", decimals: 1 },
   // Microphysics
   { id: "condRate", category: "microphysics", label: "Condensation", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "autocRate", category: "microphysics", label: "Autoconversion", min: 0.2, max: 3, step: 0.05, default: 1, decimals: 2 },
@@ -462,6 +466,7 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "frontForce", category: "storm", label: "Front force", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "followStormGain", category: "storm", label: "Follow-storm gain", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "coldPoolStrength", category: "storm", label: "Cold-pool strength", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
+  { id: "tornadoStrength", category: "storm", label: "Tornado strength", min: 0.3, max: 3, step: 0.05, default: 1, decimals: 2 },
   { id: "nestAutoFrac", category: "storm", label: "Auto-nest size", min: 0.18, max: 0.4, step: 0.02, default: 0.28, decimals: 2 },
 ];
 
@@ -539,6 +544,7 @@ export const TOGGLE_DEFS: ToggleDef[] = [
   { id: "enableColdPool", category: "storm", label: "Cold-pool loading", default: true },
   { id: "enableFollowStormGain", category: "storm", label: "Follow-storm gain", default: true },
   { id: "enableBubbleScale", category: "storm", label: "Bubble strength scale", default: true },
+  { id: "enableTornadoes", category: "storm", label: "Tornadoes", default: true, hint: "Rotating storms make tornadoes where they also spin near the ground." },
   { id: "enableNestFollow", category: "storm", label: "Follow storm (nest)", default: true },
   { id: "enableNestAutoSpawn", category: "storm", label: "Auto-spawn nest", default: false },
 ];

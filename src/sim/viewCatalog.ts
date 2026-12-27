@@ -1020,13 +1020,13 @@ export const VIEW_CATALOG: CatalogView[] = [
   V(S7, "radar", "hail-size", "Hail size", "derived", "surface", "surface", "mm", {
     productId: "hailsize",
     core: true,
-    definition: "Estimated hailstone diameter.",
-    formula: "D_max from the inverse exponential hail size distribution, column maximum",
-    assumptions: "Bulk single-moment hail with an assumed intercept; not a measured size distribution.",
+    definition: "Largest hailstone the storm can drop on each spot.",
+    formula: "dD/dt = E·LWC·v(D) / 2ρ, until D is too heavy for the updraft or the stone leaves it, less melting below 0 °C",
+    assumptions: "One stone is grown in each updraft of 8 m/s or more. It gets up to 40 minutes in a strongly rotating storm and 15 in an ordinary one. The size falls off away from the main hail core.",
   }),
   V(S7, "radar", "hail-max", "Maximum hail size", "derived", "column", "column", "mm", {
     definition: "Largest hail size in the column or storm.",
-    assumptions: "Same column-max hail diameter as the hail-size product.",
+    assumptions: "Same as the hail-size product.",
   }),
   V(S7, "radar", "hail-concentration", "Hail concentration", "derived", "column", "column", "m⁻³", {
     definition: "Number concentration of hail particles.",
@@ -1307,16 +1307,16 @@ export const VIEW_CATALOG: CatalogView[] = [
     assumptions: "Not implemented.",
   }),
   V(S9, "storm", "tornado-vortex", "Tornado-vortex detection", "derived", "surface", "surface", "—", {
-    definition: "Detected low-level vortex signature.",
-    assumptions: "Not implemented; requires a vortex-detection algorithm.",
+    definition: "Tornadoes and funnels over the rotation of the lowest kilometre.",
+    assumptions: "A tornado is smaller than a grid cell. It is worked out from the spin, inflow and updraft the storm has near the ground.",
   }),
   V(S9, "storm", "mesocyclone", "Mesocyclone strength", "derived", "0–3 km", "profile", "10⁻⁴ s⁻¹", {
     definition: "Strength of a detected mesocyclone.",
     assumptions: "Not implemented.",
   }),
   V(S9, "storm", "rotation-tracks", "Rotation tracks", "derived", "time", "time", "—", {
-    definition: "Track history of rotation maxima.",
-    assumptions: "Not implemented.",
+    definition: "Where tornadoes have been on the ground, over the rotation now.",
+    assumptions: "Lines are coloured by the enhanced Fujita class of the wind at each point.",
   }),
   V(S9, "storm", "uh25", "Updraft helicity", "derived", "2–5 km", "column", "m²/s²", {
     productId: "uh25",
@@ -1325,9 +1325,12 @@ export const VIEW_CATALOG: CatalogView[] = [
     assumptions: "Storm-scale diagnostic from resolved motion; no sub-grid rotation. Not a tornado detection.",
     aliases: "updraft helicity rotation supercell",
   }),
-  V(S9, "storm", "low-level-rotation", "Low-level rotation", "derived", "0–3 km", "slice", "10⁻⁴ s⁻¹", {
-    definition: "Vertical vorticity in the low levels.",
-    assumptions: "Not implemented as a separate product; the surface vorticity map is available.",
+  V(S9, "storm", "low-level-rotation", "Low-level rotation", "derived", "0–1 km", "slice", "10⁻³ s⁻¹", {
+    productId: "rotlow",
+    definition: "Mean vertical vorticity of the lowest kilometre. Red turns anticlockwise.",
+    formula: "ζ = ∂v/∂x − ∂u/∂y, averaged over 0–1 km",
+    assumptions: "Rotation the grid resolves. Tornadoes are drawn on top.",
+    aliases: "tornado rotation vorticity spin",
   }),
   V(S9, "storm", "cold-pool", "Cold-pool strength", "derived", "surface", "surface", "K", {
     definition: "Temperature deficit of a downdraft cold pool.",
@@ -1735,25 +1738,20 @@ const PLANNED_PROMOTIONS: Record<
     formula: "Speed field under optional wind arrows.",
     assumptions: "Streamline tracing not drawn; wind overlay + speed used.",
   },
-  "low-level-rotation": {
-    productId: "uh25",
-    formula: "2–5 km updraft helicity.",
-    assumptions: "UH as low-level/mesocyclone rotation proxy.",
-  },
   mesocyclone: {
     productId: "uh25",
     formula: "2–5 km updraft helicity.",
     assumptions: "MDA objects not tracked; UH is the rotation diagnostic.",
   },
   "tornado-vortex": {
-    productId: "uh25",
-    formula: "2–5 km updraft helicity.",
-    assumptions: "Tornado-scale vortices are below grid scale; UH is a proxy.",
+    productId: "rotlow",
+    formula: "Wind = spin of the inflow / core radius.",
+    assumptions: "A tornado is smaller than a grid cell. It is worked out from the spin, inflow and updraft the storm has near the ground.",
   },
   "rotation-tracks": {
-    productId: "uh25",
-    formula: "Live UH field.",
-    assumptions: "No track buffer; shows current rotation.",
+    productId: "rotlow",
+    formula: "Tornado paths over the ground, on the 0–1 km rotation now.",
+    assumptions: "Lines are coloured by the enhanced Fujita class of the wind at each point.",
   },
   "storm-relative-inflow": {
     productId: "srw",

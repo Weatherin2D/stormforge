@@ -553,6 +553,15 @@ function halton(i: number, b: number): number {
   return r;
 }
 
+/** Light and see-through share of the tornadoes, and their distance in metres. */
+export function tornadoTarget(): THREE.WebGLRenderTarget {
+  const target = colorTarget(THREE.HalfFloatType, 2);
+  // Half floats stop at 65 km; distances run further than that.
+  target.textures[1].type = THREE.FloatType;
+  target.textures[1].minFilter = target.textures[1].magFilter = THREE.NearestFilter;
+  return target;
+}
+
 function colorTarget(type: THREE.TextureDataType = THREE.UnsignedByteType, count = 1): THREE.WebGLRenderTarget {
   return new THREE.WebGLRenderTarget(4, 4, {
     type,
