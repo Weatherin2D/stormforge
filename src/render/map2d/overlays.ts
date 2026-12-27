@@ -3,6 +3,7 @@ import type { LightningKind } from "../../sim/FluidSolver";
 import type { SurfaceWindSample } from "../../sim/surfaceWinds";
 import { DrawnFront, FRONT_COLORS } from "../../sim/synoptic";
 import { niceStep } from "./contours";
+import type { ScanVortex, Signature } from "./radarScan";
 
 /** The map rectangle on the canvas, after zoom and pan. */
 export interface MapBox {
@@ -444,6 +445,8 @@ export interface TornadoOverlay {
     points: { t: number; x: number; y: number; ef: number; w: number }[];
   }[];
   now: { x: number; y: number; ef: number; onGround: boolean; spin: 1 | -1 }[];
+  /** Their wind where the radar looks. */
+  radar?: ScanVortex[];
 }
 
 /** A curved arrow that turns the way the tornado does, seen from above (north is up). */
@@ -474,6 +477,8 @@ export function drawTornadoes(
   overlay: TornadoOverlay,
   until: number | null,
   right: number,
+  /** Thin paths and small marks, so that the map under them stays visible. */
+  slim = false,
 ): void {
   const marks = until === null ? [...overlay.now] : [];
   /** Where each path starts and stops, with its time. */
@@ -489,7 +494,7 @@ export function drawTornadoes(
     for (const pass of [0, 1, 2]) {
       for (let n = 0; n < px.length; n++) {
         const [ax, ay] = px[Math.max(0, n - 1)];
-        const wide = Math.max(3, pts[n].w * scale);
+        const wide = slim ? 2 : Math.max(3, pts[n].w * scale);
         if (pass === 2 && wide < 7) break;
         ctx.lineWidth = pass === 0 ? wide + 2.5 : pass === 1 ? wide : 1.5;
         ctx.strokeStyle = pass === 1 ? EF_COLORS[Math.max(0, pts[n].ef)] : HALO;
@@ -528,8 +533,10 @@ export function drawTornadoes(
   }
   ctx.font = "600 12px Segoe UI, sans-serif";
   for (const m of marks) {
-    const [x, y] = toPx(m.x, 1 - m.y);
-    const s = m.onGround ? 8 : 6;
+    const [x, py] = toPx(m.x, 1 - m.y);
+    const s = m.onGround && !slim ? 8 : 6;
+    // Above the pair of winds, not on it.
+    const y = slim ? py - 14 : py;
     ctx.beginPath();
     ctx.moveTo(x - s, y - s * 1.6);
     ctx.lineTo(x + s, y - s * 1.6);
@@ -550,6 +557,36 @@ export function drawTornadoes(
     const at = x + s + 5 + wide > right ? x - s - 5 - wide : x + s + 5;
     spinArrow(ctx, at + 6, y - s, m.spin);
     haloText(ctx, label, at + 16, y - s);
+  }
+  ctx.restore();
+}
+
+/** Tornado vortex signatures the radar found: a ring round the pair and the jump in wind across it. */
+export function drawSignatures(
+  ctx: CanvasRenderingContext2D,
+  toPx: (x: number, y: number) => [number, number],
+  found: Signature[],
+  left: number,
+): void {
+  ctx.save();
+  ctx.font = "600 12px Segoe UI, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  const km = Math.abs(toPx(1, 0)[0] - toPx(0, 0)[0]);
+  for (const s of found) {
+    const [x, y] = toPx(s.x, 1 - s.y);
+    const r = Math.max(9, km * 0.012);
+    for (const [colour, w] of [[HALO, 4.5], [INK, 1.8]] as const) {
+      ctx.strokeStyle = colour;
+      ctx.lineWidth = w;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, 2 * Math.PI);
+      ctx.stroke();
+    }
+    const label = `TVS ${Math.round(s.shear)} m/s`;
+    const wide = ctx.measureText(label).width;
+    // On the left, because a tornado's own label is on the right of it.
+    haloText(ctx, label, x - r - 4 - wide < left ? x + r + 4 : x - r - 4 - wide, y - 0.7 * r);
   }
   ctx.restore();
 }

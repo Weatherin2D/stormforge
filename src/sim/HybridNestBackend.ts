@@ -13,6 +13,7 @@ import type { LightningStrike } from "./FluidSolver";
 import { FluidSolver } from "./FluidSolver";
 import { WebGPUBackend } from "./WebGPUBackend";
 import type { SynopticSetup } from "./synoptic";
+import type { TornadoState } from "./tornado";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
 import { setupNeedsCpu, type SurfaceSpec } from "./surface";
 
@@ -180,6 +181,12 @@ export class HybridNestBackend implements SimBackend {
 
   frameVelocity(): { u: number; v: number } {
     return this.gpu.frameVelocity();
+  }
+
+  setVortices(list: TornadoState[]): void {
+    const nested = !!this.host.getNestRect();
+    this.gpu.setVortices(nested ? [] : list);
+    this.host.setVortices(nested ? list : []);
   }
 
   async step(dt: number): Promise<void> {
