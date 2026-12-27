@@ -15,8 +15,6 @@ import {
   packColdPoolMap,
   packFieldVolume,
   packGroundCover,
-  findVortexColumn,
-  packVortexLevels,
 } from "./fieldPack";
 import {
   sampleColumn,
@@ -33,6 +31,9 @@ import {
 } from "./WebGPUBackend";
 import { HybridNestBackend } from "./HybridNestBackend";
 import { runBatch } from "./BatchRunner";
+import { setAdvanced, setToggles } from "./AdvancedSettings";
+import { largestHail } from "./hailSize";
+import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
 
 /** Live physics: WebGPU on flat storm-scale, else CPU FluidSolver. */
 type LiveSolver = SimBackend;
@@ -62,7 +63,6 @@ interface ViewMsg {
   wantSwath?: boolean;
   wantColdPool?: boolean;
   fieldMode?: OverlayField;
-  wantVortex?: boolean;
   probe?: ProbeRequest | null;
   section?: SectionRequest | null;
   mapDomain?: "parent" | "nest";
@@ -135,6 +135,48 @@ function asLive(s: LiveSolver): {
   };
 }
 
+const tornadoes = new TornadoSystem();
+/** The field copy and storm time the tornadoes were last checked against. */
+let watchedSync = -1;
+let watchedTime = -Infinity;
+let hail: { nx: number; ny: number; mm: Float32Array } | null = null;
+
+function clearStormWatch(): void {
+  tornadoes.clear(solver?.time ?? 0);
+  watchedSync = -1;
+  watchedTime = -Infinity;
+  hail = null;
+}
+
+function shownFrame(s: LiveSolver): MapFrame {
+  const nest = asLive(s).getNestInfo();
+  const ground = s.frameOffset();
+  return {
+    east: nest ? Math.min(nest.x0, nest.x1) * s.grid.xExtent : 0,
+    north: nest ? Math.min(nest.y0, nest.y1) * s.grid.yExtent : 0,
+    groundEast: ground.east,
+    groundNorth: ground.north,
+  };
+}
+
+/** Look for tornadoes and size the hail, once for every new copy of the fields. */
+function watchStorms(wantHail: boolean): void {
+  if (!solver) return;
+  const onGpu = !!(solver as LiveSolver & { syncFields?: unknown }).syncFields;
+  const elapsed = Math.abs(solver.time - watchedTime);
+  if (onGpu ? lastFieldSyncMs === watchedSync : elapsed < 10) return;
+  watchedSync = lastFieldSyncMs;
+  watchedTime = solver.time;
+  const grid = solver.displayGrid;
+  const fields = asLive(solver).displayFields;
+  const spin = updraftHelicity(grid, fields);
+  tornadoes.observe(grid, fields, solver.time, spin, shownFrame(solver), {
+    x: solver.grid.xExtent,
+    y: solver.grid.yExtent,
+  });
+  if (wantHail) hail = { nx: grid.nx, ny: grid.ny, mm: largestHail(grid, fields, spin) };
+}
+
 function publish(extra: {
   volume: Uint8Array | null;
   map: Uint8Array | null;
@@ -145,7 +187,6 @@ function publish(extra: {
   coldPool?: Uint8Array | null;
   field?: Uint8Array | null;
   fieldMode?: OverlayField | null;
-  vortex?: Float32Array | null;
   ground?: Uint8Array | null;
   probe?: ColumnProbe | null;
   section?: SectionImage | null;
@@ -166,11 +207,11 @@ function publish(extra: {
   if (extra.swath) transfers.push(extra.swath.buffer);
   if (extra.coldPool) transfers.push(extra.coldPool.buffer);
   if (extra.field) transfers.push(extra.field.buffer);
-  if (extra.vortex) transfers.push(extra.vortex.buffer);
   if (extra.ground) transfers.push(extra.ground.buffer);
   if (extra.probe) transfers.push(extra.probe.levels.buffer);
   if (extra.section) transfers.push(extra.section.rgba.buffer);
   const fo = solver.frameOffset();
+  tornadoes.advance(solver.time);
   const payload = {
     type: "state" as const,
     time: solver.time,
@@ -193,7 +234,8 @@ function publish(extra: {
     coldPool: extra.coldPool ?? null,
     field: extra.field ?? null,
     fieldMode: extra.fieldMode ?? null,
-    vortex: extra.vortex ?? null,
+    tornadoes: tornadoes.report(),
+    hail: extra.volume ? hail : null,
     ground: extra.ground ?? null,
     frameEast: fo.east,
     frameNorth: fo.north,
@@ -388,6 +430,8 @@ async function handleMessage(msg: unknown): Promise<void> {
       }
     | { type: "reset"; sounding: SoundingLevel[]; opts: InitOptions }
     | { type: "bubble"; strength: number }
+    | { type: "tornado"; wind: number }
+    | { type: "stormSettings"; tornadoStrength: number; hailLimitCm: number; enableTornadoes: boolean }
     | { type: "radiation"; radiation: Partial<RadiationOptions> }
     | { type: "clock"; paused: boolean }
     | { type: "ltgPause"; paused: boolean }
@@ -404,11 +448,17 @@ async function handleMessage(msg: unknown): Promise<void> {
       }
     | { type: "batchCancel" };
 
+  if (data.type === "stormSettings") {
+    setAdvanced({ tornadoStrength: data.tornadoStrength, hailLimitCm: data.hailLimitCm });
+    setToggles({ enableTornadoes: data.enableTornadoes });
+    return;
+  }
   if (data.type === "rebuild") {
     try {
       const grid = new Grid3D(data.grid);
       const hydro = data.hydrostatic ?? "auto";
       solver = await buildSolver(grid, data.sounding, data.opts, hydro);
+      clearStormWatch();
       solver.setRadiation(data.radiation);
       solver.clockPaused = data.clockPaused;
       solver.hydrostatic = hydro;
@@ -455,12 +505,21 @@ async function handleMessage(msg: unknown): Promise<void> {
   if (data.type === "reset") {
     if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.reset(data.sounding, data.opts);
+    clearStormWatch();
     publish({ volume: null, map: null, mapId: null, winds: null, strikes: [] });
     return;
   }
   if (data.type === "bubble") {
     if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.respawnBubble({ bubbleStrength: data.strength });
+    return;
+  }
+  if (data.type === "tornado") {
+    await maybeSyncFields(true);
+    const live = asLive(solver);
+    live.prepareView();
+    tornadoes.advance(solver.time);
+    tornadoes.force(solver.displayGrid, live.displayFields, data.wind, shownFrame(solver));
     return;
   }
   if (data.type === "radiation") {
@@ -568,7 +627,6 @@ async function handleMessage(msg: unknown): Promise<void> {
       !!data.wantSwath ||
       !!data.wantColdPool ||
       !!(data.fieldMode && data.fieldMode !== "off") ||
-      !!data.wantVortex ||
       !!data.probe ||
       !!data.section;
 
@@ -585,24 +643,22 @@ async function handleMessage(msg: unknown): Promise<void> {
       !!data.wantSwath ||
       !!data.wantColdPool ||
       !!(data.fieldMode && data.fieldMode !== "off") ||
-      !!data.wantVortex ||
       inspect ||
       data.winds;
     // Lightning is rolled from the CPU copy of the fields. On the GPU solver that
     // copy only refreshes when something reads it, so a plain 3D view never sees
     // charge build up. Refresh it (throttled) for lightning, then re-rank the storms.
+    // Tornadoes need a recent copy too, whatever is on screen.
     const forLightning = !!syncable.syncFields && !lightningPaused && data.wantVolume;
     // A map read from the CPU copy must show this moment, not the last refresh.
     const now = needFields && (inspect || !!live.getNestInfo() || (!!data.map && cpuMaps));
     const before = lastFieldSyncMs;
     // Both reads travel together, so the picture waits for the graphics card once.
-    await Promise.all([
-      syncable.syncDisplay?.(),
-      needFields || forLightning ? maybeSyncFields(now) : undefined,
-    ]);
+    await Promise.all([syncable.syncDisplay?.(), maybeSyncFields(now)]);
     if (forLightning && lastFieldSyncMs !== before) publishLightningMap();
 
     live.prepareView();
+    watchStorms(data.wantVolume);
     const shown = solver.displayGrid;
     const shownFields = live.displayFields;
     const mapped = live.viewGrid;
@@ -644,10 +700,6 @@ async function handleMessage(msg: unknown): Promise<void> {
       field = new Uint8Array(d.nx * d.ny * d.nz * 4);
       packFieldVolume(fieldMode, shown, shownFields, field);
     }
-    let vortex: Float32Array | null = null;
-    if (data.wantVortex && (fieldsFresh || !syncable.syncFields)) {
-      vortex = packVortexLevels(findVortexColumn(shown, shownFields));
-    }
     let ground: Uint8Array | null = null;
     if (data.wantVolume || data.map || data.winds || data.wantSwath || data.wantColdPool) {
       ground = new Uint8Array(shown.nx * shown.ny * 4);
@@ -678,7 +730,6 @@ async function handleMessage(msg: unknown): Promise<void> {
       coldPool,
       field,
       fieldMode,
-      vortex,
       ground,
       probe,
       section,

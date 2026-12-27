@@ -1,3 +1,5 @@
+import { TORNADO_GLSL, WALL_CLOUD_GLSL } from "./tornadoShader";
+
 /**
  * Fullscreen cloud & rain-shaft raymarcher, ported from the
  * "Cloud & Rain Shaft Renderer" demo (the version after Renderer13).
@@ -48,7 +50,7 @@ void main() {
 `;
 
 /**
- * Uniforms, noise, cloud density, light and sky, shared by the two passes below.
+ * Uniforms, noise, cloud density, light and sky, shared by the passes below.
  *
  * The Windows shader compiler copies a function into every place that calls it and unrolls loops
  * whose length it knows. As one shader this took over half a minute to build. So land and sky are
@@ -588,7 +590,14 @@ vec3 flashLightAt(vec3 p) {
   return fl;
 }
 
-`;
+${WALL_CLOUD_GLSL}`;
+
+export const tornadoFragmentShader = /* glsl */ `${shaftCommon}
+/** Light and see-through share. */
+layout(location = 0) out vec4 o;
+/** Distance in metres. */
+layout(location = 1) out vec4 oB;
+${TORNADO_GLSL}`;
 
 /** Land and sky behind the clouds, at the size of the march and with the same rays. */
 export const shaftBackFragmentShader = /* glsl */ `${shaftCommon}
@@ -735,6 +744,9 @@ void main() {
 export const shaftFragmentShader = /* glsl */ `${shaftCommon}
 uniform sampler2D uBack;
 uniform sampler2D uHazeSky;
+/** The tornado pass: light and see-through share, and distance in metres. */
+uniform sampler2D uTorTex;
+uniform sampler2D uTorDist;
 
 layout(location = 0) out vec4 o;
 /** Light that gets through to each lightning slot. */
@@ -776,6 +788,7 @@ void main() {
   ivec2 at = ivec2(gl_FragCoord.xy);
   vec4 bk = texelFetch(uBack, at, 0);
   vec3 back = bk.rgb;
+  gLod = sampleLod(rd.y < -1e-4 ? tg : tn, U);
 
   vec3 col = vec3(0.0);
   float T = 1.0;
@@ -824,8 +837,25 @@ void main() {
     // Cloudy rays take half steps, so they get half as many again.
     int maxI = uSteps + uSteps / 2;
 
+    vec4 torC = vec4(0.0, 0.0, 0.0, 1.0);
+    float torD = 1e9;
+    if (uTorN > 0) {
+      torC = texelFetch(uTorTex, ivec2(gl_FragCoord.xy), 0);
+      torD = texelFetch(uTorDist, ivec2(gl_FragCoord.xy), 0).r;
+    }
+
     for (int i = 0; i < maxI; i++) {
       if (t > te) break;
+      if (t >= torD) {
+        // The tornado stands between the last sample and this one.
+        col += T * torC.rgb;
+        float tw = T * (1.0 - torC.a);
+        hw += tw;
+        ht += tw * torD;
+        hy += tw * max(ro.y + rd.y * torD - uBoxMin.y, 0.0) / U;
+        T *= torC.a;
+        torD = 1e9;
+      }
       vec3 p = ro + rd * t;
       for (int k = 0; k < 4; k++) {
         if (t < boltDepth[k]) boltT[k] = T;
@@ -834,7 +864,8 @@ void main() {
       // Air light fades with distance so wide domains do not wash out.
       vec3 air = vec3(0.0);
       if (uSun.y > -0.1) air = airC * exp(-lightVol(uvp).x - t / U * 0.03) * vis(p.y);
-      if (emp && dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.002) {
+      float wall = uTorN > 0 ? torWall(toLocal(p)) * uDens : 0.0;
+      if (emp && wall <= 0.0 && dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.002) {
         // Empty block: skip ahead.
         col += T * air * (hop / U);
         tPrev = t;
@@ -852,11 +883,11 @@ void main() {
         float m = 0.5 * (lo + hi);
         dens(full ? p : ro + rd * m, full, c, r);
         // Extinctions below are per storm unit.
-        sc = c * SC * uDens;
+        sc = c * SC * uDens + wall;
         sr = r * SR;
         ext = sc + sr;
         if (full) {
-          if (k > 0 || !(emp && ext > 0.12 && T > 0.85 && tPrev >= 0.0)) break;
+          if (k > 0 || !(emp && wall <= 0.0 && ext > 0.12 && T > 0.85 && tPrev >= 0.0)) break;
         } else {
           if (ext > 0.05) hi = m;
           else lo = m;
@@ -942,6 +973,14 @@ void main() {
       emp = ext <= 0.002;
       tPrev = t;
       t += dts;
+    }
+    if (torD < 1e8) {
+      col += T * torC.rgb;
+      float tw = T * (1.0 - torC.a);
+      hw += tw;
+      ht += tw * torD;
+      hy += tw * max(ro.y + rd.y * torD - uBoxMin.y, 0.0) / U;
+      T *= torC.a;
     }
   }
 

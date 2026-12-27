@@ -51,7 +51,7 @@ import {
   type AdvancedToggles,
   type AdvancedValues,
 } from "./sim/AdvancedSettings";
-import { unpackVortexLevels } from "./sim/fieldPack";
+import { efClass, type TornadoReport } from "./sim/tornado";
 import {
   buildHeights,
   nestGrid,
@@ -145,7 +145,7 @@ export class App {
   /** Synoptic front lines in the 3D view. */
   private showFronts3d = true;
   /** Mesocyclone vortex rings. */
-  private showVortex = false;
+  private showTornadoes = true;
   /** Domain Galilean frame follows estimated storm motion. */
   private followStorm = false;
   /** 3D scalar field overlay mode. */
@@ -276,7 +276,7 @@ export class App {
               <h3>Sky</h3>
               <button type="button" id="btn-clouds" class="sf-chip active" title="3D cloud volume">Clouds</button>
               <button type="button" id="btn-droplets" class="sf-chip active" title="Rain and snow particles">Rain and snow</button>
-              <button type="button" id="btn-vortex" class="sf-chip" title="Mesocyclone vortex rings">Rotation rings</button>
+              <button type="button" id="btn-tornadoes" class="sf-chip active" title="Funnels, debris and wall clouds under rotating storms">Tornadoes</button>
               <h3>Ground</h3>
               <button type="button" id="btn-radar3d" class="sf-chip" title="Radar plane in the 3D view">Radar</button>
               <button type="button" id="btn-winds" class="sf-chip" title="Surface wind arrows">Wind arrows</button>
@@ -298,6 +298,7 @@ export class App {
               <button type="button" id="btn-teleport" class="sf-chip" title="Open the map and click to move">Teleport</button>
               <button type="button" id="btn-walk" class="sf-chip" title="Slow walking pace with footsteps, to get right up close to the rain. Shift jogs. (F)">Walk pace</button>
               <button type="button" id="btn-to-rain" class="sf-chip" title="Drop to the ground at the heaviest rain in the domain">Go to rain</button>
+              <button type="button" id="btn-to-tornado" class="sf-chip" title="Stand about 2 km from the strongest tornado, facing it" disabled>Go to tornado</button>
               <h3>Sound</h3>
               <button type="button" id="btn-sound" class="sf-chip" title="Rain, wind, hail and thunder, made live from the storm (N)">Sound</button>
               <button type="button" id="btn-speaker-safe" class="sf-chip active" title="Cuts deep bass small speakers cannot play and limits peaks, so they do not crackle. Turn off for headphones or a subwoofer.">Speaker-safe bass</button>
@@ -311,6 +312,7 @@ export class App {
             <span id="look-hint">Drag to look · scroll to zoom</span>
             <span id="player-where">0.0 km E · 0.0 km N · 2 m</span>
             <span id="wx-hud" class="wx-hud"></span>
+            <span id="tornado-hud" class="wx-hud wx-hud--tornado" hidden></span>
             <span id="thunder-hud" class="wx-hud wx-hud--thunder" hidden></span>
           </div>
           <div class="crosshair" id="view-crosshair" aria-hidden="true"></div>
@@ -495,6 +497,24 @@ export class App {
                   </label>
                 </div>
                 <button type="button" id="btn-strike" title="Fire a flash at the heaviest rain, or ahead of you when it is dry">⚡ Strike now</button>
+              </div>
+            </details>
+
+            <details class="menu-section" id="menu-section-tornado">
+              <summary>Test tornado</summary>
+              <div class="menu-section-body">
+                <label class="sim-speed">
+                  Strength
+                  <select id="tornado-strength" title="Class on the enhanced Fujita scale">
+                    <option value="33">EF0 · 33 m/s</option>
+                    <option value="44">EF1 · 44 m/s</option>
+                    <option value="55" selected>EF2 · 55 m/s</option>
+                    <option value="67">EF3 · 67 m/s</option>
+                    <option value="82">EF4 · 82 m/s</option>
+                    <option value="95">EF5 · 95 m/s</option>
+                  </select>
+                </label>
+                <button type="button" id="btn-make-tornado" title="Drop a tornado under the strongest updraft for about 15 minutes of storm time, whatever the weather">Make a tornado</button>
               </div>
             </details>
 
@@ -956,7 +976,7 @@ export class App {
       q("#btn-droplets").classList.toggle("active", this.showDroplets);
       q("#btn-swath").classList.toggle("active", this.showSwath);
       q("#btn-coldpool").classList.toggle("active", this.showColdPool);
-      q("#btn-vortex").classList.toggle("active", this.showVortex);
+      q("#btn-tornadoes").classList.toggle("active", this.showTornadoes);
       q("#btn-follow-storm")?.classList.toggle("active", this.followStorm);
       q("#btn-walk")?.classList.toggle("active", this.walkPace);
       q("#btn-sound")?.classList.toggle("active", this.soundOn);
@@ -979,7 +999,7 @@ export class App {
       this.renderer?.setDropletsVisible(this.showDroplets && !this.showRadar2d);
       this.renderer?.setShowSwath(this.showSwath && !this.showRadar2d);
       this.renderer?.setShowColdPool(this.showColdPool && !this.showRadar2d);
-      this.renderer?.setShowVortex(this.showVortex && !this.showRadar2d);
+      this.renderer?.setShowTornadoes(this.showTornadoes);
       this.renderer?.setShowFronts(this.showFronts3d && !this.showRadar2d);
       this.renderer?.setFieldMode(
         this.showRadar2d ? "off" : this.fieldMode,
@@ -1048,9 +1068,15 @@ export class App {
       this.showColdPool = !this.showColdPool;
       syncViewToggles();
     });
-    q("#btn-vortex").addEventListener("click", () => {
-      this.showVortex = !this.showVortex;
+    q("#btn-tornadoes").addEventListener("click", () => {
+      this.showTornadoes = !this.showTornadoes;
       syncViewToggles();
+    });
+    q("#btn-to-tornado").addEventListener("click", () => {
+      if (this.renderer?.goToTornado()) this.refreshPlayerHud();
+    });
+    q("#btn-make-tornado").addEventListener("click", () => {
+      this.live?.tornado(Number((q("#tornado-strength") as HTMLSelectElement).value));
     });
     q("#btn-follow-storm")?.addEventListener("click", () => {
       this.followStorm = !this.followStorm;
@@ -1465,6 +1491,21 @@ export class App {
     if (lying) parts.push(lying);
     const wxEl = this.simScreen.querySelector("#wx-hud");
     if (wxEl) wxEl.textContent = `${parts.join(" · ")} · ${wind}`;
+    const torEl = this.simScreen.querySelector("#tornado-hud") as HTMLElement | null;
+    const tor = this.renderer.tornadoSight();
+    const goBtn = this.simScreen.querySelector("#btn-to-tornado") as HTMLButtonElement | null;
+    if (goBtn) goBtn.disabled = !tor;
+    if (torEl) {
+      torEl.hidden = !tor;
+      if (tor) {
+        const s = tor.state;
+        const at = `${(tor.dist / 1000).toFixed(1)} km ${dirs[Math.round(tor.deg / 22.5) % 16]}`;
+        const width = s.width < 1000 ? `${Math.round(s.width / 10) * 10} m` : `${(s.width / 1000).toFixed(1)} km`;
+        torEl.textContent = s.onGround
+          ? `🌪 Tornado EF${Math.max(0, efClass(s.wind))} · ${s.wind.toFixed(0)} m/s · ${width} wide · ${at}`
+          : `Funnel cloud · ${at}`;
+      }
+    }
     const thEl = this.simScreen.querySelector("#thunder-hud") as HTMLElement | null;
     if (thEl) {
       const t = h.thunder;
@@ -1710,10 +1751,14 @@ export class App {
     this.renderer?.setDropletsVisible(this.showDroplets);
     this.renderer?.setShowSwath(this.showSwath);
     this.renderer?.setShowColdPool(this.showColdPool);
-    this.renderer?.setShowVortex(this.showVortex);
+    this.renderer?.setShowTornadoes(this.showTornadoes);
     this.renderer?.setShowFronts(this.showFronts3d);
     this.renderer?.setFieldMode(this.fieldMode);
     if (this.sessionMode === "playback") {
+      // Recordings hold cloud and radar only.
+      this.renderer?.clearTornadoes();
+      this.renderer?.updateHailSize(null);
+      this.radar2d?.setTornadoes({ tracks: [], now: [] });
       this.showPlaybackFrame(this.playbackIndex);
     }
   }
@@ -1992,6 +2037,7 @@ export class App {
     const s = getAdvanced();
     const t = getToggles();
     this.renderer?.applyAdvanced(s, t);
+    this.live?.stormSettings();
     if (this.solver) this.solver.vorticityStrength = s.vorticityBoost;
   }
 
@@ -2629,11 +2675,38 @@ export class App {
         if (out.length === bytes.length) out.set(bytes);
       });
     }
-    if (st.vortex) {
-      this.renderer.updateVortex(unpackVortexLevels(st.vortex));
-    }
+    if (st.hail) this.renderer.updateHailSize(st.hail);
+    this.showTornadoReport(st.tornadoes, st);
     this.syncSunUi(true);
     this.updateStatsLine(false);
+  }
+
+  private showTornadoReport(report: TornadoReport, st: LiveState): void {
+    if (!this.solver || !this.renderer) return;
+    const { xExtent, yExtent } = this.solver.grid;
+    const n = st.nest;
+    this.renderer.setTornadoes(
+      report.active,
+      n ? Math.min(n.x0, n.x1) * xExtent : 0,
+      n ? Math.min(n.y0, n.y1) * yExtent : 0,
+    );
+    // Paths are fixed to the ground, and the map can travel over it.
+    this.radar2d?.setTornadoes({
+      tracks: report.tracks.map((track) =>
+        track.points.map((p) => ({
+          t: p.t,
+          x: (p.x - st.frameEast) / xExtent,
+          y: (p.y - st.frameNorth) / yExtent,
+          ef: efClass(p.wind),
+        })),
+      ),
+      now: report.active.map((s) => ({
+        x: s.x / xExtent,
+        y: s.y / yExtent,
+        ef: efClass(s.wind),
+        onGround: s.onGround,
+      })),
+    });
   }
 
   private queueStrikes(strikes: LightningStrike[], windowSec: number): void {
@@ -2840,8 +2913,7 @@ export class App {
         !this.showRadar2d &&
         (this.showSwath ||
           this.showColdPool ||
-          this.fieldMode !== "off" ||
-          this.showVortex);
+          this.fieldMode !== "off");
       const overlayDue = overlayOn && now - this.liveOverlayAsk >= volumeMs;
       const inspectDue =
         !!this.showRadar2d &&
@@ -2905,7 +2977,6 @@ export class App {
             wantColdPool: packOverlay && this.showColdPool,
             fieldMode:
               packOverlay && this.fieldMode !== "off" ? this.fieldMode : "off",
-            wantVortex: packOverlay && this.showVortex,
             mapDomain: this.radar2d?.mapDomain() ?? "parent",
             probe,
             section,

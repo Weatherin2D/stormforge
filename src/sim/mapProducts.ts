@@ -1,6 +1,8 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { hailMaxDiameter } from "./coldMicrophysics";
+import { largestHail } from "./hailSize";
+import { lowLevelRotation, updraftHelicity } from "./tornado";
 import { integrateCapeCin } from "./cape";
 import {
   DERIVED_LEGENDS,
@@ -71,6 +73,7 @@ export type MapProductId =
   | "vort"
   | "mconv"
   | "uh25"
+  | "rotlow"
   // ── Clouds ────────────────────────────────────────────────────────────────
   | "ctop"
   | "cbase"
@@ -527,6 +530,7 @@ const HAIL_STOPS: RgbaStop[] = [
   [40, 220, 65, 16],
   [60, 148, 15, 73],
   [80, 195, 121, 210],
+  [120, 233, 245, 245],
 ];
 
 /** Pivotal Weather MSLP, 980–1040 hPa. */
@@ -875,6 +879,14 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     ticks: ["−30", "0", "+30"],
     scale: { min: -30, max: 30, values: [-30, 0, 30] },
   },
+  rotlow: {
+    id: "rotlow",
+    title: "0–1 km rotation",
+    units: "10⁻³ s⁻¹",
+    legendCss: divergingLegend(6),
+    ticks: ["−6", "0", "+6"],
+    scale: { min: -6, max: 6, values: [-6, 0, 6] },
+  },
   uh25: {
     id: "uh25",
     title: "2–5 km updraft helicity",
@@ -1077,11 +1089,11 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
   },
   hailsize: {
     id: "hailsize",
-    title: "Column-max hail diameter",
+    title: "Largest hail",
     units: "mm",
-    legendCss: legendFromStops(HAIL_STOPS, 0, 80),
-    ticks: ["0", "5", "12", "25", "40", "60", "80"],
-    scale: { min: 0, max: 80, values: [0, 5, 12, 25, 40, 60, 80] },
+    legendCss: legendFromStops(HAIL_STOPS, 0, 120),
+    ticks: ["0", "12", "25", "40", "60", "80", "120"],
+    scale: { min: 0, max: 120, values: [0, 12, 25, 40, 60, 80, 120] },
   },
   mslp: {
     id: "mslp",
@@ -1331,6 +1343,9 @@ export function packMapProduct(
       break;
     case "uh25":
       packUpdraftHelicity(grid, fields, out);
+      break;
+    case "rotlow":
+      packLowRotation(grid, fields, out);
       break;
     case "ctop":
       packCloudTop(grid, fields, out);
@@ -2711,18 +2726,22 @@ function packSnowIce(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 /** Column-max hailstone diameter (mm). */
 function packHailSize(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const size = largestHail(grid, f, updraftHelicity(grid, f));
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      let d = 0;
-      for (let k = 0; k < nz; k++) {
-        const id = grid.idx(i, j, k);
-        const qh = Math.max(0, f.qh[id]);
-        if (qh <= 0) continue;
-        const mm = hailMaxDiameter(qh, f.rho0[k]) * 1000;
-        if (mm > d) d = mm;
-      }
-      lerpStops(clamp(d, 0, 80), HAIL_STOPS, out, mapPix(i, j, nx, ny), 255);
+      lerpStops(clamp(size[i + nx * j], 0, 120), HAIL_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/** Mean vertical vorticity of the lowest kilometre, where a tornado takes its spin from. */
+function packLowRotation(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const zeta = lowLevelRotation(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      divergingToRgba(clamp(zeta[i + nx * j] * 1e3, -6, 6), -6, 6, out, mapPix(i, j, nx, ny));
     }
   }
 }

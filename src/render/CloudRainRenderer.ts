@@ -14,11 +14,17 @@ import { NearFieldFX } from "./fx/NearFieldFX";
 import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
-import type { VortexLevel } from "../sim/fieldPack";
+import type { TornadoState } from "../sim/tornado";
+import { TornadoView, type TornadoSight } from "./fx/tornadoView";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
-import { shaftBackFragmentShader, shaftFragmentShader, shaftVertexShader } from "./shaft/shaftShader";
-import { createShaftDetail, ShaftBloom, ShaftLight } from "./shaft/shaftPasses";
+import {
+  shaftBackFragmentShader,
+  shaftFragmentShader,
+  shaftVertexShader,
+  tornadoFragmentShader,
+} from "./shaft/shaftShader";
+import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget } from "./shaft/shaftPasses";
 import {
   BETA_KM,
   BOLT_SLOTS,
@@ -245,6 +251,10 @@ export class CloudRainRenderer {
   private ready = false;
   private disposed = false;
   private loadingNote: HTMLElement | null = null;
+  private readonly tornadoScene = new THREE.Scene();
+  private readonly tornadoTarget = tornadoTarget();
+  private tornadoMat: THREE.ShaderMaterial | null = null;
+  private tornadoReady = false;
   private readonly presentCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private presentMesh: THREE.Mesh;
   private presentMat: THREE.ShaderMaterial;
@@ -252,6 +262,7 @@ export class CloudRainRenderer {
   /** Local weather read from the volume, near-field particles and sound. */
   private readonly lw = new LocalWeather();
   private readonly fx = new NearFieldFX();
+  private readonly tornadoes = new TornadoView();
   private readonly audio = new StormAudio({ medium: (a, b) => this.lw.medium(a, b) });
   private fxOn = true;
   /** Settings from the Precip (visual) group. */
@@ -406,6 +417,13 @@ export class CloudRainRenderer {
         uExp: { value: this.exposure },
         uLtn: { value: 1 },
         uFieldGain: { value: 2.4 },
+        uTorN: { value: 0 },
+        uTorA: { value: this.tornadoes.a },
+        uTorB: { value: this.tornadoes.b },
+        uTorC: { value: this.tornadoes.c },
+        uTorTurn: { value: this.tornadoes.turn },
+        uTorTex: { value: this.tornadoTarget.textures[0] },
+        uTorDist: { value: this.tornadoTarget.textures[1] },
         uTanHalfFov: { value: Math.tan((68 * Math.PI) / 360) },
         uSteps: { value: this.stepBudget },
         uGreen: { value: this.tune.greenHue },
@@ -544,6 +562,7 @@ export class CloudRainRenderer {
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
     this.resVec.set(bw, bh);
+    this.tornadoTarget.setSize(bw, bh);
   }
 
   setVolumeVisible(on: boolean): void {
@@ -611,7 +630,46 @@ export class CloudRainRenderer {
   setShowSwath(_on: boolean): void {}
   setShowColdPool(_on: boolean): void {}
   setShowFronts(_on: boolean): void {}
-  setShowVortex(_on: boolean): void {}
+  setShowTornadoes(on: boolean): void {
+    this.tornadoes.visible = on;
+  }
+
+  /** Tornadoes now, in metres from the map's south-west corner. `west` and `south` are where the 3D area starts. */
+  setTornadoes(list: TornadoState[], west = 0, south = 0): void {
+    this.tornadoes.set(list, west, south, this.spanX, this.spanZ);
+  }
+
+  clearTornadoes(): void {
+    this.tornadoes.clear();
+  }
+
+  /** The strongest tornado as seen from the viewer. */
+  tornadoSight(): TornadoSight | null {
+    return this.tornadoes.strongest(this.camera.position.x, this.camera.position.z);
+  }
+
+  /** Stand on the ground at a safe distance from the strongest tornado, facing it. */
+  goToTornado(): boolean {
+    const t = this.tornadoes.strongest(this.camera.position.x, this.camera.position.z);
+    if (!t) return false;
+    const dist = Math.max(1800, 1.5 * t.state.width);
+    // The south-east side is usually clear of the storm's rain.
+    const side = t.state.y > dist && t.x < this.spanX * 0.4 ? 1 : -1;
+    const x = t.x + dist * 0.6 * side;
+    const z = t.z + dist * 0.8 * side;
+    this.teleportTo(x / this.spanX + 0.5, 0.5 - z / this.spanZ, this.eyeM);
+    const p = this.camera.position;
+    this.yaw = Math.atan2(p.x - t.x, p.z - t.z);
+    this.pitch = 0.14;
+    this.camera.rotation.set(this.pitch, this.yaw, 0);
+    return true;
+  }
+
+  /** Largest hailstone per column, from the simulation. */
+  updateHailSize(map: { nx: number; ny: number; mm: Float32Array } | null): void {
+    this.lw.setHail(map);
+  }
+
   setEnvironmentWind(_east: number, _north: number): void {}
   setCloudLook(_name: string): void {}
   setSurface(
@@ -721,7 +779,6 @@ export class CloudRainRenderer {
   updateSwath(_pack: (out: Uint8Array) => void): void {}
   updateColdPool(_pack: (out: Uint8Array) => void): void {}
   updateFronts(_fronts: DrawnFront[]): void {}
-  updateVortex(_levels: VortexLevel[]): void {}
   updateField(_pack: (out: Uint8Array) => void): void {}
   updateRadar(_pack: (out: Uint8Array) => void): void {}
   /**
@@ -773,7 +830,8 @@ export class CloudRainRenderer {
     const at = (F: Float32Array, i: number, j: number): number => F[j * this.wfCols + i];
     const mixF = (F: Float32Array): number =>
       (at(F, i0, j0) * (1 - tx) + at(F, i1, j0) * tx) * (1 - ty) + (at(F, i0, j1) * (1 - tx) + at(F, i1, j1) * tx) * ty;
-    return { e: mixF(U), n: mixF(V) };
+    const twist = this.tornadoes.windAt(x, z);
+    return { e: mixF(U) + twist.e, n: mixF(V) + twist.n };
   }
 
   teleportTo(xn: number, yn: number, altitudeM: number): void {
@@ -877,7 +935,6 @@ export class CloudRainRenderer {
       mammatus?: number;
       fov?: number;
       moveSpeed?: number;
-      hailMaxCm?: number;
       precipSpawn?: number;
       precipStreak?: number;
       precipWindDrag?: number;
@@ -951,7 +1008,6 @@ export class CloudRainRenderer {
     if (s.precipWindDrag != null) P.windLean = s.precipWindDrag;
     if (s.rainSize != null) P.rainSize = s.rainSize;
     if (s.dropletOpacity != null) P.opacity = s.dropletOpacity;
-    if (s.hailMaxCm != null) this.lw.hailMaxCm = s.hailMaxCm;
     if (t?.animateRain != null) this.animateRain = t.animateRain;
 
     this.syncLookUniforms();
@@ -1322,12 +1378,20 @@ export class CloudRainRenderer {
     this.bloom.nextFrame(this.temporal);
     u.uDither.value = this.bloom.dither;
     this.uploadFlashes();
+    // The drawn cloud base, so a funnel always hangs from cloud.
+    const base = Math.min(2200, Math.max(400, this.baseShown * this.unit));
+    this.tornadoes.update(dt, Math.max(this.unit, 1), base, this.camera.position.x, this.camera.position.z);
+    u.uTorN.value = this.cloudsOn && this.tornadoPassReady() ? this.tornadoes.count : 0;
 
     this.updateLight();
     this.updateNearField(dt);
     this.layHail(dt);
     this.renderer.setRenderTarget(this.bloom.back);
     this.renderer.render(this.backScene, this.presentCam);
+    if (u.uTorN.value > 0) {
+      this.renderer.setRenderTarget(this.tornadoTarget);
+      this.renderer.render(this.tornadoScene, this.presentCam);
+    }
     this.renderer.setRenderTarget(this.bloom.scene);
     this.renderer.render(this.presentScene, this.presentCam);
     let flash = 0;
@@ -1396,6 +1460,28 @@ export class CloudRainRenderer {
     const w = this.windNow();
     const k = this.precip.wind ? this.precip.windLean : 0;
     return { x: w.x * k, z: w.z * k };
+  }
+
+  /** Builds the tornado pass in the background the first time one shows up, so the picture never stops for it. */
+  private tornadoPassReady(): boolean {
+    if (!this.tornadoes.count) return false;
+    if (!this.tornadoMat) {
+      this.tornadoMat = new THREE.ShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        vertexShader: shaftVertexShader,
+        fragmentShader: tornadoFragmentShader,
+        depthTest: false,
+        depthWrite: false,
+        uniforms: this.presentMat.uniforms,
+      });
+      const mesh = new THREE.Mesh(this.presentMesh.geometry, this.tornadoMat);
+      mesh.frustumCulled = false;
+      this.tornadoScene.add(mesh);
+      void this.renderer.compileAsync(this.tornadoScene, this.presentCam).then(() => {
+        this.tornadoReady = true;
+      });
+    }
+    return this.tornadoReady;
   }
 
   /** Samples the weather under the camera, eases the rain lean and keeps the sound going. */
@@ -1481,7 +1567,7 @@ export class CloudRainRenderer {
         wind: wind.speed * (0.35 + 0.65 * Math.exp(-agl / 400)),
         pan: wind.speed > 0.5 ? pan : 0,
         air,
-        far: this.rainRoar(cam.x, cam.z) * air,
+        far: Math.max(this.rainRoar(cam.x, cam.z), this.tornadoes.roarAt(cam.x, cam.z)) * air,
         vol: this.soundVol,
         walk: this.walkPace,
       };
@@ -2165,6 +2251,8 @@ export class CloudRainRenderer {
     this.presentMesh.geometry.dispose();
     this.presentMat.dispose();
     this.backMat.dispose();
+    this.tornadoMat?.dispose();
+    this.tornadoTarget.dispose();
     this.renderer.dispose();
     this.loadingNote?.remove();
     this.renderer.domElement.remove();

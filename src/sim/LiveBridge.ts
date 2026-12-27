@@ -9,6 +9,8 @@ import type { BoundarySoundingSetup } from "./boundarySoundings";
 import type { OverlayField } from "../render/fields";
 import type { ColumnProbe, SectionImage, SectionRequest, ProbeRequest } from "./inspect";
 import { FrameStore } from "./FrameStore";
+import { getAdvanced, getToggles } from "./AdvancedSettings";
+import type { TornadoReport } from "./tornado";
 
 export interface LiveState {
   type: "state";
@@ -36,8 +38,10 @@ export interface LiveState {
   /** 3D scalar field volume (display RGBA), when requested. */
   field: Uint8Array | null;
   fieldMode: OverlayField | null;
-  /** Flattened vortex rings [x,y,z,r,zeta,…], when requested. */
-  vortex: Float32Array | null;
+  /** Tornadoes now, and the paths they have left. */
+  tornadoes: TornadoReport;
+  /** Largest hailstone (mm) of every column of the 3D area, south row first. */
+  hail: { nx: number; ny: number; mm: Float32Array } | null;
   /**
    * Ground cover, nx·ny RGBA.
    * R rain wetness, G snow depth, B hail diameter, A hail frequency.
@@ -210,6 +214,7 @@ export class LiveBridge {
   }): void {
     this.ready = false;
     this.busy = true;
+    this.stormSettings();
     this.worker.postMessage({ type: "rebuild", ...payload });
   }
 
@@ -221,6 +226,18 @@ export class LiveBridge {
   reset(sounding: SoundingLevel[], opts: InitOptions): void {
     this.busy = true;
     this.worker.postMessage({ type: "reset", sounding, opts });
+  }
+
+  /** Pass on the tornado and hail settings. */
+  stormSettings(): void {
+    const { tornadoStrength, hailLimitCm } = getAdvanced();
+    const { enableTornadoes } = getToggles();
+    this.worker.postMessage({ type: "stormSettings", tornadoStrength, hailLimitCm, enableTornadoes });
+  }
+
+  /** Drop a tornado with this wind (m/s) under the strongest updraft. */
+  tornado(wind: number): void {
+    this.worker.postMessage({ type: "tornado", wind });
   }
 
   bubble(strength: number): void {
@@ -294,7 +311,6 @@ export class LiveBridge {
     wantSwath?: boolean;
     wantColdPool?: boolean;
     fieldMode?: OverlayField;
-    wantVortex?: boolean;
     probe?: ProbeRequest | null;
     section?: SectionRequest | null;
     mapDomain?: "parent" | "nest";
