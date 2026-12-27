@@ -97,6 +97,8 @@ export class App {
   private panelTitle: HTMLElement | null = null;
   private panelDesc: HTMLElement | null = null;
   private renderer: CloudRainRenderer | null = null;
+  /** A 3D view made ahead of time, so its shaders are built before Start is pressed. */
+  private spareView: CloudRainRenderer | null = null;
   private radar2d: Radar2DView | null = null;
   private solver: SimBackend | null = null;
   private creator: SoundingCreator | null = null;
@@ -553,6 +555,7 @@ export class App {
       </div>
     `;
     this.host.appendChild(this.simScreen);
+    this.warmUp();
     paintLegend(
       this.simScreen.querySelector("#radar-legend .radar-legend-bar") as HTMLElement,
       this.simScreen.querySelector("#radar-legend .radar-legend-ticks") as HTMLElement,
@@ -1856,7 +1859,9 @@ export class App {
     this.radar2d?.dispose();
     this.radar2d = null;
     this.renderer?.dispose();
-    this.renderer = new CloudRainRenderer(this.viewport);
+    this.renderer = this.spareView ?? new CloudRainRenderer();
+    this.spareView = null;
+    this.renderer.attach(this.viewport);
     const altInput = this.simScreen.querySelector(
       "#teleport-alt",
     ) as HTMLInputElement;
@@ -2216,6 +2221,24 @@ export class App {
     this.setup.show();
   }
 
+  /**
+   * Gets the slow, always-the-same work of a start out of the way while the menus are open: the
+   * graphics driver builds the cloud shaders and the physics programs in the background.
+   */
+  private warmUp(): void {
+    const run = () => {
+      if (this.spareView || this.renderer) return;
+      this.ensureLive().warm();
+      try {
+        this.spareView = new CloudRainRenderer();
+      } catch {
+        // No 3D graphics right now: starting a run reports it.
+      }
+    };
+    if ("requestIdleCallback" in window) window.requestIdleCallback(run, { timeout: 1500 });
+    else setTimeout(run, 300);
+  }
+
   private setLeaveConfirm(open: boolean): void {
     const el = this.simScreen.querySelector("#leave-sim-confirm");
     el?.classList.toggle("hidden", !open);
@@ -2256,6 +2279,7 @@ export class App {
     this.simScreen.classList.remove("active");
     this.home.hide();
     this.setup.show();
+    this.warmUp();
   }
 
   private enterPlayback(store: FrameStore): void {

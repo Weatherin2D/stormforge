@@ -32,6 +32,11 @@ class Pass {
     this.scene.add(this.mesh);
   }
 
+  /** Starts building the shader without waiting for it. */
+  compile(renderer: THREE.WebGLRenderer): Set<THREE.Material> {
+    return renderer.compile(this.scene, passCam);
+  }
+
   /** Draws into whatever render target is bound. */
   draw(renderer: THREE.WebGLRenderer): void {
     this.mesh.material.uniformsNeedUpdate = true;
@@ -123,6 +128,23 @@ export function createShaftDetail(n = 48): {
   texture: THREE.Data3DTexture;
   erosion: Float32Array;
 } {
+  // Always the same numbers, and slow to work out: keep them for the next run.
+  const { data, erosion } = (detailCache ??= shaftDetailData(n));
+  const texture = new THREE.Data3DTexture(data, n, n, n);
+  texture.format = THREE.RGBAFormat;
+  texture.type = THREE.UnsignedByteType;
+  texture.wrapS = texture.wrapT = texture.wrapR = THREE.RepeatWrapping;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.unpackAlignment = 1;
+  texture.needsUpdate = true;
+  return { texture, erosion };
+}
+
+let detailCache: ReturnType<typeof shaftDetailData> | null = null;
+
+function shaftDetailData(n: number): { data: Uint8Array<ArrayBuffer>; erosion: Float32Array } {
   const v3 = valueNoise(3, 1);
   const v6 = valueNoise(6, 2);
   const v12 = valueNoise(12, 3);
@@ -147,17 +169,7 @@ export function createShaftDetail(n = 48): {
       }
     }
   }
-
-  const texture = new THREE.Data3DTexture(data, n, n, n);
-  texture.format = THREE.RGBAFormat;
-  texture.type = THREE.UnsignedByteType;
-  texture.wrapS = texture.wrapT = texture.wrapR = THREE.RepeatWrapping;
-  texture.minFilter = THREE.LinearMipmapLinearFilter;
-  texture.magFilter = THREE.LinearFilter;
-  texture.generateMipmaps = true;
-  texture.unpackAlignment = 1;
-  texture.needsUpdate = true;
-  return { texture, erosion: erosionTable(data) };
+  return { data, erosion: erosionTable(data) };
 }
 
 /** Mean density the shader's coarse erosion leaves for each packed cloud value. */
@@ -282,6 +294,21 @@ export class ShaftLight {
       uErode: { value: erosion },
       uLayer: { value: 0 },
     });
+  }
+
+  compile(renderer: THREE.WebGLRenderer): Set<THREE.Material> {
+    return this.pass.compile(renderer);
+  }
+
+  /** One throwaway slice, so the graphics driver finishes the shader before it is needed. */
+  prime(renderer: THREE.WebGLRenderer, target: THREE.WebGL3DRenderTarget, volume: THREE.Texture): void {
+    const u = this.pass.uniforms;
+    u.uTex.value = volume;
+    u.uSize.value.set(target.width, target.height, target.depth);
+    u.uSpan.value.set(1, 1, 1);
+    renderer.setRenderTarget(target, 0);
+    this.pass.draw(renderer);
+    renderer.setRenderTarget(null);
   }
 
   static createTarget(): THREE.WebGL3DRenderTarget {
@@ -575,6 +602,8 @@ function colorTarget(type: THREE.TextureDataType = THREE.UnsignedByteType, count
 
 /** Bloom / glare: bright rims, the sun and lightning bleed into a soft halo. */
 export class ShaftBloom {
+  /** Land and sky behind the clouds, and the haze colour, for the march to read. */
+  readonly back = colorTarget(THREE.HalfFloatType, 2);
   /** The full-size picture, before the glare is added. */
   readonly scene = colorTarget(THREE.HalfFloatType, 2);
   /** Full-resolution history; the two swap every frame. */
@@ -636,6 +665,7 @@ export class ShaftBloom {
   setSize(w: number, h: number, ow = w, oh = h): void {
     const qw = Math.max(1, w >> 2);
     const qh = Math.max(1, h >> 2);
+    this.back.setSize(w, h);
     this.scene.setSize(w, h);
     this.a.setSize(qw, qh);
     this.b.setSize(qw, qh);
@@ -650,6 +680,10 @@ export class ShaftBloom {
       this.histPrev.setSize(ow, oh);
       this.keep = false;
     }
+  }
+
+  compile(renderer: THREE.WebGLRenderer): THREE.Material[] {
+    return [this.resolve, this.shrink, this.bright, this.blur, this.compose].flatMap((p) => [...p.compile(renderer)]);
   }
 
   /** Forget the accumulated picture (new grid, teleport). */
@@ -734,7 +768,7 @@ export class ShaftBloom {
   }
 
   dispose(): void {
-    for (const t of [this.scene, this.a, this.b, this.g, this.hist, this.histPrev]) t.dispose();
+    for (const t of [this.back, this.scene, this.a, this.b, this.g, this.hist, this.histPrev]) t.dispose();
     for (const p of [this.resolve, this.shrink, this.bright, this.blur, this.compose]) p.dispose();
   }
 }

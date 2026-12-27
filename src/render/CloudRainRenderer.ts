@@ -18,7 +18,12 @@ import type { TornadoState } from "../sim/tornado";
 import { TornadoView, type TornadoSight } from "./fx/tornadoView";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
-import { shaftFragmentShader, shaftVertexShader, tornadoFragmentShader } from "./shaft/shaftShader";
+import {
+  shaftBackFragmentShader,
+  shaftFragmentShader,
+  shaftVertexShader,
+  tornadoFragmentShader,
+} from "./shaft/shaftShader";
 import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget } from "./shaft/shaftPasses";
 import {
   BETA_KM,
@@ -238,6 +243,14 @@ export class CloudRainRenderer {
 
   private ro: ResizeObserver | null = null;
   private readonly presentScene = new THREE.Scene();
+  /** Land and sky, drawn just before the clouds. */
+  private readonly backScene = new THREE.Scene();
+  private backMat: THREE.ShaderMaterial;
+  private container: HTMLElement | null = null;
+  /** False until every shader is built and has drawn once; drawing before that would freeze the page. */
+  private ready = false;
+  private disposed = false;
+  private loadingNote: HTMLElement | null = null;
   private readonly tornadoScene = new THREE.Scene();
   private readonly tornadoTarget = tornadoTarget();
   private tornadoMat: THREE.ShaderMaterial | null = null;
@@ -330,7 +343,11 @@ export class CloudRainRenderer {
   })();
   private readonly camUnits = new THREE.Vector3();
 
-  constructor(private container: HTMLElement) {
+  /**
+   * Sets everything up and starts building the shaders in the background. The view can be made well
+   * before it is needed; attach() puts it on screen.
+   */
+  constructor() {
     this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false });
     this.renderer.setPixelRatio(1);
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
@@ -341,7 +358,6 @@ export class CloudRainRenderer {
     canvas.style.width = "100%";
     canvas.style.height = "100%";
     canvas.style.touchAction = "none";
-    this.container.appendChild(canvas);
 
     this.camera = new THREE.PerspectiveCamera(68, 1, 0.4, 250000);
     this.camera.rotation.order = "YXZ";
@@ -418,7 +434,22 @@ export class CloudRainRenderer {
         uBC: { value: this.flashBC },
         uFB: { value: this.flashFB },
         uLP: { value: this.flashLP },
+        uN2: { value: 2 },
+        uN3: { value: 3 },
+        uN4: { value: 4 },
+        uN5: { value: 5 },
+        uN6: { value: 6 },
+        uBack: { value: this.bloom.back.textures[0] },
+        uHazeSky: { value: this.bloom.back.textures[1] },
       },
+    });
+    this.backMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: shaftVertexShader,
+      fragmentShader: shaftBackFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: this.presentMat.uniforms,
     });
 
     const geo = new THREE.BufferGeometry();
@@ -429,19 +460,87 @@ export class CloudRainRenderer {
     this.presentMesh = new THREE.Mesh(geo, this.presentMat);
     this.presentMesh.frustumCulled = false;
     this.presentScene.add(this.presentMesh);
+    const backMesh = new THREE.Mesh(geo, this.backMat);
+    backMesh.frustumCulled = false;
+    this.backScene.add(backMesh);
 
-    this.bindLook(canvas);
     this.spawnPlayer();
     this.audio.onThunder = () => {
       this.thunderAtMs = performance.now();
     };
 
+    void this.prepare([
+      ...this.renderer.compile(this.presentScene, this.presentCam),
+      ...this.renderer.compile(this.backScene, this.presentCam),
+      ...this.light.compile(this.renderer),
+      ...this.bloom.compile(this.renderer),
+      ...this.bolts.compile(this.renderer),
+      ...this.renderer.compile(this.fx.scene, this.presentCam),
+    ], fallback);
+  }
+
+  /** Puts the view on screen and starts listening to mouse and keys. */
+  attach(container: HTMLElement): void {
+    this.container = container;
+    const canvas = this.renderer.domElement;
+    container.appendChild(canvas);
+    this.bindLook(canvas);
     this.ro = new ResizeObserver(() => this.resize());
-    this.ro.observe(this.container);
+    this.ro.observe(container);
     this.resize();
+    if (!this.ready) {
+      this.loadingNote = document.createElement("div");
+      this.loadingNote.className = "sky-loading";
+      this.loadingNote.setAttribute("role", "status");
+      this.loadingNote.textContent = "Preparing the sky…";
+      container.appendChild(this.loadingNote);
+    }
+  }
+
+  /**
+   * Waits, without holding up the page, until drawing is quick. The browser builds the shaders in the
+   * background, but the graphics driver does its own share when a shader first draws, seconds for
+   * the big ones. So each big pass draws once off screen, and only when the one before is through.
+   */
+  private async prepare(materials: THREE.Material[], volume: THREE.Texture): Promise<void> {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const props = this.renderer.properties as unknown as {
+      get(m: THREE.Material): { currentProgram?: { isReady(): boolean } };
+    };
+    const until = async (done: () => boolean) => {
+      while (!this.disposed && !gl.isContextLost() && !done()) await new Promise((r) => setTimeout(r, 20));
+    };
+    const draw = (scene: THREE.Scene, target: THREE.WebGLRenderTarget) => {
+      this.renderer.setRenderTarget(target);
+      this.renderer.render(scene, this.presentCam);
+      this.renderer.setRenderTarget(null);
+    };
+    try {
+      await until(() => materials.every((m) => props.get(m).currentProgram?.isReady()));
+      for (const step of [
+        () => this.light.prime(this.renderer, this.lightVol, volume),
+        () => draw(this.backScene, this.bloom.back),
+        () => draw(this.presentScene, this.bloom.scene),
+      ]) {
+        if (this.disposed || gl.isContextLost()) break;
+        step();
+        const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        if (!fence) continue;
+        await until(() => gl.getSyncParameter(fence, gl.SYNC_STATUS) === gl.SIGNALED);
+        gl.deleteSync(fence);
+      }
+    } finally {
+      this.ready = true;
+      this.loadingNote?.remove();
+      this.loadingNote = null;
+      if (!this.disposed) this.resize();
+    }
   }
 
   resize(): void {
+    // Resizing the canvas waits for the graphics card, so not while that is still preparing.
+    if (!this.container || !this.ready) return;
     const w = Math.max(2, this.container.clientWidth | 0);
     const h = Math.max(2, this.container.clientHeight | 0);
     const full = Math.min(window.devicePixelRatio || 1, 2);
@@ -1275,6 +1374,7 @@ export class CloudRainRenderer {
     u.uSteps.value = Math.max(36, Math.round(this.stepBudget * (this.temporal ? 0.75 : 1)));
     u.uUnit.value = this.unit;
     u.uRes.value = this.resVec;
+    if (!this.ready) return;
     this.bloom.nextFrame(this.temporal);
     u.uDither.value = this.bloom.dither;
     this.uploadFlashes();
@@ -1286,6 +1386,8 @@ export class CloudRainRenderer {
     this.updateLight();
     this.updateNearField(dt);
     this.layHail(dt);
+    this.renderer.setRenderTarget(this.bloom.back);
+    this.renderer.render(this.backScene, this.presentCam);
     if (u.uTorN.value > 0) {
       this.renderer.setRenderTarget(this.tornadoTarget);
       this.renderer.render(this.tornadoScene, this.presentCam);
@@ -2123,9 +2225,11 @@ export class CloudRainRenderer {
     u.uFB.value = this.flashFB;
     u.uLP.value = this.flashLP;
     this.presentMat.uniformsNeedUpdate = true;
+    this.backMat.uniformsNeedUpdate = true;
   }
 
   dispose(): void {
+    this.disposed = true;
     this.fx.dispose();
     this.audio.dispose();
     this.ro?.disconnect();
@@ -2146,11 +2250,12 @@ export class CloudRainRenderer {
     this.bolts.dispose();
     this.presentMesh.geometry.dispose();
     this.presentMat.dispose();
+    this.backMat.dispose();
     this.tornadoMat?.dispose();
     this.tornadoTarget.dispose();
     this.renderer.dispose();
-    const canvas = this.renderer.domElement;
-    if (canvas.parentElement === this.container) canvas.remove();
+    this.loadingNote?.remove();
+    this.renderer.domElement.remove();
   }
 
   private syncLookUniforms(): void {

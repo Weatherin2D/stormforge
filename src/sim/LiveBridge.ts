@@ -218,6 +218,11 @@ export class LiveBridge {
     this.worker.postMessage({ type: "rebuild", ...payload });
   }
 
+  /** Builds the GPU physics programs ahead of the first run. */
+  warm(): void {
+    this.worker.postMessage({ type: "warm" });
+  }
+
   reset(sounding: SoundingLevel[], opts: InitOptions): void {
     this.busy = true;
     this.worker.postMessage({ type: "reset", sounding, opts });
