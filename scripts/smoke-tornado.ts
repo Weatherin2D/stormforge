@@ -217,6 +217,22 @@ for (const [text, s] of [
   }
   check(made && test.report().active.length === 1 && off < 700, `and follows a cloud that moves away (${off.toFixed(0)} m behind)`);
 
+  // A storm without a swirl to lead it, that moves faster than the wind in it.
+  const quick = new TornadoSystem();
+  const still = { ...classic, low: 0, mid: 0 };
+  quick.force(grid, storm(still), 60);
+  let tilt = 0;
+  let behind = 0;
+  for (let t = 0; t <= 800; t += 20) {
+    const x = classic.x + 12 * t;
+    quick.observe(grid, storm({ ...still, x }), t);
+    for (const s of quick.report().active) {
+      tilt = Math.max(tilt, Math.hypot(s.topX - s.x, s.topY - s.y) / s.base);
+      behind = Math.max(behind, Math.abs(s.x - x));
+    }
+  }
+  check(tilt > 0 && tilt < 1.2, `a test tornado keeps up with a fast storm (leans ${tilt.toFixed(2)} of its height, ${behind.toFixed(0)} m from its middle at most)`);
+
   const base = new Float32Array(400).fill(-1);
   base[19 + 20 * 10] = 900;
   const map = { nx: 20, ny: 20, dx: 500, dy: 500, base };
