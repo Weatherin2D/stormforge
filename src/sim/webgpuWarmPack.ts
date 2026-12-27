@@ -615,6 +615,15 @@ ${packedParams}
 @group(1) @binding(5) var<storage, read> u0: array<f32>;
 @group(1) @binding(6) var<storage, read> v0: array<f32>;
 
+/** Share the layer under the lid takes out of level k in one step. */
+fn lidDamp(k: i32) -> f32 {
+  let nz = i32(par.nz);
+  let kSponge = i32(floor(f32(nz) * 0.75));
+  let t = f32(k - kSponge) / max(1.0, f32(nz - 1 - kSponge));
+  let damp = 1.0 - exp(-0.05 * t * t * par.dt * max(par.sponge, 0.0));
+  return select(0.0, damp, k >= kSponge);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -630,13 +639,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nv = i32(par.nyPlus1);
   let kSponge = i32(floor(f32(nz) * 0.75));
   if (k >= kSponge) {
-    let t = f32(k - kSponge) / max(1.0, f32(nz - 1 - kSponge));
-    let damp = 1.0 - exp(-0.05 * t * t * dt * sponge);
+    let damp = lidDamp(k);
     let cid = i + nx * (j + ny * k);
-    var ww = warm[cid];
-    ww.x = ww.x + (colThermo[k].w - ww.x) * damp * 0.5;
-    ww.y = max(0.0, ww.y + (colThermo[k + nz].x - ww.y) * damp * 0.5);
-    warm[cid] = ww;
+    var air = warm[cid];
+    air.x = air.x + (colThermo[k].w - air.x) * damp * 0.5;
+    air.y = max(0.0, air.y + (colThermo[k + nz].x - air.y) * damp * 0.5);
+    warm[cid] = air;
     u[i + nu * (j + ny * k)] = u[i + nu * (j + ny * k)] + (u0[k] - u[i + nu * (j + ny * k)]) * damp;
     if (i == nx - 1) {
       u[nx + nu * (j + ny * k)] = u[nx + nu * (j + ny * k)] + (u0[k] - u[nx + nu * (j + ny * k)]) * damp;
@@ -645,9 +653,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (j == ny - 1) {
       v[i + nx * (ny + nv * k)] = v[i + nx * (ny + nv * k)] + (v0[k] - v[i + nx * (ny + nv * k)]) * damp;
     }
-    w[i + nx * (j + ny * k)] = w[i + nx * (j + ny * k)] * (1.0 - damp);
-    w[i + nx * (j + ny * (k + 1))] = w[i + nx * (j + ny * (k + 1))] * (1.0 - damp);
   }
+  // A face of w lies between two cells, and both damp it, as on the CPU. Each
+  // cell writes only the face below it: when two cells wrote the same face at
+  // once, one of the two dampings was lost at random. The lids hold the top face.
+  let wid = i + nx * (j + ny * k);
+  var ww = w[wid];
+  if (k > kSponge) { ww = ww * (1.0 - lidDamp(k - 1)); }
+  if (k >= kSponge) { ww = ww * (1.0 - lidDamp(k)); }
   let rim = i32(par.rim);
   let di = min(i, nx - 1 - i);
   let dj = min(j, ny - 1 - j);
@@ -655,9 +668,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (dEdge < rim && par.wrap < 0.5) {
     let t = 1.0 - f32(dEdge) / max(1.0, f32(rim));
     let damp = min(0.45, 0.06 * t * t * dt * sponge);
-    w[i + nx * (j + ny * k)] = w[i + nx * (j + ny * k)] * (1.0 - damp);
-    w[i + nx * (j + ny * (k + 1))] = w[i + nx * (j + ny * (k + 1))] * (1.0 - damp);
+    ww = ww * (1.0 - damp);
+    if (k > 0) { ww = ww * (1.0 - damp); }
   }
+  w[wid] = ww;
 }
 `;
 

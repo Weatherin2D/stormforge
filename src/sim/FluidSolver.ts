@@ -1,4 +1,5 @@
 import { Grid3D, joinFaces, nearIdx } from "./Grid3D";
+import { BalancedEnvironment } from "./balancedEnvironment";
 import type { SimBackend, SolverKind, HydrostaticMode } from "./SimBackend";
 import {
   SimFields,
@@ -18,7 +19,6 @@ import {
   type BoundarySoundingSetup,
 } from "./boundarySoundings";
 import {
-  fillSynopticEnvironment,
   getActiveSynoptic,
   advanceSynoptic,
   setActiveSynoptic,
@@ -177,12 +177,7 @@ export class FluidSolver implements SimBackend {
   private samp4 = new Float32Array(4);
   private exner: Float32Array;
   /** Synoptic pattern, so buoyancy is the departure from that balance. */
-  private thetaEnv: Float32Array = new Float32Array(0);
-  private qvEnv: Float32Array = new Float32Array(0);
-  /** Front lift-ridge amplitude at z = 0 (K). */
-  private liftK: Float32Array = new Float32Array(0);
-  /** Normalized distance to the nearest front. */
-  private frontDist: Float32Array = new Float32Array(0);
+  private balanced = new BalancedEnvironment();
   private landMask: Float32Array;
   /** Ground temperature and moisture. Built on the first slow pass. */
   private ground: SurfaceState | null = null;
@@ -298,10 +293,6 @@ export class FluidSolver implements SimBackend {
     this.qrScratch = new Float32Array(n);
     this.exner = new Float32Array(g.nz);
     this.exner.fill(1);
-    this.thetaEnv = new Float32Array(n);
-    this.qvEnv = new Float32Array(n);
-    this.liftK = new Float32Array(g.nx * g.ny);
-    this.frontDist = new Float32Array(g.nx * g.ny);
     this.landMask = buildLandMask(g.nx, g.ny);
     this.ground = null;
     this.plumeCooldown = new Float32Array(g.nx * g.ny);
@@ -651,8 +642,8 @@ export class FluidSolver implements SimBackend {
           this.tmpV,
           this.radiation.latitudeDeg,
           this.openK,
-          this.thetaEnv,
-          this.qvEnv,
+          this.balanced.theta,
+          this.balanced.qv,
         );
         this.applyTerrainKinematics(h);
         this.applyTerrain(h);
@@ -660,8 +651,8 @@ export class FluidSolver implements SimBackend {
           this.grid,
           this.fields,
           h,
-          this.thetaEnv,
-          this.qvEnv,
+          this.balanced.theta,
+          this.balanced.qv,
           this.openK,
         );
         if (!this.grid.wrap) openEdges(this.grid, this.fields, h, this.openK);
@@ -759,7 +750,7 @@ export class FluidSolver implements SimBackend {
             this.fields,
             slowDt,
             this.openK,
-            this.liftK,
+            this.balanced.liftK,
           );
         }
         if (!this.nestChild && tog.enableSynoptic) {
@@ -865,8 +856,8 @@ export class FluidSolver implements SimBackend {
       ? getAdvanced().coldPoolStrength
       : 0;
 
-    const envTh = this.thetaEnv;
-    const envQ = this.qvEnv;
+    const envTh = this.balanced.theta;
+    const envQ = this.balanced.qv;
     for (let k = 1; k < nz; k++) {
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
@@ -916,34 +907,10 @@ export class FluidSolver implements SimBackend {
    */
   private refreshBalancedEnvironment(): void {
     const tog = getToggles();
-    const hold =
-      !this.nestChild && (tog.enableSynoptic || tog.enableFronts);
-    const f = this.fields;
-    const { nx, ny, nz } = this.grid;
-    const nxy = nx * ny;
-    if (!hold) {
-      for (let k = 0; k < nz; k++) {
-        const th = f.theta0[k];
-        const qv = f.qv0[k];
-        const base = k * nxy;
-        for (let ij = 0; ij < nxy; ij++) {
-          this.thetaEnv[base + ij] = th;
-          this.qvEnv[base + ij] = qv;
-        }
-      }
-      this.liftK.fill(0);
-      this.frontDist.fill(1);
-      return;
-    }
-    fillSynopticEnvironment(
+    this.balanced.refresh(
       this.grid,
-      f.theta0,
-      f.qv0,
-      f.p0,
-      this.thetaEnv,
-      this.qvEnv,
-      this.liftK,
-      this.frontDist,
+      this.fields,
+      !this.nestChild && (tog.enableSynoptic || tog.enableFronts),
     );
     // Front geometry remains part of the balanced thermodynamic/synoptic
     // environment. It no longer creates a prescribed vertical velocity:

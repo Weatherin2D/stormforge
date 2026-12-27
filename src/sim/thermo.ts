@@ -83,6 +83,17 @@ export function qsat(T: number, p: number): number {
   return mixingRatio(esat(T), p);
 }
 
+/**
+ * True when qv is certainly at most `share` of saturation, from the next colder
+ * entry of the table. False means that the exact value has to be worked out.
+ */
+export function belowSaturation(qv: number, T: number, p: number, share: number): boolean {
+  const i = Math.floor((T - ESAT_T0) / ESAT_DT);
+  if (!(i > 0 && i < ESAT_N)) return false;
+  const e = ESAT_TABLE[i] * 0.999999;
+  return p - e > 1 && qv * (p - e) < 0.621999 * share * e;
+}
+
 /** Dewpoint (°C) from vapor pressure (Pa). */
 export function dewpointFromE(e: number): number {
   const ln = Math.log(Math.max(e, 1) / 611.2);

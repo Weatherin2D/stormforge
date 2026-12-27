@@ -16,6 +16,7 @@
  */
 
 import { Grid3D } from "./Grid3D";
+import { BalancedEnvironment } from "./balancedEnvironment";
 import type { SimBackend, SolverKind, HydrostaticMode } from "./SimBackend";
 import {
   SimFields,
@@ -48,7 +49,7 @@ import { CS, NU_CAP_FRAC } from "./turbulence";
 import { sampleWindWgsl } from "./advection";
 import { ACCRETION } from "./Microphysics";
 import { updateNearSurface } from "./nearSurface";
-import { getActiveSynoptic, advanceSynoptic, patternStep, setActiveSynoptic, setPatternScale, fillSynopticEnvironment } from "./synoptic";
+import { getActiveSynoptic, advanceSynoptic, patternStep, setActiveSynoptic, setPatternScale } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import {
   defaultBoundarySoundings,
@@ -787,10 +788,9 @@ export class WebGPUBackend implements SimBackend {
   private peakWind = 25;
   /** peakWind was measured on the winds the graphics card holds now. */
   private peakWindFresh = false;
-  private thetaEnv = new Float32Array(0);
-  private qvEnv = new Float32Array(0);
-  private liftK = new Float32Array(0);
-  private frontDist = new Float32Array(0);
+  private balanced = new BalancedEnvironment();
+  /** Version of the balanced air the buffers hold. */
+  private balancedOnGpu = -1;
   private slowClock = 0;
   /** The largest kernels have been seen to work, see settleKernels(). */
   private kernelsSettled = false;
@@ -1093,49 +1093,13 @@ export class WebGPUBackend implements SimBackend {
    * Fronts and pressure centers are a balanced environment.
    * Buoyancy is the departure from that pattern, matching FluidSolver.
    */
-  private refreshBalancedEnvironment(): void {
-    const g = this.grid;
-    const f = this.fields;
-    const nxy = g.nx * g.ny;
-    if (this.thetaEnv.length !== g.n) {
-      this.thetaEnv = new Float32Array(g.n);
-      this.qvEnv = new Float32Array(g.n);
-    }
-    if (this.liftK.length !== nxy) {
-      this.liftK = new Float32Array(nxy);
-      this.frontDist = new Float32Array(nxy);
-    }
-    const tog = getToggles();
-    const hold = tog.enableSynoptic || tog.enableFronts;
-    if (!hold) {
-      for (let k = 0; k < g.nz; k++) {
-        const th = f.theta0[k];
-        const qv = f.qv0[k];
-        const base = k * nxy;
-        for (let ij = 0; ij < nxy; ij++) {
-          this.thetaEnv[base + ij] = th;
-          this.qvEnv[base + ij] = qv;
-        }
-      }
-      return;
-    }
-    fillSynopticEnvironment(
-      g,
-      f.theta0,
-      f.qv0,
-      f.p0,
-      this.thetaEnv,
-      this.qvEnv,
-      this.liftK,
-      this.frontDist,
-    );
-  }
-
   private uploadBalancedEnvironment(): void {
     if (!this.b) return;
-    this.refreshBalancedEnvironment();
-    this.writeBuffer(this.b.thetaEnv, this.thetaEnv);
-    this.writeBuffer(this.b.qvEnv, this.qvEnv);
+    this.balanced.refresh(this.grid, this.fields);
+    if (this.balancedOnGpu === this.balanced.version) return;
+    this.writeBuffer(this.b.thetaEnv, this.balanced.theta);
+    this.writeBuffer(this.b.qvEnv, this.balanced.qv);
+    this.balancedOnGpu = this.balanced.version;
   }
 
   private uploadFields(fields: SimFields, g: Grid3D, b: NonNullable<typeof this.b>): void {
@@ -1339,6 +1303,7 @@ export class WebGPUBackend implements SimBackend {
       return;
     }
     this.b = b;
+    this.balancedOnGpu = -1;
     this.uploadFields(this.fields, grid, this.b);
     this.uploadBalancedEnvironment();
     this.uncapturedErrors = [];
@@ -1974,6 +1939,8 @@ export class WebGPUBackend implements SimBackend {
     }
     flushPass();
     this.traceAir(this.time, h * sub);
+    // The graphics card is busy with this step: get the next one's balanced air ready.
+    if (tog.enableSynoptic) this.balanced.prepare(g, this.fields, h * sub);
 
     // Waits for the step to finish, and measures the winds the next one needs, in
     // one round trip: each trip queues behind a drawn frame.

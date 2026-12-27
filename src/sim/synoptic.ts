@@ -1,7 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { marineFractionAt, seaTempAt } from "./surface";
-import { thetaFromT, TFromTheta, qsat } from "./thermo";
+import { thetaFromT, TFromTheta, belowSaturation, exnerFromP, qsat } from "./thermo";
 
 /**
  * Drawn fronts and pressure centers laid over the 1D sounding.
@@ -400,20 +400,71 @@ export function patternStep(): number {
   return Math.floor(patternShift * 128);
 }
 
-export function advanceSynoptic(dt: number, domainWidthM: number): void {
-  if (active.enabled === false) return;
-  if (!active.move) return;
+/** How far the pattern moves in dt seconds, as a share of the map width. */
+function patternMove(setup: SynopticSetup, dt: number, domainWidthM: number): number {
+  if (setup.enabled === false) return 0;
+  if (!setup.move) return 0;
   const speedKmh =
-    active.moveSpeed !== undefined ? Math.max(0, active.moveSpeed) : 35;
-  if (speedKmh <= 0) return;
+    setup.moveSpeed !== undefined ? Math.max(0, setup.moveSpeed) : 35;
+  if (speedKmh <= 0) return 0;
   const width = Math.max(1, domainWidthM);
   const dx = ((speedKmh * 1000) / 3600) * dt / width;
-  if (Math.abs(dx) < 1e-12) return;
-  patternShift += dx;
-  for (const front of active.fronts) {
+  return Math.abs(dx) < 1e-12 ? 0 : dx;
+}
+
+function shiftFronts(setup: SynopticSetup, dx: number): void {
+  for (const front of setup.fronts) {
     if (!front.enabled || front.points.length < 2) continue;
     for (const p of front.points) p.x += dx;
   }
+}
+
+function wrapFrontsAndShiftCenters(setup: SynopticSetup, dx: number): void {
+  // A front that has left the domain altogether comes back in on the
+  // other side. A front that only partly leaves it keeps its shape: the
+  // part that is off the map re-enters through the boundary.
+  for (const front of setup.fronts) {
+    if (!front.enabled || front.points.length < 2) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (const p of front.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+    }
+    if (minX >= 1) {
+      for (const p of front.points) p.x -= 1;
+    } else if (maxX < 0) {
+      for (const p of front.points) p.x += 1;
+    }
+  }
+  // Move pressure centers
+  for (const c of setup.centers) {
+    if (!c.enabled) continue;
+    c.x += dx;
+    if (c.x > 1.05) c.x -= 1;
+    else if (c.x < -0.05) c.x += 1;
+  }
+}
+
+/**
+ * Where advanceSynoptic() will put the pattern after dt seconds, without moving
+ * it. Null when that cannot be known, because new systems are drawn at random.
+ */
+export function nextSynoptic(dt: number, domainWidthM: number): SynopticSetup | null {
+  if (active.autoGenerate) return null;
+  const dx = patternMove(active, dt, domainWidthM);
+  const next = cloneSynoptic(active);
+  if (dx === 0) return next;
+  shiftFronts(next, dx);
+  wrapFrontsAndShiftCenters(next, dx);
+  return next;
+}
+
+export function advanceSynoptic(dt: number, domainWidthM: number): void {
+  const dx = patternMove(active, dt, domainWidthM);
+  if (dx === 0) return;
+  patternShift += dx;
+  shiftFronts(active, dx);
 
   // Spawner for auto-generated, non-repeating systems: detect systems that
   // have fully exited to the east (before wrapping) and replace them.
@@ -438,30 +489,7 @@ export function advanceSynoptic(dt: number, domainWidthM: number): void {
     for (let i = 0; i < exited.size && i < 3; i++) spawnReplacement();
   }
 
-  // A front that has left the domain altogether comes back in on the
-  // other side. A front that only partly leaves it keeps its shape: the
-  // part that is off the map re-enters through the boundary.
-  for (const front of active.fronts) {
-    if (!front.enabled || front.points.length < 2) continue;
-    let minX = Infinity;
-    let maxX = -Infinity;
-    for (const p of front.points) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-    }
-    if (minX >= 1) {
-      for (const p of front.points) p.x -= 1;
-    } else if (maxX < 0) {
-      for (const p of front.points) p.x += 1;
-    }
-  }
-  // Move pressure centers
-  for (const c of active.centers) {
-    if (!c.enabled) continue;
-    c.x += dx;
-    if (c.x > 1.05) c.x -= 1;
-    else if (c.x < -0.05) c.x += 1;
-  }
+  wrapFrontsAndShiftCenters(active, dx);
 }
 
 export interface PolyHit {
@@ -1090,6 +1118,12 @@ export function setPatternScale(
   mapScale.theta = surfaceT / mapScale.exner;
 }
 
+/** The numbers the drawn pattern is scaled with, to tell when they change. */
+export function patternScaleStamp(): number[] {
+  const s = mapScale;
+  return [s.width, s.height, s.rho, s.theta, s.exner];
+}
+
 const OMEGA = 7.2921e-5;
 
 /**
@@ -1287,6 +1321,129 @@ function sampleAt(
   return out;
 }
 
+/** The pattern over one map position, a value per model level. */
+export interface PatternColumn {
+  dTheta: Float64Array;
+  qScale: Float64Array;
+  du: Float64Array;
+  dv: Float64Array;
+}
+
+export function patternColumn(nz: number): PatternColumn {
+  return {
+    dTheta: new Float64Array(nz),
+    qScale: new Float64Array(nz),
+    du: new Float64Array(nz),
+    dv: new Float64Array(nz),
+  };
+}
+
+interface HeightFactors {
+  nz: number;
+  dz: number;
+  depth: Float64Array[];
+  lift: Float64Array[];
+  wind: Float64Array[];
+  z450: Float64Array;
+  z1400: Float64Array;
+  z1600: Float64Array;
+  z2200: Float64Array;
+  zJet: Float64Array;
+}
+
+let heightCache: HeightFactors | null = null;
+
+/** The factors of the pattern that depend on height only, in full precision. */
+function heightFactors(nz: number, dz: number): HeightFactors {
+  if (heightCache && heightCache.nz === nz && heightCache.dz === dz) return heightCache;
+  const at = (fn: (z: number) => number) => Float64Array.from({ length: nz }, (_, k) => fn((k + 0.5) * dz));
+  const specs = FRONT_KINDS.map((kind) => FRONT_SPEC[kind]);
+  heightCache = {
+    nz,
+    dz,
+    depth: specs.map((s) => at((z) => Math.exp(-z / s.depth))),
+    lift: specs.map((s) => at((z) => Math.exp(-z / s.liftDepth))),
+    wind: specs.map((s) => at((z) => Math.exp(-z / s.windDepth))),
+    z450: at((z) => Math.exp(-z / 450)),
+    z1400: at((z) => Math.exp(-z / 1400)),
+    z1600: at((z) => Math.exp(-z / 1600)),
+    z2200: at((z) => Math.exp(-z / 2200)),
+    zJet: at((z) => Math.exp(-Math.pow((z - 9000) / 2500, 2))),
+  };
+  return heightCache;
+}
+
+const columnGeo: FrontGeometry = { hits: [], nearest: Infinity };
+const columnWeights: BackgroundWeights = {
+  dTheta1400: 0,
+  dTheta450: 0,
+  qPull450: 0,
+  du1600: 0,
+  dv1600: 0,
+  du450: 0,
+  dv450: 0,
+  duJet: 0,
+  dvJet: 0,
+};
+
+/**
+ * samplePattern() for every level over one map position. The geometry of the
+ * fronts is the same all the way up, so this costs little more than one call.
+ */
+export function samplePatternColumn(
+  setup: SynopticSetup,
+  xn: number,
+  yn: number,
+  nz: number,
+  dz: number,
+  out: PatternColumn,
+  limitBackground = true,
+): void {
+  const { dTheta, qScale, du, dv } = out;
+  dTheta.fill(0);
+  qScale.fill(1);
+  du.fill(0);
+  dv.fill(0);
+  if (setup.enabled === false) return;
+  const h = heightFactors(nz, dz);
+  for (const hit of frontGeometry(setup, xn, yn, columnGeo).hits) {
+    if (!Number.isFinite(hit.dist)) continue;
+    const spec = FRONT_SPEC[hit.kind];
+    const warm = 1 - hit.sideW;
+    const side = spec.dTheta * hit.sideW;
+    const dry = spec.qDrop * hit.sideW;
+    const bump = spec.warmBump > 0 ? spec.warmBump * warm * hit.expBump : 0;
+    const surge = spec.wind * hit.sideW * hit.expSurge;
+    const toward = warm * hit.expToward * spec.converge;
+    const along = warm * hit.expAlong * spec.along;
+    const zDepth = h.depth[hit.kindIdx];
+    const zLift = h.lift[hit.kindIdx];
+    const zWind = h.wind[hit.kindIdx];
+    for (let k = 0; k < nz; k++) {
+      dTheta[k] += side * zDepth[k];
+      qScale[k] *= 1 - dry * zDepth[k];
+      if (bump > 0) dTheta[k] += bump * h.z1600[k];
+      if (spec.lift > 0) dTheta[k] += hit.ridge * zLift[k];
+      const s = surge * zWind[k];
+      const t = toward * zWind[k];
+      const a = along * h.z2200[k];
+      du[k] = du[k] + hit.wx * s + -hit.wx * t + hit.tx * a;
+      dv[k] = dv[k] + hit.wy * s + -hit.wy * t + hit.ty * a;
+    }
+  }
+  const w = backgroundWeights(setup, xn, yn, columnWeights);
+  for (let k = 0; k < nz; k++) {
+    let bg = w.dTheta1400 * h.z1400[k] + w.dTheta450 * h.z450[k];
+    if (limitBackground) bg = Math.max(-14, Math.min(8, bg));
+    dTheta[k] = Math.max(-14, Math.min(8, dTheta[k] + bg));
+    du[k] += w.du1600 * h.z1600[k] + w.du450 * h.z450[k] + w.duJet * h.zJet[k];
+    dv[k] += w.dv1600 * h.z1600[k] + w.dv450 * h.z450[k] + w.dvJet * h.zJet[k];
+    // The marine layer pulls the combined vapor ratio back toward saturation.
+    const pull = w.qPull450 * h.z450[k];
+    if (pull > 0) qScale[k] += (1.02 - qScale[k]) * pull;
+  }
+}
+
 /** Full pattern (fronts + background) of any setup at a map position. */
 export function samplePattern(
   setup: SynopticSetup,
@@ -1338,10 +1495,10 @@ export function fillSynopticEnvironment(
   qvEnv: Float32Array,
   liftK: Float32Array,
   frontDist: Float32Array,
+  setup: SynopticSetup = getActiveSynoptic(),
 ): void {
   const { nx, ny, nz, dz } = grid;
   const nxy = nx * ny;
-  const setup = getActiveSynoptic();
   if (setup.enabled === false) {
     for (let k = 0; k < nz; k++) {
       const th = theta0[k];
@@ -1357,11 +1514,53 @@ export function fillSynopticEnvironment(
     return;
   }
 
+  // This runs every step for every cell, so whatever depends only on the map
+  // position is worked out once per column, and whatever depends only on height
+  // once per level. The sums keep the order of frontSampleLevel() and
+  // backgroundFromWeightsLevel(), so the values are the same to the last bit.
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
-  const geo: FrontGeometry = { hits: [], nearest: Infinity };
-  const front: SynopticSample = { dTheta: 0, qScale: 1, du: 0, dv: 0, qPull: 0 };
-  const bg: SynopticSample = { dTheta: 0, qScale: 1, du: 0, dv: 0, qPull: 0 };
+  const prof = levelProfiles(nz, dz);
+  const near = envColumn(0, nxy).fill(Infinity);
+  const top = envColumn(6, nxy).fill(0);
+  const hit: PolyHit = { dist: 0, signed: 0, tx: 1, ty: 0 };
+  const lines: { spec: FrontSpec; base: number; side: Float64Array; dry: Float64Array; bump: Float64Array; ridge: Float64Array }[] = [];
+  for (const front of setup.fronts) {
+    if (!front.enabled || front.points.length < 2) continue;
+    const segments = beginPolyline(front.points);
+    if (!nearestOnPoolInto(0, 0, segments, hit)) continue;
+    const spec = FRONT_SPEC[front.kind];
+    const half = halfWidth(front.kind);
+    const width = Math.max(1e-4, spec.liftWidth);
+    const slot = 7 + 4 * lines.length;
+    const side = envColumn(slot, nxy);
+    const dry = envColumn(slot + 1, nxy);
+    const bump = envColumn(slot + 2, nxy);
+    const ridge = envColumn(slot + 3, nxy);
+    for (let j = 0; j < ny; j++) {
+      const yn = j / yDen;
+      for (let i = 0; i < nx; i++) {
+        const ij = i + j * nx;
+        nearestOnPoolInto(i / xDen, yn, segments, hit);
+        const sideW = smoothstep((hit.signed + half) / (2 * half));
+        const s = hit.signed + spec.liftOffset;
+        const lift = spec.lift * Math.exp(-(s * s) / (2 * width * width));
+        side[ij] = spec.dTheta * sideW;
+        dry[ij] = spec.qDrop * sideW;
+        bump[ij] = spec.warmBump * (1 - sideW) * Math.exp(-hit.dist / 0.35);
+        ridge[ij] = lift;
+        if (lift > top[ij]) top[ij] = lift;
+        if (hit.dist < near[ij]) near[ij] = hit.dist;
+      }
+    }
+    lines.push({ spec, base: frontKindIndex(front.kind) * nz, side, dry, bump, ridge });
+  }
+  frontDist.set(near);
+  liftK.set(top);
+
+  const warm1400 = envColumn(1, nxy);
+  const warm450 = envColumn(2, nxy);
+  const pull450 = envColumn(3, nxy);
   const weights: BackgroundWeights = {
     dTheta1400: 0,
     dTheta450: 0,
@@ -1373,49 +1572,69 @@ export function fillSynopticEnvironment(
     duJet: 0,
     dvJet: 0,
   };
-  const prof = levelProfiles(nz, dz);
-
   for (let j = 0; j < ny; j++) {
-    const yn = j / yDen;
     for (let i = 0; i < nx; i++) {
-      const xn = i / xDen;
       const ij = i + j * nx;
-      frontGeometry(setup, xn, yn, geo);
-      let lift = 0;
-      for (const hit of geo.hits) {
-        if (hit.ridge > lift) lift = hit.ridge;
-      }
-      liftK[ij] = lift;
-      frontDist[ij] = geo.nearest;
-
-      weights.dTheta1400 = 0;
-      weights.dTheta450 = 0;
-      weights.qPull450 = 0;
-      weights.du1600 = 0;
-      weights.dv1600 = 0;
-      weights.du450 = 0;
-      weights.dv450 = 0;
-      weights.duJet = 0;
-      weights.dvJet = 0;
-      backgroundWeights(setup, xn, yn, weights);
-
-      for (let k = 0; k < nz; k++) {
-        frontSampleLevel(geo.hits, k, prof, front);
-        backgroundFromWeightsLevel(weights, k, prof, bg);
-        let dTheta = front.dTheta + bg.dTheta;
-        if (dTheta < -14) dTheta = -14;
-        else if (dTheta > 8) dTheta = 8;
-        let qScale = front.qScale * bg.qScale;
-        if (bg.qPull > 0) qScale += (1.02 - qScale) * bg.qPull;
-        const id = ij + k * nxy;
-        const th = theta0[k] + dTheta;
-        thetaEnv[id] = th;
-        const qv = qv0[k] * qScale;
-        const cap = qsat(TFromTheta(th, p0[k]), p0[k]) * 0.98;
-        qvEnv[id] = Math.min(Math.max(0, qv), cap);
-      }
+      backgroundWeights(setup, i / xDen, j / yDen, weights);
+      warm1400[ij] = weights.dTheta1400;
+      warm450[ij] = weights.dTheta450;
+      pull450[ij] = weights.qPull450;
     }
   }
+
+  const dTheta = envColumn(4, nxy);
+  const qScale = envColumn(5, nxy);
+  for (let k = 0; k < nz; k++) {
+    dTheta.fill(0);
+    qScale.fill(1);
+    for (const { spec, base, side, dry, bump, ridge } of lines) {
+      const zW = prof.depthW[base + k];
+      const zBump = prof.z1600[k];
+      const zLift = prof.liftW[base + k];
+      const bumps = spec.warmBump > 0;
+      for (let ij = 0; ij < nxy; ij++) {
+        let d = dTheta[ij] + side[ij] * zW;
+        if (bumps) d += bump[ij] * zBump;
+        dTheta[ij] = d + ridge[ij] * zLift;
+        qScale[ij] *= 1 - dry[ij] * zW;
+      }
+    }
+    const z1400 = prof.z1400[k];
+    const z450 = prof.z450[k];
+    const th0 = theta0[k];
+    const q0 = qv0[k];
+    const p = p0[k];
+    const exner = exnerFromP(p);
+    const row = k * nxy;
+    for (let ij = 0; ij < nxy; ij++) {
+      let d = dTheta[ij] + (warm1400[ij] * z1400 + warm450[ij] * z450);
+      if (d < -14) d = -14;
+      else if (d > 8) d = 8;
+      let scale = qScale[ij];
+      const pull = pull450[ij] * z450;
+      if (pull > 0) scale += (1.02 - scale) * pull;
+      const th = th0 + d;
+      thetaEnv[row + ij] = th;
+      const qv = q0 * scale;
+      const T = th * exner;
+      // Most air is far from saturated, and there the exact limit is not needed.
+      qvEnv[row + ij] = belowSaturation(qv, T, p, 0.98)
+        ? Math.max(0, qv)
+        : Math.min(Math.max(0, qv), qsat(T, p) * 0.98);
+    }
+  }
+}
+
+/** Working arrays of fillSynopticEnvironment(), one value per map column. */
+const envColumns: Float64Array[] = [];
+
+function envColumn(slot: number, n: number): Float64Array {
+  let a = envColumns[slot];
+  if (!a || a.length !== n) {
+    a = new Float64Array(n);
+    envColumns[slot] = a;
+  }
+  return a;
 }
 
 /**
@@ -1431,49 +1650,24 @@ export function applySynopticFeatures(
   const { nx, ny, nz, dz } = grid;
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
-  const geo: FrontGeometry = { hits: [], nearest: Infinity };
-  const front: SynopticSample = { dTheta: 0, qScale: 1, du: 0, dv: 0, qPull: 0 };
-  const bg: SynopticSample = { dTheta: 0, qScale: 1, du: 0, dv: 0, qPull: 0 };
-  const weights: BackgroundWeights = {
-    dTheta1400: 0,
-    dTheta450: 0,
-    qPull450: 0,
-    du1600: 0,
-    dv1600: 0,
-    du450: 0,
-    dv450: 0,
-    duJet: 0,
-    dvJet: 0,
-  };
   const nxny = nx * ny;
-
+  const column = patternColumn(nz);
+  // Pattern wind over every cell; the faces take the mean of their two cells.
+  const du = new Float64Array(grid.n);
+  const dv = new Float64Array(grid.n);
   for (let j = 0; j < ny; j++) {
-    const yn = j / yDen;
     for (let i = 0; i < nx; i++) {
-      const xn = i / xDen;
-      // A pattern that is switched off still lists its fronts.
-      if (active.enabled !== false) frontGeometry(active, xn, yn, geo);
-      backgroundWeights(active, xn, yn, weights);
+      samplePatternColumn(active, i / xDen, j / yDen, nz, dz, column, false);
       for (let k = 0; k < nz; k++) {
-        const z = (k + 0.5) * dz;
-        front.dTheta = 0;
-        front.qScale = 1;
-        front.du = 0;
-        front.dv = 0;
-        frontSample(geo.hits, z, front);
-        backgroundFromWeights(weights, z, bg);
-        let dTheta = front.dTheta + bg.dTheta;
-        if (dTheta < -14) dTheta = -14;
-        else if (dTheta > 8) dTheta = 8;
-        let qScale = front.qScale * bg.qScale;
-        if (bg.qPull > 0) qScale += (1.02 - qScale) * bg.qPull;
         const id = i + j * nx + k * nxny;
-        const th = fields.theta0[k] + dTheta;
+        const th = fields.theta0[k] + column.dTheta[k];
         fields.theta[id] = th;
         const p = fields.p0[k];
-        const qv = fields.qv0[k] * qScale;
+        const qv = fields.qv0[k] * column.qScale[k];
         const cap = qsat(TFromTheta(th, p), p) * 0.98;
         fields.qv[id] = Math.min(Math.max(0, qv), cap);
+        du[id] = column.du[k];
+        dv[id] = column.dv[k];
       }
     }
   }
@@ -1481,24 +1675,19 @@ export function applySynopticFeatures(
   // The wind stays the sounding plus the pattern. Drawn systems move through it;
   // their speed is not added to the air, which would carry storms off the map.
   for (let k = 0; k < nz; k++) {
-    const z = (k + 0.5) * dz;
+    const base = k * nxny;
     for (let j = 0; j < ny; j++) {
-      const yn = j / yDen;
+      const row = base + j * nx;
       for (let i = 0; i <= nx; i++) {
-        const s0 = sampleSynoptic(Math.max(0, i - 1) / xDen, yn, z);
-        const s1 = sampleSynoptic(Math.min(nx - 1, i) / xDen, yn, z);
         fields.u[grid.uIdx(i, j, k)] =
-          fields.u0[k] + 0.5 * (s0.du + s1.du);
+          fields.u0[k] + 0.5 * (du[row + Math.max(0, i - 1)] + du[row + Math.min(nx - 1, i)]);
       }
     }
     for (let j = 0; j <= ny; j++) {
-      const yn0 = Math.max(0, j - 1) / yDen;
-      const yn1 = Math.min(ny - 1, j) / yDen;
+      const row0 = base + Math.max(0, j - 1) * nx;
+      const row1 = base + Math.min(ny - 1, j) * nx;
       for (let i = 0; i < nx; i++) {
-        const xn = i / xDen;
-        const s0 = sampleSynoptic(xn, yn0, z);
-        const s1 = sampleSynoptic(xn, yn1, z);
-        fields.v[grid.vIdx(i, j, k)] = fields.v0[k] + 0.5 * (s0.dv + s1.dv);
+        fields.v[grid.vIdx(i, j, k)] = fields.v0[k] + 0.5 * (dv[row0 + i] + dv[row1 + i]);
       }
     }
   }

@@ -66,6 +66,7 @@ const RELAX_W_S = 60;
 
 let editorWater: Float32Array | null = null;
 let editorWaterTemp: Float32Array | null = null;
+let editorWaterVersion = 0;
 let drawH: Float32Array | null = null;
 let drawW: Float32Array | null = null;
 let drawKind: Float32Array | null = null;
@@ -80,6 +81,7 @@ export function setActiveWater(
   mask: ArrayLike<number> | null,
   tempC?: ArrayLike<number> | null,
 ): void {
+  editorWaterVersion++;
   editorWaterTemp = null;
   if (!mask || mask.length !== SURFACE_N * SURFACE_N) {
     editorWater = null;
@@ -100,6 +102,11 @@ export function setActiveWater(
   for (let i = 0; i < out.length; i++) out[i] = mask[i];
   editorWater = out;
   if (tempC && tempC.length === out.length) editorWaterTemp = Float32Array.from(tempC);
+}
+
+/** Goes up each time the painted sea changes. */
+export function paintedSeaVersion(): number {
+  return editorWaterVersion;
 }
 
 /** Temperature (°C) of the painted sea at a normalized map point, if known. */

@@ -18,7 +18,13 @@ import {
   qsat,
   thetaFromT,
 } from "./thermo";
-import { getActiveSynoptic, patternStep, sampleSynoptic } from "./synoptic";
+import {
+  getActiveSynoptic,
+  patternColumn,
+  patternStep,
+  samplePatternColumn,
+  type PatternColumn,
+} from "./synoptic";
 
 export const DOMAIN_EDGES = ["west", "east", "south", "north"] as const;
 export type DomainEdge = (typeof DOMAIN_EDGES)[number];
@@ -116,33 +122,6 @@ function edgeCoord(edge: DomainEdge, along: number): { xn: number; yn: number } 
   if (edge === "east") return { xn: 1, yn: a };
   if (edge === "south") return { xn: a, yn: 0 };
   return { xn: a, yn: 1 };
-}
-
-/**
- * Sounding the synoptic model feeds at one point on an edge.
- * The edge sounding is the background; the live pattern sets the local
- * air mass and wind at that place and height.
- */
-export function sampleSynopticModelSounding(
-  edge: DomainEdge,
-  along: number,
-  k: number,
-): BoundaryState | null {
-  const kk = Math.max(0, Math.min(active.nz - 1, k | 0));
-  const p = active.profiles[edge];
-  if (!p.theta.length) return null;
-  const { xn, yn } = edgeCoord(edge, along);
-  const z = (kk + 0.5) * active.dz;
-  const syn = sampleSynoptic(xn, yn, z);
-  const theta = p.theta[kk] + syn.dTheta;
-  const pressure = p.p[kk] > 0 ? p.p[kk] : 100000;
-  const cap = qsat(TFromTheta(theta, pressure), pressure) * 0.98;
-  return {
-    theta,
-    qv: Math.min(cap, Math.max(0, p.qv[kk] * syn.qScale)),
-    u: p.u[kk] + syn.du,
-    v: p.v[kk] + syn.dv,
-  };
 }
 
 /** True when lateral inflow is taken from the synoptic model. */
@@ -255,25 +234,53 @@ export function getActiveBoundarySoundings(): BoundarySoundingSetup {
   };
 }
 
-/** Sounding, pattern, and evolution at one table point. */
-function edgeState(edge: DomainEdge, along: number, k: number): BoundaryState {
+const patternScratch: { nz: number; column: PatternColumn } = { nz: 0, column: patternColumn(0) };
+
+/** Sounding, pattern, and evolution over one table point, for every level. */
+function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
+  const along = n / TABLE;
   const p = active.profiles[edge];
-  let s: BoundaryState = { theta: p.theta[k], qv: p.qv[k], u: p.u[k], v: p.v[k] };
-  if (active.synopticModel || active.untouched[edge]) {
-    s = sampleSynopticModelSounding(edge, along, k) ?? s;
-  }
   const e = active.evolution[edge];
-  if (e) {
-    const x = along * (EDGE_COLUMNS - 1);
-    const i = Math.min(EDGE_COLUMNS - 2, Math.floor(x));
-    const w = x - i;
-    const o = i + EDGE_COLUMNS * k;
-    s.theta += e.theta[o] * (1 - w) + e.theta[o + 1] * w;
-    s.qv = Math.max(0, s.qv + e.qv[o] * (1 - w) + e.qv[o + 1] * w);
-    s.u += e.u[o] * (1 - w) + e.u[o + 1] * w;
-    s.v += e.v[o] * (1 - w) + e.v[o + 1] * w;
+  const { nz, dz } = active;
+  const follows = active.synopticModel || active.untouched[edge];
+  if (patternScratch.nz !== nz) {
+    patternScratch.nz = nz;
+    patternScratch.column = patternColumn(nz);
   }
-  return s;
+  const syn = patternScratch.column;
+  if (follows) {
+    const { xn, yn } = edgeCoord(edge, along);
+    samplePatternColumn(getActiveSynoptic(), xn, yn, nz, dz, syn);
+  }
+  const x = along * (EDGE_COLUMNS - 1);
+  const i = Math.min(EDGE_COLUMNS - 2, Math.floor(x));
+  const w = x - i;
+  for (let k = 0; k < nz; k++) {
+    let theta = p.theta[k];
+    let qv = p.qv[k];
+    let u = p.u[k];
+    let v = p.v[k];
+    if (follows) {
+      theta += syn.dTheta[k];
+      const pressure = p.p[k] > 0 ? p.p[k] : 100000;
+      const cap = qsat(TFromTheta(theta, pressure), pressure) * 0.98;
+      qv = Math.min(cap, Math.max(0, qv * syn.qScale[k]));
+      u += syn.du[k];
+      v += syn.dv[k];
+    }
+    if (e) {
+      const o = i + EDGE_COLUMNS * k;
+      theta += e.theta[o] * (1 - w) + e.theta[o + 1] * w;
+      qv = Math.max(0, qv + e.qv[o] * (1 - w) + e.qv[o + 1] * w);
+      u += e.u[o] * (1 - w) + e.u[o + 1] * w;
+      v += e.v[o] * (1 - w) + e.v[o + 1] * w;
+    }
+    const at = 4 * (n + (TABLE + 1) * k);
+    t[at] = theta;
+    t[at + 1] = qv;
+    t[at + 2] = u;
+    t[at + 3] = v;
+  }
 }
 
 function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
@@ -288,13 +295,7 @@ function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
   const t = (active.table[edge] ??= new Float32Array(4 * (TABLE + 1) * active.nz).fill(NaN));
   const n = Math.round(Math.max(0, Math.min(1, along)) * TABLE);
   const o = 4 * (n + (TABLE + 1) * kk);
-  if (Number.isNaN(t[o])) {
-    const s = edgeState(edge, n / TABLE, kk);
-    t[o] = s.theta;
-    t[o + 1] = s.qv;
-    t[o + 2] = s.u;
-    t[o + 3] = s.v;
-  }
+  if (Number.isNaN(t[o])) fillEdgeColumn(t, edge, n);
   return {
     theta: t[o],
     qv: t[o + 1],
