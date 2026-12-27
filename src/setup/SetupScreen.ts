@@ -108,6 +108,10 @@ export interface SetupValues {
   dyKm?: number;
   /** Use hydrostatic balance (recommended when Δx > ~5 km). */
   hydrostatic?: boolean;
+  /** Air and storms leaving one side come back in through the opposite side. */
+  wrapEdges?: boolean;
+  /** The map moves over the ground with the storms. */
+  followStorm?: boolean;
   /** Painted height, metres, 128×128. Absent on older saves. */
   terrain?: number[];
   /** Painted sea mask, 0–1, 128×128. */
@@ -212,6 +216,15 @@ export class SetupScreen {
               <input id="sf-hydrostatic" type="checkbox" />
               Hydrostatic balance, for cells over 5 km
             </label>
+            <label class="check-inline" title="A storm that leaves to the north comes back in from the south">
+              <input id="sf-wrap-edges" type="checkbox" />
+              Wrap edges
+            </label>
+            <label class="check-inline" title="The map travels over the ground with the storms, so they stay near the middle">
+              <input id="sf-follow-storm" type="checkbox" />
+              Move with the storm
+            </label>
+            <p class="hint" id="sf-wrap-hint" hidden>With wrapped edges, fronts, highs and lows are left out and no outside air comes in.</p>
           </section>
 
           <section class="setup-group">
@@ -413,6 +426,7 @@ export class SetupScreen {
       ).dataset.userTouched = "1";
       bind();
     });
+    this.checkbox("#sf-wrap-edges").addEventListener("change", bind);
 
     for (const radio of this.root.querySelectorAll('input[name="sf-runmode"]')) {
       radio.addEventListener("change", () => this.syncRunModeUi());
@@ -611,8 +625,14 @@ export class SetupScreen {
       dxKm,
       dyKm,
       hydrostatic,
+      wrapEdges: this.checkbox("#sf-wrap-edges").checked,
+      followStorm: this.checkbox("#sf-follow-storm").checked,
       ...this.terrain.exportSurface(),
     };
+  }
+
+  private checkbox(id: string): HTMLInputElement {
+    return this.root.querySelector(id) as HTMLInputElement;
   }
 
   /** Restore domain, sun, sounding, fronts, and land maps from a save. */
@@ -672,6 +692,8 @@ export class SetupScreen {
     ) as HTMLInputElement;
     hydro.checked = v.hydrostatic === true;
     hydro.dataset.userTouched = "1";
+    this.checkbox("#sf-wrap-edges").checked = v.wrapEdges === true;
+    this.checkbox("#sf-follow-storm").checked = v.followStorm === true;
 
     (this.root.querySelector("#sf-duration") as HTMLInputElement).value = String(
       v.durationSec,
@@ -869,6 +891,9 @@ export class SetupScreen {
       hint.textContent =
         `Each cell is ${dx} × ${dy} × ${dz} m. ${xKm} × ${yKm} × ${zKm} km in ${grid.cellCount().toLocaleString()} cells.`;
     }
+
+    const wrapHint = this.root.querySelector("#sf-wrap-hint") as HTMLElement | null;
+    if (wrapHint) wrapHint.hidden = !v.wrapEdges;
 
     const batchHint = this.root.querySelector(
       "#sf-batch-hint",

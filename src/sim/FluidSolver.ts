@@ -1,4 +1,4 @@
-import { Grid3D } from "./Grid3D";
+import { Grid3D, joinFaces, nearIdx } from "./Grid3D";
 import type { SimBackend, SolverKind, HydrostaticMode } from "./SimBackend";
 import {
   SimFields,
@@ -75,6 +75,7 @@ import { stepSlowColumnPhysics } from "./boundaryLayer";
 import { inflowThermals, openEdges } from "./openEdges";
 import { restoreProfile } from "./profileRestore";
 import { UpstreamAir } from "./upstreamAir";
+import { StormFollower, startingFrame } from "./stormFollow";
 import { stirThermals } from "./thermals";
 import {
   initSurfaceState,
@@ -210,6 +211,7 @@ export class FluidSolver implements SimBackend {
   private lastBubbleOpts: InitOptions = { bubbleStrength: 3 };
   /** Domain follows the storm (Galilean frame). */
   private followStorm = false;
+  private follower = new StormFollower();
   /** Frame velocity over the ground (u east, v north), m/s. */
   private frameU = 0;
   private frameV = 0;
@@ -382,7 +384,7 @@ export class FluidSolver implements SimBackend {
     this.finishSurface(opts.surface, sounding, opts);
     this.refreshLandMask();
     this.refreshExner();
-    if (this.followStorm) this.applyFrameToWinds(true);
+    if (this.followStorm) this.enterFrame();
   }
 
   reset(sounding: SoundingLevel[], opts: InitOptions): void {
@@ -407,23 +409,13 @@ export class FluidSolver implements SimBackend {
     this.charge.fill(0);
     this.chargeCol.fill(0);
     this.refreshExner();
-    if (this.followStorm) this.applyFrameToWinds(true);
+    if (this.followStorm) this.enterFrame();
   }
 
   setFollowStorm(on: boolean): void {
     if (on === this.followStorm) return;
     if (on) {
-      const m = domainMotionFromProfile(
-        this.fields.u0,
-        this.fields.v0,
-        this.grid.dz,
-      );
-      const gain = getToggles().enableFollowStormGain
-        ? Math.max(0.2, getAdvanced().followStormGain)
-        : 1;
-      this.frameU = m.u * gain;
-      this.frameV = m.v * gain;
-      this.applyFrameToWinds(true);
+      this.enterFrame();
       this.followStorm = true;
     } else {
       this.applyFrameToWinds(false);
@@ -431,6 +423,43 @@ export class FluidSolver implements SimBackend {
       this.frameV = 0;
       this.followStorm = false;
     }
+  }
+
+  /** Set the map moving at the speed the wind profile suggests. */
+  private enterFrame(): void {
+    const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.dz);
+    this.frameU = m.u;
+    this.frameV = m.v;
+    this.follower.reset();
+    this.applyFrameToWinds(true);
+  }
+
+  /** Change the speed of the map. The air keeps its speed over the ground. */
+  moveFrame(du: number, dv: number): void {
+    if (du === 0 && dv === 0) return;
+    this.frameU += du;
+    this.frameV += dv;
+    this.shiftWinds(-du, -dv);
+    setBoundaryFrameShift(-this.frameU, -this.frameV);
+  }
+
+  private steerFrame(): void {
+    if (!this.follower.due(this.time)) return;
+    const { nx, ny, nz } = this.grid;
+    const w = this.fields.w;
+    const nxny = nx * ny;
+    const lift = new Float32Array(nxny);
+    for (let k = 1; k < nz; k++) {
+      const base = k * nxny;
+      for (let ij = 0; ij < nxny; ij++) if (w[base + ij] > lift[ij]) lift[ij] = w[base + ij];
+    }
+    const d = this.follower.steer(this.time, this.grid, (ij) => lift[ij], this.frameVelocity());
+    this.moveFrame(d.u, d.v);
+  }
+
+  /** Speed of the map over the ground, m/s. */
+  frameVelocity(): { u: number; v: number } {
+    return this.followStorm ? { u: this.frameU, v: this.frameV } : { u: 0, v: 0 };
   }
 
   getFollowStorm(): boolean {
@@ -452,6 +481,13 @@ export class FluidSolver implements SimBackend {
     const du = s * this.frameU;
     const dv = s * this.frameV;
     if (du === 0 && dv === 0) return;
+    this.shiftWinds(du, dv);
+    if (!this.nestChild) {
+      setBoundaryFrameShift(enter ? -this.frameU : 0, enter ? -this.frameV : 0);
+    }
+  }
+
+  private shiftWinds(du: number, dv: number): void {
     const f = this.fields;
     const nz = this.grid.nz;
     for (let k = 0; k < nz; k++) {
@@ -461,9 +497,7 @@ export class FluidSolver implements SimBackend {
     for (let i = 0; i < f.u.length; i++) f.u[i] += du;
     for (let i = 0; i < f.v.length; i++) f.v[i] += dv;
     shiftBalancedWind(f, du, dv);
-    if (!this.nestChild) {
-      setBoundaryFrameShift(enter ? -this.frameU : 0, enter ? -this.frameV : 0);
-    }
+    this.child?.shiftWinds(du, dv);
   }
 
   /**
@@ -624,7 +658,7 @@ export class FluidSolver implements SimBackend {
           this.qvEnv,
           this.openK,
         );
-        openEdges(this.grid, this.fields, h, this.openK);
+        if (!this.grid.wrap) openEdges(this.grid, this.fields, h, this.openK);
         this.advectScalars(h);
       } else {
         if (tog.enableBuoyancy) this.applyBuoyancy(h);
@@ -645,7 +679,7 @@ export class FluidSolver implements SimBackend {
         // frontal-upglide / stable-draft / grid-broadening corrections masked
         // errors in those processes and could create non-physical circulation.
         this.advectScalars(h);
-        if (!this.nestChild) {
+        if (!this.nestChild && !this.grid.wrap) {
           inflowThermals(this.grid, this.fields, this.upstream?.thermalSwing ?? 0, this.openK);
         }
         applySmagorinsky(this.grid, this.fields, h, this.openK);
@@ -701,7 +735,7 @@ export class FluidSolver implements SimBackend {
             ctx,
             this.ground,
           );
-          this.upstream?.step(slowDt, ctx, tog.enableProfileNudge);
+          if (!this.grid.wrap) this.upstream?.step(slowDt, ctx, tog.enableProfileNudge);
           if (!isHydrostatic) {
             stirThermals(
               this.grid, this.fields, slowDt, this.ground.sh, this.ground.zi,
@@ -742,6 +776,7 @@ export class FluidSolver implements SimBackend {
         this.groundNorth += this.frameV * h;
       }
     }
+    if (this.followStorm) this.steerFrame();
     // Nest always runs storm-mode inside the parent.
     if (!this.nestChild) this.updateStormNest(dt);
     this.stepNest(dt);
@@ -979,15 +1014,15 @@ export class FluidSolver implements SimBackend {
     y: number,
     z: number,
   ): number {
-    const { nx, ny, nz } = this.grid;
-    const xx = x < 0 ? 0 : x > nx - 1.001 ? nx - 1.001 : x;
-    const yy = y < 0 ? 0 : y > ny - 1.001 ? ny - 1.001 : y;
+    const { nx, ny, nz, wrap } = this.grid;
+    const xx = wrap ? x - nx * Math.floor(x / nx) : x < 0 ? 0 : x > nx - 1.001 ? nx - 1.001 : x;
+    const yy = wrap ? y - ny * Math.floor(y / ny) : y < 0 ? 0 : y > ny - 1.001 ? ny - 1.001 : y;
     const zz = z < 0 ? 0 : z > nz - 1.001 ? nz - 1.001 : z;
-    const i0 = xx | 0;
-    const j0 = yy | 0;
+    const i0 = Math.min(nx - 1, xx | 0);
+    const j0 = Math.min(ny - 1, yy | 0);
     const k0 = zz | 0;
-    const i1 = i0 + 1 < nx ? i0 + 1 : nx - 1;
-    const j1 = j0 + 1 < ny ? j0 + 1 : ny - 1;
+    const i1 = nearIdx(i0 + 1, nx, wrap);
+    const j1 = nearIdx(j0 + 1, ny, wrap);
     const k1 = k0 + 1 < nz ? k0 + 1 : nz - 1;
     const fx = xx - i0;
     const fy = yy - j0;
@@ -1143,7 +1178,7 @@ export class FluidSolver implements SimBackend {
       this.openK,
       !this.nestChild,
     );
-    if (!this.nestChild) openEdges(this.grid, this.fields, dt, this.openK);
+    if (!this.nestChild && !this.grid.wrap) openEdges(this.grid, this.fields, dt, this.openK);
     // No interior wind nudging is applied here. Relaxing quiet cells toward
     // the initial hodograph is a momentum source unrelated to resolved
     // pressure-gradient, Coriolis, friction or boundary forces. Lateral
@@ -1289,6 +1324,7 @@ export class FluidSolver implements SimBackend {
     iters: number,
   ): void {
     const { nx, ny, nz, dx, dy, dz } = level;
+    const wrap = this.grid.wrap;
     const dx2 = dx * dx;
     const dy2 = dy * dy;
     const dz2 = dz * dz;
@@ -1332,10 +1368,10 @@ export class FluidSolver implements SimBackend {
         }
 
         const relax = (i: number, j: number): void => {
-          const ip = i < nx - 1 ? i + 1 : i;
-          const im = i > 0 ? i - 1 : i;
-          const jp = j < ny - 1 ? j + 1 : j;
-          const jm = j > 0 ? j - 1 : j;
+          const ip = nearIdx(i + 1, nx, wrap);
+          const im = nearIdx(i - 1, nx, wrap);
+          const jp = nearIdx(j + 1, ny, wrap);
+          const jm = nearIdx(j - 1, ny, wrap);
           const id = kOff + j * nx + i;
           const sum =
             rhoDx * (p[kOff + j * nx + ip] + p[kOff + j * nx + im]) +
@@ -1363,6 +1399,7 @@ export class FluidSolver implements SimBackend {
     resid: Float32Array,
   ): void {
     const { nx, ny, nz, dx, dy, dz } = level;
+    const wrap = this.grid.wrap;
     const dx2 = dx * dx;
     const dy2 = dy * dy;
     const dz2 = dz * dz;
@@ -1383,11 +1420,11 @@ export class FluidSolver implements SimBackend {
       const kpOff = k < nz - 1 ? (k + 1) * nxny : kOff;
       const kmOff = k > 0 ? (k - 1) * nxny : kOff;
       for (let j = 0; j < ny; j++) {
-        const jp = j < ny - 1 ? j + 1 : j;
-        const jm = j > 0 ? j - 1 : j;
+        const jp = nearIdx(j + 1, ny, wrap);
+        const jm = nearIdx(j - 1, ny, wrap);
         for (let i = 0; i < nx; i++) {
-          const ip = i < nx - 1 ? i + 1 : i;
-          const im = i > 0 ? i - 1 : i;
+          const ip = nearIdx(i + 1, nx, wrap);
+          const im = nearIdx(i - 1, nx, wrap);
           const id = kOff + j * nx + i;
           const sum =
             rhoDx * (p[kOff + j * nx + ip] + p[kOff + j * nx + im]) +
@@ -1434,6 +1471,7 @@ export class FluidSolver implements SimBackend {
 
   private prolongAdd(coarse: MgLevel, fineP: Float32Array, fine: MgLevel): void {
     const cp = coarse.p!;
+    const wrap = this.grid.wrap;
     const { nx, ny, nz } = fine;
     const nxc = coarse.nx;
     const nyc = coarse.ny;
@@ -1448,9 +1486,9 @@ export class FluidSolver implements SimBackend {
         let fy = y - jc0;
         if (jc0 >= nyc - 1) {
           jc0 = nyc - 1;
-          fy = 0;
+          if (!wrap) fy = 0;
         }
-        const jc1 = jc0 + 1 < nyc ? jc0 + 1 : jc0;
+        const jc1 = nearIdx(jc0 + 1, nyc, wrap);
         const row0 = cBase + jc0 * nxc;
         const row1 = cBase + jc1 * nxc;
         const fRow = fBase + j * nx;
@@ -1461,9 +1499,9 @@ export class FluidSolver implements SimBackend {
           let fx = x - ic0;
           if (ic0 >= nxc - 1) {
             ic0 = nxc - 1;
-            fx = 0;
+            if (!wrap) fx = 0;
           }
-          const ic1 = ic0 + 1 < nxc ? ic0 + 1 : ic0;
+          const ic1 = nearIdx(ic0 + 1, nxc, wrap);
           const omx = 1 - fx;
           fineP[fRow + i] +=
             cp[row0 + ic0] * omx * omfy +
@@ -1514,20 +1552,22 @@ export class FluidSolver implements SimBackend {
       for (let j = 0; j < ny; j++) {
         const row = kBase + j * nx;
         const ju = ku + j * nu;
-        for (let i = 1; i < nx; i++) {
-          if (open && (k < open[i + j * nx] || k < open[i - 1 + j * nx])) {
+        for (let i = g.wrap ? 0 : 1; i < nx; i++) {
+          const iW = g.nearI(i - 1);
+          if (open && (k < open[i + j * nx] || k < open[iW + j * nx])) {
             f.u[ju + i] = 0;
             continue;
           }
-          f.u[ju + i] -= (p[row + i] - p[row + i - 1]) * invDx;
+          f.u[ju + i] -= (p[row + i] - p[row + iW]) * invDx;
         }
       }
-      for (let j = 1; j < ny; j++) {
+      for (let j = g.wrap ? 0 : 1; j < ny; j++) {
+        const jS = g.nearJ(j - 1);
         const row = kBase + j * nx;
-        const rowB = row - nx;
+        const rowB = kBase + jS * nx;
         const jv = kv + j * nx;
         for (let i = 0; i < nx; i++) {
-          if (open && (k < open[i + j * nx] || k < open[i + (j - 1) * nx])) {
+          if (open && (k < open[i + j * nx] || k < open[i + jS * nx])) {
             f.v[jv + i] = 0;
             continue;
           }
@@ -1553,6 +1593,7 @@ export class FluidSolver implements SimBackend {
         }
       }
     }
+    joinFaces(g, f.u, f.v);
     this.sealBuriedVelocity();
   }
 
@@ -1741,7 +1782,7 @@ export class FluidSolver implements SimBackend {
     // Lateral rim: damp only normal winds / w so reflections stay quiet.
     // Do NOT wipe hydrometeors or θ/qv — the old 4-cell condensate sponge
     // carved an empty weather-free frame (~50–70 km) around the whole domain.
-    const rim = Math.min(2, Math.max(1, Math.floor(Math.min(nx, ny) / 32)));
+    const rim = g.wrap ? 0 : Math.min(2, Math.max(1, Math.floor(Math.min(nx, ny) / 32)));
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const di = Math.min(i, nx - 1 - i);
@@ -1946,7 +1987,7 @@ export class FluidSolver implements SimBackend {
           const y = j - vv * invDy;
           const z = k - ww * invDz;
           dest[row + i] =
-            x < 0 || x > xMax || y < 0 || y > yMax
+            !this.grid.wrap && (x < 0 || x > xMax || y < 0 || y > yMax)
               ? 0
               : this.sampleField(q, x, y, z);
         }
@@ -2687,17 +2728,20 @@ export class FluidSolver implements SimBackend {
     const f = this.fields;
     const { nx, ny } = g;
     for (let j = 0; j < ny; j++) {
+      const jN = g.wrap ? g.nearJ(j + 1) : j + 1;
       for (let i = 0; i < nx; i++) {
+        const iE = g.wrap ? g.nearI(i + 1) : i + 1;
         const kOpen = open[i + j * nx];
         for (let k = 0; k < kOpen; k++) {
           f.u[g.uIdx(i, j, k)] = 0;
-          f.u[g.uIdx(i + 1, j, k)] = 0;
+          f.u[g.uIdx(iE, j, k)] = 0;
           f.v[g.vIdx(i, j, k)] = 0;
-          f.v[g.vIdx(i, j + 1, k)] = 0;
+          f.v[g.vIdx(i, jN, k)] = 0;
           f.w[g.wIdx(i, j, k)] = 0;
         }
       }
     }
+    joinFaces(g, f.u, f.v);
   }
 
   /** Reset hydrometeors / θ / qv under terrain so buried air cannot leak. */
@@ -2749,7 +2793,7 @@ export class FluidSolver implements SimBackend {
         const uSurf = g.uCenter(f.u, i, j, kOpen);
         const vSurf = g.vCenter(f.v, i, j, kOpen);
         const target0 = T.enableOrographic
-          ? orographicW(height, nx, ny, i, j, dx, dy, uSurf, vSurf) *
+          ? orographicW(height, nx, ny, i, j, dx, dy, uSurf, vSurf, g.wrap) *
             S.orographicLift
           : 0;
         const waveLayers = T.enableLeeWaves
@@ -2788,20 +2832,19 @@ export class FluidSolver implements SimBackend {
     const T = getToggles();
     const aw = relaxFactor(dt, TERRAIN_TAU / Math.max(0.3, S.terrainTau));
     const hAt = (ii: number, jj: number) =>
-      height[
-        Math.max(0, Math.min(nx - 1, ii)) +
-          nx * Math.max(0, Math.min(ny - 1, jj))
-      ];
+      height[g.nearI(ii) + nx * g.nearJ(jj)];
 
     for (let j = 0; j < ny; j++) {
+      const jN = g.wrap ? g.nearJ(j + 1) : j + 1;
       for (let i = 0; i < nx; i++) {
+        const iE = g.wrap ? g.nearI(i + 1) : i + 1;
         const s = i + j * nx;
         const kOpen = open[s];
         for (let k = 0; k < kOpen; k++) {
           f.u[g.uIdx(i, j, k)] = 0;
-          f.u[g.uIdx(i + 1, j, k)] = 0;
+          f.u[g.uIdx(iE, j, k)] = 0;
           f.v[g.vIdx(i, j, k)] = 0;
-          f.v[g.vIdx(i, j + 1, k)] = 0;
+          f.v[g.vIdx(i, jN, k)] = 0;
           f.w[g.wIdx(i, j, k)] = 0;
           if (!T.enableBuriedReset) continue;
           const id = g.idx(i, j, k);
@@ -2824,7 +2867,7 @@ export class FluidSolver implements SimBackend {
         const uSurf = g.uCenter(f.u, i, j, kWind);
         const vSurf = g.vCenter(f.v, i, j, kWind);
         const target0 = T.enableOrographic
-          ? orographicW(height, nx, ny, i, j, dx, dy, uSurf, vSurf) *
+          ? orographicW(height, nx, ny, i, j, dx, dy, uSurf, vSurf, g.wrap) *
             S.orographicLift
           : 0;
         // Lift decays over ~3 layers so hills force a deeper wave than one face.
@@ -2858,15 +2901,16 @@ export class FluidSolver implements SimBackend {
             S.slopeWind;
           const force = accel * Math.min(1, dt);
           f.u[g.uIdx(i, j, kOpen)] += sx * force * 0.5;
-          f.u[g.uIdx(i + 1, j, kOpen)] += sx * force * 0.5;
+          f.u[g.uIdx(iE, j, kOpen)] += sx * force * 0.5;
           f.v[g.vIdx(i, j, kOpen)] += sy * force * 0.5;
-          f.v[g.vIdx(i, j + 1, kOpen)] += sy * force * 0.5;
+          f.v[g.vIdx(i, jN, kOpen)] += sy * force * 0.5;
           // Continuity: climbing air lifts at the first open face.
           f.w[g.wIdx(i, j, kOpen)] +=
             Math.max(0, dTh) * slope * 0.15 * S.slopeWind * Math.min(1, dt);
         }
       }
     }
+    joinFaces(g, f.u, f.v);
   }
 
   /**

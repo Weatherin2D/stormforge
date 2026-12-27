@@ -156,6 +156,8 @@ function shownFrame(s: LiveSolver): MapFrame {
     north: nest ? Math.min(nest.y0, nest.y1) * s.grid.yExtent : 0,
     groundEast: ground.east,
     groundNorth: ground.north,
+    move: s.frameVelocity(),
+    wrap: s.grid.wrap,
   };
 }
 
@@ -421,6 +423,7 @@ async function handleMessage(msg: unknown): Promise<void> {
           zTop: number;
           xExtent?: number;
           yExtent?: number;
+          wrap?: boolean;
         };
         sounding: SoundingLevel[];
         opts: InitOptions;

@@ -2,7 +2,7 @@
  * Flux-form MUSCL (monotonized-central) advection on the anelastic C-grid.
  */
 
-import { Grid3D } from "./Grid3D";
+import { Grid3D, joinFaces } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { TFromTheta, qsat } from "./thermo";
 import { sampleSynoptic } from "./synoptic";
@@ -25,15 +25,18 @@ export function musclAdvectVelocity(
   const cx = dt / dx;
   const cy = dt / dy;
   const cz = dt / dz;
+  const wrap = g.wrap;
+  const px = wrap ? nx : 0;
+  const py = wrap ? ny : 0;
 
   // --- u ---
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i <= nx; i++) {
         const id = g.uIdx(i, j, k);
+        const iL = g.nearI(i - 1);
+        const iR = g.nearI(i);
         if (openK) {
-          const iL = i > 0 ? i - 1 : 0;
-          const iR = i < nx ? i : nx - 1;
           if (k < openK[iL + j * nx] || k < openK[iR + j * nx]) {
             tmpU[id] = 0;
             continue;
@@ -41,29 +44,19 @@ export function musclAdvectVelocity(
         }
         const uc = f.u[id];
         const vc =
-          i === 0
-            ? 0.5 * (f.v[g.vIdx(0, j, k)] + f.v[g.vIdx(0, j + 1, k)])
-            : i === nx
-              ? 0.5 *
-                (f.v[g.vIdx(nx - 1, j, k)] + f.v[g.vIdx(nx - 1, j + 1, k)])
-              : 0.25 *
-                (f.v[g.vIdx(i - 1, j, k)] +
-                  f.v[g.vIdx(i, j, k)] +
-                  f.v[g.vIdx(i - 1, j + 1, k)] +
-                  f.v[g.vIdx(i, j + 1, k)]);
+          0.25 *
+          (f.v[g.vIdx(iL, j, k)] +
+            f.v[g.vIdx(iR, j, k)] +
+            f.v[g.vIdx(iL, j + 1, k)] +
+            f.v[g.vIdx(iR, j + 1, k)]);
         const wc =
-          i === 0
-            ? 0.5 * (f.w[g.wIdx(0, j, k)] + f.w[g.wIdx(0, j, k + 1)])
-            : i === nx
-              ? 0.5 *
-                (f.w[g.wIdx(nx - 1, j, k)] + f.w[g.wIdx(nx - 1, j, k + 1)])
-              : 0.25 *
-                (f.w[g.wIdx(i - 1, j, k)] +
-                  f.w[g.wIdx(i, j, k)] +
-                  f.w[g.wIdx(i - 1, j, k + 1)] +
-                  f.w[g.wIdx(i, j, k + 1)]);
+          0.25 *
+          (f.w[g.wIdx(iL, j, k)] +
+            f.w[g.wIdx(iR, j, k)] +
+            f.w[g.wIdx(iL, j, k + 1)] +
+            f.w[g.wIdx(iR, j, k + 1)]);
 
-        if (i === 0 || i === nx) {
+        if (!wrap && (i === 0 || i === nx)) {
           const yn = j / Math.max(1, ny - 1);
           // openEdges() sets the real edge wind; carry the old value to it.
           const base = useEdgeSoundings
@@ -73,7 +66,7 @@ export function musclAdvectVelocity(
         } else {
           tmpU[id] = sampleWind(
             f.u, nx + 1, ny, nz,
-            i - uc * cx, j - vc * cy, k - wc * cz,
+            i - uc * cx, j - vc * cy, k - wc * cz, px, py,
           );
         }
       }
@@ -85,9 +78,9 @@ export function musclAdvectVelocity(
     for (let j = 0; j <= ny; j++) {
       for (let i = 0; i < nx; i++) {
         const id = g.vIdx(i, j, k);
+        const jB = g.nearJ(j - 1);
+        const jT = g.nearJ(j);
         if (openK) {
-          const jB = j > 0 ? j - 1 : 0;
-          const jT = j < ny ? j : ny - 1;
           if (k < openK[i + jB * nx] || k < openK[i + jT * nx]) {
             tmpV[id] = 0;
             continue;
@@ -95,29 +88,19 @@ export function musclAdvectVelocity(
         }
         const vc = f.v[id];
         const uc =
-          j === 0
-            ? 0.5 * (f.u[g.uIdx(i, 0, k)] + f.u[g.uIdx(i + 1, 0, k)])
-            : j === ny
-              ? 0.5 *
-                (f.u[g.uIdx(i, ny - 1, k)] + f.u[g.uIdx(i + 1, ny - 1, k)])
-              : 0.25 *
-                (f.u[g.uIdx(i, j - 1, k)] +
-                  f.u[g.uIdx(i + 1, j - 1, k)] +
-                  f.u[g.uIdx(i, j, k)] +
-                  f.u[g.uIdx(i + 1, j, k)]);
+          0.25 *
+          (f.u[g.uIdx(i, jB, k)] +
+            f.u[g.uIdx(i + 1, jB, k)] +
+            f.u[g.uIdx(i, jT, k)] +
+            f.u[g.uIdx(i + 1, jT, k)]);
         const wc =
-          j === 0
-            ? 0.5 * (f.w[g.wIdx(i, 0, k)] + f.w[g.wIdx(i, 0, k + 1)])
-            : j === ny
-              ? 0.5 *
-                (f.w[g.wIdx(i, ny - 1, k)] + f.w[g.wIdx(i, ny - 1, k + 1)])
-              : 0.25 *
-                (f.w[g.wIdx(i, j - 1, k)] +
-                  f.w[g.wIdx(i, j, k)] +
-                  f.w[g.wIdx(i, j - 1, k + 1)] +
-                  f.w[g.wIdx(i, j, k + 1)]);
+          0.25 *
+          (f.w[g.wIdx(i, jB, k)] +
+            f.w[g.wIdx(i, jT, k)] +
+            f.w[g.wIdx(i, jB, k + 1)] +
+            f.w[g.wIdx(i, jT, k + 1)]);
 
-        if (j === 0 || j === ny) {
+        if (!wrap && (j === 0 || j === ny)) {
           const xn = i / Math.max(1, nx - 1);
           const base = useEdgeSoundings
             ? f.v[id]
@@ -126,7 +109,7 @@ export function musclAdvectVelocity(
         } else {
           tmpV[id] = sampleWind(
             f.v, nx, ny + 1, nz,
-            i - uc * cx, j - vc * cy, k - wc * cz,
+            i - uc * cx, j - vc * cy, k - wc * cz, px, py,
           );
         }
       }
@@ -162,7 +145,7 @@ export function musclAdvectVelocity(
 
         tmpW[id] = sampleWind(
             f.w, nx, ny, nz + 1,
-            i - uc * cx, j - vc * cy, k - wc * cz,
+            i - uc * cx, j - vc * cy, k - wc * cz, px, py,
           );
       }
     }
@@ -171,6 +154,7 @@ export function musclAdvectVelocity(
   f.u.set(tmpU);
   f.v.set(tmpV);
   f.w.set(tmpW);
+  joinFaces(g, f.u, f.v);
 }
 
 /**
@@ -254,14 +238,14 @@ export function musclAdvectScalars(
           const ww =
             0.5 * (f.w[g.wIdx(i, j, k)] + f.w[g.wIdx(i, j, k + 1)]);
 
-          const iL = clampIdx(i - 1, nx);
-          const iR = clampIdx(i + 1, nx);
-          const iLL = clampIdx(i - 2, nx);
-          const iRR = clampIdx(i + 2, nx);
-          const jB = clampIdx(j - 1, ny);
-          const jT = clampIdx(j + 1, ny);
-          const jBB = clampIdx(j - 2, ny);
-          const jTT = clampIdx(j + 2, ny);
+          const iL = g.nearI(i - 1);
+          const iR = g.nearI(i + 1);
+          const iLL = g.nearI(i - 2);
+          const iRR = g.nearI(i + 2);
+          const jB = g.nearJ(j - 1);
+          const jT = g.nearJ(j + 1);
+          const jBB = g.nearJ(j - 2);
+          const jTT = g.nearJ(j + 2);
           const kD = Math.max(kFloor, clampIdx(k - 1, nz));
           const kU = clampIdx(k + 1, nz);
           const kDD = Math.max(kFloor, clampIdx(k - 2, nz));
@@ -312,12 +296,13 @@ export function musclAdvectScalars(
           }
 
           // Edge inflow: replace with the sounding feeding that edge.
-          const inflow = useEdgeSoundings
+          const inflow = useEdgeSoundings && !g.wrap
             ? sampleBoundaryInflow(i, j, nx, ny, k, uu, vv)
             : null;
           const onEdge = i === 0 || i === nx - 1 || j === 0 || j === ny - 1;
           const legacyInflow =
             !useEdgeSoundings &&
+            !g.wrap &&
             onEdge &&
             ((uu < 0 && i === 0) ||
               (uu > 0 && i === nx - 1) ||

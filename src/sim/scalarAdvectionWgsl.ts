@@ -15,6 +15,14 @@ ${params}
 @group(1) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;
 @group(1) @binding(5) var<storage, read> colThermo: array<vec4<f32>>;
 
+// nearCell() for the four cells around one.
+fn nearCells(i: vec4<i32>, n: i32) -> vec4<i32> {
+  let none = vec4<i32>(0);
+  let side = vec4<i32>(i32(par.wrap) * n);
+  let at = i + select(none, side, i < none) - select(none, side, i >= vec4<i32>(n));
+  return clamp(at, none, vec4<i32>(n - 1));
+}
+
 fn slope(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
   let s = sign(a) * min(min(2.0 * abs(a), 2.0 * abs(b)), 0.5 * abs(a + b));
   return select(vec4<f32>(0.0), s, a * b > vec4<f32>(0.0));
@@ -70,13 +78,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let q = src[c];
   let uu = crW + crE;
   let vv = crS + crN;
-  if ((i == 0 && uu > 0.0) || (i == nx - 1 && uu < 0.0) ||
-      (j == 0 && vv > 0.0) || (j == ny - 1 && vv < 0.0)) {
+  let atEdge = vec4<bool>(i == 0, i == nx - 1, j == 0, j == ny - 1);
+  let inward = vec4<f32>(uu, -uu, vv, -vv) > vec4<f32>(0.0);
+  if (any(atEdge & inward) & (par.wrap < 0.5)) {
     dst[c] = ${edge};
     return;
   }
-  var next = q + along(vec4<i32>(max(i - 2, 0), max(i - 1, 0), min(i + 1, nx - 1), min(i + 2, nx - 1)) + row, q, crW, crE);
-  next = next + along(vec4<i32>(max(j - 2, 0), max(j - 1, 0), min(j + 1, ny - 1), min(j + 2, ny - 1)) * nx + col, q, crS, crN);
+  let around = vec4<i32>(-2, -1, 1, 2);
+  var next = q + along(nearCells(i + around, nx) + row, q, crW, crE);
+  next = next + along(nearCells(j + around, ny) * nx + col, q, crS, crN);
   let rho = colThermo[k].z;
   let rD = 0.5 * (rho + colThermo[max(k - 1, 0)].z) / rho;
   let rU = 0.5 * (rho + colThermo[min(k + 1, nz - 1)].z) / rho;

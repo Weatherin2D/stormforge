@@ -3,7 +3,7 @@
  * Heights are metres above the flat model bottom. Cover is land, lake, or ocean,
  * with a water temperature, soil moisture, and vegetation on the same editor grid.
  */
-import { Grid3D, gridFromExtentAndResolution } from "./Grid3D";
+import { Grid3D, gridFromExtentAndResolution, nearIdx } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import { TFromTheta } from "./thermo";
 
@@ -586,9 +586,10 @@ export function orographicW(
   dy: number,
   u: number,
   v: number,
+  wrap = false,
 ): number {
   const h = (ix: number, iy: number) =>
-    height[Math.max(0, Math.min(nx - 1, ix)) + nx * Math.max(0, Math.min(ny - 1, iy))];
+    height[nearIdx(ix, nx, wrap) + nx * nearIdx(iy, ny, wrap)];
   const dhdx = (h(i + 1, j) - h(i - 1, j)) / (2 * dx);
   const dhdy = (h(i, j + 1) - h(i, j - 1)) / (2 * dy);
   return u * dhdx + v * dhdy;

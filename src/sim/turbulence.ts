@@ -2,7 +2,7 @@
  * Smagorinsky eddy viscosity and Coriolis on the anelastic C-grid.
  */
 
-import { Grid3D } from "./Grid3D";
+import { Grid3D, joinFaces } from "./Grid3D";
 import { SimFields, ensureBalancedWind } from "./InitFromSounding";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
 import { getActiveSynoptic } from "./synoptic";
@@ -59,14 +59,14 @@ export function applyCoriolis(
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i <= nx; i++) {
         if (openK) {
-          const iL = i > 0 ? i - 1 : 0;
-          const iR = i < nx ? i : nx - 1;
+          const iL = grid.nearI(i - 1);
+          const iR = grid.nearI(i);
           if (k < openK[iL + j * nx] || k < openK[iR + j * nx]) continue;
         }
         const uid = grid.uIdx(i, j, k);
         // v at the u-face: average of surrounding v faces
-        const iC = i < nx ? i : nx - 1;
-        const iW = i > 0 ? i - 1 : 0;
+        const iC = grid.nearI(i);
+        const iW = grid.nearI(i - 1);
         const v00 = grid.vIdx(iC, j, k);
         const v01 = grid.vIdx(iC, j + 1, k);
         const v10 = grid.vIdx(iW, j, k);
@@ -86,13 +86,13 @@ export function applyCoriolis(
     for (let j = 0; j <= ny; j++) {
       for (let i = 0; i < nx; i++) {
         if (openK) {
-          const jB = j > 0 ? j - 1 : 0;
-          const jT = j < ny ? j : ny - 1;
+          const jB = grid.nearJ(j - 1);
+          const jT = grid.nearJ(j);
           if (k < openK[i + jB * nx] || k < openK[i + jT * nx]) continue;
         }
         const vid = grid.vIdx(i, j, k);
-        const jC = j < ny ? j : ny - 1;
-        const jS = j > 0 ? j - 1 : 0;
+        const jC = grid.nearJ(j);
+        const jS = grid.nearJ(j - 1);
         const u00 = grid.uIdx(i, jC, k);
         const u01 = grid.uIdx(i + 1, jC, k);
         const u10 = grid.uIdx(i, jS, k);
@@ -149,10 +149,10 @@ export function applySmagorinsky(
           continue;
         }
         const c = id + k * nxny;
-        const iL = i > 0 ? i - 1 : i;
-        const iR = i < nx - 1 ? i + 1 : i;
-        const jB = j > 0 ? j - 1 : j;
-        const jT = j < ny - 1 ? j + 1 : j;
+        const iL = grid.nearI(i - 1);
+        const iR = grid.nearI(i + 1);
+        const jB = grid.nearJ(j - 1);
+        const jT = grid.nearJ(j + 1);
         const kD = k > 0 ? k - 1 : k;
         const kU = k < nz - 1 ? k + 1 : k;
         const du =
@@ -218,30 +218,32 @@ export function applySmagorinsky(
   vTmp.set(f.v);
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
-      for (let i = 1; i < nx; i++) {
-        if (openK && (k < openK[i + j * nx] || k < openK[i - 1 + j * nx])) {
+      for (let i = grid.wrap ? 0 : 1; i < nx; i++) {
+        const iW = grid.nearI(i - 1);
+        if (openK && (k < openK[i + j * nx] || k < openK[iW + j * nx])) {
           continue;
         }
         const id = grid.uIdx(i, j, k);
-        const iL = grid.uIdx(i - 1, j, k);
+        const iL = grid.uIdx(iW, j, k);
         const iR = grid.uIdx(i + 1, j, k);
-        const jB = j > 0 ? grid.uIdx(i, j - 1, k) : id;
-        const jT = j < ny - 1 ? grid.uIdx(i, j + 1, k) : id;
+        const jB = grid.uIdx(i, grid.nearJ(j - 1), k);
+        const jT = grid.uIdx(i, grid.nearJ(j + 1), k);
         const lap =
           (f.u[iR] - 2 * f.u[id] + f.u[iL]) / (dx * dx) +
           (f.u[jT] - 2 * f.u[id] + f.u[jB]) / (dy * dy);
         uTmp[id] = f.u[id] + nuMom * lap * dt;
       }
     }
-    for (let j = 1; j < ny; j++) {
+    for (let j = grid.wrap ? 0 : 1; j < ny; j++) {
+      const jS = grid.nearJ(j - 1);
       for (let i = 0; i < nx; i++) {
-        if (openK && (k < openK[i + j * nx] || k < openK[i + (j - 1) * nx])) {
+        if (openK && (k < openK[i + j * nx] || k < openK[i + jS * nx])) {
           continue;
         }
         const id = grid.vIdx(i, j, k);
-        const iL = i > 0 ? grid.vIdx(i - 1, j, k) : id;
-        const iR = i < nx - 1 ? grid.vIdx(i + 1, j, k) : id;
-        const jB = grid.vIdx(i, j - 1, k);
+        const iL = grid.vIdx(grid.nearI(i - 1), j, k);
+        const iR = grid.vIdx(grid.nearI(i + 1), j, k);
+        const jB = grid.vIdx(i, jS, k);
         const jT = grid.vIdx(i, j + 1, k);
         const lap =
           (f.v[iR] - 2 * f.v[id] + f.v[iL]) / (dx * dx) +
@@ -252,4 +254,5 @@ export function applySmagorinsky(
   }
   f.u.set(uTmp);
   f.v.set(vTmp);
+  joinFaces(grid, f.u, f.v);
 }

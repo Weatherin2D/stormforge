@@ -470,7 +470,7 @@ function fillColumn(
   if (F.slope > 0 && ctx.height && mu > 0.01) {
     const H = ctx.height;
     const at = (ii: number, jj: number) =>
-      H[clamp(ii, 0, nx - 1) + nx * clamp(jj, 0, ny - 1)];
+      H[grid.nearI(ii) + nx * grid.nearJ(jj)];
     const hx = (at(i + 1, j) - at(i - 1, j)) / (2 * dx);
     const hy = (at(i, j + 1) - at(i, j - 1)) / (2 * dy);
     // Sunlight per horizontal area on the tilted ground (north is −Z).
@@ -757,7 +757,7 @@ function mixWind(
     for (let i = 0; i <= nx; i++) {
       mixWindColumn(
         grid, f, f.u, grid.uIdx(i, j, 0), (nx + 1) * ny,
-        Math.max(0, i - 1) + j * nx, Math.min(nx - 1, i) + j * nx,
+        grid.nearI(i - 1) + j * nx, grid.nearI(i) + j * nx,
         dt, ctx, st, ctx.frameU ?? 0,
       );
     }
@@ -766,7 +766,7 @@ function mixWind(
     for (let i = 0; i < nx; i++) {
       mixWindColumn(
         grid, f, f.v, grid.vIdx(i, j, 0), nx * (ny + 1),
-        i + Math.max(0, j - 1) * nx, i + Math.min(ny - 1, j) * nx,
+        i + grid.nearJ(j - 1) * nx, i + grid.nearJ(j) * nx,
         dt, ctx, st, ctx.frameV ?? 0,
       );
     }

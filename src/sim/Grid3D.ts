@@ -15,6 +15,8 @@ export interface GridConfig {
    */
   xExtent?: number;
   yExtent?: number;
+  /** Air leaving through one side comes back in through the opposite side. */
+  wrap?: boolean;
 }
 
 /** Reference grid count where dx ≈ base cell size. */
@@ -53,12 +55,18 @@ export class Grid3D {
   readonly nu: number;
   readonly nv: number;
   readonly nw: number;
+  /**
+   * Opposite sides are joined. The first and last wind face of a row are then the
+   * same face, stored twice. Nests and the upstream strips are never wrapped.
+   */
+  readonly wrap: boolean;
 
   constructor(cfg: GridConfig) {
     this.nx = Math.max(8, Math.floor(cfg.nx));
     this.ny = Math.max(8, Math.floor(cfg.ny));
     this.nz = Math.max(8, Math.floor(cfg.nz));
     this.zTop = Math.max(2000, cfg.zTop);
+    this.wrap = cfg.wrap === true;
 
     if (
       cfg.xExtent != null &&
@@ -86,6 +94,15 @@ export class Grid3D {
     this.nu = (this.nx + 1) * this.ny * this.nz;
     this.nv = this.nx * (this.ny + 1) * this.nz;
     this.nw = this.nx * this.ny * (this.nz + 1);
+  }
+
+  /** Column index next to an edge: the far side when wrapped, else the edge column. */
+  nearI(i: number): number {
+    return nearIdx(i, this.nx, this.wrap);
+  }
+
+  nearJ(j: number): number {
+    return nearIdx(j, this.ny, this.wrap);
   }
 
   /** Scalar / cell-center index. */
@@ -138,6 +155,22 @@ export class Grid3D {
   /** Cell-centered w from C-grid faces. */
   wCenter(w: Float32Array, i: number, j: number, k: number): number {
     return 0.5 * (w[this.wIdx(i, j, k)] + w[this.wIdx(i, j, k + 1)]);
+  }
+}
+
+/** An index that may lie past the edge of a row of n cells. */
+export function nearIdx(i: number, n: number, wrap: boolean): number {
+  if (i >= 0 && i < n) return i;
+  if (wrap) return ((i % n) + n) % n;
+  return i < 0 ? 0 : n - 1;
+}
+
+/** Give both copies of the joined wind faces the same value. */
+export function joinFaces(g: Grid3D, u: Float32Array, v: Float32Array): void {
+  if (!g.wrap) return;
+  for (let k = 0; k < g.nz; k++) {
+    for (let j = 0; j < g.ny; j++) u[g.uIdx(g.nx, j, k)] = u[g.uIdx(0, j, k)];
+    for (let i = 0; i < g.nx; i++) v[g.vIdx(i, g.ny, k)] = v[g.vIdx(i, 0, k)];
   }
 }
 
@@ -269,6 +302,7 @@ export function gridFromExtentAndResolution(
   zTop: number,
   extentX: number,
   extentY: number,
+  wrap = false,
 ): Grid3D {
   return new Grid3D({
     nx,
@@ -277,6 +311,7 @@ export function gridFromExtentAndResolution(
     zTop,
     xExtent: extentX,
     yExtent: extentY,
+    wrap,
   });
 }
 

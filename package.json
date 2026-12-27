@@ -33,6 +33,8 @@
     "smoke-pacing": "tsx scripts/smoke-pacing.ts",
     "smoke-storm-placement": "tsx scripts/smoke-storm-placement.ts",
     "smoke-storm-exit": "tsx scripts/smoke-storm-exit.ts",
+    "smoke-wrap-edges": "tsx scripts/smoke-wrap-edges.ts",
+    "smoke-webgpu-wrap": "electron scripts/electron-gpu-smoke.cjs smoke-wrap-edges",
     "smoke-supercell-env": "tsx scripts/smoke-supercell-env.ts",
     "smoke-marine-layer": "tsx scripts/smoke-marine-layer.ts",
     "smoke-tornado": "tsx scripts/smoke-tornado.ts",

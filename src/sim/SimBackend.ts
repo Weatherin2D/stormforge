@@ -113,14 +113,16 @@ export interface SimBackend {
   setSolarHour(hour: number): void;
   getSolarStatus(): SolarStatus;
   /**
-   * Galilean frame that keeps the storm near domain centre (MeteoLAB followStorm).
-   * Subtracts estimated storm motion from the winds; ground texture slides under.
+   * Move the map with the storms (see stormFollow.ts).
+   * Takes the storm motion off the winds; the ground slides by underneath.
    */
   setFollowStorm(on: boolean): void;
   /** Whether the domain is currently storm-following. */
   getFollowStorm(): boolean;
   /** Metres the domain has travelled over the ground (east, north). */
   frameOffset(): { east: number; north: number };
+  /** Speed of the map over the ground, m/s. */
+  frameVelocity(): { u: number; v: number };
   step(dt: number): void;
   respawnBubble(opts?: Partial<InitOptions>): void;
   packVolumeRGBA(out: Uint8Array): void;

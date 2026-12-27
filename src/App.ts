@@ -576,12 +576,19 @@ export class App {
   }
 
   private refreshSoundingFeedStatus(applied?: DomainEdge[]): void {
+    const wrapped = this.sessionMode === "live" && !!this.solver?.grid.wrap;
     const state = this.soundingFeed?.getState() ?? defaultSoundingFeed();
     const applyBtn = this.simScreen.querySelector(
       "#btn-apply",
     ) as HTMLButtonElement | null;
     if (applyBtn && this.sessionMode === "live") {
-      applyBtn.disabled = state.edges.length === 0;
+      applyBtn.disabled = wrapped || state.edges.length === 0;
+    }
+    if (wrapped) {
+      this.soundingFeed?.setStatus(
+        "The edges of this run wrap around, so no outside air comes in and soundings do not feed them.",
+      );
+      return;
     }
     if (state.synopticModel) {
       this.soundingFeed?.setStatus(
@@ -701,14 +708,24 @@ export class App {
     this.lastEditorSetup = cloneSynoptic(setup);
     const merged = this.mergeSimPositions(setup);
     this.synoptic = merged;
-    this.solver?.setSynoptic(merged);
-    this.live?.synoptic(merged);
+    this.solver?.setSynoptic(this.runSynoptic());
+    this.live?.synoptic(this.runSynoptic());
     this.pushFrontsToMap();
     const status = this.simScreen.querySelector("#fronts-status") as HTMLElement | null;
     if (status) {
       const fronts = merged.fronts.filter((f) => f.enabled).length;
-      status.textContent = `Applied · ${fronts} front${fronts === 1 ? "" : "s"} active`;
+      status.textContent = this.solver?.grid.wrap
+        ? "The edges of this run wrap around, so fronts, highs and lows are left out."
+        : `Applied · ${fronts} front${fronts === 1 ? "" : "s"} active`;
     }
+  }
+
+  /**
+   * The pattern the simulation runs with. A front or low cannot meet itself across
+   * joined edges, so a wrapped run leaves the pattern out. Saves still keep it.
+   */
+  private runSynoptic(): SynopticSetup {
+    return this.solver?.grid.wrap ? { ...this.synoptic, enabled: false } : this.synoptic;
   }
 
   /**
@@ -744,7 +761,7 @@ export class App {
 
   /** Draw the active fronts on the 2D map so they are visible while running. */
   private pushFrontsToMap(): void {
-    this.radar2d?.setFronts(this.synoptic.fronts);
+    this.radar2d?.setFronts(this.solver?.grid.wrap ? [] : this.synoptic.fronts);
   }
 
   private syncPauseButton(): void {
@@ -916,7 +933,7 @@ export class App {
         this.soundingFeed?.getState().synopticModel ?? false;
       const opts = {
         bubbleStrength: this.bubbleStrength,
-        synoptic: this.synoptic,
+        synoptic: this.runSynoptic(),
         boundaries: this.boundaries,
       };
       this.solver.reset(levels, opts);
@@ -1594,7 +1611,12 @@ export class App {
       values.zTop,
       (values.extentXKm ?? 64) * 1000,
       (values.extentYKm ?? 64) * 1000,
+      values.wrapEdges === true,
     );
+    this.followStorm = values.followStorm === true;
+    this.simScreen
+      .querySelector("#btn-follow-storm")
+      ?.classList.toggle("active", this.followStorm);
 
     this.sounding =
       values.sounding?.length > 0
@@ -1608,10 +1630,11 @@ export class App {
     );
     this.solver = await this.createSolver(grid);
     this.synoptic = values.synoptic;
+    const synoptic = grid.wrap ? { ...values.synoptic, enabled: false } : values.synoptic;
     const surface = this.surfaceOf(values);
     this.solver.rebuild(grid, this.sounding, {
       bubbleStrength: values.bubbleStrength,
-      synoptic: this.synoptic,
+      synoptic,
       surface,
       boundaries: this.boundaries,
     });
@@ -1639,11 +1662,12 @@ export class App {
         zTop: grid.zTop,
         xExtent: grid.xExtent,
         yExtent: grid.yExtent,
+        wrap: grid.wrap,
       },
       sounding: this.sounding,
       opts: {
         bubbleStrength: values.bubbleStrength,
-        synoptic: this.synoptic,
+        synoptic,
         surface,
         boundaries: this.boundaries,
       },
@@ -2072,6 +2096,7 @@ export class App {
       synopticModelFeed: feed.synopticModel,
       boundaries: cloneBoundarySoundings(this.boundaries),
       synoptic: JSON.parse(JSON.stringify(this.synoptic)),
+      followStorm: this.followStorm,
       // Radiation fields at save time (lat, month, startHour captured from solver)
       latitudeDeg: this.solver.radiation.latitudeDeg,
       month: this.solver.radiation.month,
@@ -2866,6 +2891,7 @@ export class App {
         this.liveRetry++;
         live.reboot();
         live.rebuild(this.livePayload);
+        if (this.followStorm) live.followStorm(true);
       }
       const g = this.solver.grid;
       const cells = (g.nx | 0) * (g.ny | 0) * (g.nz | 0);

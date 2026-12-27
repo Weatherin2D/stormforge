@@ -26,8 +26,17 @@ struct Params {
   swing: f32,
   iceNuc: f32, iceAuto: f32, iceGate: f32, riming: f32,
   snowAuto: f32, snowGate: f32, hail: f32, melting: f32,
+  // 1 when opposite sides of the map are joined.
+  wrap: f32,
 };
 @group(0) @binding(0) var<uniform> par: Params;
+
+// Index in a row of n cells that may lie past the edge, as nearIdx() on the CPU.
+// No % here: Intel's Windows driver runs kernels that use it wrongly.
+fn nearCell(i: i32, n: i32) -> i32 {
+  let side = i32(par.wrap) * n;
+  return clamp(i + select(0, side, i < 0) - select(0, side, i >= n), 0, n - 1);
+}
 `;
 
 /** Pack θ/qv/qc/qr into a vec4 field. 5 storage buffers. */
@@ -512,8 +521,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nv = i32(par.nyPlus1);
   if (i <= nx && j < ny) {
     let uid = i + nu * (j + ny * k);
-    let iC = min(i, nx - 1);
-    let iW = max(i - 1, 0);
+    let iC = nearCell(i, nx);
+    let iW = nearCell(i - 1, nx);
     let v00 = iC + nx * (j + nv * k);
     let v01 = iC + nx * ((j + 1) + nv * k);
     let v10 = iW + nx * (j + nv * k);
@@ -527,8 +536,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   if (i < nx && j <= ny) {
     let vid = i + nx * (j + nv * k);
-    let jC = min(j, ny - 1);
-    let jS = max(j - 1, 0);
+    let jC = nearCell(j, ny);
+    let jS = nearCell(j - 1, ny);
     let u00 = i + nu * (jC + ny * k);
     let u01 = (i + 1) + nu * (jC + ny * k);
     let u10 = i + nu * (jS + ny * k);
@@ -539,6 +548,59 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     let vp = v[vid] - vBal[vid];
     vOut[vid] = vBal[vid] + b * uHere + a * vp;
+  }
+}
+`;
+
+/** Give both copies of the joined wind faces the same value, as joinFaces() does. */
+export const joinEdgesWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> u: array<f32>;
+@group(1) @binding(1) var<storage, read_write> v: array<f32>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let a = i32(id.x);
+  let k = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  if (k >= i32(par.nz)) { return; }
+  if (a < ny) {
+    let row = (nx + 1) * (a + ny * k);
+    u[row + nx] = u[row];
+  }
+  if (a < nx) {
+    let col = a + nx * (ny + 1) * k;
+    v[col + nx * ny] = v[col];
+  }
+}
+`;
+
+/** Change the speed the map moves at. Its own uniform has the change in corA and corB. */
+export const shiftFrameWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> u: array<f32>;
+@group(1) @binding(1) var<storage, read_write> v: array<f32>;
+@group(1) @binding(2) var<storage, read_write> uBal: array<f32>;
+@group(1) @binding(3) var<storage, read_write> vBal: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  if (k >= i32(par.nz)) { return; }
+  if (i <= nx && j < ny) {
+    let at = i + (nx + 1) * (j + ny * k);
+    u[at] = u[at] - par.corA;
+    uBal[at] = uBal[at] - par.corA;
+  }
+  if (i < nx && j <= ny) {
+    let at = i + nx * (j + (ny + 1) * k);
+    v[at] = v[at] - par.corB;
+    vBal[at] = vBal[at] - par.corB;
   }
 }
 `;
@@ -590,7 +652,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let di = min(i, nx - 1 - i);
   let dj = min(j, ny - 1 - j);
   let dEdge = min(di, dj);
-  if (dEdge < rim) {
+  if (dEdge < rim && par.wrap < 0.5) {
     let t = 1.0 - f32(dEdge) / max(1.0, f32(rim));
     let damp = min(0.45, 0.06 * t * t * dt * sponge);
     w[i + nx * (j + ny * k)] = w[i + nx * (j + ny * k)] * (1.0 - damp);
@@ -723,10 +785,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let kh = min(cap, par.nuH * strain) / ${PR.toFixed(1)};
   let kv = min(cap, par.nuV * strain) / ${PR.toFixed(1)};
   let c = warm[cid];
-  let west = warm[select(cid, cid - 1, i > 0)].xy;
-  let east = warm[select(cid, cid + 1, i < nx - 1)].xy;
-  let south = warm[select(cid, cid - nx, j > 0)].xy;
-  let north = warm[select(cid, cid + nx, j < ny - 1)].xy;
+  let west = warm[cid - i + nearCell(i - 1, nx)].xy;
+  let east = warm[cid - i + nearCell(i + 1, nx)].xy;
+  let south = warm[cid + nx * (nearCell(j - 1, ny) - j)].xy;
+  let north = warm[cid + nx * (nearCell(j + 1, ny) - j)].xy;
   let below = warm[select(cid, cid - nxy, k > 0)].xy;
   let above = warm[select(cid, cid + nxy, k < nz - 1)].xy;
   // Differences, not sums, so f32 keeps its digits.
@@ -888,10 +950,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let rhoDy = rho / dy2;
   let rT = rhowT / dz2;
   let rB = rhowB / dz2;
-  let ip = min(i + 1, nx - 1);
-  let im = max(i - 1, 0);
-  let jp = min(j + 1, ny - 1);
-  let jm = max(j - 1, 0);
+  let ip = nearCell(i + 1, nx);
+  let im = nearCell(i - 1, nx);
+  let jp = nearCell(j + 1, ny);
+  let jm = nearCell(j - 1, ny);
   let kp = min(k + 1, nz - 1);
   let km = max(k - 1, 0);
   let sum =
@@ -982,10 +1044,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let rhoDy = rho / dy2;
   let rT = rhowT / dz2;
   let rB = rhowB / dz2;
-  let ip = min(i + 1, nx - 1);
-  let im = max(i - 1, 0);
-  let jp = min(j + 1, ny - 1);
-  let jm = max(j - 1, 0);
+  let ip = nearCell(i + 1, nx);
+  let im = nearCell(i - 1, nx);
+  let jp = nearCell(j + 1, ny);
+  let jm = nearCell(j - 1, ny);
   let kp = min(k + 1, nz - 1);
   let km = max(k - 1, 0);
   let sum =

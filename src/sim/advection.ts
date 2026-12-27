@@ -44,6 +44,9 @@ export function clampIdx(i: number, n: number): number {
  * inside the range of the eight surrounding values so it cannot overshoot.
  * First-order upwinding mixes momentum like a viscosity of |u|·dx/2, which is
  * thousands of m²/s on a storm grid and erases updrafts and gust fronts.
+ *
+ * A period is the number of cells after which that direction repeats, on a map
+ * with wrapped edges. Zero holds the point inside the map instead.
  */
 export function sampleWind(
   a: Float32Array,
@@ -53,19 +56,24 @@ export function sampleWind(
   x: number,
   y: number,
   z: number,
+  period0 = 0,
+  period1 = 0,
 ): number {
-  const xx = Math.min(n0 - 1, Math.max(0, x));
-  const yy = Math.min(n1 - 1, Math.max(0, y));
+  const xx = period0 ? x - period0 * Math.floor(x / period0) : Math.min(n0 - 1, Math.max(0, x));
+  const yy = period1 ? y - period1 * Math.floor(y / period1) : Math.min(n1 - 1, Math.max(0, y));
   const zz = Math.min(n2 - 1, Math.max(0, z));
-  const i1 = Math.min(Math.max(0, n0 - 2), Math.floor(xx));
-  const j1 = Math.min(Math.max(0, n1 - 2), Math.floor(yy));
+  const i1 = Math.min(period0 ? period0 - 1 : Math.max(0, n0 - 2), Math.floor(xx));
+  const j1 = Math.min(period1 ? period1 - 1 : Math.max(0, n1 - 2), Math.floor(yy));
   const k1 = Math.min(Math.max(0, n2 - 2), Math.floor(zz));
   const fx = xx - i1;
   const fy = yy - j1;
   const fz = zz - k1;
-  const i0 = i1 > 0 ? i1 - 1 : 0;
-  const i2 = Math.min(n0 - 1, i1 + 1);
-  const i3 = Math.min(n0 - 1, i1 + 2);
+  const i0 = i1 > 0 ? i1 - 1 : period0 ? period0 - 1 : 0;
+  const i2 = period0 ? (i1 + 1) % period0 : Math.min(n0 - 1, i1 + 1);
+  const i3 = period0 ? (i1 + 2) % period0 : Math.min(n0 - 1, i1 + 2);
+  const j0 = j1 > 0 ? j1 - 1 : period1 ? period1 - 1 : 0;
+  const j2 = period1 ? (j1 + 1) % period1 : Math.min(n1 - 1, j1 + 1);
+  const j3 = period1 ? (j1 + 2) % period1 : Math.min(n1 - 1, j1 + 2);
   const wx0 = (-fx * (fx - 1) * (fx - 2)) / 6;
   const wx1 = ((fx + 1) * (fx - 1) * (fx - 2)) / 2;
   const wx2 = (-(fx + 1) * fx * (fx - 2)) / 2;
@@ -80,7 +88,7 @@ export function sampleWind(
   for (let kk = -1; kk <= 2; kk++) {
     const plane = n0 * n1 * clampIdx(k1 + kk, n2);
     const r1 = plane + n0 * j1;
-    const r2 = plane + n0 * Math.min(n1 - 1, j1 + 1);
+    const r2 = plane + n0 * j2;
     const a1 = a[r1 + i1];
     const b1 = a[r1 + i2];
     const a2 = a[r2 + i1];
@@ -97,8 +105,8 @@ export function sampleWind(
     }
     lo = Math.min(lo, a1, b1, a2, b2);
     hi = Math.max(hi, a1, b1, a2, b2);
-    const r0 = plane + n0 * (j1 > 0 ? j1 - 1 : 0);
-    const r3 = plane + n0 * Math.min(n1 - 1, j1 + 2);
+    const r0 = plane + n0 * j0;
+    const r3 = plane + n0 * j3;
     const wz =
       kk === 0
         ? ((fz + 1) * (fz - 1) * (fz - 2)) / 2
@@ -125,24 +133,39 @@ fn cubicWeights(t: f32) -> vec4<f32> {
   );
 }
 
-fn sampleWind(n: vec3<i32>, at: vec3<f32>) -> f32 {
+// Needs a kernel whose parameters have par.wrap.
+fn windRow(i: i32, n: i32, period: i32) -> i32 {
+  let side = i32(par.wrap) * period;
+  return clamp(i + select(0, side, i < 0) - select(0, side, i >= period), 0, n - 1);
+}
+
+// period: cells after which x and y repeat when the edges are wrapped.
+fn sampleWind(n: vec3<i32>, period: vec2<i32>, at: vec3<f32>) -> f32 {
+  let wrapped = par.wrap > 0.5;
   let top = n - vec3<i32>(1);
-  let q = clamp(at, vec3<f32>(0.0), vec3<f32>(top));
-  let b = min(max(vec3<i32>(0), n - vec3<i32>(2)), vec3<i32>(q));
+  let held = clamp(at, vec3<f32>(0.0), vec3<f32>(top));
+  let per = vec2<f32>(period);
+  let turned = vec3<f32>(at.xy - per * floor(at.xy / per), held.z);
+  let q = select(held, turned, wrapped);
+  let last = max(vec3<i32>(0), n - vec3<i32>(2));
+  let b = min(select(last, vec3<i32>(period - vec2<i32>(1), last.z), wrapped), vec3<i32>(q));
   let f = q - vec3<f32>(b);
   let wx = cubicWeights(f.x);
   let wy = cubicWeights(f.y);
   let wz = cubicWeights(f.z);
-  let i0 = max(b.x - 1, 0);
-  let i2 = min(b.x + 1, top.x);
-  let i3 = min(b.x + 2, top.x);
+  let i0 = windRow(b.x - 1, n.x, period.x);
+  let i2 = windRow(b.x + 1, n.x, period.x);
+  let i3 = windRow(b.x + 2, n.x, period.x);
+  let j0 = windRow(b.y - 1, n.y, period.y);
+  let j2 = windRow(b.y + 1, n.y, period.y);
+  let j3 = windRow(b.y + 2, n.y, period.y);
   var lo = 1e30;
   var hi = -1e30;
   var sum = 0.0;
   for (var kk: i32 = 0; kk < 4; kk = kk + 1) {
     let plane = n.x * n.y * clamp(b.z + kk - 1, 0, top.z);
     let r1 = plane + n.x * b.y;
-    let r2 = plane + n.x * min(b.y + 1, top.y);
+    let r2 = plane + n.x * j2;
     let a1 = ${name}[r1 + b.x];
     let b1 = ${name}[r1 + i2];
     let a2 = ${name}[r2 + b.x];
@@ -153,8 +176,8 @@ fn sampleWind(n: vec3<i32>, at: vec3<f32>) -> f32 {
     }
     lo = min(lo, min(min(a1, b1), min(a2, b2)));
     hi = max(hi, max(max(a1, b1), max(a2, b2)));
-    let r0 = plane + n.x * max(b.y - 1, 0);
-    let r3 = plane + n.x * min(b.y + 2, top.y);
+    let r0 = plane + n.x * j0;
+    let r3 = plane + n.x * j3;
     let line = vec4<f32>(
       mix(${name}[r0 + b.x], ${name}[r0 + i2], f.x),
       dot(wx, vec4<f32>(${name}[r1 + i0], a1, b1, ${name}[r1 + i3])),

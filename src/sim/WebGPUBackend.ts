@@ -41,6 +41,7 @@ import { advectColdWgsl, advectWarmWgsl } from "./scalarAdvectionWgsl";
 import { coldMicroWgsl } from "./coldMicroWgsl";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
 import { UpstreamAir } from "./upstreamAir";
+import { StormFollower, startingFrame } from "./stormFollow";
 import { CS, NU_CAP_FRAC } from "./turbulence";
 import { sampleWindWgsl } from "./advection";
 import { ACCRETION } from "./Microphysics";
@@ -83,6 +84,8 @@ import {
   lidsWgsl,
   windReduceWgsl,
   coriolisWgsl,
+  joinEdgesWgsl,
+  shiftFrameWgsl,
   spongeWgsl,
   packedParams,
   moistureWgsl,
@@ -116,22 +119,7 @@ const COPY_TILE = 64;
 
 // ── WGSL kernels ──────────────────────────────────────────────────────────
 
-const paramsDecl = /* wgsl */ `
-struct Params {
-  nx: f32, ny: f32, nz: f32,
-  dx: f32, dy: f32, dz: f32,
-  invDx: f32, invDy: f32, invDz: f32,
-  dt: f32, invDt: f32, g: f32,
-  nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
-  nxny: f32,
-  corA: f32, corB: f32, sponge: f32, qvFloor: f32,
-  profileRate: f32, sunFrac: f32, nuMom: f32, rim: f32,
-  kFloor: f32, coldPool: f32, nuH: f32, nuV: f32,
-  _pad0: f32, _pad1: f32, _pad2: f32, _pad3: f32,
-};
-
-@group(0) @binding(0) var<uniform> par: Params;
-`;
+const paramsDecl = packedParams;
 
 const buoyancyWgsl = /* wgsl */ `
 ${paramsDecl}
@@ -195,26 +183,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= nxu || j >= ny || k >= nz) { return; }
   let fid = i + nxu * (j + ny * k);
   let uc = u[fid];
-  var vc: f32;
-  var wc: f32;
-  if (i == 0) {
-    vc = 0.5 * (v[0 + nx * (j + nyv * k)] + v[0 + nx * (j + 1 + nyv * k)]);
-    wc = 0.5 * (w[0 + nx * (j + ny * k)] + w[0 + nx * (j + ny * (k + 1))]);
-  } else if (i == nx) {
-    vc = 0.5 * (v[(nx - 1) + nx * (j + nyv * k)] + v[(nx - 1) + nx * (j + 1 + nyv * k)]);
-    wc = 0.5 * (w[(nx - 1) + nx * (j + ny * k)] + w[(nx - 1) + nx * (j + ny * (k + 1))]);
-  } else {
-    vc = 0.25 * (v[(i - 1) + nx * (j + nyv * k)] + v[i + nx * (j + nyv * k)] +
-                 v[(i - 1) + nx * (j + 1 + nyv * k)] + v[i + nx * (j + 1 + nyv * k)]);
-    wc = 0.25 * (w[(i - 1) + nx * (j + ny * k)] + w[i + nx * (j + ny * k)] +
-                 w[(i - 1) + nx * (j + ny * (k + 1))] + w[i + nx * (j + ny * (k + 1))]);
-  }
+  let iL = nearCell(i - 1, nx);
+  let iR = nearCell(i, nx);
+  let vc = 0.25 * (v[iL + nx * (j + nyv * k)] + v[iR + nx * (j + nyv * k)] +
+                   v[iL + nx * (j + 1 + nyv * k)] + v[iR + nx * (j + 1 + nyv * k)]);
+  let wc = 0.25 * (w[iL + nx * (j + ny * k)] + w[iR + nx * (j + ny * k)] +
+                   w[iL + nx * (j + ny * (k + 1))] + w[iR + nx * (j + ny * (k + 1))]);
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
   let z = f32(k) - (wc * par.dt) / par.dz;
   // Outflow leaves the domain. Keep the face wind, matching the CPU clamp,
   // instead of writing a zero wall that the corner then turns into lift.
-  uOut[fid] = sampleWind(vec3<i32>(nxu, ny, nz), vec3<f32>(x, y, z));
+  uOut[fid] = sampleWind(vec3<i32>(nxu, ny, nz), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
 }
 `;
 
@@ -238,25 +218,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= nx || j >= nyv || k >= nz) { return; }
   let fid = i + nx * (j + nyv * k);
   let vc = v[fid];
-  var uc: f32;
-  var wc: f32;
   let nu = i32(par.nxPlus1);
-  if (j == 0) {
-    uc = 0.5 * (u[i + nu * (0 + ny * k)] + u[(i + 1) + nu * (0 + ny * k)]);
-    wc = 0.5 * (w[i + nx * (0 + ny * k)] + w[i + nx * (0 + ny * (k + 1))]);
-  } else if (j == ny) {
-    uc = 0.5 * (u[i + nu * ((ny - 1) + ny * k)] + u[(i + 1) + nu * ((ny - 1) + ny * k)]);
-    wc = 0.5 * (w[i + nx * ((ny - 1) + ny * k)] + w[i + nx * ((ny - 1) + ny * (k + 1))]);
-  } else {
-    uc = 0.25 * (u[i + nu * ((j - 1) + ny * k)] + u[(i + 1) + nu * ((j - 1) + ny * k)] +
-                 u[i + nu * (j + ny * k)] + u[(i + 1) + nu * (j + ny * k)]);
-    wc = 0.25 * (w[i + nx * ((j - 1) + ny * k)] + w[i + nx * (j + ny * k)] +
-                 w[i + nx * ((j - 1) + ny * (k + 1))] + w[i + nx * (j + ny * (k + 1))]);
-  }
+  let jB = nearCell(j - 1, ny);
+  let jT = nearCell(j, ny);
+  let uc = 0.25 * (u[i + nu * (jB + ny * k)] + u[(i + 1) + nu * (jB + ny * k)] +
+                   u[i + nu * (jT + ny * k)] + u[(i + 1) + nu * (jT + ny * k)]);
+  let wc = 0.25 * (w[i + nx * (jB + ny * k)] + w[i + nx * (jT + ny * k)] +
+                   w[i + nx * (jB + ny * (k + 1))] + w[i + nx * (jT + ny * (k + 1))]);
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
   let z = f32(k) - (wc * par.dt) / par.dz;
-  vOut[fid] = sampleWind(vec3<i32>(nx, nyv, nz), vec3<f32>(x, y, z));
+  vOut[fid] = sampleWind(vec3<i32>(nx, nyv, nz), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
 }
 `;
 
@@ -295,7 +267,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
   let z = f32(k) - (wc * par.dt) / par.dz;
-  wOut[fid] = sampleWind(vec3<i32>(nx, ny, nzw), vec3<f32>(x, y, z));
+  wOut[fid] = sampleWind(vec3<i32>(nx, ny, nzw), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
 }
 `;
 
@@ -364,10 +336,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let rhoDy = rho / dy2;
   let rT = rhowT / dz2;
   let rB = rhowB / dz2;
-  let ip = min(i + 1, nx - 1);
-  let im = max(i - 1, 0);
-  let jp = min(j + 1, ny - 1);
-  let jm = max(j - 1, 0);
+  let ip = nearCell(i + 1, nx);
+  let im = nearCell(i - 1, nx);
+  let jp = nearCell(j + 1, ny);
+  let jm = nearCell(j - 1, ny);
   let kp = min(k + 1, nz - 1);
   let km = max(k - 1, 0);
   let sum =
@@ -407,14 +379,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   // Match FluidSolver: u -= dt * grad(p). Density stays in the Poisson
   // operator only. Dividing the correction by rho overshoots the projection
   // and the wind grows without bound.
-  if (i > 0) {
+  // Wrapped, face 0 lies between the last cell and the first. joinEdges copies it.
+  if (i > 0 || par.wrap > 0.5) {
     let uid = i + nu * (j + ny * k);
-    let grad = (p[base] - p[base - 1]) * invDx;
+    let grad = (p[base] - p[base - i + nearCell(i - 1, nx)]) * invDx;
     u[uid] = u[uid] - grad * dt;
   }
-  if (j > 0) {
+  if (j > 0 || par.wrap > 0.5) {
     let vid = i + nx * (j + nv * k);
-    let grad = (p[base] - p[base - nx]) * invDy;
+    let grad = (p[base] - p[base + nx * (nearCell(j - 1, ny) - j)]) * invDy;
     v[vid] = v[vid] - grad * dt;
   }
   if (k > 0) {
@@ -443,14 +416,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nu = i32(par.nxPlus1);
   if (i >= nu || j >= ny || k >= nz) { return; }
   let fid = i + nu * (j + ny * k);
-  if (i < 1 || i >= nx) {
+  if ((i < 1 || i >= nx) && par.wrap < 0.5) {
     uOut[fid] = u[fid];
     return;
   }
-  let iL = (i - 1) + nu * (j + ny * k);
-  let iR = (i + 1) + nu * (j + ny * k);
-  let jB = select(fid, i + nu * ((j - 1) + ny * k), j > 0);
-  let jT = select(fid, i + nu * ((j + 1) + ny * k), j < ny - 1);
+  // Faces 0 and nx only get here on a wrapped map, where they are the same face.
+  let iL = select(i - 1, nx - 1, i == 0) + nu * (j + ny * k);
+  let iR = select(i + 1, 1, i == nx) + nu * (j + ny * k);
+  let jB = i + nu * (nearCell(j - 1, ny) + ny * k);
+  let jT = i + nu * (nearCell(j + 1, ny) + ny * k);
   let lap =
     (u[iR] - 2.0 * u[fid] + u[iL]) * par.invDx * par.invDx +
     (u[jT] - 2.0 * u[fid] + u[jB]) * par.invDy * par.invDy;
@@ -474,14 +448,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nv = i32(par.nyPlus1);
   if (i >= nx || j >= nv || k >= nz) { return; }
   let fid = i + nx * (j + nv * k);
-  if (j < 1 || j >= ny) {
+  if ((j < 1 || j >= ny) && par.wrap < 0.5) {
     vOut[fid] = v[fid];
     return;
   }
-  let iL = select(fid, (i - 1) + nx * (j + nv * k), i > 0);
-  let iR = select(fid, (i + 1) + nx * (j + nv * k), i < nx - 1);
-  let jB = i + nx * ((j - 1) + nv * k);
-  let jT = i + nx * ((j + 1) + nv * k);
+  let iL = nearCell(i - 1, nx) + nx * (j + nv * k);
+  let iR = nearCell(i + 1, nx) + nx * (j + nv * k);
+  let jB = i + nx * (select(j - 1, ny - 1, j == 0) + nv * k);
+  let jT = i + nx * (select(j + 1, 1, j == ny) + nv * k);
   let lap =
     (v[iR] - 2.0 * v[fid] + v[iL]) * par.invDx * par.invDx +
     (v[jT] - 2.0 * v[fid] + v[jB]) * par.invDy * par.invDy;
@@ -576,6 +550,13 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: false },
     { binding: 3, readonly: false }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
     { binding: 6, readonly: true },
+  ]},
+  joinEdges: { wgsl: joinEdgesWgsl, entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: false },
+  ]},
+  shiftFrame: { wgsl: shiftFrameWgsl, entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: false },
+    { binding: 2, readonly: false }, { binding: 3, readonly: false },
   ]},
   openEdges: { wgsl: openEdgesWgsl(packedParams), entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
@@ -725,6 +706,9 @@ export class WebGPUBackend implements SimBackend {
   vorticityStrength = 0;
   hydrostatic: HydrostaticMode = "auto";
   private followStorm = false;
+  private follower = new StormFollower();
+  /** Strongest vertical wind of every column, from the last step. */
+  private colLift = new Float32Array(0);
   private stormLightningMemory: StormLightningMemory[] = [];
   private lightningActivity: Float32Array = new Float32Array(0);
   private frameU = 0;
@@ -1208,6 +1192,7 @@ export class WebGPUBackend implements SimBackend {
     u[43] = adv.snowToGraupelThresh;
     u[44] = tog.enableHailProcess ? adv.hailGrowth : 0;
     u[45] = tog.enableMelting ? adv.meltingRate : 0;
+    u[46] = g.wrap ? 1 : 0;
     this.dev().queue.writeBuffer(this.b!.uniforms, 0, u.buffer, u.byteOffset, u.byteLength);
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
@@ -1295,6 +1280,9 @@ export class WebGPUBackend implements SimBackend {
       sounding,
     );
     this.startUpstream();
+    this.groundEast = 0;
+    this.groundNorth = 0;
+    if (this.followStorm) this.enterFrame();
     const b = this.allocBuffers(grid);
     if (!b) {
       this.ready = false;
@@ -1352,7 +1340,7 @@ export class WebGPUBackend implements SimBackend {
       sounding,
     );
     this.startUpstream();
-    if (this.followStorm) this.applyFrameToWinds(true);
+    if (this.followStorm) this.enterFrame();
     if (this.b) {
       this.uploadFields(this.fields, this.grid, this.b);
       this.uploadBalancedEnvironment();
@@ -1401,14 +1389,7 @@ export class WebGPUBackend implements SimBackend {
   setFollowStorm(on: boolean): void {
     if (on === this.followStorm) return;
     if (on) {
-      const m = domainMotionFromProfile(
-        this.fields.u0,
-        this.fields.v0,
-        this.grid.dz,
-      );
-      this.frameU = m.u;
-      this.frameV = m.v;
-      this.applyFrameToWinds(true);
+      this.enterFrame();
       this.followStorm = true;
     } else {
       this.applyFrameToWinds(false);
@@ -1421,6 +1402,51 @@ export class WebGPUBackend implements SimBackend {
       this.gpuStepped = false;
       this.packDirty = true;
     }
+  }
+
+  /** Set the map moving at the speed the wind profile suggests. */
+  private enterFrame(): void {
+    const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.dz);
+    this.frameU = m.u;
+    this.frameV = m.v;
+    this.follower.reset();
+    this.applyFrameToWinds(true);
+  }
+
+  /** Change the speed of the map. The air keeps its speed over the ground. */
+  moveFrame(du: number, dv: number): void {
+    if (du === 0 && dv === 0) return;
+    this.frameU += du;
+    this.frameV += dv;
+    this.shiftWinds(-du, -dv);
+    setBoundaryFrameShift(-this.frameU, -this.frameV);
+    const b = this.b;
+    if (!b) return;
+    const g = this.grid;
+    const d = this.dev();
+    const u = new Float32Array(UNIFORM_COUNT);
+    u[0] = g.nx; u[1] = g.ny; u[2] = g.nz;
+    u[16] = du;
+    u[17] = dv;
+    this.writeBuffer(b.surfUniforms, u);
+    const enc = d.device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(this.pipe.get("shiftFrame")!);
+    pass.setBindGroup(0, this.surfUnifBG!);
+    pass.setBindGroup(1, this.cachedBG("shiftFrame", "shiftFrame", [b.u, b.v, b.uBal, b.vBal]));
+    pass.dispatchWorkgroups(Math.ceil((g.nx + 1) / TILE_X), Math.ceil((g.ny + 1) / TILE_Y), g.nz);
+    pass.end();
+    d.queue.submit([enc.finish()]);
+    this.writeBuffer(b.u0, this.fields.u0);
+    this.writeBuffer(b.v0, this.fields.v0);
+    this.uploadColThermo(this.fields, g, b);
+    this.uploadEdgeWinds(b);
+    this.peakWindFresh = false;
+  }
+
+  /** Speed of the map over the ground, m/s. */
+  frameVelocity(): { u: number; v: number } {
+    return this.followStorm ? { u: this.frameU, v: this.frameV } : { u: 0, v: 0 };
   }
 
   getFollowStorm(): boolean {
@@ -1436,6 +1462,11 @@ export class WebGPUBackend implements SimBackend {
     const du = s * this.frameU;
     const dv = s * this.frameV;
     if (du === 0 && dv === 0) return;
+    this.shiftWinds(du, dv);
+    setBoundaryFrameShift(enter ? -this.frameU : 0, enter ? -this.frameV : 0);
+  }
+
+  private shiftWinds(du: number, dv: number): void {
     const f = this.fields;
     for (let k = 0; k < this.grid.nz; k++) {
       f.u0[k] += du;
@@ -1444,7 +1475,6 @@ export class WebGPUBackend implements SimBackend {
     for (let i = 0; i < f.u.length; i++) f.u[i] += du;
     for (let i = 0; i < f.v.length; i++) f.v[i] += dv;
     shiftBalancedWind(f, du, dv);
-    setBoundaryFrameShift(enter ? -this.frameU : 0, enter ? -this.frameV : 0);
   }
 
   setRadiation(partial: Partial<RadiationOptions>): void {
@@ -1694,8 +1724,15 @@ export class WebGPUBackend implements SimBackend {
       copy1d(b.vNext, b.v, g.nv, "v");
       copy1d(b.wNext, b.w, g.nw, "w");
       const rim = 2 * (g.nx + g.ny);
-      dispatch("openEdges", rim, 1, 1, "openEdges", [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux]);
-      dispatch("balanceEdges", rim, 1, 1, "balanceEdges", [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux]);
+      const join = () => {
+        if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, "joinEdges", [b.u, b.v]);
+      };
+      if (g.wrap) {
+        join();
+      } else {
+        dispatch("openEdges", rim, 1, 1, "openEdges", [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux]);
+        dispatch("balanceEdges", rim, 1, 1, "balanceEdges", [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux]);
+      }
 
       if (!isHydrostatic) {
         dispatch("fillDiv", g.nx, g.ny, g.nz, "fillDiv", [b.u, b.v, b.w, b.rho0, b.rho0w, b.div]);
@@ -1709,6 +1746,7 @@ export class WebGPUBackend implements SimBackend {
         }
         jacobiFine(postIters);
         dispatch("correctVel", g.nx, g.ny, g.nz, "correctVel", [b.p, b.rho0, b.u, b.v, b.w]);
+        join();
       }
       dispatch("lids", g.nx, g.ny, 1, "lids", [b.w]);
 
@@ -1718,7 +1756,7 @@ export class WebGPUBackend implements SimBackend {
         b.u, b.v, b.w, b.warmPack, b.warmPackNext, b.colThermo,
       ]);
       copy1d(b.warmPackNext, b.warmPack, g.n * 4, "warm");
-      dispatch("inflowAir", rim, 1, 1, "inflowAir", [b.u, b.v, b.warmPack, b.edgeUV]);
+      if (!g.wrap) dispatch("inflowAir", rim, 1, 1, "inflowAir", [b.u, b.v, b.warmPack, b.edgeUV]);
       dispatch("advectCold", g.nx, g.ny, g.nz, "advectCold", [
         b.u, b.v, b.w, b.coldPack, b.coldPackNext, b.colThermo,
       ]);
@@ -1781,6 +1819,7 @@ export class WebGPUBackend implements SimBackend {
         dispatch("diffuseV", g.nx, g.ny + 1, g.nz, "diffuseV", [b.v, b.vNext]);
         copy1d(b.uNext, b.u, g.nu, "diffU");
         copy1d(b.vNext, b.v, g.nv, "diffV");
+        join();
       }
       // Nonhydrostatic CPU does not overwrite the boundary faces after the
       // projection. A hard edge write puts divergence back into the wind,
@@ -1799,10 +1838,12 @@ export class WebGPUBackend implements SimBackend {
     if (tog.enableRadiation && this.slowClock >= 120) {
       const slowDt = this.slowClock;
       this.slowClock = 0;
-      this.upstream?.step(
-        slowDt, { landMask: this.edgeLand, radiation: this.radiation }, tog.enableProfileNudge,
-      );
-      this.uploadEdgeWinds(b);
+      if (!g.wrap) {
+        this.upstream?.step(
+          slowDt, { landMask: this.edgeLand, radiation: this.radiation }, tog.enableProfileNudge,
+        );
+        this.uploadEdgeWinds(b);
+      }
       flushPass();
       this.setUniforms(g, h);
       this.writeBuffer(
@@ -1822,6 +1863,7 @@ export class WebGPUBackend implements SimBackend {
       dispatch("surfaceDrag", g.nx + 1, g.ny + 1, 1, "surfaceDrag", [
         b.u, b.v, b.ground, b.colThermo,
       ], this.surfUnifBG!);
+      if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, "joinEdges", [b.u, b.v]);
       dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
     }
     flushPass();
@@ -1843,6 +1885,11 @@ export class WebGPUBackend implements SimBackend {
     if (this.followStorm) {
       this.groundEast += this.frameU * advanced;
       this.groundNorth += this.frameV * advanced;
+      if (this.follower.due(this.time)) {
+        const lift = this.colLift;
+        const d = this.follower.steer(this.time, g, (ij) => lift[ij], this.frameVelocity());
+        this.moveFrame(d.u, d.v);
+      }
     }
     if (tog.enableSynoptic) {
       const at = patternStep();
@@ -1877,8 +1924,10 @@ export class WebGPUBackend implements SimBackend {
     const cols = new Float32Array(b.windReadback.getMappedRange());
     let peak = 1;
     const nCol = g.nx * g.ny;
+    if (this.colLift.length !== nCol) this.colLift = new Float32Array(nCol);
     for (let i = 0; i < nCol; i++) {
       const o = i * 4;
+      this.colLift[i] = cols[o + 2];
       peak = Math.max(peak, cols[o], cols[o + 1], cols[o + 2]);
     }
     b.windReadback.unmap();

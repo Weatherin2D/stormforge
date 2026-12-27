@@ -90,6 +90,9 @@ export class LiveMeta implements SimBackend {
   frameOffset(): { east: number; north: number } {
     return { east: 0, north: 0 };
   }
+  frameVelocity(): { u: number; v: number } {
+    return { u: 0, v: 0 };
+  }
   step(_dt: number): void {}
   respawnBubble(_opts?: Partial<InitOptions>): void {}
   packVolumeRGBA(out: Uint8Array): void {

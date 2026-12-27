@@ -171,9 +171,10 @@ export function updraftHelicity(grid: Grid3D, f: SimFields, from = 2000, to = 50
   const out = new Float32Array(nx * ny);
   const k0 = Math.max(0, Math.floor(from / dz));
   const k1 = Math.min(nz - 2, Math.ceil(to / dz));
+  const rim = grid.wrap ? 0 : 1;
   for (let k = k0; k <= k1; k++) {
-    for (let j = 1; j < ny - 1; j++) {
-      for (let i = 1; i < nx - 1; i++) {
+    for (let j = rim; j < ny - rim; j++) {
+      for (let i = rim; i < nx - rim; i++) {
         const w = grid.wCenter(f.w, i, j, k);
         if (w > 0) out[i + nx * j] += w * vorticity(grid, f, i, j, k) * dz;
       }
@@ -184,8 +185,8 @@ export function updraftHelicity(grid: Grid3D, f: SimFields, from = 2000, to = 50
 
 function vorticity(g: Grid3D, f: SimFields, i: number, j: number, k: number): number {
   return (
-    (g.vCenter(f.v, i + 1, j, k) - g.vCenter(f.v, i - 1, j, k)) / (2 * g.dx) -
-    (g.uCenter(f.u, i, j + 1, k) - g.uCenter(f.u, i, j - 1, k)) / (2 * g.dy)
+    (g.vCenter(f.v, g.nearI(i + 1), j, k) - g.vCenter(f.v, g.nearI(i - 1), j, k)) / (2 * g.dx) -
+    (g.uCenter(f.u, i, g.nearJ(j + 1), k) - g.uCenter(f.u, i, g.nearJ(j - 1), k)) / (2 * g.dy)
   );
 }
 
@@ -194,8 +195,9 @@ export function lowLevelRotation(grid: Grid3D, f: SimFields): Float32Array {
   const { nx, ny, nz, dz } = grid;
   const out = new Float32Array(nx * ny);
   const levels = Math.max(1, Math.round(1000 / dz));
-  for (let j = 1; j < ny - 1; j++) {
-    for (let i = 1; i < nx - 1; i++) {
+  const rim = grid.wrap ? 0 : 1;
+  for (let j = rim; j < ny - rim; j++) {
+    for (let i = rim; i < nx - rim; i++) {
       const k0 = columnBaseK(nx, i, j);
       const k1 = Math.min(nz - 1, k0 + levels);
       let sum = 0;
@@ -217,7 +219,7 @@ export function findSwirls(
   if (cell > MAX_CELL) return [];
   const spinLow = lowLevelRotation(grid, f);
   const found: Swirl[] = [];
-  const edge = 3;
+  const edge = grid.wrap ? 0 : 3;
   const near = Math.max(2, Math.round(5000 / cell));
   const radius = Math.max(1500, 2 * cell);
 
@@ -233,7 +235,7 @@ export function findSwirls(
       let sy = 0;
       for (let b = -1; b <= 1; b++) {
         for (let a = -1; a <= 1; a++) {
-          const z = Math.max(0, spinLow[ij + a + nx * b] * spin);
+          const z = Math.max(0, spinLow[grid.nearI(i + a) + nx * grid.nearJ(j + b)] * spin);
           if (z > zeta * spin) isPeak = false;
           sw += z * z;
           sx += z * z * a;
@@ -245,12 +247,13 @@ export function findSwirls(
       // The storm above: rotating the same way, and its strongest updraft.
       let uh = 0;
       let core = -1;
-      for (let b = Math.max(0, j - near); b <= Math.min(ny - 1, j + near); b++) {
-        for (let a = Math.max(0, i - near); a <= Math.min(nx - 1, i + near); a++) {
-          const h = helicity[a + nx * b] * spin;
+      for (let b = j - near; b <= j + near; b++) {
+        for (let a = i - near; a <= i + near; a++) {
+          const at = grid.nearI(a) + nx * grid.nearJ(b);
+          const h = helicity[at] * spin;
           if (h > uh) {
             uh = h;
-            core = a + nx * b;
+            core = at;
           }
         }
       }
@@ -276,8 +279,8 @@ export function findSwirls(
       let lw = 0;
       for (let b = -reach; b <= reach; b++) {
         for (let a = -reach; a <= reach; a++) {
-          const ii = Math.min(nx - 1, Math.max(0, i + a));
-          const jj = Math.min(ny - 1, Math.max(0, j + b));
+          const ii = grid.nearI(i + a);
+          const jj = grid.nearJ(j + b);
           const w = Math.max(0, f.w[ii + nx * (jj + ny * k1)]);
           lift = Math.max(lift, w);
           lw += w;
@@ -320,8 +323,17 @@ export function findSwirls(
   }
   found.sort((a, b) => b.momentum - a.momentum);
   return found.filter((s, n) =>
-    found.slice(0, n).every((o) => o.spin !== s.spin || Math.hypot(o.x - s.x, o.y - s.y) > 4000),
+    found.slice(0, n).every((o) => {
+      const x = grid.wrap ? shortWay(o.x - s.x, grid.xExtent) : o.x - s.x;
+      const y = grid.wrap ? shortWay(o.y - s.y, grid.yExtent) : o.y - s.y;
+      return o.spin !== s.spin || Math.hypot(x, y) > 4000;
+    }),
   );
+}
+
+/** A distance on a map whose opposite sides are joined, taken the short way round. */
+function shortWay(d: number, side: number): number {
+  return d - side * Math.round(d / side);
 }
 
 /** Mean anticlockwise wind and inflow on a circle around a point (in cells). */
@@ -339,8 +351,10 @@ function ring(
   for (let n = 0; n < steps; n++) {
     const c = Math.cos((n / steps) * 2 * Math.PI);
     const s = Math.sin((n / steps) * 2 * Math.PI);
-    const x = Math.min(g.nx - 1.001, Math.max(0, ci + (c * radius) / g.dx));
-    const y = Math.min(g.ny - 1.001, Math.max(0, cj + (s * radius) / g.dy));
+    const x0 = ci + (c * radius) / g.dx;
+    const y0 = cj + (s * radius) / g.dy;
+    const x = g.wrap ? x0 : Math.min(g.nx - 1.001, Math.max(0, x0));
+    const y = g.wrap ? y0 : Math.min(g.ny - 1.001, Math.max(0, y0));
     const i = Math.floor(x);
     const j = Math.floor(y);
     let u = 0;
@@ -348,8 +362,8 @@ function ring(
     for (let b = 0; b < 2; b++) {
       for (let a = 0; a < 2; a++) {
         const w = (a ? x - i : 1 - x + i) * (b ? y - j : 1 - y + j);
-        u += w * g.uCenter(f.u, i + a, j + b, k);
-        v += w * g.vCenter(f.v, i + a, j + b, k);
+        u += w * g.uCenter(f.u, g.nearI(i + a), g.nearJ(j + b), k);
+        v += w * g.vCenter(f.v, g.nearI(i + a), g.nearJ(j + b), k);
       }
     }
     swirl += (v * c - u * s) / steps;
@@ -363,9 +377,9 @@ function cloudBase(g: Grid3D, f: SimFields, i: number, j: number, kg: number): n
   const near = Math.max(2, Math.round(5000 / Math.max(g.dx, g.dy)));
   const top = Math.min(g.nz - 1, kg + Math.ceil(4000 / g.dz));
   for (let k = kg; k <= top; k++) {
-    for (let b = Math.max(0, j - near); b <= Math.min(g.ny - 1, j + near); b++) {
-      for (let a = Math.max(0, i - near); a <= Math.min(g.nx - 1, i + near); a++) {
-        const id = g.idx(a, b, k);
+    for (let b = j - near; b <= j + near; b++) {
+      for (let a = i - near; a <= i + near; a++) {
+        const id = g.idx(g.nearI(a), g.nearJ(b), k);
         if (f.qc[id] > 1.5e-4 && f.w[id] > 0) return Math.max(250, (k - kg) * g.dz);
       }
     }
@@ -380,6 +394,10 @@ export interface MapFrame {
   /** Distance the map has travelled over the ground, m. */
   groundEast: number;
   groundNorth: number;
+  /** Speed of the map over the ground, m/s. */
+  move?: { u: number; v: number };
+  /** Opposite sides of the map are joined. */
+  wrap?: boolean;
 }
 
 const STILL: MapFrame = { east: 0, north: 0, groundEast: 0, groundNorth: 0 };
@@ -403,6 +421,27 @@ export class TornadoSystem {
     this.lastSeen = -Infinity;
   }
 
+  /** Winds are measured against the map, so they change when its speed does. */
+  private enter(frame: MapFrame): void {
+    const du = (frame.move?.u ?? 0) - (this.frame.move?.u ?? 0);
+    const dv = (frame.move?.v ?? 0) - (this.frame.move?.v ?? 0);
+    for (const s of this.vortices) {
+      s.u -= du;
+      s.v -= dv;
+      s.driftU -= du;
+      s.driftV -= dv;
+    }
+    this.frame = frame;
+  }
+
+  /** How far a point is from a vortex, the short way round on a wrapped map. */
+  private gap(s: { x: number; y: number }, c: { x: number; y: number }): { x: number; y: number } {
+    const x = c.x - s.x;
+    const y = c.y - s.y;
+    if (!this.frame.wrap) return { x, y };
+    return { x: shortWay(x, this.extentX), y: shortWay(y, this.extentY) };
+  }
+
   /** Read the storms as they are now. */
   observe(
     grid: Grid3D,
@@ -413,7 +452,7 @@ export class TornadoSystem {
     extent?: { x: number; y: number },
   ): void {
     this.advance(time);
-    this.frame = frame;
+    this.enter(frame);
     this.extentX = extent?.x ?? grid.xExtent;
     this.extentY = extent?.y ?? grid.yExtent;
     const dt = Math.min(120, Math.max(1, time - this.lastSeen));
@@ -438,7 +477,8 @@ export class TornadoSystem {
       let bestD = 3000 + Math.max(grid.dx, grid.dy);
       for (const c of swirls) {
         if (c.spin !== s.spin || taken.has(c)) continue;
-        const d = Math.hypot(c.x - s.x, c.y - s.y);
+        const to = this.gap(s, c);
+        const d = Math.hypot(to.x, to.y);
         if (d < bestD) {
           bestD = d;
           best = c;
@@ -447,13 +487,22 @@ export class TornadoSystem {
       if (!best) continue;
       taken.add(best);
       if (canFeed(best, 0.6)) s.feed = best;
-      follow(s, best, dt);
+      const to = this.gap(s, best);
+      const x = s.x + to.x;
+      const y = s.y + to.y;
+      follow(s, { ...best, x, y, topX: x + best.topX - best.x, topY: y + best.topY - best.y }, dt);
+      if (frame.wrap) this.bringRound(s);
     }
     for (const c of swirls) {
       if (this.vortices.length >= MAX_VORTICES) break;
       if (taken.has(c) || !canFeed(c, 1)) continue;
       // A storm that has just choked one off needs a fresh swirl away from its cold air.
-      if (this.vortices.some((s) => Math.hypot(s.x - c.x, s.y - c.y) < 4000)) continue;
+      if (
+        this.vortices.some((s) => {
+          const to = this.gap(s, c);
+          return Math.hypot(to.x, to.y) < 4000;
+        })
+      ) continue;
       this.vortices.push(this.make(c));
     }
   }
@@ -500,7 +549,8 @@ export class TornadoSystem {
         const v = grid.vCenter(f.v, a, b, k3);
         const roomX = (u > 0 ? nx - a : a) * dx - 600 * Math.abs(u);
         const roomY = (v > 0 ? ny - b : b) * dy - 600 * Math.abs(v);
-        const w = f.w[grid.wIdx(a, b, k3)] * (Math.min(roomX, roomY) > 0 ? 1 : 0.2);
+        const stays = frame.wrap || Math.min(roomX, roomY) > 0;
+        const w = f.w[grid.wIdx(a, b, k3)] * (stays ? 1 : 0.2);
         if (w > best) {
           best = w;
           i = a;
@@ -541,7 +591,7 @@ export class TornadoSystem {
     s.core = 400;
     s.forced = 900;
     s.forcedWind = wind;
-    this.frame = frame;
+    this.enter(frame);
     this.extentX = Math.max(this.extentX === Infinity ? 0 : this.extentX, frame.east + grid.xExtent);
     this.extentY = Math.max(this.extentY === Infinity ? 0 : this.extentY, frame.north + grid.yExtent);
     if (this.vortices.length >= MAX_VORTICES) this.vortices.shift();
@@ -557,13 +607,35 @@ export class TornadoSystem {
     while (left > 1e-6) {
       const h = Math.min(5, left);
       left -= h;
-      for (const s of this.vortices) this.stepVortex(s, h, time - left);
+      for (const s of this.vortices) {
+        this.stepVortex(s, h, time - left);
+        if (this.frame.wrap) this.bringRound(s);
+      }
     }
     this.vortices = this.vortices.filter((s) => {
       if (s.x < 0 || s.y < 0 || s.x > this.extentX || s.y > this.extentY) return false;
       if (s.stage === "dying") return s.wind > 12 && s.core > 14;
       return s.onGround || s.starved < 240;
     });
+  }
+
+  /** Bring a vortex that left one side of a wrapped map in through the other. */
+  private bringRound(s: Vortex): void {
+    if (this.extentX === Infinity || this.extentY === Infinity) return;
+    const x = -this.extentX * Math.floor(s.x / this.extentX);
+    const y = -this.extentY * Math.floor(s.y / this.extentY);
+    if (x === 0 && y === 0) return;
+    s.x += x;
+    s.topX += x;
+    s.y += y;
+    s.topY += y;
+    // Its path carries on from the other side, not in a line across the map.
+    if (s.onGround) this.startTrack(s.id);
+  }
+
+  private startTrack(id: number): void {
+    this.tracks.push({ id, points: [] });
+    if (this.tracks.length > MAX_TRACKS) this.tracks.shift();
   }
 
   private stepVortex(s: Vortex, h: number, t: number): void {
@@ -605,8 +677,7 @@ export class TornadoSystem {
     if (!s.onGround && s.stage !== "dying" && s.wind >= DAMAGING_WIND) {
       s.onGround = true;
       s.stage = "mature";
-      this.tracks.push({ id: s.id, points: [] });
-      if (this.tracks.length > MAX_TRACKS) this.tracks.shift();
+      this.startTrack(s.id);
     } else if (s.onGround && s.wind < 0.75 * DAMAGING_WIND) {
       s.onGround = false;
       s.stage = "dying";
@@ -615,7 +686,7 @@ export class TornadoSystem {
     if (!s.onGround) return;
     s.age += h;
     s.peakWind = Math.max(s.peakWind, s.wind);
-    const points = this.tracks.find((r) => r.id === s.id)?.points;
+    const points = this.tracks.filter((r) => r.id === s.id).pop()?.points;
     const last = points?.[points.length - 1];
     if (points && (!last || t - last.t >= 20)) {
       points.push({

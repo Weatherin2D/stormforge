@@ -204,6 +204,7 @@ export class LiveBridge {
       zTop: number;
       xExtent?: number;
       yExtent?: number;
+      wrap?: boolean;
     };
     sounding: SoundingLevel[];
     opts: InitOptions;

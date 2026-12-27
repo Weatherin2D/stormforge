@@ -4,7 +4,7 @@
  * gradient from a hydrostatic integration of the virtual-θ anomaly.
  */
 
-import { Grid3D } from "./Grid3D";
+import { Grid3D, joinFaces, nearIdx } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { G, RD } from "./thermo";
 import { getAdvanced } from "./AdvancedSettings";
@@ -118,22 +118,24 @@ export function applyHydrostaticPGF(
     const th0 = f.theta0[k];
     for (let j = 0; j < ny; j++) {
       const row = k * nxny + j * nx;
-      for (let i = 1; i < nx; i++) {
-        if (openK && (k < openK[i + j * nx] || k < openK[i - 1 + j * nx])) {
+      for (let i = grid.wrap ? 0 : 1; i < nx; i++) {
+        const iW = grid.nearI(i - 1);
+        if (openK && (k < openK[i + j * nx] || k < openK[iW + j * nx])) {
           continue;
         }
-        const dPi = (f.p[row + i] - f.p[row + i - 1]) / dx;
+        const dPi = (f.p[row + i] - f.p[row + iW]) / dx;
         let du = -th0 * dPi * dt * scale;
         if (du > duCap) du = duCap;
         else if (du < -duCap) du = -duCap;
         f.u[grid.uIdx(i, j, k)] += du;
       }
     }
-    for (let j = 1; j < ny; j++) {
+    for (let j = grid.wrap ? 0 : 1; j < ny; j++) {
+      const jS = grid.nearJ(j - 1);
       const row = k * nxny + j * nx;
-      const rowB = row - nx;
+      const rowB = k * nxny + jS * nx;
       for (let i = 0; i < nx; i++) {
-        if (openK && (k < openK[i + j * nx] || k < openK[i + (j - 1) * nx])) {
+        if (openK && (k < openK[i + j * nx] || k < openK[i + jS * nx])) {
           continue;
         }
         const dPi = (f.p[row + i] - f.p[rowB + i]) / dy;
@@ -144,6 +146,7 @@ export function applyHydrostaticPGF(
       }
     }
   }
+  joinFaces(grid, f.u, f.v);
 }
 
 /**
@@ -159,14 +162,17 @@ export function advectHorizontalWinds(
   openK?: Uint16Array | null,
 ): void {
   const { nx, ny, nz, dx, dy } = grid;
+  // Wrapped, a row of faces repeats after nx, not nx + 1.
+  const faceI = (i: number) => (grid.wrap ? nearIdx(i, nx, true) : clampIdx(i, nx + 1));
+  const faceJ = (j: number) => (grid.wrap ? nearIdx(j, ny, true) : clampIdx(j, ny + 1));
   // --- u ---
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i <= nx; i++) {
         const id = grid.uIdx(i, j, k);
+        const iL = grid.nearI(i - 1);
+        const iR = grid.nearI(i);
         if (openK) {
-          const iL = i > 0 ? i - 1 : 0;
-          const iR = i < nx ? i : nx - 1;
           if (k < openK[iL + j * nx] || k < openK[iR + j * nx]) {
             tmpU[id] = 0;
             continue;
@@ -174,10 +180,10 @@ export function advectHorizontalWinds(
         }
         const uc = f.u[id];
         // Advect u with itself (x) and interpolated v (y).
-        const i0 = clampIdx(i - 1, nx + 1);
-        const i1 = clampIdx(i + 1, nx + 1);
-        const i00 = clampIdx(i - 2, nx + 1);
-        const i11 = clampIdx(i + 2, nx + 1);
+        const i0 = faceI(i - 1);
+        const i1 = faceI(i + 1);
+        const i00 = faceI(i - 2);
+        const i11 = faceI(i + 2);
         // Reconstruct at staggered half-index using neighbouring u faces.
         const uL = musclFace(
           f.u[grid.uIdx(i00, j, k)],
@@ -188,24 +194,18 @@ export function advectHorizontalWinds(
         );
         // Simple donor-cell y-flux
         const vc =
-          i === 0
-            ? 0.5 * (f.v[grid.vIdx(0, j, k)] + f.v[grid.vIdx(0, j + 1, k)])
-            : i === nx
-              ? 0.5 *
-                (f.v[grid.vIdx(nx - 1, j, k)] +
-                  f.v[grid.vIdx(nx - 1, j + 1, k)])
-              : 0.25 *
-                (f.v[grid.vIdx(i - 1, j, k)] +
-                  f.v[grid.vIdx(i, j, k)] +
-                  f.v[grid.vIdx(i - 1, j + 1, k)] +
-                  f.v[grid.vIdx(i, j + 1, k)]);
-        const j0 = clampIdx(j - 1, ny);
-        const j1 = clampIdx(j + 1, ny);
+          0.25 *
+          (f.v[grid.vIdx(iL, j, k)] +
+            f.v[grid.vIdx(iR, j, k)] +
+            f.v[grid.vIdx(iL, j + 1, k)] +
+            f.v[grid.vIdx(iR, j + 1, k)]);
+        const j0 = grid.nearJ(j - 1);
+        const j1 = grid.nearJ(j + 1);
         const uFromY = musclFace(
           f.u[grid.uIdx(i, j0 === j ? j : j0, k)],
           f.u[grid.uIdx(i, j, k)],
           f.u[grid.uIdx(i, j1, k)],
-          f.u[grid.uIdx(i, clampIdx(j1 + 1, ny), k)],
+          f.u[grid.uIdx(i, grid.nearJ(j1 + 1), k)],
           vc,
         );
         // Tendency form: ∂u/∂t = -u∂u/∂x - v∂u/∂y (approx via upwind faces)
@@ -226,31 +226,25 @@ export function advectHorizontalWinds(
     for (let j = 0; j <= ny; j++) {
       for (let i = 0; i < nx; i++) {
         const id = grid.vIdx(i, j, k);
+        const jB = grid.nearJ(j - 1);
+        const jT = grid.nearJ(j);
         if (openK) {
-          const jB = j > 0 ? j - 1 : 0;
-          const jT = j < ny ? j : ny - 1;
           if (k < openK[i + jB * nx] || k < openK[i + jT * nx]) {
             tmpV[id] = 0;
             continue;
           }
         }
         const vc = f.v[id];
-        const j0 = clampIdx(j - 1, ny + 1);
-        const j1 = clampIdx(j + 1, ny + 1);
+        const j0 = faceJ(j - 1);
+        const j1 = faceJ(j + 1);
         const uc =
-          j === 0
-            ? 0.5 * (f.u[grid.uIdx(i, 0, k)] + f.u[grid.uIdx(i + 1, 0, k)])
-            : j === ny
-              ? 0.5 *
-                (f.u[grid.uIdx(i, ny - 1, k)] +
-                  f.u[grid.uIdx(i + 1, ny - 1, k)])
-              : 0.25 *
-                (f.u[grid.uIdx(i, j - 1, k)] +
-                  f.u[grid.uIdx(i + 1, j - 1, k)] +
-                  f.u[grid.uIdx(i, j, k)] +
-                  f.u[grid.uIdx(i + 1, j, k)]);
-        const i0 = clampIdx(i - 1, nx);
-        const i1 = clampIdx(i + 1, nx);
+          0.25 *
+          (f.u[grid.uIdx(i, jB, k)] +
+            f.u[grid.uIdx(i + 1, jB, k)] +
+            f.u[grid.uIdx(i, jT, k)] +
+            f.u[grid.uIdx(i + 1, jT, k)]);
+        const i0 = grid.nearI(i - 1);
+        const i1 = grid.nearI(i + 1);
         const dv =
           -((uc >= 0 ? uc * (f.v[id] - f.v[grid.vIdx(i0, j, k)]) : uc * (f.v[grid.vIdx(i1, j, k)] - f.v[id])) /
             dx) -
@@ -271,6 +265,7 @@ export function advectHorizontalWinds(
   }
   f.u.set(tmpU);
   f.v.set(tmpV);
+  joinFaces(grid, f.u, f.v);
 }
 
 /**
@@ -301,14 +296,17 @@ export function dampDivergence(
         const dv = (f.v[grid.vIdx(i, j + 1, k)] - f.v[grid.vIdx(i, j, k)]) / dy;
         const div = du + dv;
         // Nudge the four faces outward/inward to cancel a slice of div.
-        if (i > 0) f.u[grid.uIdx(i, j, k)] += fx * div * dx;
+        if (i > 0 || grid.wrap) f.u[grid.uIdx(i, j, k)] += fx * div * dx;
         if (i < nx - 1) f.u[grid.uIdx(i + 1, j, k)] -= fx * div * dx;
-        if (j > 0) f.v[grid.vIdx(i, j, k)] += fy * div * dy;
+        else if (grid.wrap) f.u[grid.uIdx(0, j, k)] -= fx * div * dx;
+        if (j > 0 || grid.wrap) f.v[grid.vIdx(i, j, k)] += fy * div * dy;
         if (j < ny - 1) f.v[grid.vIdx(i, j + 1, k)] -= fy * div * dy;
+        else if (grid.wrap) f.v[grid.vIdx(i, 0, k)] -= fy * div * dy;
         void ij;
       }
     }
   }
+  joinFaces(grid, f.u, f.v);
 }
 
 /**

@@ -6,7 +6,7 @@
  * marine stratus seeding, BL mixing writers) intentionally do not live here.
  */
 
-import { Grid3D } from "./Grid3D";
+import { Grid3D, nearIdx } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { getAdvanced } from "./AdvancedSettings";
 
@@ -39,16 +39,16 @@ export function mixGridScale(
   const biteRate = 0.07 + 0.05 * mix; // 1/s of excess handed outward
   const bite = Math.min(0.55, 1 - Math.exp(-biteRate * dt));
   const { nx, ny, nz } = grid;
-  broadenCells(f.theta, thetaEnv, nx, ny, nz, bite, 0.35, openK, false);
-  broadenCells(f.qv, qvEnv, nx, ny, nz, bite, 2e-5, openK, true);
-  broadenCells(f.qc, null, nx, ny, nz, bite, 1e-5, openK, true);
-  broadenCells(f.qr, null, nx, ny, nz, bite, 1e-5, openK, true);
-  broadenCells(f.qi, null, nx, ny, nz, bite, 1e-6, openK, true);
-  broadenCells(f.qs, null, nx, ny, nz, bite, 1e-6, openK, true);
-  broadenCells(f.qg, null, nx, ny, nz, bite, 1e-6, openK, true);
-  broadenCells(f.qh, null, nx, ny, nz, bite, 1e-6, openK, true);
-  broadenCells(f.ni, null, nx, ny, nz, bite, 1, openK, true);
-  broadenCells(f.w, null, nx, ny, nz + 1, bite, 0.3, openK, false, true);
+  broadenCells(grid.wrap, f.theta, thetaEnv, nx, ny, nz, bite, 0.35, openK, false);
+  broadenCells(grid.wrap, f.qv, qvEnv, nx, ny, nz, bite, 2e-5, openK, true);
+  broadenCells(grid.wrap, f.qc, null, nx, ny, nz, bite, 1e-5, openK, true);
+  broadenCells(grid.wrap, f.qr, null, nx, ny, nz, bite, 1e-5, openK, true);
+  broadenCells(grid.wrap, f.qi, null, nx, ny, nz, bite, 1e-6, openK, true);
+  broadenCells(grid.wrap, f.qs, null, nx, ny, nz, bite, 1e-6, openK, true);
+  broadenCells(grid.wrap, f.qg, null, nx, ny, nz, bite, 1e-6, openK, true);
+  broadenCells(grid.wrap, f.qh, null, nx, ny, nz, bite, 1e-6, openK, true);
+  broadenCells(grid.wrap, f.ni, null, nx, ny, nz, bite, 1, openK, true);
+  broadenCells(grid.wrap, f.w, null, nx, ny, nz + 1, bite, 0.3, openK, false, true);
 }
 
 function planePair(n: number): [Float32Array, Float32Array] {
@@ -62,6 +62,7 @@ function planePair(n: number): [Float32Array, Float32Array] {
  * `wFaces` indexes the staggered vertical velocity (an extra level, lids skipped).
  */
 function broadenCells(
+  wrap: boolean,
   field: Float32Array,
   env: Float32Array | null,
   nx: number,
@@ -109,11 +110,11 @@ function broadenCells(
         let lowN = 0;
         let extremum = true;
         for (let dj = -1; dj <= 1; dj++) {
-          const jj = j + dj;
+          const jj = wrap ? nearIdx(j + dj, ny, true) : j + dj;
           if (jj < 0 || jj >= ny) continue;
           for (let di = -1; di <= 1; di++) {
             if (di === 0 && dj === 0) continue;
-            const ii = i + di;
+            const ii = wrap ? nearIdx(i + di, nx, true) : i + di;
             if (ii < 0 || ii >= nx) continue;
             const ns = jj * nx + ii;
             const nb = openK

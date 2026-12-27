@@ -178,8 +178,13 @@ export class HybridNestBackend implements SimBackend {
     return this.gpu.frameOffset();
   }
 
+  frameVelocity(): { u: number; v: number } {
+    return this.gpu.frameVelocity();
+  }
+
   async step(dt: number): Promise<void> {
     await this.gpu.step(dt);
+    this.matchFrame();
     if (this.nestActive || this.host.getNestRect()) {
       await this.gpu.syncFields();
       this.host.ingestParentFields(this.gpu.fields);
@@ -187,6 +192,13 @@ export class HybridNestBackend implements SimBackend {
       this.host.advanceNestOnly(dt);
       this.nestActive = !!this.host.getNestRect();
     }
+  }
+
+  /** The nest moves with the map its parent runs on. */
+  private matchFrame(): void {
+    const map = this.gpu.frameVelocity();
+    const own = this.host.frameVelocity();
+    this.host.moveFrame(map.u - own.u, map.v - own.v);
   }
 
   async syncDisplay(): Promise<void> {

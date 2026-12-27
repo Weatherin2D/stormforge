@@ -41,7 +41,7 @@ export function packSurfaceUniforms(
     F.albLand, F.albWater, F.roughVeg, F.drag,
     F.mix, F.landWater ? 1 : 0, F.pace, frameU,
     frameV, effectiveSoil(0), effectiveVeg(0), clearSkyCooling / 86400,
-    tick,
+    tick, g.wrap ? 1 : 0,
   ]);
   return u;
 }
@@ -55,7 +55,7 @@ struct Surf {
   albLand: f32, albWater: f32, roughVeg: f32, drag: f32,
   mixAmt: f32, landWater: f32, pace: f32, frameU: f32,
   frameV: f32, soil0: f32, veg0: f32, clearRate: f32,
-  tick: f32, _p1: f32, _p2: f32, _p3: f32,
+  tick: f32, wrap: f32, _p2: f32, _p3: f32,
 };
 @group(0) @binding(0) var<uniform> sp: Surf;
 `;
@@ -462,8 +462,13 @@ ${params}
 const LEVELS = ${PBL_MAX_LEVELS};
 var<private> x: array<f32, LEVELS>;
 
+fn near(i: i32, n: i32) -> i32 {
+  let side = i32(sp.wrap) * n;
+  return clamp(i + select(0, side, i < 0) - select(0, side, i >= n), 0, n - 1);
+}
+
 fn cell(i: i32, j: i32) -> i32 {
-  return clamp(i, 0, i32(sp.nx) - 1) + clamp(j, 0, i32(sp.ny) - 1) * i32(sp.nx);
+  return near(i, i32(sp.nx)) + near(j, i32(sp.ny)) * i32(sp.nx);
 }
 
 /** Solves x, one column of wind faces between cells a and b. */
