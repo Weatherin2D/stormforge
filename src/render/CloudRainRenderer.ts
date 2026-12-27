@@ -11,6 +11,7 @@ import {
   type V3,
 } from "../audio/StormAudio";
 import { NearFieldFX } from "./fx/NearFieldFX";
+import { RainVeil, murk } from "./fx/RainVeil";
 import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
@@ -45,6 +46,8 @@ const BLOOM = 0.3;
 const DEFAULT_BASE = 1.35;
 /** Pace of "walk pace" mode, m/s (Shift = jog). */
 const WALK_MPS = 1.7;
+/** How far to each side the rain is compared, to see where it is thicker, m. */
+const MURK_M = 450;
 /** Fall speed rain is assumed to have when working out how far the wind leans it. */
 const LEAN_FALL_MPS = 9;
 const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
@@ -208,6 +211,8 @@ export class CloudRainRenderer {
   private boltLifeScale = 1;
   private liveBolts: LiveBolt[] = [];
   private readonly flashFI = new Float32Array(FLASH_SLOTS);
+  /** How far off each flash is, m. */
+  private readonly flashFar = new Float32Array(FLASH_SLOTS);
   private readonly flashBW = new Float32Array(FLASH_SLOTS);
   private readonly flashBC = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
   private readonly flashFB = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
@@ -262,6 +267,9 @@ export class CloudRainRenderer {
   /** Local weather read from the volume, near-field particles and sound. */
   private readonly lw = new LocalWeather();
   private readonly fx = new NearFieldFX();
+  private readonly veil = new RainVeil();
+  /** How much rain, hail and snow hide per metre: here, its change per metre east / south, the most nearby. */
+  private readonly murkNow = { ext: 0, gx: 0, gz: 0, max: 0, shade: 1 };
   private readonly tornadoes = new TornadoView();
   private readonly audio = new StormAudio({ medium: (a, b) => this.lw.medium(a, b) });
   private fxOn = true;
@@ -335,6 +343,8 @@ export class CloudRainRenderer {
   private simHail = new Float32Array(0);
   private hailClock = 0;
   private roar = 0;
+  /** Compass bearing of that rain, degrees. */
+  private roarDeg = 0;
   private roarMs = -Infinity;
   private readonly noCover = (() => {
     const t = new THREE.DataTexture(new Uint8Array(4), 1, 1);
@@ -1371,7 +1381,11 @@ export class CloudRainRenderer {
     u.uTanHalfFov.value = Math.tan((this.camera.fov * Math.PI) / 360);
     u.uDawn.value = this.dawnShown;
     // Blended frames fill in between steps, so each one can take fewer.
-    u.uSteps.value = Math.max(36, Math.round(this.stepBudget * (this.temporal ? 0.75 : 1)));
+    // Nor do clouds need as many when a white-out hides them on every side.
+    const M = this.murkNow;
+    const thin = M.ext - MURK_M * Math.max(Math.abs(M.gx), Math.abs(M.gz));
+    const hidden = this.fxOn ? smooth(0.01, 0.02, thin * Math.min(1, this.precip.opacity, this.precip.density)) : 0;
+    u.uSteps.value = Math.max(36, Math.round(this.stepBudget * (this.temporal ? 0.75 : 1) * (1 - 0.4 * hidden)));
     u.uUnit.value = this.unit;
     u.uRes.value = this.resVec;
     if (!this.ready) return;
@@ -1512,6 +1526,7 @@ export class CloudRainRenderer {
     sm.prox += (raw.prox - sm.prox) * k;
     sm.hail = raw.hail > 0 ? raw.hail : sm.hs > 0.02 ? sm.hail : 0;
     this.wx = sm;
+    this.updateMurk(dt, agl, this.windNow().speed);
 
     // The simulation's wind where the viewer stands, eased over about a second.
     const fw = this.fieldWind(cam.x, cam.z);
@@ -1558,6 +1573,7 @@ export class CloudRainRenderer {
       const air = Math.exp(-agl / 60);
       const rt = this.camRight;
       const pan = -((wind.x / Math.max(wind.speed, 0.01)) * rt.x + (wind.z / Math.max(wind.speed, 0.01)) * rt.z) * 0.6;
+      const tor = this.tornadoes.strongest(cam.x, cam.z);
       const w: AudioWeather = {
         rate: visRate(this.wx.vis) * air,
         hs: this.wx.hs * air,
@@ -1567,7 +1583,12 @@ export class CloudRainRenderer {
         wind: wind.speed * (0.35 + 0.65 * Math.exp(-agl / 400)),
         pan: wind.speed > 0.5 ? pan : 0,
         air,
-        far: Math.max(this.rainRoar(cam.x, cam.z), this.tornadoes.roarAt(cam.x, cam.z)) * air,
+        far: this.rainRoar(cam.x, cam.z) * air,
+        farPan: this.sidePan(Math.sin((this.roarDeg * Math.PI) / 180), -Math.cos((this.roarDeg * Math.PI) / 180)),
+        force: smooth(0.0012, 0.012, this.murkNow.ext) * air,
+        snow: this.wx.snow * air,
+        tor: this.tornadoes.roarAt(cam.x, cam.z) * Math.exp(-agl / 1500),
+        torPan: tor ? this.sidePan(tor.x - cam.x, tor.z - cam.z) : 0,
         vol: this.soundVol,
         walk: this.walkPace,
       };
@@ -1578,6 +1599,33 @@ export class CloudRainRenderer {
     this.prevCamZ = cam.z;
   }
 
+  /** How far one can see through the rain, hail and snow here, and on which side it is thicker. */
+  private updateMurk(dt: number, agl: number, windMs: number): void {
+    const { x, z } = this.camera.position;
+    const at = (dx: number, dz: number) => murk(this.lw.sample(x + dx, z + dz, agl), windMs, agl, this.precip);
+    const c = at(0, 0);
+    const e = at(MURK_M, 0);
+    const w = at(-MURK_M, 0);
+    const s = at(0, MURK_M);
+    const n = at(0, -MURK_M);
+    // Thicker air shuts out more light from above.
+    const up = this.lw.medium([x / 1000, agl / 1000, z / 1000], [x / 1000, agl / 1000 + 12, z / 1000]);
+    const k = 1 - Math.exp(-dt / 0.5);
+    const m = this.murkNow;
+    m.ext += (c - m.ext) * k;
+    m.gx += ((e - w) / (2 * MURK_M) - m.gx) * k;
+    m.gz += ((s - n) / (2 * MURK_M) - m.gz) * k;
+    m.max += (Math.max(c, e, w, s, n) - m.max) * k;
+    m.shade += (0.7 + 0.3 * Math.exp(-up[0] * 0.12) - m.shade) * k;
+  }
+
+  /** Which ear something to the east / south is heard in: -1 left .. 1 right. */
+  private sidePan(x: number, z: number): number {
+    const d = Math.hypot(x, z);
+    // Close by it is all around.
+    return d < 1e-3 ? 0 : ((x * this.camRight.x + z * this.camRight.z) / d) * 0.8;
+  }
+
   /** 0..1 roar of rain falling close by but not on the viewer: grows as a shaft walks toward them. */
   private rainRoar(x: number, z: number): number {
     const now = performance.now();
@@ -1585,6 +1633,7 @@ export class CloudRainRenderer {
       this.roarMs = now;
       const r = this.lw.nearestRain(x, z, 0.16);
       this.roar = r ? 1 - smooth(300, 6000, r.dist) : 0;
+      if (r) this.roarDeg = r.deg;
     }
     return this.roar * (1 - 0.7 * clamp01(this.wx.vis * 2));
   }
@@ -1597,9 +1646,13 @@ export class CloudRainRenderer {
     // Sun and flash light on the particles.
     const sy = this.sunDir.y;
     const amb = (0.05 + 0.75 * smooth(-0.14, 0.32, sy)) * 0.62;
+    // A close strike lights up the drops and the whole white-out; a far one only glimmers through.
     let flash = 0;
-    for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i] * (this.lightningOn ? 1 : 0));
+    if (this.lightningOn) {
+      for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i] / (1 + (this.flashFar[i] / 8000) ** 2));
+    }
     flash = Math.min(1, flash);
+    const near = flash * 0.42;
     const lum: [number, number, number] = [
       amb * 1.0 + flash * 0.85 * 0.9,
       amb * 1.03 + flash * 0.85 * 0.92,
@@ -1621,8 +1674,37 @@ export class CloudRainRenderer {
       const f = this.camFwd;
       this.audio.hail(Dcm, vin, ox * r.x + oz * r.z, ox * f.x + oz * f.z);
     };
+    const fdt = this.rainFallMps > 0 ? dt : 0;
+    const M = this.murkNow;
+    const P = this.precip;
+    const thick = Math.min(1.6, P.density);
+    const windX = Math.max(-34, Math.min(34, wind.x));
+    const windZ = Math.max(-34, Math.min(34, wind.z));
+    // Light bounces about between the drops, so thick rain glows paler than the ground under it.
+    const veilLum = M.shade * (1.3 + 0.55 * smooth(0.004, 0.03, M.ext));
+    this.veil.render(this.renderer, this.presentCam, {
+      dt: fdt,
+      moveX: mx,
+      moveZ: mz,
+      agl,
+      right: this.camRight,
+      up: this.camUp,
+      fwd: this.camFwd,
+      tanHalfFov: Math.tan((this.camera.fov * Math.PI) / 360),
+      aspect: this.outVec.x / Math.max(1, this.outVec.y),
+      windX,
+      windZ,
+      ext: M.ext * thick,
+      gradX: M.gx * thick,
+      gradZ: M.gz * thick,
+      extMax: M.max * thick,
+      snow: this.wx.snow / Math.max(0.02, this.wx.snow + this.wx.vis),
+      mist: 0.5 * smooth(0.0012, 0.012, M.ext) * (0.35 + 0.65 * smooth(6, 24, Math.hypot(windX, windZ))),
+      opacity: on ? P.opacity : 0,
+      lum: [amb * veilLum + near * 0.9, amb * 1.03 * veilLum + near * 0.93, amb * 1.1 * veilLum + near],
+    });
     this.fx.render(this.renderer, this.presentCam, {
-      dt: this.rainFallMps > 0 ? dt : 0,
+      dt: fdt,
       moveX: mx,
       moveZ: mz,
       agl,
@@ -1632,10 +1714,11 @@ export class CloudRainRenderer {
       tanHalfFov: Math.tan((this.camera.fov * Math.PI) / 360),
       viewH: this.outVec.y,
       aspect: this.outVec.x / Math.max(1, this.outVec.y),
-      windX: Math.max(-28, Math.min(28, wind.x)),
-      windZ: Math.max(-28, Math.min(28, wind.z)),
+      windX,
+      windZ,
       wx: this.wx,
       density: on ? this.precip.density : 0,
+      force: smooth(0.0012, 0.012, M.ext),
       rainOn: this.precip.rain,
       hailOn: this.precip.hail,
       snowOn: this.precip.snow,
@@ -2172,6 +2255,7 @@ export class CloudRainRenderer {
       const sideK = br.main > 1e-3 ? Math.min(1, br.branch / br.main) : 1;
       const gain = 0.55 + 0.9 * b.tree.strength;
       this.flashFI[i] = pulse * gain;
+      this.flashFar[i] = Math.hypot(b.endX - cam.x, b.endZ - cam.z);
       this.flashFB[i].set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2]);
 
       const distKm = cam.distanceTo(this.flashFB[i]) * 0.001;
@@ -2231,6 +2315,7 @@ export class CloudRainRenderer {
   dispose(): void {
     this.disposed = true;
     this.fx.dispose();
+    this.veil.dispose();
     this.audio.dispose();
     this.ro?.disconnect();
     this.ro = null;

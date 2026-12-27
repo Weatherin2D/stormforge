@@ -684,8 +684,11 @@ void main() {
     if (cv.a > 0.01) {
       vec2 hq = gp.xz * 16.0;
       vec2 hc = floor(hq);
-      vec2 hj = vec2(hash(vec3(hc, 3.0)), hash(vec3(hc, 4.0)));
-      float dot1 = step(hash(vec3(hc, 5.0)), cv.a * 0.85) * (1.0 - smoothstep(0.26, 0.40, length(fract(hq) - 0.3 - 0.4 * hj)));
+      // hash() falls into rows this far from the map centre, so the stones have their own.
+      vec3 hj = fract(vec3(mod(hc, 1024.0).xyx) * vec3(0.1031, 0.1030, 0.0973));
+      hj += dot(hj, hj.yzx + 33.33);
+      hj = fract((hj.xxy + hj.yzz) * hj.zyx);
+      float dot1 = step(hj.z, cv.a * 0.85) * (1.0 - smoothstep(0.26, 0.40, length(fract(hq) - 0.3 - 0.4 * hj.xy)));
       float drift = smoothstep(0.25, 0.8, cv.a + 0.6 * (nz(vec3(gp.xz * 0.5, 51.0)) - 0.5));
       float hl = mix(dot1, cv.a * 0.7, smoothstep(0.012, 0.05, foot));
       hl = max(hl, drift * 0.8 * cv.a);
