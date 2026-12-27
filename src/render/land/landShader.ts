@@ -42,13 +42,16 @@ float landHit(vec3 ro, vec3 rd) {
   float prev = t;
   float hit = -1.0;
   for (int i = 0; i < uLandN; i++) {
-    if (t > te) break;
+    // The last look is right at the end, where low ground still rises over the plain.
+    bool last = t >= te;
+    t = min(t, te);
     vec3 p = ro + rd * t;
     float gap = p.y - g - landAt(p.xz).r;
     if (gap < 0.0) {
       hit = t;
       break;
     }
+    if (last) break;
     prev = t;
     // Short steps near the ground, long ones through open air. The map is smooth between texels, so a
     // quarter of one is short enough; anything shorter would run out of steps before a far mountain.
