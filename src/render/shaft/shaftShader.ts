@@ -1,5 +1,6 @@
 import { PATCH_N, PATCH_SLOTS } from "../../sim/rainWrap";
 import { DAMAGE_PATH_GLSL, TORNADO_GLSL, TORNADO_UNIFORMS_GLSL } from "./tornadoShader";
+import { LAND_GLSL, LAND_SHADE_GLSL } from "../land/landShader";
 
 /**
  * Fullscreen cloud & rain-shaft raymarcher, ported from the
@@ -760,9 +761,12 @@ ${TORNADO_GLSL}`;
 export const shaftBackFragmentShader = /* glsl */ `${shaftCommon}
 /** Colour behind the clouds; alpha is the first step of the march (0.5 when it starts inside cloud or rain). */
 layout(location = 0) out vec4 o;
-/** Sky just above the horizon in this direction: the colour distant cloud fades to. */
+/**
+ * Sky just above the horizon in this direction: the colour distant cloud fades to. Alpha is the
+ * distance to the ground in storm units (3e4 for sky), so only this pass has to look for the hills.
+ */
 layout(location = 1) out vec4 oH;
-
+${LAND_GLSL}${LAND_SHADE_GLSL}
 void main() {
   float U = max(uUnit, 1.0);
   vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
@@ -777,8 +781,7 @@ void main() {
   float tn = max(max(mn.x, mn.y), max(mn.z, 0.0));
   float tf = min(min(mx.x, mx.y), mx.z);
 
-  float groundY = uBoxMin.y;
-  float tg = rd.y < -1e-4 ? (groundY - ro.y) / rd.y : 1e9;
+  float tg = landHit(ro, rd);
 
   // Turquoise peaks with the sun 5-25 deg up.
   float tqSun = mix(0.4, 1.0, smoothstep(0.0, 0.1, uSun.y) * (1.0 - smoothstep(0.35, 0.7, uSun.y)))
@@ -787,7 +790,7 @@ void main() {
 
   // Sky colours this pixel needs: the haze in front of the clouds, then the open sky, or for land
   // its mirror image and the fog on the horizon.
-  bool land = rd.y < -1e-4;
+  bool land = tg < 1e8;
   vec3 skyC[3];
   int nSky = land ? 3 : 2;
   for (int i = 0; i < nSky; i++) {
@@ -801,10 +804,28 @@ void main() {
     vec3 gp = ro + rd * tg;
     vec3 gpl = toLocal(gp);
     float tgU = tg / U;
-    vec3 alb = nearGround(landAlbedo(gpl.xz, tgU), gp.xz, tg, -rd.y);
+    float foot0 = tg * 2.0 * uTanHalfFov / uRes.y;
+    vec4 lm = vec4(0.0);
+    vec3 gn = vec3(0.0, 1.0, 0.0);
+    float water = 0.0;
+    if (uLandK.x > 0.5) {
+      lm = landAt(gp.xz);
+      water = smoothstep(0.47, 0.53, lm.a);
+      gn = landNormal(gp.xz, foot0, water);
+    }
+    // How squarely the ray meets the ground: what -rd.y is on a plain.
+    float face = max(-dot(rd, gn), 0.0);
+    vec3 plain = landAlbedo(gpl.xz, tgU);
+    vec3 alb = nearGround(plain, gp.xz, tg, face);
+    float peakSnow = 0.0;
+    if (uLandK.x > 0.5) {
+      // Blades, clods and pebbles underfoot carry over to whatever grows here.
+      float grit = clamp(dot(alb, vec3(1.0)) / max(dot(plain, vec3(1.0)), 0.02), 0.45, 1.8);
+      alb = landColour(alb, grit, gp, lm, gn, foot0, peakSnow);
+    }
     if (uPathN > 1) {
       // Crops flattened and soil laid bare, in streaks and patches, worst along the middle.
-      float hurt = damageAt(gpl.xz);
+      float hurt = damageAt(gpl.xz) * (1.0 - water);
       if (hurt > 0.01) {
         float patchy = 0.6 * nz(vec3(gp.xz * 0.018, 71.0)) + 0.4 * nz(vec3(gp.xz * 0.11, 72.0));
         float bare = smoothstep(0.15, 0.6, hurt * (0.55 + 0.9 * patchy));
@@ -816,14 +837,14 @@ void main() {
     float inB = step(abs(guv.x - 0.5), 0.496) * step(abs(guv.z - 0.5), 0.496);
     guv.xz = clamp(guv.xz, 0.004, 0.996);
     // Ground under the rain shaft is wet, and hollows in the wettest paddocks flood.
-    float wet = clamp(pack(vec3(guv.x, 0.004, guv.z), 0.0).b * uFieldGain * uRain * 1.8, 0.0, 1.0) * inB;
+    float wet = clamp(pack(vec3(guv.x, guv.y + 0.004, guv.z), 0.0).b * uFieldGain * uRain * 1.8, 0.0, 1.0) * inB;
     float pond = smoothstep(0.80, 0.86, nz(vec3(gpl.xz * 0.22, 11.0))) * (1.0 - smoothstep(25.0, 60.0, tgU))
-      * smoothstep(0.1, 0.5, wet);
+      * smoothstep(0.1, 0.5, wet) * smoothstep(0.985, 0.998, gn.y);
     vec4 cv = texture(uCover, guv.xz);
     // Ground stays damp where rain has fallen.
     wet = max(wet, 0.45 * smoothstep(0.03, 0.6, cv.r));
     // Hail: single white stones up close, a white carpet further off.
-    float foot = tg * 2.0 * uTanHalfFov / uRes.y / sqrt(max(-rd.y, 0.004));
+    float foot = foot0 / sqrt(max(face, 0.004));
     if (cv.a > 0.01) {
       vec2 hq = gp.xz * 16.0;
       vec2 hc = floor(hq);
@@ -839,11 +860,11 @@ void main() {
     }
     // Snow: fills the hollows first, then everything; drifts and glints show up close.
     float depth = cv.g * 0.1;
-    float cov = 0.0;
+    float cov = peakSnow;
     if (depth > 0.0004) {
       float pn = mix(0.5 * nz(vec3(gp.xz * 0.32, 61.0)) + 0.3 * nz(vec3(gp.xz * 2.3, 62.0)) + 0.2 * nz(vec3(gp.xz * 0.02, 63.0)),
         0.5, smoothstep(0.4, 3.0, foot));
-      cov = smoothstep(pn * 0.8, pn * 0.8 + 0.28, depth / 0.032);
+      cov = max(cov, smoothstep(pn * 0.8, pn * 0.8 + 0.28, depth / 0.032));
       float rip = nz(vec3(gp.x * 0.22 + gp.z * 0.1, gp.z * 0.95 - gp.x * 0.3, 64.0)) - 0.5;
       float gran = foot < 0.05 ? (nz(vec3(gp.xz * 26.0, 65.0)) - 0.5) * (1.0 - smoothstep(0.01, 0.05, foot)) : 0.0;
       vec3 sn = vec3(0.60, 0.635, 0.70) * (1.0 + 0.16 * rip * (1.0 - smoothstep(1.0, 6.0, foot)) + 0.12 * gran);
@@ -854,10 +875,20 @@ void main() {
     }
     alb = mix(alb, alb * 0.5, wet);
     alb = mix(alb, vec3(0.02, 0.03, 0.04), pond);
+    // Open water: nearly black from above, paler over the shallows; the rest of its colour is mirrored sky.
+    vec3 wn = vec3(0.0, 1.0, 0.0);
+    if (water > 0.0) {
+      vec2 ws = waveSlope(gp.xz, foot);
+      wn = normalize(vec3(-ws.x, 1.0, -ws.y));
+      alb = mix(alb, mix(vec3(0.050, 0.088, 0.082), vec3(0.012, 0.030, 0.042), smoothstep(0.5, 0.95, lm.a)), water);
+      cov *= 1.0 - water;
+      wet *= 1.0 - water;
+      pond *= 1.0 - water;
+    }
     gLod = sampleLod(tg, U);
     float sh = exp(-ltau(gp + vec3(0.0, 0.02 * U, 0.0)));
     // How much sky this patch of ground sees.
-    vec2 over = lightVol(vec3(guv.x, 0.0086, guv.z)).yz * SC * uDens * 1.4;
+    vec2 over = lightVol(vec3(guv.x, guv.y + 0.0086, guv.z)).yz * SC * uDens * 1.4;
     float skyVis = mix(1.0, mix(exp(-over.x), exp(-over.y), 0.5), inB);
     vec3 ambG = turquoise(ambC() * 0.8 * (0.28 + 0.72 * skyVis), uTurq * tqSun * (1.0 - skyVis) * 0.6);
     // Cloud soaks the blue out of the skylight but lets a good share of the sunlight through as soft grey
@@ -869,20 +900,36 @@ void main() {
     ambG *= 1.0 + 0.45 * cov;
     // Twilight still lights the land for a while after the sun has gone.
     ambG += vec3(0.075, 0.075, 0.11) * smoothstep(-0.2, 0.0, uSun.y) * (1.0 - smoothstep(0.0, 0.15, uSun.y)) * (0.3 + 0.7 * skyVis);
-    vec3 g = alb * (ambG + sunC() * max(uSun.y, 0.0) * sh * vis(groundY) * 0.18);
+    float sunOn = max(uSun.y, 0.0);
+    if (uLandK.x > 0.5) {
+      // Slopes turned to the sun are brighter, and hills throw shadows.
+      sunOn = max(dot(mix(gn, wn, water), uSun), 0.0) * smoothstep(-0.02, 0.02, uSun.y);
+      if (sunOn > 0.0 && sh > 0.02) sunOn *= landSun(gp);
+      ambG *= 0.62 + 0.38 * gn.y * gn.y;
+    }
+    vec3 g = alb * (ambG + sunC() * sunOn * sh * vis(gp.y) * 0.18);
     if (cov > 0.4 && foot < 0.03 && uSun.y > 0.02) {
       // Sun glints on single crystals.
       float gl = step(0.9965, hash(vec3(floor(gp.xz * 55.0), floor(dot(rd, vec3(40.0))))));
       g += sunC() * gl * sh * cov * 0.09 * (1.0 - smoothstep(0.008, 0.03, foot));
     }
     // Wet ground and water mirror the sky at grazing views.
-    float fr = 0.02 + 0.98 * pow(1.0 - clamp(-rd.y, 0.0, 1.0), 5.0);
+    float fr = 0.02 + 0.98 * pow(1.0 - clamp(water > 0.5 ? max(-dot(rd, wn), 0.0) : face, 0.0, 1.0), 5.0);
     float rfl = max(wet * 0.55, pond);
     // Under the storm it is the grey cloud that is mirrored, not blue sky.
     vec3 mir = skyC[1];
     mir = mix(vec3(dot(mir, vec3(0.25, 0.6, 0.15))) * vec3(0.95, 1.0, 1.06), mir, skyVis * skyVis);
     g = mix(g, mir * 0.9 * mix(0.28, 1.0, skyVis),
-      clamp(rfl * (0.15 + 1.3 * fr) + 0.04 * fr, 0.0, 1.0));
+      clamp(rfl * (0.15 + 1.3 * fr) + 0.04 * fr, 0.0, 1.0) * (1.0 - water));
+    if (water > 0.0) {
+      // Ruffled water never mirrors fully at a grazing look: the waves tilt toward the viewer.
+      vec3 w = mix(g, mir * mix(0.32, 1.0, skyVis), 0.03 + 0.62 * fr);
+      // The sun breaks up into a glittering path.
+      vec3 hv = normalize(uSun - rd);
+      float gloss = mix(240.0, 60.0, smoothstep(0.3, 6.0, foot));
+      w += sunC() * pow(max(dot(wn, hv), 0.0), gloss) * sh * vis(gp.y) * smoothstep(0.0, 0.05, uSun.y) * 0.22;
+      g = mix(g, w, water);
+    }
     g += alb * vec3(0.62, 0.74, 1.0) * uMoonK * 0.06 * (1.0 - smoothstep(-0.2, -0.06, uSun.y))
       * smoothstep(0.0, 0.3, uMoon.y) * skyVis;
     g += flashLightAt(gp + vec3(0.0, 0.35 * U, 0.0)) * mix(0.07, 0.2, cov);
@@ -906,7 +953,7 @@ void main() {
     if (c0 * SC * uDens + r0 * SR > 0.05) inside = 0.5;
   }
   o = vec4(back, inside);
-  oH = vec4(skyC[0], 1.0);
+  oH = vec4(skyC[0], land ? min(tg / U, 3e4) : 3e4);
 }
 `;
 
@@ -914,6 +961,7 @@ void main() {
 export const shaftFragmentShader = /* glsl */ `${shaftCommon}
 uniform sampler2D uBack;
 uniform sampler2D uHazeSky;
+uniform vec4 uLandK;
 /** The tornado pass: light and see-through share, and distance in metres. */
 uniform sampler2D uTorTex;
 uniform sampler2D uTorDist;
@@ -937,8 +985,11 @@ void main() {
   float tn = max(max(mn.x, mn.y), max(mn.z, 0.0));
   float tf = min(min(mx.x, mx.y), mx.z);
 
-  float groundY = uBoxMin.y;
-  float tg = rd.y < -1e-4 ? (groundY - ro.y) / rd.y : 1e9;
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  // Distance to the ground, hills included, from the land pass.
+  float tg = texelFetch(uHazeSky, at, 0).a;
+  bool land = tg < 2.9e4;
+  tg = land ? tg * U : 1e9;
 
   float boltT[4];
   float boltDepth[4];
@@ -955,10 +1006,9 @@ void main() {
     * smoothstep(-0.1, 0.08, uSun.y);
   vec3 span = uBoxMax - uBoxMin;
 
-  ivec2 at = ivec2(gl_FragCoord.xy);
   vec4 bk = texelFetch(uBack, at, 0);
   vec3 back = bk.rgb;
-  gLod = sampleLod(rd.y < -1e-4 ? tg : tn, U);
+  gLod = sampleLod(land ? tg : tn, U);
 
   vec3 col = vec3(0.0);
   float T = 1.0;
@@ -1162,6 +1212,8 @@ void main() {
 
   for (int k = 0; k < 4; k++) {
     if (te < boltDepth[k]) boltT[k] = min(boltT[k], T);
+    // A hill in front hides the bolt.
+    if (uLandK.y > 1.0 && tg < boltDepth[k] * 0.9) boltT[k] = 0.0;
   }
 
   float tAv = hw > 1e-4 ? ht / hw : 0.0;
@@ -1189,7 +1241,7 @@ void main() {
   // The bolts themselves are drawn by the final pass at full resolution; it needs how much cloud hides each.
   oB = vec4(boltT[0], boltT[1], boltT[2], boltT[3]);
   // Alpha: distance of what this pixel mostly shows, storm units, so the resolve pass can follow it.
-  float zd = T < 0.6 && hw > 1e-4 ? tAv / U : (rd.y < -1e-4 ? tg / U : 3e4);
+  float zd = T < 0.6 && hw > 1e-4 ? tAv / U : (land ? tg / U : 3e4);
   o = vec4(max(c, 0.0), clamp(zd, 0.0, 3e4));
 }
 `;

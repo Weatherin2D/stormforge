@@ -15,6 +15,8 @@ import { NearFieldFX } from "./fx/NearFieldFX";
 import { RainVeil, murk } from "./fx/RainVeil";
 import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
+import type { NestRect, SurfaceSpec } from "../sim/surface";
+import { LandMap, hasLand } from "./land/LandMap";
 import type { DrawnFront } from "../sim/synoptic";
 import type { TornadoState, TornadoTrack } from "../sim/tornado";
 import type { AirPack } from "../sim/SimBackend";
@@ -175,9 +177,10 @@ export class CloudRainRenderer {
   private unit = 1000 / 14;
   private boltUnit = 1000 / 14;
   private boltWidthScale = 1;
-  private surfH: Float32Array | null = null;
-  private surfNx = 0;
-  private surfNy = 0;
+  /** Painted hills, water and plants of the run; null for the plain farmland. */
+  private land: LandMap | null = null;
+  private gridDz = 250;
+  private gridNz = 1;
 
   private draggingLook = false;
   private lookX = 0;
@@ -431,6 +434,9 @@ export class CloudRainRenderer {
         uBow: { value: 1 },
         uFreeze: { value: 99 },
         uCover: { value: this.noCover },
+        uLand: { value: this.noCover },
+        uLandK: { value: new THREE.Vector4() },
+        uLandN: { value: 200 },
         uMamma: { value: 1 },
         uCam: { value: new THREE.Vector3() },
         uSun: { value: this.sunDir.clone() },
@@ -723,32 +729,30 @@ export class CloudRainRenderer {
 
   setEnvironmentWind(_east: number, _north: number): void {}
   setCloudLook(_name: string): void {}
-  setSurface(
-    height: Float32Array | null,
-    _water: Float32Array | null,
-    nx: number,
-    ny: number,
-    _cover?: { kind: Float32Array; soil: Float32Array; veg: Float32Array } | null,
-  ): void {
-    if (height && nx > 0 && ny > 0 && height.length >= nx * ny) {
-      this.surfH = height;
-      this.surfNx = nx;
-      this.surfNy = ny;
-    } else {
-      this.surfH = null;
-      this.surfNx = 0;
-      this.surfNy = 0;
-    }
+  /** Land painted for this run, and the part of its map that the 3D area shows. Call after setGrid. */
+  setLand(spec: SurfaceSpec | null, part: Pick<NestRect, "x0" | "y0" | "x1" | "y1"> | null): void {
+    const p = this.camera.position;
+    const agl = p.y - this.surfaceYAt(p.x, p.z);
+    this.land?.dispose();
+    this.land = hasLand(spec)
+      ? new LandMap(spec, { spanX: this.spanX, spanZ: this.spanZ, zTop: this.spanY, dz: this.gridDz, nz: this.gridNz }, part)
+      : null;
+    const m = this.land;
+    const u = this.presentMat.uniforms;
+    u.uLand.value = m?.texture ?? this.noCover;
+    (u.uLandK.value as THREE.Vector4).set(m ? 1 : 0, m?.top ?? 0, m?.runOut ?? 1, m?.texel ?? 1);
+    // The viewer stays as high over the ground as before.
+    p.y = this.surfaceYAt(p.x, p.z) + Math.max(this.eyeM, agl);
+    this.prevCamX = this.prevCamZ = this.prevCamY = NaN;
+    this.bloom.cut();
   }
 
-  /** World Y of the ground or terrain under a bolt. */
+  /** Height of the painted land over the bottom of the model, m. */
+  private readonly landHeight = (x: number, z: number): number => this.land?.heightAt(x, z) ?? 0;
+
+  /** World Y of the ground. */
   private surfaceYAt(x: number, z: number): number {
-    if (!this.surfH || this.surfNx < 1 || this.surfNy < 1) return this.groundY;
-    const xn = this.spanX > 0 ? x / this.spanX + 0.5 : 0.5;
-    const yn = this.spanZ > 0 ? -z / this.spanZ + 0.5 : 0.5;
-    const i = Math.min(this.surfNx - 1, Math.max(0, Math.floor(xn * this.surfNx)));
-    const j = Math.min(this.surfNy - 1, Math.max(0, Math.floor(yn * this.surfNy)));
-    return this.groundY + Math.max(0, this.surfH[i + j * this.surfNx] ?? 0);
+    return this.groundY + this.landHeight(x, z);
   }
   /**
    * What the simulation has left on the ground (nx x ny RGBA, south row first): R wetness, G snow
@@ -889,7 +893,7 @@ export class CloudRainRenderer {
     const x = (Math.min(1, Math.max(0, xn)) - 0.5) * this.spanX;
     const z = -((Math.min(1, Math.max(0, yn)) - 0.5) * this.spanZ);
     const alt = Math.min(this.spanY - 2, Math.max(this.eyeM, altitudeM));
-    this.camera.position.set(x, this.groundY + alt, z);
+    this.camera.position.set(x, Math.min(this.groundY + this.spanY - 2, this.surfaceYAt(x, z) + alt), z);
   }
 
   playerState(): {
@@ -904,7 +908,7 @@ export class CloudRainRenderer {
     return {
       xn: Math.min(1, Math.max(0, xn)),
       yn: Math.min(1, Math.max(0, yn)),
-      altitudeM: this.camera.position.y - this.groundY,
+      altitudeM: this.camera.position.y - this.surfaceYAt(this.camera.position.x, this.camera.position.z),
       eastM: this.camera.position.x,
       northM: -this.camera.position.z,
     };
@@ -1102,6 +1106,9 @@ export class CloudRainRenderer {
     this.spanY = height;
     this.gridNx = Math.max(1, grid.nx);
     this.gridNy = Math.max(1, grid.ny);
+    this.gridNz = Math.max(1, grid.nz);
+    this.gridDz = grid.dz;
+    this.setLand(null, null);
     this.coverTex?.dispose();
     this.coverTex = null;
     this.presentMat.uniforms.uCover.value = this.noCover;
@@ -1120,6 +1127,7 @@ export class CloudRainRenderer {
     this.boltWidthScale = boltResolutionScale(grid.dx, grid.dy);
     this.boltUnit = this.unit * this.boltWidthScale;
     this.lw.setDomain(sx, sz, height);
+    this.lw.landHeight = this.landHeight;
     this.bloom.cut();
     this.fx.clear();
     this.prevCamX = this.prevCamZ = this.prevCamY = NaN;
@@ -1655,7 +1663,7 @@ export class CloudRainRenderer {
   /** Samples the weather under the camera, eases the rain lean and keeps the sound going. */
   private updateNearField(dt: number): void {
     const cam = this.camera.position;
-    const agl = Math.max(0, cam.y - this.groundY);
+    const agl = Math.max(0, cam.y - this.surfaceYAt(cam.x, cam.z));
     this.gustPhase = (this.gustPhase + dt) % 4000;
 
     // How fast the viewer is moving (smoothed); teleports do not count.
@@ -1775,7 +1783,8 @@ export class CloudRainRenderer {
     const s = at(0, MURK_M);
     const n = at(0, -MURK_M);
     // Thicker air shuts out more light from above.
-    const up = this.lw.medium([x / 1000, agl / 1000, z / 1000], [x / 1000, agl / 1000 + 12, z / 1000]);
+    const high = (agl + this.landHeight(x, z)) / 1000;
+    const up = this.lw.medium([x / 1000, high, z / 1000], [x / 1000, high + 12, z / 1000]);
     const k = 1 - Math.exp(-dt / 0.5);
     const m = this.murkNow;
     m.ext += (c - m.ext) * k;
@@ -1807,7 +1816,7 @@ export class CloudRainRenderer {
   /** Draws the near-field drops and stones over the finished picture. */
   private drawNearField(dt: number): void {
     const cam = this.camera.position;
-    const agl = Math.max(0, cam.y - this.groundY);
+    const agl = Math.max(0, cam.y - this.surfaceYAt(cam.x, cam.z));
     const wind = this.precipWind();
     // Sun and flash light on the particles.
     const sy = this.sunDir.y;
@@ -1908,7 +1917,7 @@ export class CloudRainRenderer {
       hailCm: this.wx.hs > 0.05 ? this.wx.hail : 0,
       windMs: wind.speed,
       windFromDeg: (from + 360) % 360,
-      aglM: Math.max(0, this.camera.position.y - this.groundY),
+      aglM: Math.max(0, this.camera.position.y - this.surfaceYAt(this.camera.position.x, this.camera.position.z)),
       speedMs: this.camSpeed,
       particles: this.fxShown,
       vis: this.wx.vis,
@@ -2174,7 +2183,8 @@ export class CloudRainRenderer {
     if (!from) return null;
     const g = this.groundY;
     const depth = from.top - from.base;
-    const sunk = from.base + Math.min(700, depth * 0.35);
+    // Cloud can sit on a mountain: the flash still has to start in the air.
+    const sunk = Math.max(from.base + Math.min(700, depth * 0.35), this.landHeight(from.x, from.z) + 400);
     const out = { ...hit, x: from.x, z: from.z };
     const ex = hit.endX ?? hit.x;
     const ez = hit.endZ ?? hit.z;
@@ -2456,7 +2466,7 @@ export class CloudRainRenderer {
         b.tree,
         b.seed,
         { cg: b.isCg, up: b.kind === "ca" || b.kind === "sprite", flat: b.kind === "spider" || b.kind === "ic" },
-        this.groundY,
+        b.isCg ? this.surfaceYAt(b.endX, b.endZ) : this.groundY,
         this.inCloud,
         this.sunkInCloud,
       );
@@ -2495,6 +2505,7 @@ export class CloudRainRenderer {
     this.rainWrap.dispose();
     this.volumeData = null;
     this.volumeDataPrev = null;
+    this.land?.dispose();
     this.detailTex.dispose();
     this.light.dispose();
     this.lightVol.dispose();
@@ -2538,7 +2549,7 @@ export class CloudRainRenderer {
   private spawnPlayer(): void {
     this.yaw = 0;
     this.pitch = -0.22;
-    this.camera.position.set(0, this.groundY + this.eyeM, 0);
+    this.camera.position.set(0, this.surfaceYAt(0, 0) + this.eyeM, 0);
     this.camera.rotation.set(this.pitch, this.yaw, 0);
     this.camera.fov = Math.min(this.fovWide, Math.max(this.fovTight, this.fovSetting));
     this.camera.updateProjectionMatrix();
@@ -2688,10 +2699,12 @@ export class CloudRainRenderer {
     const halfX = this.spanX * 0.48;
     const halfZ = this.spanZ * 0.48;
     const p = this.camera.position;
+    const agl = p.y - this.surfaceYAt(p.x, p.z);
     p.x = Math.min(halfX, Math.max(-halfX, p.x + dx));
     p.z = Math.min(halfZ, Math.max(-halfZ, p.z + dz));
-    const floor = this.groundY + this.eyeM;
-    if (p.y < floor) p.y = floor;
+    // On foot the way goes up and down the slopes; in the air it stays level and only clears the hills.
+    const ground = this.surfaceYAt(p.x, p.z);
+    p.y = agl < this.eyeM + 8 ? ground + Math.max(this.eyeM, agl) : Math.max(p.y, ground + this.eyeM);
   }
 
   private makeVolumeTexture(

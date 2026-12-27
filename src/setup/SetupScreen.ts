@@ -228,6 +228,7 @@ export class SetupScreen {
               <input id="sf-follow-storm" type="checkbox" />
               Move with the storm
             </label>
+            <p class="hint" id="sf-land-hint" hidden>Painted land stays put, so the map cannot move with the storm. The run also uses the processor instead of the graphics card, which is slower.</p>
             <p class="hint" id="sf-wrap-hint" hidden>With wrapped edges, fronts, highs and lows are left out and no outside air comes in.</p>
           </section>
 
@@ -317,9 +318,10 @@ export class SetupScreen {
     });
     this.fronts.onMarine = (on) => {
       if (on) this.terrain.paintSoutheast();
-      else this.terrain.clearWater();
+      else this.terrain.clearOcean();
     };
     this.terrain.onMarine = (on) => this.fronts.setMarine(on);
+    this.terrain.onPainted = () => this.updateWarn();
 
     this.creator = new SoundingCreator();
     this.creator.setHemisphere(
@@ -635,7 +637,8 @@ export class SetupScreen {
       dyKm,
       hydrostatic,
       wrapEdges: this.checkbox("#sf-wrap-edges").checked,
-      followStorm: this.checkbox("#sf-follow-storm").checked,
+      // Painted land does not move, so a map with land on it cannot either.
+      followStorm: this.checkbox("#sf-follow-storm").checked && !this.terrain.isPainted(),
       ...this.terrain.exportSurface(),
     };
   }
@@ -793,6 +796,8 @@ export class SetupScreen {
     synoptic.latitudeDeg = Number(
       (this.root.querySelector("#sf-lat") as HTMLInputElement).value,
     );
+    // On a painted map the sea is where it is painted, never hidden in a corner.
+    if (this.terrain.isPainted()) synoptic.marine = this.terrain.hasOcean();
     return synoptic;
   }
 
@@ -913,6 +918,10 @@ export class SetupScreen {
 
     const wrapHint = this.root.querySelector("#sf-wrap-hint") as HTMLElement | null;
     if (wrapHint) wrapHint.hidden = !v.wrapEdges;
+    const painted = this.terrain.isPainted();
+    (this.root.querySelector("#sf-land-hint") as HTMLElement).hidden = !painted;
+    this.checkbox("#sf-follow-storm").disabled = painted;
+    this.terrain.setExtent(v.extentXKm ?? 64, v.extentYKm ?? 64);
 
     const batchHint = this.root.querySelector(
       "#sf-batch-hint",

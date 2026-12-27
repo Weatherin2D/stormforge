@@ -314,30 +314,53 @@
   margin-top: 12px;
 }
 
-/* Land and water: brush controls beside the map */
+/* Land and water: the map, with its brushes on the right */
 .terrain-editor {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 12px 20px;
+  grid-template-columns: minmax(0, 1fr) minmax(286px, 320px);
+  gap: 16px 24px;
   align-items: start;
 }
 
-.terrain-editor > .hint {
-  grid-column: 1 / -1;
-}
-
-.surface-block {
-  grid-column: 2;
-  grid-row: 2;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 .terrain-map {
-  grid-column: 1;
-  grid-row: 2;
   min-width: 0;
+}
+
+.land-bar,
+.land-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.land-bar {
+  margin-bottom: 10px;
+}
+
+.land-bar__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.land-foot {
+  margin-top: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.land-legend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.land-legend i {
+  width: 120px;
+  height: 8px;
+  border-radius: 4px;
 }
 
 #sf-terrain-canvas {
@@ -345,6 +368,68 @@
   border-radius: var(--radius);
   touch-action: none;
   cursor: crosshair;
+}
+
+.surface-block {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+.land-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.land-group + .land-group {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.land-group h2,
+.land-group summary {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.land-group summary {
+  cursor: pointer;
+}
+
+.land-group[open] > * + * {
+  margin-top: 10px;
+}
+
+.land-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.land-tools {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
+  align-items: baseline;
+}
+
+.land-tools > span {
+  color: var(--text-2);
+}
+
+.land-tools > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.land-tools button {
+  padding: 0 8px;
+}
+
+.land-group .slide[hidden] {
+  display: none;
 }
 
 .surface-field {
@@ -376,16 +461,19 @@
 
 @media (max-width: 1150px) {
   .sc-main,
-  .synoptic,
-  .terrain-editor {
+  .synoptic {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .setup-fronts > *,
-  .setup-fronts > .front-map,
-  .surface-block,
-  .terrain-map {
+  .setup-fronts > .front-map {
     grid-column: 1;
     grid-row: auto;
+  }
+}
+
+@media (max-width: 1020px) {
+  .terrain-editor {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

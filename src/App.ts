@@ -52,13 +52,9 @@ import {
   type AdvancedValues,
 } from "./sim/AdvancedSettings";
 import { efClass, type TornadoReport } from "./sim/tornado";
-import {
-  buildHeights,
-  nestGrid,
-  normalizeNest,
-  sampleCover,
-  type SurfaceSpec,
-} from "./sim/surface";
+import { nestGrid, normalizeNest, setupNeedsCpu, type NestRect, type SurfaceSpec } from "./sim/surface";
+import { hasLand } from "./render/land/LandMap";
+import { drawSurfaceRelief } from "./setup/landRelief";
 import type { OverlayField } from "./render/fields";
 
 type SessionMode = "live" | "batching" | "playback";
@@ -149,6 +145,8 @@ export class App {
   private tornadoLogKey = "";
   /** Domain Galilean frame follows estimated storm motion. */
   private followStorm = false;
+  /** Part of the painted map that the 3D view shows; null for all of it. */
+  private landPart: NestRect | null = null;
   /** Until when to say that a tornado had no cloud to hang from, ms. */
   private tornadoRefusedUntil = 0;
   /** 3D scalar field overlay mode. */
@@ -946,6 +944,8 @@ export class App {
       const opts = {
         bubbleStrength: this.bubbleStrength,
         synoptic: this.runSynoptic(),
+        // Without it a new sounding would flatten the painted land.
+        surface: this.surfaceOf(this.pendingSetup),
         boundaries: this.boundaries,
       };
       this.solver.reset(levels, opts);
@@ -1441,8 +1441,13 @@ export class App {
     const w = map.width;
     const h = map.height;
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = "#1d4a30";
-    ctx.fillRect(0, 0, w, h);
+    const land = this.surfaceOf(this.pendingSetup);
+    if (hasLand(land)) {
+      drawSurfaceRelief(ctx, w, h, land, (this.pendingSetup?.extentXKm ?? 64) * 1000, this.landPart);
+    } else {
+      ctx.fillStyle = "#1d4a30";
+      ctx.fillRect(0, 0, w, h);
+    }
     ctx.strokeStyle = "rgba(190, 230, 200, 0.28)";
     ctx.lineWidth = 1;
     for (let i = 1; i < 8; i++) {
@@ -1634,10 +1639,16 @@ export class App {
       (values.extentYKm ?? 64) * 1000,
       values.wrapEdges === true,
     );
-    this.followStorm = values.followStorm === true;
-    this.simScreen
-      .querySelector("#btn-follow-storm")
-      ?.classList.toggle("active", this.followStorm);
+    const fixed = this.landIsPainted();
+    this.followStorm = values.followStorm === true && !fixed;
+    const follow = this.simScreen.querySelector("#btn-follow-storm") as HTMLButtonElement | null;
+    if (follow) {
+      follow.classList.toggle("active", this.followStorm);
+      follow.disabled = fixed;
+      follow.title = fixed
+        ? "Not available with custom land: the land stays in place"
+        : "Move the domain with the storm so it stays in view";
+    }
 
     this.sounding =
       values.sounding?.length > 0
@@ -1808,6 +1819,17 @@ export class App {
     }
   }
 
+  /** Gives the 3D view the painted land again, after its grid or the part it shows has changed. */
+  private syncLand(part: NestRect | null = this.landPart): void {
+    this.landPart = part;
+    this.renderer?.setLand(this.surfaceOf(this.pendingSetup), part);
+  }
+
+  /** Painted land stays where it is, so the 3D area cannot travel with the storm over it. */
+  private landIsPainted(): boolean {
+    return setupNeedsCpu(this.surfaceOf(this.pendingSetup));
+  }
+
   private surfaceOf(values: SetupValues | null): SurfaceSpec | null {
     if (!values) return null;
     if (
@@ -1840,23 +1862,7 @@ export class App {
       this.renderer.setGrid(shown);
       this.renderer.resize();
     }
-    const x0 = nest?.x0 ?? 0;
-    const y0 = nest?.y0 ?? 0;
-    const x1 = nest?.x1 ?? 1;
-    const y1 = nest?.y1 ?? 1;
-    const cover = sampleCover(this.surfaceOf(values), shown.nx, shown.ny, x0, y0, x1, y1);
-    const { height } = buildHeights(values.terrain, cover.ocean, shown, x0, y0, x1, y1);
-    let raised = cover.anyWater || cover.anySoil || cover.anyVeg;
-    for (let i = 0; i < height.length; i++) {
-      if (height[i] > 1) raised = true;
-    }
-    this.renderer?.setSurface(
-      raised ? height : null,
-      raised ? cover.water : null,
-      shown.nx,
-      shown.ny,
-      raised ? { kind: cover.kind, soil: cover.soil, veg: cover.veg } : null,
-    );
+    this.syncLand(nest);
     const water = values.water ?? null;
     const side = water ? Math.round(Math.sqrt(water.length)) : 0;
     this.radar2d?.setWater(water, side, side);
@@ -2534,7 +2540,10 @@ export class App {
           prev.nz === volumeCaps.nz;
         setVolumeDisplayCaps(volumeCaps);
         // Only rebuild cloud textures when the display stride actually changes.
-        if (!same) this.renderer.setGrid(this.solver.displayGrid);
+        if (!same) {
+          this.renderer.setGrid(this.solver.displayGrid);
+          this.syncLand();
+        }
       };
     }
     return this.live;
@@ -2647,6 +2656,11 @@ export class App {
         this.renderer.setGrid(shown);
         this.renderer.resize();
         this.liveNestGridKey = nestKey;
+        this.landPart = null;
+      }
+      const part = this.landPart;
+      if (!part || Math.abs(part.x0 - st.nest.x0) + Math.abs(part.y0 - st.nest.y0) > 1e-4) {
+        this.syncLand({ x0: st.nest.x0, y0: st.nest.y0, x1: st.nest.x1, y1: st.nest.y1, refinement: 2 });
       }
     }
     this.liveDth = st.dThSfc;
