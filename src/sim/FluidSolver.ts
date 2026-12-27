@@ -25,6 +25,8 @@ import {
   setPatternScale,
 } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
+import type { TornadoState } from "./tornado";
+import { prepareVortices, stepVortexForce } from "./vortexForce";
 import { applySynopticPattern } from "./synopticForcing";
 import {
   MapProductId,
@@ -228,6 +230,7 @@ export class FluidSolver implements SimBackend {
   private child: FluidSolver | null = null;
   /** This solver is the one-way nest; it does not advance the parent clock. */
   private nestChild = false;
+  private vortices: TornadoState[] = [];
   private mapDomain: "parent" | "nest" = "parent";
   /** Surface / sounding kept so the nest can move or auto-spawn mid-run. */
   private nestSurface: SurfaceSpec | null = null;
@@ -451,6 +454,21 @@ export class FluidSolver implements SimBackend {
     this.moveFrame(d.u, d.v);
   }
 
+  /** The finest grid gets them: a nest when there is one. */
+  setVortices(list: TornadoState[]): void {
+    const nest = this.nestRect;
+    if (!this.child || !nest) {
+      this.vortices = list;
+      return;
+    }
+    this.vortices = [];
+    const east = Math.min(nest.x0, nest.x1) * this.grid.xExtent;
+    const north = Math.min(nest.y0, nest.y1) * this.grid.yExtent;
+    this.child.vortices = list.map((s) => ({
+      ...s, x: s.x - east, y: s.y - north, topX: s.topX - east, topY: s.topY - north,
+    }));
+  }
+
   /** Speed of the map over the ground, m/s. */
   frameVelocity(): { u: number; v: number } {
     return { u: this.frameU, v: this.frameV };
@@ -631,6 +649,7 @@ export class FluidSolver implements SimBackend {
     if (sub > 400) sub = 400;
     const h = Math.min(hMax, dt / sub);
     this.refreshBalancedEnvironment();
+    const vortices = isHydrostatic ? null : prepareVortices(this.grid, f, this.vortices);
 
     for (let s = 0; s < sub; s++) {
       if (isHydrostatic) {
@@ -666,6 +685,7 @@ export class FluidSolver implements SimBackend {
           this.radiation.latitudeDeg,
           this.openK,
         );
+        if (vortices) stepVortexForce(this.grid, f, vortices, h);
         this.advectVelocity(h);
         this.applyTerrainKinematics(h);
         this.project(h);

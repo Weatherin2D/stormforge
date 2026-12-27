@@ -1,6 +1,7 @@
 /** Recorded maps for the replay loop. */
 import type { SurfaceWindSample } from "../../sim/surfaceWinds";
 import type { DrawnFront } from "../../sim/synoptic";
+import type { ScanVortex } from "./radarScan";
 
 export interface MapFrame {
   /** Simulation seconds. */
@@ -10,6 +11,8 @@ export interface MapFrame {
   rgba: Uint8Array;
   /** Reflectivity at the same moment, for velocity maps. */
   echo?: Uint8Array;
+  /** Tornadoes in the air at that moment, for radar maps. */
+  vortices?: ScanVortex[];
   winds: SurfaceWindSample[];
   fronts: DrawnFront[];
 }

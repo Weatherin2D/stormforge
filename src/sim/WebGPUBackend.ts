@@ -51,6 +51,8 @@ import { ACCRETION } from "./Microphysics";
 import { updateNearSurface } from "./nearSurface";
 import { getActiveSynoptic, advanceSynoptic, patternStep, setActiveSynoptic, setPatternScale } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
+import type { TornadoState } from "./tornado";
+import { driveLength, prepareVortices, vortexForceWgsl } from "./vortexForce";
 import {
   defaultBoundarySoundings,
   setActiveBoundarySoundings,
@@ -556,6 +558,10 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: false },
   ]},
+  vortexForce: { wgsl: vortexForceWgsl(packedParams), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: false }, { binding: 4, readonly: false },
+  ]},
   coriolis: { wgsl: coriolisWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true },
     { binding: 2, readonly: true }, { binding: 3, readonly: true },
@@ -765,7 +771,8 @@ export class WebGPUBackend implements SimBackend {
     warmPack: GPUBuffer; warmPackNext: GPUBuffer;
     coldPack: GPUBuffer; coldPackNext: GPUBuffer;
     colThermo: GPUBuffer; colWind: GPUBuffer;
-    edgeUV: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; landMask: GPUBuffer;
+    edgeUV: GPUBuffer;
+    vortices: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; landMask: GPUBuffer;
     rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
     mapBuf: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
     windReadback: GPUBuffer;
@@ -960,6 +967,7 @@ export class WebGPUBackend implements SimBackend {
       colThermo: mk(g.nz * 8, "colThermo")!,
       colWind: mk(colCount * 4, "colWind")!,
       edgeUV: mk(3 * edgeCount, "edgeUV")!,
+      vortices: mk(driveLength(g.nz), "vortices")!,
       freshAir: mk(8 * g.nz, "freshAir")!,
       edgeFlux: mk(4 * (g.nx + g.ny), "edgeFlux")!,
       landMask: mk(colCount, "landMask")!,
@@ -1210,6 +1218,8 @@ export class WebGPUBackend implements SimBackend {
     this.dev().queue.writeBuffer(this.b!.uniforms, 0, u.buffer, u.byteOffset, u.byteLength);
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
+
+  private vortices: TornadoState[] = [];
 
   private setMicroDt(dt: number): void {
     const u = new Float32Array(2);
@@ -1511,6 +1521,10 @@ export class WebGPUBackend implements SimBackend {
     this.peakWindFresh = false;
   }
 
+  setVortices(list: TornadoState[]): void {
+    this.vortices = list;
+  }
+
   /** Speed of the map over the ground, m/s. */
   frameVelocity(): { u: number; v: number } {
     return this.followStorm ? { u: this.frameU, v: this.frameV } : { u: 0, v: 0 };
@@ -1683,6 +1697,9 @@ export class WebGPUBackend implements SimBackend {
     const postIters = useMg ? 8 : 24;
     const coarseIters = 12;
 
+    const vortices = isHydrostatic ? null : prepareVortices(g, this.fields, this.vortices);
+    if (vortices) this.writeBuffer(b.vortices, vortices);
+
     this.setUniforms(g, h);
     let enc = d.device.createCommandEncoder();
     let pass = enc.beginComputePass();
@@ -1783,6 +1800,10 @@ export class WebGPUBackend implements SimBackend {
       ]);
       copy1d(b.uNext, b.u, g.nu, "corU");
       copy1d(b.vNext, b.v, g.nv, "corV");
+      if (vortices) {
+        // uNext and vNext still hold a copy of the wind.
+        dispatch("vortexForce", g.nx + 1, g.ny + 1, g.nz, "vortexForce", [b.uNext, b.vNext, b.vortices, b.u, b.v]);
+      }
 
       dispatch("advectU", g.nx + 1, g.ny, g.nz, "advectU", [b.u, b.v, b.w, b.uNext]);
       dispatch("advectV", g.nx, g.ny + 1, g.nz, "advectV", [b.u, b.v, b.w, b.vNext]);

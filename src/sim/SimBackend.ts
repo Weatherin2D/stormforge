@@ -21,6 +21,7 @@ import type { RadiationOptions, SolarStatus } from "./SurfaceRadiation";
 import type { MapProductId } from "./mapProducts";
 import type { LightningStrike } from "./FluidSolver";
 import type { SynopticSetup } from "./synoptic";
+import type { TornadoState } from "./tornado";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
 
 /** Backend selector. "cpu" is the only shipping backend; "gpu" is Phase 2. */
@@ -137,6 +138,8 @@ export interface SimBackend {
   frameOffset(): { east: number; north: number };
   /** Speed of the map over the ground, m/s. */
   frameVelocity(): { u: number; v: number };
+  /** Tornadoes whose wind turns the simulated air from the next step on (see vortexForce.ts). */
+  setVortices?(list: TornadoState[]): void;
   /**
    * `submitted` runs once the card has been given the whole step, before it is done, so that
    * whatever is read back next can wait for the card together with it. Only GPU solvers call it.

@@ -22,6 +22,7 @@ import {
   drawRadarRings,
   drawScaleBar,
   drawSectionLine,
+  drawSignatures,
   drawTornadoes,
   drawWindBarbs,
   type LightningMark,
@@ -29,7 +30,7 @@ import {
   type TornadoOverlay,
 } from "./overlays";
 import { Palette, formatValue } from "./palette";
-import { RadarScan, isRadarProduct, needsEcho } from "./radarScan";
+import { RadarScan, isRadarProduct, needsEcho, type ScanVortex } from "./radarScan";
 
 export type MapStyle = "smooth" | "cells";
 /** Radar products can also be drawn as the gates a radar would record. */
@@ -117,6 +118,7 @@ export class MapPane {
   private time = 0;
   private scan: RadarScan | null = null;
   private stale = false;
+  private vortices: ScanVortex[] = [];
   private winds: SurfaceWindSample[] = [];
   private fronts: DrawnFront[] = [];
   private lines: { label: string; paths: number[][] }[] = [];
@@ -193,7 +195,8 @@ export class MapPane {
     this.liveRgba = rgba;
     this.liveTime = time;
     if (record) {
-      this.history.add({ time, hour, rgba, echo: this.liveEcho ?? undefined, winds, fronts });
+      const vortices = isRadarProduct(this.product) ? this.shared.tornadoes.radar : undefined;
+      this.history.add({ time, hour, rgba, echo: this.liveEcho ?? undefined, vortices, winds, fronts });
     }
     if (this.shared.replay === null) this.showLive(winds, fronts);
   }
@@ -207,7 +210,7 @@ export class MapPane {
     if (rgba.length !== this.shared.nx * this.shared.ny * 4) return;
     this.liveEcho = rgba;
     if (this.shared.replay === null && this.liveRgba) {
-      this.load(this.liveRgba, this.liveEcho, this.liveTime);
+      this.load(this.liveRgba, this.liveEcho, this.liveTime, this.shared.tornadoes.radar);
     }
   }
 
@@ -224,7 +227,7 @@ export class MapPane {
   showLive(winds: SurfaceWindSample[], fronts: DrawnFront[]): void {
     this.winds = winds;
     this.fronts = fronts;
-    if (this.liveRgba) this.load(this.liveRgba, this.liveEcho, this.liveTime);
+    if (this.liveRgba) this.load(this.liveRgba, this.liveEcho, this.liveTime, this.shared.tornadoes.radar);
   }
 
   setLiveOverlays(winds: SurfaceWindSample[], fronts: DrawnFront[]): void {
@@ -238,7 +241,7 @@ export class MapPane {
     if (!frame) return;
     this.winds = frame.winds;
     this.fronts = frame.fronts;
-    this.load(frame.rgba, frame.echo ?? null, frame.time);
+    this.load(frame.rgba, frame.echo ?? null, frame.time, frame.vortices);
   }
 
   /** Scale position under a map point, matching what is painted there. */
@@ -252,7 +255,7 @@ export class MapPane {
     return t === null ? "—" : paletteFor(this.product).format(t);
   }
 
-  private load(rgba: Uint8Array, echo: Uint8Array | null, time: number): void {
+  private load(rgba: Uint8Array, echo: Uint8Array | null, time: number, vortices: ScanVortex[] = []): void {
     const n = this.shared.nx * this.shared.ny;
     if (rgba.length !== n * 4) return;
     if (this.field.length !== n) this.field = new Float32Array(n);
@@ -263,6 +266,7 @@ export class MapPane {
       paletteFor("refl").decode(echo, this.echo);
     }
     this.time = time;
+    this.vortices = vortices;
     this.traceLines();
     this.paintField();
   }
@@ -304,8 +308,8 @@ export class MapPane {
     const style = this.style();
     const palette = paletteFor(this.product);
     this.paintedStyle = this.styleKey();
+    this.stale = true;
     if (this.gated()) {
-      this.stale = true;
       return;
     }
     const smooth = style === "smooth" && !palette.discrete;
@@ -319,8 +323,8 @@ export class MapPane {
     ctx.putImageData(out, 0, 0);
   }
 
-  /** Gates are painted straight at screen resolution, so they stay sharp at any zoom. */
-  private drawGates(ctx: CanvasRenderingContext2D, box: MapBox): void {
+  /** Turn the radar once over the latest map. */
+  private sweep(): RadarScan {
     const s = this.shared;
     this.scan ??= new RadarScan();
     this.scan.setArea(s.nx, s.ny, s.extentX, s.extentY);
@@ -333,15 +337,22 @@ export class MapPane {
         echo: this.echo ? { field: this.echo, palette: paletteFor("refl") } : null,
         time: this.time,
         clutter: s.display.clutter,
+        vortices: this.vortices,
       });
     }
+    return this.scan;
+  }
+
+  /** Gates are painted straight at screen resolution, so they stay sharp at any zoom. */
+  private drawGates(ctx: CanvasRenderingContext2D, box: MapBox): void {
+    const scan = this.sweep();
     const d = this.dpr;
     const x = Math.max(0, Math.floor(box.x * d));
     const y = Math.max(0, Math.floor(box.y * d));
     const w = Math.min(this.base.width, Math.ceil((box.x + box.w) * d)) - x;
     const h = Math.min(this.base.height, Math.ceil((box.y + box.h) * d)) - y;
     if (w < 1 || h < 1) return;
-    this.scan.paint(this.image.getContext("2d")!, {
+    scan.paint(this.image.getContext("2d")!, {
       x,
       y,
       w,
@@ -432,6 +443,11 @@ export class MapPane {
     if (s.showFronts && this.fronts.length) {
       drawFronts(ctx, (x, y) => this.parentPx(box, x, y), this.fronts);
     }
+    // The other styles do not draw the scan, but it still finds the signatures.
+    if (s.showTornadoes && this.filled && needsEcho(this.product) && this.vortices.length && (this.echo || !this.gated())) {
+      const found = this.sweep().signatures;
+      drawSignatures(ctx, (x, y) => this.parentPx(box, x, y), found, Math.max(0, box.x));
+    }
     if (s.nestBox && !s.inNest) {
       const b = s.nestBox;
       drawNestBox(
@@ -467,7 +483,7 @@ export class MapPane {
       ctx.beginPath();
       ctx.rect(box.x, box.y, box.w, box.h);
       ctx.clip();
-      drawTornadoes(ctx, (x, y) => this.parentPx(box, x, y), s.tornadoes, s.replay, Math.min(this.w, box.x + box.w));
+      drawTornadoes(ctx, (x, y) => this.parentPx(box, x, y), s.tornadoes, s.replay, Math.min(this.w, box.x + box.w), needsEcho(this.product));
       ctx.restore();
     }
     if (s.secA) drawSectionLine(ctx, at(s.secA), s.secB ? at(s.secB) : null);

@@ -364,6 +364,8 @@ async function runWorkerBatch(
 ): Promise<void> {
   if (!solver) return;
   batchCancel = false;
+  // Nothing follows tornadoes in a recorded run, so one must not go on turning the air.
+  solver.setVortices?.([]);
   const post = (message: unknown, transfer?: Transferable[]) => {
     (self as unknown as { postMessage(message: unknown, transfer?: Transferable[]): void }).postMessage(
       message,
@@ -608,6 +610,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       // One outer dt at the selected time rate. Solvers CFL-split inside step;
       // do not batch repeated outer steps here to fake speed.
       if (data.dt > 1e-6) {
+        solver.setVortices?.(tornadoes.report().active);
         const result = solver.step(data.dt, data.viewNext ? readAhead : undefined) as void | Promise<void>;
         if (result && typeof (result as Promise<void>).then === "function") {
           await result;

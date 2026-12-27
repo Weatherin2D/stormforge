@@ -2779,6 +2779,18 @@ export class App {
         onGround: s.onGround,
         spin: s.spin,
       })),
+      radar: report.active.map((s) => {
+        // The velocity map is measured about 1.5 km up, and tornadoes lean.
+        const lean = Math.min(1, 1500 / Math.max(300, s.base));
+        return {
+          x: (s.x + (s.topX - s.x) * lean) / xExtent,
+          y: (s.y + (s.topY - s.y) * lean) / yExtent,
+          wind: s.wind,
+          core: s.core,
+          spin: s.spin,
+          width: s.onGround ? s.width : 0,
+        };
+      }),
     });
   }
 
