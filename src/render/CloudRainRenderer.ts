@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
+import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
 import { isCgKind, type LightningKind } from "../sim/FluidSolver";
 import {
@@ -15,7 +16,10 @@ import { RainVeil, murk } from "./fx/RainVeil";
 import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
-import type { TornadoState } from "../sim/tornado";
+import type { TornadoState, TornadoTrack } from "../sim/tornado";
+import type { AirPack } from "../sim/SimBackend";
+import { traceShareBetween } from "../sim/airTraceWgsl";
+import { RainWrapView, type PlacedRain } from "./fx/rainWrapView";
 import { TornadoView, type TornadoSight } from "./fx/tornadoView";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
@@ -81,6 +85,14 @@ export interface WeatherHud {
   thunder: (ThunderInfo & { age: number }) | null;
 }
 
+/** Air history of one pack, on the graphics card. */
+interface AirShown {
+  air: THREE.Data3DTexture;
+  edge: THREE.Data3DTexture;
+  time: number;
+  pack: AirPack;
+}
+
 interface LiveBolt {
   i: number;
   j: number;
@@ -117,6 +129,12 @@ export class CloudRainRenderer {
 
   private volumeTex: THREE.Data3DTexture | null = null;
   private volumeTexPrev: THREE.Data3DTexture | null = null;
+  /** Air history and cloud edge of the pack shown and the one before it, and of the staged pack. */
+  private air: AirShown | null = null;
+  private airPrev: AirShown | null = null;
+  private airNext: AirPack | null = null;
+  private readonly rainWrap = new RainWrapView();
+  private wrapNext: PlacedRain | null = null;
   private volumeData: Uint8Array | null = null;
   private volumeDataPrev: Uint8Array | null = null;
   private volumeClear = false;
@@ -399,6 +417,11 @@ export class CloudRainRenderer {
         uTexPrev: { value: fallback },
         uVolumeMix: { value: 1 },
         uDet: { value: this.detailTex },
+        uAir: { value: fallback },
+        uAirPrev: { value: fallback },
+        uEdge: { value: fallback },
+        uEdgePrev: { value: fallback },
+        uAirShare: { value: -1 },
         uLV: { value: this.lightVol.texture },
         uLVPrev: { value: this.lightVolPrev.texture },
         uRes: { value: this.resVec },
@@ -430,10 +453,17 @@ export class CloudRainRenderer {
         uExp: { value: this.exposure },
         uLtn: { value: 1 },
         uFieldGain: { value: 2.4 },
+        uWrapTex: { value: this.rainWrap.texture },
+        uWrapN: { value: 0 },
+        uWrapAt: { value: this.rainWrap.at },
+        uWrapOn: { value: this.rainWrap.on },
+        uWrapSize: { value: this.rainWrap.size },
         uTorN: { value: 0 },
         uTorA: { value: this.tornadoes.a },
         uTorB: { value: this.tornadoes.b },
         uTorC: { value: this.tornadoes.c },
+        uPath: { value: this.tornadoes.path },
+        uPathN: { value: 0 },
         uTorTurn: { value: this.tornadoes.turn },
         uTorTex: { value: this.tornadoTarget.textures[0] },
         uTorDist: { value: this.tornadoTarget.textures[1] },
@@ -652,8 +682,16 @@ export class CloudRainRenderer {
     this.tornadoes.set(list, west, south, this.spanX, this.spanZ);
   }
 
+  /** Damage paths over the ground. `east` and `north` are where the 3D area's corner is now, m. */
+  setTornadoPaths(tracks: TornadoTrack[], east: number, north: number): void {
+    this.tornadoes.setPaths(tracks, east, north, this.spanX, this.spanZ, Math.max(this.unit, 1));
+  }
+
   clearTornadoes(): void {
     this.tornadoes.clear();
+    this.rainWrap.clear();
+    this.wrapNext = null;
+    this.presentMat.uniforms.uWrapN.value = 0;
   }
 
   /** The strongest tornado as seen from the viewer. */
@@ -1090,6 +1128,10 @@ export class CloudRainRenderer {
     this.volumeTexPrev?.dispose();
     this.volumeTex = null;
     this.volumeTexPrev = null;
+    this.dropAir();
+    this.rainWrap.clear();
+    this.wrapNext = null;
+    this.presentMat.uniforms.uWrapN.value = 0;
 
     const disp = volumeDisplaySize(grid.nx, grid.ny, grid.nz);
     const bytes = disp.nx * disp.ny * disp.nz * 4;
@@ -1135,6 +1177,8 @@ export class CloudRainRenderer {
     cloudMax = 0,
     rainMax = 0,
     force = false,
+    air: AirPack | null = null,
+    wrap: PlacedRain | null = null,
   ): void {
     if (
       !this.volumeData ||
@@ -1149,7 +1193,7 @@ export class CloudRainRenderer {
       // Forced packs (reset, load, scrub) are a jump, not motion: show them as-is.
       this.nextPending = false;
       this.holdAtPack = true;
-      this.startFade(pack, empty, 1);
+      this.startFade(pack, empty, 1, air, wrap);
     } else {
       this.holdAtPack = false;
       if (empty && this.volumeClear && !this.nextPending) return;
@@ -1173,13 +1217,15 @@ export class CloudRainRenderer {
           pack(this.volumeDataNext!);
           this.nextEmpty = false;
         }
+        this.airNext = air;
+        this.wrapNext = wrap;
         this.nextPending = true;
         return;
       }
       // Settled, or already carrying motion past the last pack: start at once,
       // skipping ahead by however long we were already past it.
       const over = (this.volumeMix - 1) * fade;
-      this.startFade(pack, empty, Math.min(0.5, over / this.volumeFadeSec()));
+      this.startFade(pack, empty, Math.min(0.5, over / this.volumeFadeSec()), air, wrap);
     }
 
     if (!this.warnedEmpty && !empty) {
@@ -1207,6 +1253,8 @@ export class CloudRainRenderer {
     fill: (out: Uint8Array) => void,
     empty: boolean,
     startMix: number,
+    air: AirPack | null,
+    wrap: PlacedRain | null,
   ): void {
     const prevData = this.volumeData!;
     const prevTex = this.volumeTex!;
@@ -1225,11 +1273,17 @@ export class CloudRainRenderer {
       this.volumeClear = true;
     } else {
       fill(this.volumeData!);
+      if (wrap) {
+        RainWrapView.intoPack(wrap, this.volumeData!, this.volNx, this.volNz, this.volNy, this.spanX, this.spanZ, this.spanY);
+      }
       this.volumeClear = false;
       this.baseTarget = this.findCloudBase(this.volumeData!) ?? this.baseTarget;
       if (startMix >= 1) this.baseShown = this.baseTarget;
     }
     this.volumeTex!.needsUpdate = true;
+    this.showAir(empty ? null : air);
+    this.rainWrap.show(empty ? null : wrap, this.spanX, this.spanZ, this.spanY, startMix >= 1);
+    this.presentMat.uniforms.uWrapN.value = this.rainWrap.count;
     this.columns = null;
     this.lw.setPack(this.volumeData, this.volNx, this.volNz, this.volNy);
     this.presentMat.uniforms.uTex.value = this.volumeTex;
@@ -1238,6 +1292,100 @@ export class CloudRainRenderer {
     this.presentMat.uniforms.uLVPrev.value = this.lightVolPrev.texture;
     this.volumeMix = startMix;
     this.presentMat.uniforms.uVolumeMix.value = startMix;
+  }
+
+  /** The air shown becomes the one to fade from. Its textures are used again for the new one. */
+  private showAir(pack: AirPack | null): void {
+    const old = this.airPrev;
+    this.airPrev = this.air;
+    this.air = null;
+    const fits = pack
+      && pack.edge.length === this.volNx * this.volNy * this.volNz * 4
+      && pack.air.length === pack.nx * pack.ny * pack.nz * 8;
+    if (!fits) {
+      old?.air.dispose();
+      old?.edge.dispose();
+      return;
+    }
+    if (old && old.air.image.width === pack.nx && old.air.image.height === pack.nz) {
+      old.air.image.data = pack.air as unknown as Uint8ClampedArray;
+      old.edge.image.data = pack.edge as unknown as Uint8ClampedArray;
+      old.air.needsUpdate = old.edge.needsUpdate = true;
+      old.time = pack.time;
+      old.pack = pack;
+      this.air = old;
+      return;
+    }
+    old?.air.dispose();
+    old?.edge.dispose();
+    const make = (data: BufferSource, nx: number, ny: number, nz: number, type: THREE.TextureDataType) => {
+      const tex = new THREE.Data3DTexture(data, nx, ny, nz);
+      tex.format = THREE.RGBAFormat;
+      tex.type = type;
+      tex.minFilter = tex.magFilter = THREE.LinearFilter;
+      tex.unpackAlignment = 1;
+      tex.needsUpdate = true;
+      return tex;
+    };
+    this.air = {
+      air: make(pack.air as unknown as BufferSource, pack.nx, pack.nz, pack.ny * 2, THREE.HalfFloatType),
+      edge: make(pack.edge as unknown as BufferSource, this.volNx, this.volNz, this.volNy, THREE.UnsignedByteType),
+      time: pack.time,
+      pack,
+    };
+  }
+
+  private updateAirShare(): void {
+    const u = this.presentMat.uniforms;
+    const now = this.air;
+    if (!now) {
+      u.uAirShare.value = -1;
+      return;
+    }
+    const from = this.airPrev ?? now;
+    u.uAir.value = now.air;
+    u.uAirPrev.value = from.air;
+    u.uEdge.value = now.edge;
+    u.uEdgePrev.value = from.edge;
+    u.uAirShare.value = traceShareBetween(from.time, now.time, Math.min(this.volumeMix, 1));
+  }
+
+  private dropAir(): void {
+    for (const a of [this.air, this.airPrev]) {
+      a?.air.dispose();
+      a?.edge.dispose();
+    }
+    this.air = this.airPrev = this.airNext = null;
+  }
+
+  /** The drawn cloud a funnel near a world point hangs from, m, or null when there is only clear air. */
+  private cloudRoofAt(x: number, z: number): { x: number; z: number; base: number } | null {
+    const m = this.cloudColumns();
+    if (!m) return null;
+    const dx = this.spanX / m.nx;
+    const dy = this.spanZ / m.nz;
+    const roof = cloudRoof({ nx: m.nx, ny: m.nz, dx, dy, base: m.base }, x + this.spanX / 2, z + this.spanZ / 2, ROOF_REACH, HOLD_ON);
+    if (!roof) return null;
+    const at = { x: roof.x - this.spanX / 2, z: roof.y - this.spanZ / 2 };
+    return { ...at, base: this.cloudEdgeAt(at.x, at.z) ?? roof.base };
+  }
+
+  /** Height where the drawn cloud begins in the column over a world point, m. */
+  private cloudEdgeAt(x: number, z: number): number | null {
+    const edge = this.air?.pack.edge;
+    if (!edge) return null;
+    const nx = this.volNx;
+    const nUp = this.volNz;
+    const i = Math.min(nx - 1, Math.max(0, Math.floor((x / this.spanX + 0.5) * nx)));
+    const k = Math.min(this.volNy - 1, Math.max(0, Math.floor((z / this.spanZ + 0.5) * this.volNy)));
+    const at = (j: number) => edge[((k * nUp + j) * nx + i) * 4] / 127.5 - 1;
+    const step = this.spanY / nUp;
+    for (let j = 0; j < nUp && j * step < 3000; j++) {
+      if (at(j) <= 0) continue;
+      const below = j > 0 ? at(j - 1) : -1;
+      return Math.max(120, (j + 0.5 - at(j) / Math.max(at(j) - below, 1e-3)) * step);
+    }
+    return null;
   }
 
   /**
@@ -1346,8 +1494,11 @@ export class CloudRainRenderer {
           (out) => out.set(next),
           this.nextEmpty,
           Math.min(0.5, over / this.volumeFadeSec()),
+          this.airNext,
+          this.wrapNext,
         );
       }
+      this.updateAirShare();
       this.presentMat.uniforms.uVolumeMix.value = this.volumeMix;
     }
 
@@ -1396,10 +1547,10 @@ export class CloudRainRenderer {
     this.bloom.nextFrame(this.temporal);
     u.uDither.value = this.bloom.dither;
     this.uploadFlashes();
-    // The drawn cloud base, so a funnel always hangs from cloud.
-    const base = Math.min(2200, Math.max(400, this.baseShown * this.unit));
-    this.tornadoes.update(dt, Math.max(this.unit, 1), base, this.camera.position.x, this.camera.position.z);
+    this.tornadoes.update(dt, Math.max(this.unit, 1), (x, z) => this.cloudRoofAt(x, z), this.camera.position.x, this.camera.position.z);
     u.uTorN.value = this.cloudsOn && this.tornadoPassReady() ? this.tornadoes.count : 0;
+
+    u.uPathN.value = this.tornadoes.visible ? this.tornadoes.pathCount : 0;
 
     this.updateLight();
     this.updateNearField(dt);
@@ -2340,6 +2491,8 @@ export class CloudRainRenderer {
     this.volumeTexPrev?.dispose();
     this.volumeTex = null;
     this.volumeTexPrev = null;
+    this.dropAir();
+    this.rainWrap.dispose();
     this.volumeData = null;
     this.volumeDataPrev = null;
     this.detailTex.dispose();

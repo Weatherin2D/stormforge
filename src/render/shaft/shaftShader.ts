@@ -1,4 +1,5 @@
-import { TORNADO_GLSL, WALL_CLOUD_GLSL } from "./tornadoShader";
+import { PATCH_N, PATCH_SLOTS } from "../../sim/rainWrap";
+import { DAMAGE_PATH_GLSL, TORNADO_GLSL, TORNADO_UNIFORMS_GLSL } from "./tornadoShader";
 
 /**
  * Fullscreen cloud & rain-shaft raymarcher, ported from the
@@ -66,7 +67,25 @@ uniform sampler3D uTex;
 /** Previous packed volume; mixed with uTex via uVolumeMix for smooth updates. */
 uniform sampler3D uTexPrev;
 uniform float uVolumeMix;
+/** Fine rain round each tornado (R now, G the pack before), patches one behind the other along z. */
+uniform sampler3D uWrapTex;
+uniform int uWrapN;
+/** Centre of each patch in the box, now (xy) and before (zw), and whether it is there. */
+uniform vec4 uWrapAt[${PATCH_SLOTS}];
+uniform vec2 uWrapOn[${PATCH_SLOTS}];
+uniform vec3 uWrapSize;
 uniform sampler3D uDet;
+/**
+ * From the simulation: how far the air here has travelled (m; x east, y up, z south), with its
+ * lift (m), and behind that the second set with how far the pattern is squeezed (log2).
+ */
+uniform sampler3D uAir;
+uniform sampler3D uAirPrev;
+/** R: cloud edge, 0.5 = exactly saturated. G: how smoothly the air rises. */
+uniform sampler3D uEdge;
+uniform sampler3D uEdgePrev;
+/** Share of the first set in the picture; below 0 there is no air history. */
+uniform float uAirShare;
 /** Light volume of each pack: R sun optical depth, G / B cloud overhead / at 45 deg (all sqrt-encoded). */
 uniform sampler3D uLV;
 uniform sampler3D uLVPrev;
@@ -183,12 +202,47 @@ vec3 toLocal(vec3 p) {
   return vec3(p.x, p.y - uBoxMin.y, p.z) / max(uUnit, 1.0);
 }
 
+/** How much the fine rain round a tornado counts here, by its place in the patch (-1 to 1, height 0 to 1). */
+float wrapShare(vec2 d, float h) {
+  return (1.0 - smoothstep(0.7, 0.93, length(d))) * (1.0 - smoothstep(0.75, 0.98, h));
+}
+
+/** Rain of one patch: x now, y in the pack before. */
+vec2 wrapRain(vec2 d, float h, int slot) {
+  float z = (clamp(d.y * 0.5 + 0.5, ${(0.5 / PATCH_N).toFixed(5)}, ${(1 - 0.5 / PATCH_N).toFixed(5)}) + float(slot)) / float(${PATCH_SLOTS});
+  return textureLod(uWrapTex, vec3(d.x * 0.5 + 0.5, h, z), 0.0).rg;
+}
+
+/** Put the patch of one slot into the coarse rain: x now, y before; z tells that a patch is here. */
+vec3 wrapInto(vec3 b, vec2 uv, float h, int slot, vec4 at, vec2 on) {
+  vec2 d0 = (uv - at.xy) / uWrapSize.xz;
+  vec2 d1 = (uv - at.zw) / uWrapSize.xz;
+  vec2 w = on * vec2(wrapShare(d0, h), wrapShare(d1, h));
+  if (w.x > 0.0) b.x = mix(b.x, wrapRain(d0, h, slot).x, w.x);
+  if (w.y > 0.0) b.y = mix(b.y, wrapRain(d1, h, slot).y, w.y);
+  b.z = max(b.z, max(w.x, w.y));
+  return b;
+}
+
 /** Raw pack at uv, crossfaded between the last two packs. */
 vec4 pack(vec3 uv, float lod) {
   vec4 cur = textureLod(uTex, uv, lod);
-  if (abs(uVolumeMix - 1.0) <= 0.001) return cur;
+  bool still = abs(uVolumeMix - 1.0) <= 0.001;
+  vec4 old = still ? cur : textureLod(uTexPrev, uv, lod);
+  if (uWrapN > 0 && uv.y < uWrapSize.y) {
+    // Rain near a tornado comes from the simulation's fine patch round it.
+    float h = uv.y / uWrapSize.y;
+    vec3 b = vec3(cur.b, old.b, 0.0);
+    b = wrapInto(b, uv.xz, h, 0, uWrapAt[0], uWrapOn[0]);
+    b = wrapInto(b, uv.xz, h, 1, uWrapAt[1], uWrapOn[1]);
+    // Thin bands must not be stepped over by the search for empty air.
+    if (lod > 1.5 && b.z > 0.0) b.xy = max(b.xy, vec2(0.003));
+    cur.b = b.x;
+    old.b = b.y;
+  }
+  if (still) return cur;
   // Past 1 the motion between the two packs carries on (a late next pack).
-  return max(mix(textureLod(uTexPrev, uv, lod), cur, clamp(uVolumeMix, 0.0, 1.6)), 0.0);
+  return max(mix(old, cur, clamp(uVolumeMix, 0.0, 1.6)), 0.0);
 }
 
 ${RAIN_LOOK}
@@ -207,6 +261,42 @@ vec3 span3() {
   return uBoxMax - uBoxMin;
 }
 
+/** Where the air of the last cloud sample was when each set of distances began, storm units. */
+vec3 gFromA = vec3(0.0);
+vec3 gFromB = vec3(0.0);
+/** How far that air has been lifted, storm units. */
+float gLift = 0.0;
+/** Extra blur where the flow has squeezed the pattern. */
+float gTight = 0.0;
+
+vec4 airSet(vec3 uv, float half_) {
+  float n = float(textureSize(uAir, 0).z);
+  vec3 q = vec3(uv.xy, clamp(uv.z * 0.5, 0.5 / n, 0.5 - 0.5 / n) + half_);
+  return mix(textureLod(uAirPrev, q, 0.0), textureLod(uAir, q, 0.0), clamp(uVolumeMix, 0.0, 1.6));
+}
+
+void followAir(vec3 uv) {
+  vec4 a = airSet(uv, 0.0);
+  vec4 b = airSet(uv, 0.5);
+  float U = max(uUnit, 1.0);
+  gFromA = a.xyz / U;
+  gFromB = b.xyz / U;
+  gLift = a.w / U;
+  gTight = clamp(b.w, 0.0, 5.0);
+}
+
+/** Detail noise that has been carried along with the air: s scales the place, o moves it, stretch is what q was stretched by. */
+vec4 det(vec3 q, vec3 stretch, float s, float o, float lod) {
+  if (uAirShare < 0.0) return textureLod(uDet, q * s + o, lod);
+  lod += 0.6 * gTight;
+  vec4 a = vec4(0.0);
+  vec4 b = vec4(0.0);
+  if (uAirShare > 0.001) a = textureLod(uDet, (q - gFromA * stretch) * s + o, lod);
+  if (uAirShare < 0.999) b = textureLod(uDet, (q - gFromB * stretch) * s + o + 0.37, lod);
+  return mix(b, a, uAirShare);
+}
+
+/** p: place. fine: full detail; otherwise the air history of the last full sample is close enough. */
 void dens(vec3 p, bool fine, out float c, out float r) {
   vec3 uv = (p - uBoxMin) / (uBoxMax - uBoxMin);
   c = 0.0;
@@ -221,6 +311,15 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   vec3 cellU = span3() / vec3(textureSize(uTex, 0));
   vec3 wa = textureLod(uDet, pl * 0.083 + 0.17, 1.0).gba - 0.43;
   if (fine) wa += 0.45 * textureLod(uDet, pl * 0.21 + 0.4, 1.0).bag - 0.19;
+  bool aired = uAirShare >= 0.0;
+  vec2 edge2 = vec2(0.0);
+  if (aired) {
+    if (fine) followAir(uv);
+    edge2 = mix(textureLod(uEdgePrev, uv, 0.0).rg, textureLod(uEdge, uv, 0.0).rg, clamp(uVolumeMix, 0.0, 1.6));
+    // Smoothly lifted air has smooth outlines.
+    wa *= mix(0.8, 0.12, edge2.y);
+  }
+  float smooth_ = edge2.y;
   vec3 wuv = uv + wa * vec3(1.5, 0.8, 1.5) * min(cellU, vec3(1300.0, 500.0, 1300.0)) / span3() * smoothstep(0.3, 1.4, pl.y);
   // Undersides: reading the cloud a little higher up under each pouch lets it sag there. Round
   // mammatus lobes under the anvil, long wind-combed rolls along the low base.
@@ -228,11 +327,14 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     float hi = smoothstep(uBase + 1.8, uBase + 3.4, pl.y);
     float ml = max(gLod - 3.0, 0.0);
     vec4 m = vec4(0.0);
-    if (hi < 1.0) m = textureLod(uDet, vec3(pl.x * 0.085 + pl.z * 0.05, 0.3, pl.z * 0.23 - pl.x * 0.06), ml);
-    if (hi > 0.0) m = mix(m, textureLod(uDet, vec3(pl.x * 0.29, 0.62, pl.z * 0.29), ml), hi);
+    vec2 mp = pl.xz;
+    if (aired) mp -= uAirShare > 0.5 ? gFromA.xz : gFromB.xz;
+    if (hi < 1.0) m = textureLod(uDet, vec3(mp.x * 0.085 + mp.y * 0.05, 0.3, mp.y * 0.23 - mp.x * 0.06), ml);
+    if (hi > 0.0) m = mix(m, textureLod(uDet, vec3(mp.x * 0.29, 0.62, mp.y * 0.29), ml), hi);
     float lobe = 1.0 - m.g;
     lobe = 1.0 - lobe * lobe * 1.6 + (m.b - 0.5) * 0.25;
-    float amp = mix(0.24, 0.62, hi) * uMamma * smoothstep(0.6, 1.4, pl.y) * (1.0 - smoothstep(12.0, 13.0, pl.y));
+    float amp = mix(0.24, 0.62, hi) * uMamma * smoothstep(0.6, 1.4, pl.y) * (1.0 - smoothstep(12.0, 13.0, pl.y))
+      * (aired ? mix(1.0 - smooth_, 1.0, hi) : 1.0);
     wuv.y += (lobe - 0.35) * amp / span3().y * uUnit;
   }
   vec4 t = pack(clamp(wuv, 0.0, 1.0), 0.0);
@@ -242,7 +344,26 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   float cloud = cloudOf(t);
   float rain = clamp(t.b * uFieldGain, 0.0, 1.0);
 
-  vec3 w = vec3(uTime * 0.06, 0.0, uTime * 0.02);
+  // Moisture of the sheet of air here, about -0.5..0.5.
+  float sheetM = 0.0;
+  // Without air history the pattern drifts by itself.
+  vec3 w = aired ? vec3(0.0) : vec3(uTime * 0.06, 0.0, uTime * 0.02);
+  if (aired && cloud > 0.0) {
+    // Liquid cloud ends where the simulated air stops being saturated, a line the grid gives to a
+    // small part of a cell. The inflow is never evenly moist: it lies in thin sheets. Each sheet
+    // keeps its moisture as it is lifted, so it turns to cloud a little sooner or later than the
+    // next, which draws the plates and grooves of a smooth updraft where the wind has bent them.
+    vec2 ed = mix(textureLod(uEdgePrev, wuv, 0.0).rg, textureLod(uEdge, wuv, 0.0).rg, clamp(uVolumeMix, 0.0, 1.6));
+    float start = pl.y - gLift;
+    vec3 go = uAirShare > 0.5 ? gFromA : gFromB;
+    vec3 sh = vec3((pl.x - go.x) * 0.03, start * 1.3, (pl.z - go.z) * 0.03);
+    vec4 sheets = textureLod(uDet, sh, max(gLod - 1.5, 0.0) + (fine ? gTight : 1.0));
+    sheetM = sheets.g * 0.6 + sheets.b * 0.4 - 0.5;
+    // Sheets squeezed thinner than the grid can follow would only comb the edge into teeth.
+    float moist = sheetM * mix(0.25, 1.1, smooth_) * (1.0 - 0.7 * smoothstep(0.8, 2.4, gTight));
+    float wet = clamp((2.0 * ed.x - 1.0 + moist) * 2.9, 0.0, 1.0);
+    cloud = max(wet * smoothstep(0.0, 0.03, t.r + t.g), clamp(t.g * uFieldGain, 0.0, 1.0));
+  }
 
   if (cloud > 0.004) {
     // Cirrus altitude: thin ice, fibres stretched along the wind.
@@ -260,14 +381,19 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     float silk = 0.0;
     if (bz > 0.0) {
       // Ragged fractus near rain-cooled air, a smooth laminar sheet elsewhere.
-      float rgn = textureLod(uDet, vec3(pl.x * 0.045 + 0.31, 0.2, pl.z * 0.045 + 0.57), 2.0).g;
-      rag = clamp(clamp(smoothstep(0.05, 0.45, rain) * 1.3 + smoothstep(0.43, 0.6, rgn), 0.0, 1.0)
-        + (uRag - 0.5) * 1.6, 0.0, 1.0);
+      float rgn = aired
+        ? 1.0 - smooth_
+        : smoothstep(0.43, 0.6, textureLod(uDet, vec3(pl.x * 0.045 + 0.31, 0.2, pl.z * 0.045 + 0.57), 2.0).g);
+      rag = clamp(clamp(smoothstep(0.05, 0.45, rain) * 1.3 + rgn, 0.0, 1.0) + (uRag - 0.5) * 1.6, 0.0, 1.0);
       silk = 1.0 - rag;
       // Detached scud below the base is never a smooth sheet.
       float lowS = 1.0 - smoothstep(uBase - 0.25, uBase - 0.05, pl.y);
       rag = mix(rag, 0.45, lowS);
       silk *= 1.0 - lowS;
+      if (aired) {
+        rag *= 1.0 - smooth_;
+        silk = 0.0;
+      }
       // Ragged: features stretched vertically into hanging tatters.
       ragY = mix(1.0, 0.5, rag * bz);
     }
@@ -280,7 +406,8 @@ void dens(vec3 p, bool fine, out float c, out float r) {
       if (lw <= 0.0) continue;
       float sx = k == 0 ? (high ? 0.5 : 1.0) : (high ? 0.15 : 0.5);
       vec3 q = vec3(pl.x * sx, uBase + (pl.y - uBase) * ragY, pl.z) + w;
-      vec4 d1 = textureLod(uDet, q * 0.31, max(gLod - 2.1, 0.0));
+      vec3 st = vec3(sx, 1.0, 1.0);
+      vec4 d1 = det(q, st, 0.31, 0.0, max(gLod - 2.1, 0.0));
       q += (d1.rgb - 0.5) * 0.55;
       float ek = 1.0 - (d1.g * 0.6 + d1.b * 0.28 + d1.a * 0.12);
       dn += lw * (0.75 + 0.6 * (d1.r - 0.5));
@@ -288,20 +415,20 @@ void dens(vec3 p, bool fine, out float c, out float r) {
         const vec4 OCT = vec4(0.0, 0.5, 0.3, 0.2);
         float e2 = 0.0;
         if (edge < 1.0) {
-          e2 = 1.0 - dot(textureLod(uDet, q * 1.35, gLod), OCT);
-          float e3 = 1.0 - dot(textureLod(uDet, (q + uSun * 0.04) * 1.35, gLod), OCT);
+          e2 = 1.0 - dot(det(q, st, 1.35, 0.0, gLod), OCT);
+          float e3 = 1.0 - dot(det(q + uSun * 0.04, st, 1.35, 0.0, gLod), OCT);
           gB += lw * (e3 - e2) * (1.0 - edge);
         }
         if (edge > 0.0) {
           // Outer shell: shredded fibres stretched along the wind and sheared with height.
-          float ew = 1.0 - dot(textureLod(uDet, vec3(q.x + 0.35 * q.y, q.y * 2.2, q.z * 1.4) * 1.35, gLod), OCT);
+          float ew = 1.0 - dot(det(vec3(q.x + 0.35 * q.y, q.y * 2.2, q.z * 1.4), vec3(sx, 2.2, 1.4), 1.35, 0.0, gLod), OCT);
           e2 = mix(e2, min(ew * 1.25 + 0.06, 1.0), edge);
         }
         ek = ek * 0.5 + e2 * 0.5;
         // Close to a cloud: one finer octave of cauliflower, gone before it could alias.
         float nearK = 1.0 - smoothstep(0.2, 1.8, gLod);
         if (nearK > 0.02) {
-          vec4 d4 = textureLod(uDet, q * 4.9 + 0.37, gLod + 1.6);
+          vec4 d4 = det(q, st, 4.9, 0.37, gLod + 1.6);
           ek += (0.52 - (d4.g * 0.5 + d4.b * 0.32 + d4.a * 0.18)) * 0.42 * nearK;
         }
       }
@@ -314,7 +441,12 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     // Ragged = heavy erosion, silky = barely any.
     e = mix(e, clamp(e * 1.45 + 0.18, 0.0, 1.0), rag * bz);
     e = mix(e, e * 0.48, silk * bz);
-    gE = e;
+    if (aired) {
+      e *= mix(1.0, 0.16, smooth_);
+      dn = mix(dn, 1.0, smooth_);
+    }
+    // Smooth cloud has no puffs to shade it: its light and dark come from the sheets.
+    gE = aired ? mix(e, clamp(0.62 - 1.1 * sheetM, 0.0, 1.0), smooth_) : e;
     c = clamp((cloud * dn - e * 0.62) / max(1.0 - e * 0.62, 1e-3), 0.0, 1.0);
     // Sharper, rounder puffs.
     c = mix(c, c * c * (3.0 - 2.0 * c), 0.8);
@@ -573,6 +705,7 @@ vec3 landAlbedo(vec2 q, float dist) {
 }
 
 /** Grass, tussocks and bare soil near the viewer, from metres down to blades; each scale fades before it aliases. */
+${DAMAGE_PATH_GLSL}
 vec3 nearGround(vec3 a, vec2 m, float dist, float slope) {
   float foot = dist * 2.0 * uTanHalfFov / uRes.y / sqrt(max(slope, 0.004));
   float k0 = 1.0 - smoothstep(4.0, 14.0, foot);
@@ -614,7 +747,7 @@ vec3 flashLightAt(vec3 p) {
   return fl;
 }
 
-${WALL_CLOUD_GLSL}`;
+${TORNADO_UNIFORMS_GLSL}`;
 
 export const tornadoFragmentShader = /* glsl */ `${shaftCommon}
 /** Light and see-through share. */
@@ -669,6 +802,16 @@ void main() {
     vec3 gpl = toLocal(gp);
     float tgU = tg / U;
     vec3 alb = nearGround(landAlbedo(gpl.xz, tgU), gp.xz, tg, -rd.y);
+    if (uPathN > 1) {
+      // Crops flattened and soil laid bare, in streaks and patches, worst along the middle.
+      float hurt = damageAt(gpl.xz);
+      if (hurt > 0.01) {
+        float patchy = 0.6 * nz(vec3(gp.xz * 0.018, 71.0)) + 0.4 * nz(vec3(gp.xz * 0.11, 72.0));
+        float bare = smoothstep(0.15, 0.6, hurt * (0.55 + 0.9 * patchy));
+        float grit = 0.85 + 0.3 * nz(vec3(gp.xz * 1.7, 73.0));
+        alb = mix(alb, vec3(0.135, 0.098, 0.066) * grit, 0.85 * bare);
+      }
+    }
     vec3 guv = (gp - uBoxMin) / span;
     float inB = step(abs(guv.x - 0.5), 0.496) * step(abs(guv.z - 0.5), 0.496);
     guv.xz = clamp(guv.xz, 0.004, 0.996);
@@ -891,8 +1034,7 @@ void main() {
       // Air light fades with distance so wide domains do not wash out.
       vec3 air = vec3(0.0);
       if (uSun.y > -0.1) air = airC * exp(-lightVol(uvp).x - t / U * 0.03) * vis(p.y);
-      float wall = uTorN > 0 ? torWall(toLocal(p)) * uDens : 0.0;
-      if (emp && wall <= 0.0 && dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.002) {
+      if (emp && dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.002) {
         // Empty block: skip ahead.
         col += T * air * (hop / U);
         tPrev = t;
@@ -910,11 +1052,11 @@ void main() {
         float m = 0.5 * (lo + hi);
         dens(full ? p : ro + rd * m, full, c, r);
         // Extinctions below are per storm unit.
-        sc = c * SC * uDens + wall;
+        sc = c * SC * uDens;
         sr = r * SR;
         ext = sc + sr;
         if (full) {
-          if (k > 0 || !(emp && wall <= 0.0 && ext > 0.12 && T > 0.85 && tPrev >= 0.0)) break;
+          if (k > 0 || !(emp && ext > 0.12 && T > 0.85 && tPrev >= 0.0)) break;
         } else {
           if (ext > 0.05) hi = m;
           else lo = m;
@@ -963,7 +1105,13 @@ void main() {
         // Puff cores catch light; crevices stay dark. Relief shading is strong on the puffy towers and
         // weak on the base, where a ribbed highlight reads as hammered metal instead of vapour.
         float rel = mix(0.2, 0.55, smoothstep(0.1, 1.5, hU - uBase));
-        vec3 Lcl = (Sv * Lc * v * pd + am * 1.5)
+        vec3 lit = Sv * Lc * v * pd + am * 1.5;
+        // Full sun on a smooth face is far brighter than the picture can hold. Ease it in below white,
+        // before the relief is put on, so the plates and folds of the updraft stay visible there.
+        float peak = dot(lit, vec3(0.25, 0.6, 0.15));
+        float over = max(peak - 0.55, 0.0);
+        lit *= (peak - over + over / (1.0 + over / 0.6)) / max(peak, 1e-4);
+        vec3 Lcl = lit
           * mix(vec3(1.0), vec3(0.88, 1.03, 0.86), G * smoothstep(0.4, 3.5, tau))
           * mix(1.12, 0.7, cre)
           * (1.0 + rel * clamp(bmp, -0.3, 0.3))

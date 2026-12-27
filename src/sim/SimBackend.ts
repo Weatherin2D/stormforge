@@ -78,6 +78,20 @@ export interface SimDiagnostics {
  * from the shell's perspective; a GPU backend may batch work internally and
  * synchronize before returning so the next readback sees a consistent state.
  */
+/** See airTraceWgsl.ts. Rows run as in the cloud volume: x east, y up, z south. */
+export interface AirPack {
+  /** Size of the two distance sets (nx east, nz up, ny south). */
+  nx: number;
+  ny: number;
+  nz: number;
+  /** Storm time it belongs to, s. */
+  time: number;
+  /** Distances travelled as half floats, four per cell: the first set, then the second. */
+  air: Uint16Array;
+  /** Distance from saturation, smoothness and rotation, at the size of the cloud volume. */
+  edge: Uint8Array;
+}
+
 export interface SimBackend {
   readonly kind: SolverKind;
   readonly grid: Grid3D;
@@ -126,6 +140,8 @@ export interface SimBackend {
   step(dt: number): void;
   respawnBubble(opts?: Partial<InitOptions>): void;
   packVolumeRGBA(out: Uint8Array): void;
+  /** Where the air came from and how near it is to forming cloud, for the 3D view. */
+  packAir?(): AirPack | null;
   /** MeteoLAB column map for cloud bases / mammatus (display nx×ny RGBA). */
   packMapProduct(id: MapProductId, out: Uint8Array): void;
   cloudRainStats(): { cloudMax: number; rainMax: number; cloudMass: number };

@@ -541,3 +541,25 @@
     display: none;
   }
 }
+
+.tornado-log {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.tornado-log li {
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+.tornado-log b {
+  display: block;
+  font-weight: 600;
+}
+.tornado-log__none b {
+  font-weight: 400;
+  opacity: 0.7;
+}

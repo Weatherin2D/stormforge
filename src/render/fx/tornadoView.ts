@@ -1,7 +1,10 @@
 /** The tornadoes the 3D view draws: eased between updates, with their wind and roar. */
 import { Vector4 } from "three";
-import { vortexWind, type TornadoState } from "../../sim/tornado";
-import { TORNADO_SLOTS } from "../shaft/tornadoShader";
+import { vortexWind, type TornadoState, type TornadoTrack } from "../../sim/tornado";
+import { PATH_SLOTS, TORNADO_SLOTS } from "../shaft/tornadoShader";
+
+/** How far the funnel reaches into the cloud, m: the ragged underside never leaves a gap. */
+const INTO_CLOUD = 200;
 
 interface Shown {
   id: number;
@@ -14,7 +17,13 @@ interface Shown {
   wind: number;
   spin: 1 | -1;
   dust: number;
-  wall: number;
+  /** Where the funnel ends inside the cloud, m above the ground. */
+  base: number;
+  /** Offset of the drawn cloud from the simulated top, m. */
+  hangX: number;
+  hangZ: number;
+  /** 0..1, down to nothing when there is no cloud over it. */
+  roofed: number;
   rope: number;
   /** How far the pattern has turned, radians. */
   turn: number;
@@ -44,6 +53,33 @@ export class TornadoView {
   readonly c = slots();
   readonly turn = new Float32Array(TORNADO_SLOTS);
   count = 0;
+  /** Damage on the ground for the shader, newest paths first: x, z, half width (m until scaled), strength. */
+  readonly path = Array.from({ length: PATH_SLOTS }, () => new Vector4());
+  pathCount = 0;
+
+  /**
+   * Paths on the ground, metres from the 3D area's south-west corner once `east` and `north`
+   * are taken off. The newest get the points; a long path is thinned out.
+   */
+  setPaths(tracks: TornadoTrack[], east: number, north: number, spanX: number, spanZ: number, unit: number): void {
+    let n = 0;
+    for (const track of [...tracks].reverse()) {
+      const pts = track.points;
+      if (pts.length < 2 || n > PATH_SLOTS - 4) continue;
+      const room = Math.min(PATH_SLOTS - n, n === 0 ? 24 : 12, pts.length);
+      for (let k = 0; k < room; k++) {
+        const p = pts[Math.round((k * (pts.length - 1)) / (room - 1))];
+        const half = Math.max(12, p.width / 2) / unit;
+        this.path[n++].set(
+          (p.x - east - spanX / 2) / unit,
+          (spanZ / 2 - (p.y - north)) / unit,
+          k === 0 ? -half : half,
+          clamp01((p.wind - 20) / 35),
+        );
+      }
+    }
+    this.pathCount = n;
+  }
 
   /** Latest positions. `west` and `south` are the map corner of the 3D area, m. */
   set(list: TornadoState[], west: number, south: number, spanX: number, spanZ: number): void {
@@ -69,7 +105,10 @@ export class TornadoView {
           wind: 0,
           spin: state.spin,
           dust: 0,
-          wall: 0,
+          base: 0,
+          hangX: 0,
+          hangZ: 0,
+          roofed: 0,
           rope: 0,
           turn: 0,
           target: t,
@@ -81,10 +120,11 @@ export class TornadoView {
   clear(): void {
     this.shown = [];
     this.count = 0;
+    this.pathCount = 0;
   }
 
-  /** Ease toward the latest state and fill the shader values. `base` is the drawn cloud base, m. */
-  update(dt: number, unit: number, base: number, camX: number, camZ: number): void {
+  /** Ease toward the latest state and fill the shader values. `roofAt` finds the drawn cloud near a world point. */
+  update(dt: number, unit: number, roofAt: (x: number, z: number) => { x: number; z: number; base: number } | null, camX: number, camZ: number): void {
     const near = 1 - Math.exp(-dt / 0.45);
     const slow = 1 - Math.exp(-dt / 1.4);
     for (const s of this.shown) {
@@ -99,7 +139,17 @@ export class TornadoView {
       const st = t?.state;
       s.wind += ((st?.wind ?? 0) - s.wind) * slow;
       s.dust += ((st?.onGround ? clamp01((st.wind - 24) / 45) : 0) - s.dust) * slow;
-      s.wall += ((st ? (st.stage === "dying" ? 0.35 : 1) : 0) - s.wall) * slow;
+      const roof = roofAt(s.topX, s.topZ);
+      s.roofed += ((roof ? 1 : 0) - s.roofed) * near;
+      if (roof) {
+        const first = s.base <= 0;
+        const ease = first ? 1 : slow;
+        s.hangX += (roof.x - s.topX - s.hangX) * ease;
+        s.hangZ += (roof.z - s.topZ - s.hangZ) * ease;
+        const end = roof.base + INTO_CLOUD;
+        // Quick when the cloud base rises, so that it never pulls away from the funnel.
+        s.base += (end - s.base) * (end > s.base ? Math.max(ease, near) : ease);
+      }
       s.rope += ((st?.stage === "dying" ? 1 : 0) - s.rope) * slow * 0.4;
       // A real core turns once in 10 to 20 seconds.
       s.turn = (s.turn + dt * Math.min(1.2, s.wind / Math.max(30, s.core))) % (200 * Math.PI);
@@ -111,11 +161,11 @@ export class TornadoView {
     const order = [...this.shown].sort(
       (p, q) => Math.hypot(p.x - camX, p.z - camZ) - Math.hypot(q.x - camX, q.z - camZ),
     );
-    for (const s of order.slice(0, TORNADO_SLOTS)) {
+    for (const s of order.filter((s) => s.base > 0 && s.roofed > 0.03).slice(0, TORNADO_SLOTS)) {
       const n = this.count++;
       this.a[n].set(s.x / unit, s.z / unit, Math.max(15, s.core) / unit, s.wind);
-      this.b[n].set(s.topX / unit, s.topZ / unit, base / unit, s.spin);
-      this.c[n].set(s.dust, s.wall, s.rope, (s.id * 2.399) % 6.283);
+      this.b[n].set((s.topX + s.hangX) / unit, (s.topZ + s.hangZ) / unit, s.base / unit, s.spin);
+      this.c[n].set(s.dust * s.roofed, s.roofed, s.rope, (s.id * 2.399) % 6.283);
       this.turn[n] = s.turn;
     }
   }

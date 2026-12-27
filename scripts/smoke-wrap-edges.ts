@@ -216,6 +216,7 @@ if (wanted("tornado")) {
     for (let k = 0; k < NZ; k++) {
       for (let j = 0; j < n; j++) {
         for (let i = 0; i <= n; i++) f.u[g.uIdx(i, j, k)] = 10 - near(j + 0.5) * spin(near(i - cx), near(j + 0.5));
+        for (let i = 0; i < n; i++) f.qc[g.idx(i, j, k)] = k > 1 && k < 24 && near(i + 0.5 - cx) ** 2 + near(j + 0.5) ** 2 < 9 ? 0.002 : 0;
         for (let i = 0; i < n; i++) f.w[g.wIdx(i, j, k)] = k && k < 28 ? 30 * Math.exp(-(near(i + 0.5 - cx) ** 2 + near(j + 0.5) ** 2) / 8) : 0;
       }
       for (let j = 0; j <= n; j++) {

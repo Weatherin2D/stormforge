@@ -1,8 +1,9 @@
 /**
- * Funnels, debris and wall clouds. A tornado is far narrower than one step of
+ * Funnels and debris. A tornado is far narrower than one step of
  * the cloud march, so it is marched in a pass of its own with fine steps. The
  * cloud march then lays that picture in at the tornado's distance, so rain and
- * cloud in front hide it. The wall cloud is wide enough for the cloud march.
+ * cloud in front hide it. The lowered cloud it hangs from is part of the
+ * simulated cloud.
  *
  * Both parts use the noise, light volume and colours of shaftShader.ts. Lengths
  * are storm units in the frame of toLocal().
@@ -10,15 +11,41 @@
 
 /** Most tornadoes drawn at once. */
 export const TORNADO_SLOTS = 3;
+/** Points of the damage paths the ground shader gets. */
+export const PATH_SLOTS = 40;
 
-/** For the cloud march: the wall cloud of the nearest tornado. */
-export const WALL_CLOUD_GLSL = /* glsl */ `
+/** For the ground: what a tornado has done to it. */
+export const DAMAGE_PATH_GLSL = /* glsl */ `
+/** Damage paths: x, z, half width (storm units), strength 0..1. Half width below 0 starts a new path. */
+uniform vec4 uPath[${PATH_SLOTS}];
+uniform int uPathN;
+
+/** How torn up the ground is at a point (storm units), 0..1. */
+float damageAt(vec2 p) {
+  float best = 0.0;
+  for (int i = 1; i < ${PATH_SLOTS}; i++) {
+    if (i >= uPathN) break;
+    vec4 b = uPath[i];
+    if (b.z < 0.0) continue;
+    vec4 a = uPath[i - 1];
+    vec2 ab = b.xy - a.xy;
+    float h = clamp(dot(p - a.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+    float wide = max(mix(abs(a.z), b.z, h), 0.004);
+    float d = length(p - a.xy - ab * h) / wide;
+    if (d < 1.3) best = max(best, (1.0 - smoothstep(0.35, 1.3, d)) * mix(a.w, b.w, h));
+  }
+  return best;
+}
+`;
+
+/** What both the cloud march and the tornado pass need to know. */
+export const TORNADO_UNIFORMS_GLSL = /* glsl */ `
 uniform int uTorN;
 /** Ground x, ground z, core radius, wind (m/s). */
 uniform vec4 uTorA[${TORNADO_SLOTS}];
 /** Top x, top z, cloud base height, spin (+1 anticlockwise from above). */
 uniform vec4 uTorB[${TORNADO_SLOTS}];
-/** Dust 0..1, wall cloud 0..1, rope 0..1, seed. */
+/** Dust 0..1, share of its density (0 without cloud above), rope 0..1, seed. */
 uniform vec4 uTorC[${TORNADO_SLOTS}];
 /** How far the cloud pattern has turned, radians. */
 uniform float uTorTurn[${TORNADO_SLOTS}];
@@ -30,22 +57,6 @@ vec2 torSpin(vec2 q, float angle) {
   return vec2(c * q.x - s * q.y, s * q.x + c * q.y);
 }
 
-/** Extinction of the lowered, slowly turning cloud around the nearest funnel. */
-float torWall(vec3 p) {
-  vec4 b = uTorB[0];
-  vec4 c = uTorC[0];
-  vec2 q = p.xz - b.xy;
-  float r = length(q);
-  if (uTorN < 1 || r > 1.9 || abs(p.y - b.z) > 0.65) return 0.0;
-  vec2 s = torSpin(q, b.w * uTorTurn[0] * 0.08);
-  float n = textureLod(uDet, vec3(s.x * 0.36, p.y * 0.5 + c.w, s.y * 0.36), max(gLod - 2.0, 0.0)).g;
-  float f = textureLod(uDet, vec3(s.x * 1.1, p.y * 1.3 + c.w, s.y * 1.1), gLod).b;
-  float e = r / (1.05 + 0.7 * n);
-  // Lowest around the funnel, rising back to the base at the rim.
-  float low = b.z - 0.36 * c.y * (1.0 - smoothstep(0.15, 1.0, e)) - 0.22 * (f - 0.5);
-  return smoothstep(low - 0.04, low + 0.12, p.y) * (1.0 - smoothstep(0.6, 1.0, e))
-    * (1.0 - smoothstep(b.z + 0.2, b.z + 0.6, p.y)) * c.y * 7.0;
-}
 `;
 
 /** For the tornado pass: funnels and dust. Writes light and see-through share, then distance (m). */
@@ -104,6 +115,8 @@ vec2 torDens(int i, vec3 p, vec2 q, float lod) {
       * (1.0 - smoothstep(0.2, 1.0, h + 0.7 * (0.5 - rough)));
     res.y += d * c.x * min(2.6 / max(bowl, 0.03), 40.0) * (0.3 + 1.3 * rough);
   }
+  // Inside the cloud it blends in instead of ending in a flat lid.
+  res.x *= c.y * (1.0 - smoothstep(0.84, 1.0, p.y / uTorB[i].z));
   return res;
 }
 

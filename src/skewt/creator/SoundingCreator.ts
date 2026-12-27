@@ -126,6 +126,18 @@ export class SoundingCreator {
     this.update(false, true);
   }
 
+  /**
+   * Which way storms turn here. A built-in sounding is mirrored to match, so its
+   * storms rotate clockwise in the south; one the user made or loaded is kept.
+   */
+  setHemisphere(hemi: Hemisphere): void {
+    if (hemi === this.hemi) return;
+    this.hemi = hemi;
+    this.hemSelect.value = hemi;
+    if (this.dirty) this.update(false, true);
+    else this.loadSelectedPreset();
+  }
+
   setZTop(zTop: number): void {
     this.zTop = zTop;
     // Creator is pressure-based; zTop is stored for callers that care.

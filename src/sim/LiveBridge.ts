@@ -10,7 +10,9 @@ import type { OverlayField } from "../render/fields";
 import type { ColumnProbe, SectionImage, SectionRequest, ProbeRequest } from "./inspect";
 import { FrameStore } from "./FrameStore";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
+import type { RainPatches } from "./rainWrap";
 import type { TornadoReport } from "./tornado";
+import type { AirPack } from "./SimBackend";
 
 export interface LiveState {
   type: "state";
@@ -26,6 +28,8 @@ export interface LiveState {
   dThSfc: number;
   strikes: LightningStrike[];
   volume: Uint8Array | null;
+  /** Where the air of the volume came from, from the graphics-card solver. */
+  air: AirPack | null;
   map: Uint8Array | null;
   mapId: MapProductId | null;
   winds: SurfaceWindSample[] | null;
@@ -40,6 +44,8 @@ export interface LiveState {
   fieldMode: OverlayField | null;
   /** Tornadoes now, and the paths they have left. */
   tornadoes: TornadoReport;
+  /** Rain on fine cells round the tornadoes, sent with a volume. */
+  rainWrap: RainPatches | null;
   /** Largest hailstone (mm) of every column of the 3D area, south row first. */
   hail: { nx: number; ny: number; mm: Float32Array } | null;
   /**
@@ -88,6 +94,8 @@ export class LiveBridge {
   onLightning: ((strikes: LightningStrike[]) => void) | null = null;
   /** Latest storm columns that can flash between sim updates. */
   onLightningMap: ((candidates: LightningCandidate[]) => void) | null = null;
+  /** A tornado was asked for, but no cloud is low enough to hang it from. */
+  onTornadoRefused: (() => void) | null = null;
   /** Last reported backend from the worker. */
   solverKind: "cpu" | "gpu" | null = null;
   onSolverKind: ((
@@ -122,6 +130,10 @@ export class LiveBridge {
       if (data?.type === "solver" && (data.kind === "cpu" || data.kind === "gpu")) {
         this.solverKind = data.kind;
         this.onSolverKind?.(data.kind, data.volumeCaps);
+        return;
+      }
+      if (data?.type === "tornadoRefused") {
+        this.onTornadoRefused?.();
         return;
       }
       if (data?.type === "ltg") {
@@ -237,8 +249,8 @@ export class LiveBridge {
   }
 
   /** Drop a tornado with this wind (m/s) under the strongest updraft. */
-  tornado(wind: number): void {
-    this.worker.postMessage({ type: "tornado", wind });
+  tornado(wind: number, spin?: 1 | -1): void {
+    this.worker.postMessage({ type: "tornado", wind, spin });
   }
 
   bubble(strength: number): void {
