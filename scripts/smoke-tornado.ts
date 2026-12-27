@@ -4,6 +4,8 @@
  *  - A rotating storm with a swirl of inflow at the ground makes one tornado
  *    that turns the right way, moves with the storm and leaves a path.
  *  - It dies when its inflow is cut off.
+ *  - It always hangs from low cloud, even when the cloud is off to one side, and
+ *    it dies when that cloud is gone.
  *  - No tornado without the swirl, without rotation aloft, or with a high base.
  *  - Hail grows with the updraft: well past 5 cm in a violent storm, small in a
  *    weak one, and never past the limit in the settings.
@@ -12,7 +14,8 @@ import { Grid3D } from "../src/sim/Grid3D";
 import { createFields, type SimFields } from "../src/sim/InitFromSounding";
 import { setAdvanced } from "../src/sim/AdvancedSettings";
 import { largestHail } from "../src/sim/hailSize";
-import { TornadoSystem, efClass, updraftHelicity, vortexWind } from "../src/sim/tornado";
+import { MAX_ROOF, cloudRoof } from "../src/sim/cloudRoof";
+import { TornadoSystem, efClass, lowClouds, updraftHelicity, vortexWind } from "../src/sim/tornado";
 
 let failed = 0;
 function check(ok: boolean, text: string): void {
@@ -100,6 +103,15 @@ const classic: Storm = { x: 15000, y: 20000, w: 45, low: 7, mid: 12, base: 900 }
   const path = tracks[0]?.points ?? [];
   const run = path.length ? path[path.length - 1].x - path[0].x : 0;
   check(run > 1000, `it leaves a path (${run.toFixed(0)} m)`);
+  let kink = 0;
+  for (let n = 2; n < path.length; n++) {
+    const a = Math.atan2(path[n - 1].y - path[n - 2].y, path[n - 1].x - path[n - 2].x);
+    const b = Math.atan2(path[n].y - path[n - 1].y, path[n].x - path[n - 1].x);
+    kink = Math.max(kink, Math.abs(Math.atan2(Math.sin(b - a), Math.cos(b - a))));
+  }
+  check(path.length > 5 && kink < 0.6, `the path has no sharp corners (${((kink * 180) / Math.PI).toFixed(0)} degrees at most)`);
+  check(!!tracks[0] && Math.abs(tracks[0].length - run) < 0.2 * run && tracks[0].maxWidth >= (s?.width ?? 0) * 0.99 && tracks[0].onGround,
+    "its length, width and state are kept with the path");
 
   // Cold outflow under the same updraft: no more warm inflow.
   const at = classic.x + move * 1500 * 0.5;
@@ -110,12 +122,23 @@ const classic: Storm = { x: 15000, y: 20000, w: 45, low: 7, mid: 12, base: 900 }
   }
   check(gone > 120 && gone < 1500, `it ropes out once its inflow is cut off (${gone} s)`);
   check(tor.report().tracks.length === 1, "its path stays on the map");
+  check(!tor.report().tracks[0].onGround && tor.report().tracks[0].points.at(-1)?.width === 0, "and is closed where it lifted");
 }
 
 {
   const tor = new TornadoSystem();
   for (let t = 0; t <= 1500; t += 20) tor.observe(grid, storm({ ...classic, low: -7, mid: -12 }), t);
   check(tor.report().active[0]?.spin === -1, "a storm that turns clockwise makes a clockwise tornado");
+  const turned = (s: Storm, usual: 1 | -1, spin?: 1 | -1) => {
+    const t = new TornadoSystem();
+    const f = storm(s);
+    t.force(grid, f, 60, undefined, usual, spin);
+    t.advance(300);
+    return t.report().active[0]?.spin;
+  };
+  check(turned({ ...classic, mid: -12 }, 1) === -1, "a test tornado turns with a clockwise storm");
+  check(turned({ ...classic, mid: 0 }, -1) === -1, "and as usual for the hemisphere when the storm does not turn");
+  check(turned({ ...classic, mid: -12 }, -1, 1) === 1, "or the way the user picks");
 }
 
 for (const [text, s] of [
@@ -127,6 +150,79 @@ for (const [text, s] of [
   const tor = new TornadoSystem();
   for (let t = 0; t <= 1500; t += 20) tor.observe(grid, storm(s), t);
   check(tor.report().tracks.length === 0, `no tornado ${text}`);
+}
+
+{
+  /** Keep only cloud between two distances east of the storm. */
+  const cloudFrom = (f: SimFields, east: number, to = 9000): SimFields => {
+    for (let k = 0; k < grid.nz; k++) {
+      for (let j = 0; j < grid.ny; j++) {
+        for (let i = 0; i < grid.nx; i++) {
+          const off = (i + 0.5) * grid.dx - classic.x;
+          if (off < east || off > to) f.qc[grid.idx(i, j, k)] = 0;
+          else if ((k + 0.5) * grid.dz > classic.base && Math.abs((j + 0.5) * grid.dy - classic.y) < 4000) f.qc[grid.idx(i, j, k)] = 0.002;
+        }
+      }
+    }
+    return f;
+  };
+  /** How far the top is from cloud over the vortex, and how far it leans, m. */
+  const hangs = (tor: TornadoSystem, f: SimFields): { gap: number; lean: number; base: number } => {
+    const s = tor.report().active[0];
+    if (!s) return { gap: NaN, lean: NaN, base: NaN };
+    const m = lowClouds(grid, f);
+    let gap = Infinity;
+    for (let c = 0; c < m.nx * m.ny; c++) {
+      if (m.base[c] < 0 || m.base[c] > MAX_ROOF) continue;
+      const x = Math.max(0, Math.abs(((c % m.nx) + 0.5) * m.dx - s.topX) - m.dx / 2);
+      const y = Math.max(0, Math.abs((Math.floor(c / m.nx) + 0.5) * m.dy - s.topY) - m.dy / 2);
+      gap = Math.min(gap, Math.hypot(x, y));
+    }
+    return { gap, lean: Math.hypot(s.topX - s.x, s.topY - s.y), base: s.base };
+  };
+  const tor = new TornadoSystem();
+  const aside = cloudFrom(storm(classic), 2000);
+  let worst = 0;
+  let seen = 0;
+  let lean = 0;
+  for (let t = 0; t <= 1500; t += 20) {
+    tor.observe(grid, aside, t);
+    if (!tor.report().active.length) continue;
+    const h = hangs(tor, aside);
+    seen++;
+    worst = Math.max(worst, h.gap);
+    lean = Math.max(lean, h.lean / h.base);
+  }
+  check(seen > 20 && worst < 1, `with the cloud 2 km to the side, its top is always in that cloud (${worst.toFixed(0)} m off)`);
+  check(lean < 1, `and it stands close under it (leans ${lean.toFixed(2)} of its height at most)`);
+
+  const bare = storm(classic);
+  bare.qc.fill(0);
+  let gone = -1;
+  for (let t = 1520; t <= 3000 && gone < 0; t += 20) {
+    tor.observe(grid, bare, t);
+    if (!tor.report().active.length) gone = t - 1500;
+  }
+  check(gone > 0 && gone < 900, `it dies when its cloud is gone (${gone} s)`);
+
+  const clear = new TornadoSystem();
+  check(!clear.force(grid, bare, 60) && !clear.report().active.length, "a test tornado is refused under a clear sky");
+  const test = new TornadoSystem();
+  const made = test.force(grid, aside, 60);
+  let off = 0;
+  for (let t = 0; t <= 600; t += 20) {
+    const f = cloudFrom(storm(classic), 2000 + 4 * t);
+    test.observe(grid, f, t);
+    if (t > 100) off = Math.max(off, hangs(test, f).gap || 0);
+  }
+  check(made && test.report().active.length === 1 && off < 700, `and follows a cloud that moves away (${off.toFixed(0)} m behind)`);
+
+  const base = new Float32Array(400).fill(-1);
+  base[19 + 20 * 10] = 900;
+  const map = { nx: 20, ny: 20, dx: 500, dy: 500, base };
+  const round = cloudRoof({ ...map, wrap: true }, 100, 5250);
+  check(!!round && round.x < 0 && round.x > -500, "on a wrapped map it finds cloud across the edge");
+  check(cloudRoof(map, 100, 5250) === null, "but not on a map with real edges");
 }
 
 {

@@ -38,6 +38,8 @@
     "smoke-supercell-env": "tsx scripts/smoke-supercell-env.ts",
     "smoke-marine-layer": "tsx scripts/smoke-marine-layer.ts",
     "smoke-tornado": "tsx scripts/smoke-tornado.ts",
+    "smoke-rain-wrap": "tsx scripts/smoke-rain-wrap.ts",
+    "smoke-air-trace": "tsx scripts/smoke-air-trace.ts",
     "smoke-map-products": "tsx scripts/smoke-map-products.ts",
     "smoke-map-legends": "tsx scripts/smoke-map-legends.ts",
     "smoke-inspect": "tsx scripts/smoke-inspect.ts",
@@ -50,6 +52,7 @@
     "smoke-sea-breeze": "tsx scripts/smoke-sea-breeze.ts",
     "smoke-highs-lows": "tsx scripts/smoke-highs-lows.ts",
     "smoke-webgpu-surface": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-surface",
+    "smoke-webgpu-air": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-air",
     "preview": "vite preview",
     "smoke-dynamics-diagnostics": "tsx scripts/smoke-dynamics-diagnostics.ts"
   },

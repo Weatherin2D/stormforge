@@ -1,6 +1,6 @@
 import { Grid3D, volumeDisplaySize, setVolumeDisplayCaps } from "./Grid3D";
 import { FluidSolver, type LightningStrike } from "./FluidSolver";
-import type { HydrostaticMode, SimBackend } from "./SimBackend";
+import type { AirPack, HydrostaticMode, SimBackend } from "./SimBackend";
 import { SoundingLevel } from "./thermo";
 import { InitOptions } from "./InitFromSounding";
 import { RadiationOptions } from "./SurfaceRadiation";
@@ -34,6 +34,7 @@ import { HybridNestBackend } from "./HybridNestBackend";
 import { runBatch } from "./BatchRunner";
 import { setAdvanced, setToggles } from "./AdvancedSettings";
 import { largestHail } from "./hailSize";
+import { RainWrap } from "./rainWrap";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
 
 /** Live physics: WebGPU on flat storm-scale, else CPU FluidSolver. */
@@ -137,6 +138,7 @@ function asLive(s: LiveSolver): {
 }
 
 const tornadoes = new TornadoSystem();
+const rainWrap = new RainWrap();
 /** The field copy and storm time the tornadoes were last checked against. */
 let watchedSync = -1;
 let watchedTime = -Infinity;
@@ -144,6 +146,7 @@ let hail: { nx: number; ny: number; mm: Float32Array } | null = null;
 
 function clearStormWatch(): void {
   tornadoes.clear(solver?.time ?? 0);
+  rainWrap.clear();
   watchedSync = -1;
   watchedTime = -Infinity;
   hail = null;
@@ -177,11 +180,13 @@ function watchStorms(wantHail: boolean): void {
     x: solver.grid.xExtent,
     y: solver.grid.yExtent,
   });
+  rainWrap.observe(grid, fields, shownFrame(solver));
   if (wantHail) hail = { nx: grid.nx, ny: grid.ny, mm: largestHail(grid, fields, spin) };
 }
 
 function publish(extra: {
   volume: Uint8Array | null;
+  air?: AirPack | null;
   map: Uint8Array | null;
   mapId: MapProductId | null;
   winds: SurfaceWindSample[] | null;
@@ -206,6 +211,7 @@ function publish(extra: {
   const stats = cachedStats;
   const transfers: Transferable[] = [];
   if (extra.volume) transfers.push(extra.volume.buffer);
+  if (extra.air) transfers.push(extra.air.air.buffer, extra.air.edge.buffer);
   if (extra.map) transfers.push(extra.map.buffer);
   if (extra.swath) transfers.push(extra.swath.buffer);
   if (extra.coldPool) transfers.push(extra.coldPool.buffer);
@@ -215,6 +221,10 @@ function publish(extra: {
   if (extra.section) transfers.push(extra.section.rgba.buffer);
   const fo = solver.frameOffset();
   tornadoes.advance(solver.time);
+  const twisters = tornadoes.report();
+  rainWrap.advance(solver.time, twisters.active);
+  const wrapped = extra.volume ? rainWrap.pack() : null;
+  if (wrapped) transfers.push(wrapped.rain.buffer);
   const payload = {
     type: "state" as const,
     time: solver.time,
@@ -229,6 +239,7 @@ function publish(extra: {
     dThSfc: surfaceDth(solver),
     strikes: extra.strikes,
     volume: extra.volume,
+    air: extra.air ?? null,
     map: extra.map,
     mapId: extra.mapId,
     winds: extra.winds,
@@ -237,7 +248,8 @@ function publish(extra: {
     coldPool: extra.coldPool ?? null,
     field: extra.field ?? null,
     fieldMode: extra.fieldMode ?? null,
-    tornadoes: tornadoes.report(),
+    tornadoes: twisters,
+    rainWrap: wrapped,
     hail: extra.volume ? hail : null,
     ground: extra.ground ?? null,
     frameEast: fo.east,
@@ -434,7 +446,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       }
     | { type: "reset"; sounding: SoundingLevel[]; opts: InitOptions }
     | { type: "bubble"; strength: number }
-    | { type: "tornado"; wind: number }
+    | { type: "tornado"; wind: number; spin?: 1 | -1 }
     | { type: "stormSettings"; tornadoStrength: number; hailLimitCm: number; enableTornadoes: boolean }
     | { type: "radiation"; radiation: Partial<RadiationOptions> }
     | { type: "clock"; paused: boolean }
@@ -523,7 +535,15 @@ async function handleMessage(msg: unknown): Promise<void> {
     const live = asLive(solver);
     live.prepareView();
     tornadoes.advance(solver.time);
-    tornadoes.force(solver.displayGrid, live.displayFields, data.wind, shownFrame(solver));
+    const made = tornadoes.force(
+      solver.displayGrid,
+      live.displayFields,
+      data.wind,
+      shownFrame(solver),
+      getActiveSynoptic().latitudeDeg < 0 ? -1 : 1,
+      data.spin,
+    );
+    if (!made) (self as unknown as { postMessage(message: unknown): void }).postMessage({ type: "tornadoRefused" });
     return;
   }
   if (data.type === "radiation") {
@@ -668,10 +688,14 @@ async function handleMessage(msg: unknown): Promise<void> {
     const mapped = live.viewGrid;
     const mappedFields = live.viewFields;
     let volume: Uint8Array | null = null;
+    let air: AirPack | null = null;
     if (data.wantVolume) {
       const d = volumeDisplaySize(shown.nx, shown.ny, shown.nz);
       volume = new Uint8Array(d.nx * d.ny * d.nz * 4);
       solver.packVolumeRGBA(volume);
+      const p = solver.packAir?.();
+      // Copies: what is sent away can no longer be read here.
+      if (p) air = { ...p, air: p.air.slice(), edge: p.edge.slice() };
     }
     let map: Uint8Array | null = null;
     if (data.map) {
@@ -726,6 +750,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       : null;
     publish({
       volume,
+      air,
       map,
       mapId: data.map,
       winds,

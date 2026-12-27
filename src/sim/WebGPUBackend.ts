@@ -110,6 +110,17 @@ import {
   surfaceEnergyWgsl,
 } from "./surfaceEnergyWgsl";
 import { setupNeedsCpu, type SurfaceSpec } from "./surface";
+import {
+  EDGE_DRY,
+  EDGE_WET,
+  airTraceWgsl,
+  packEdgeWgsl,
+  packTraceWgsl,
+  traceShare,
+  traceSteps,
+  traceStride,
+} from "./airTraceWgsl";
+import type { AirPack } from "./SimBackend";
 
 const TILE_X = 16;
 const TILE_Y = 16;
@@ -117,7 +128,8 @@ const G = 9.81;
 
 /** Uniform block: 32 f32s = 128 bytes (16-aligned). */
 const UNIFORM_COUNT = 48;
-const COPY_TILE = 64;
+/** Cells per group in the one-dimensional kernels: a card runs at most 65535 groups. */
+const COPY_TILE = 256;
 
 // ── WGSL kernels ──────────────────────────────────────────────────────────
 
@@ -470,7 +482,7 @@ ${paramsDecl}
 @group(1) @binding(0) var<storage, read> src: array<f32>;
 @group(1) @binding(1) var<storage, read_write> dst: array<f32>;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let idx = i32(id.x);
   let n = i32(arrayLength(&src));
@@ -650,6 +662,19 @@ const KERNELS: Record<string, KernelSpec> = {
   prolongAdd: { wgsl: prolongAddWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: false },
   ]},
+  airTrace: { wgsl: airTraceWgsl, entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: true },
+    { binding: 5, readonly: false }, { binding: 6, readonly: false },
+  ]},
+  packTrace: { wgsl: packTraceWgsl, entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: false },
+  ]},
+  packEdge: { wgsl: packEdgeWgsl, entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
+    { binding: 6, readonly: false },
+  ]},
   residual: { wgsl: residualWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: false },
@@ -748,6 +773,9 @@ export class WebGPUBackend implements SimBackend {
     coarseP: GPUBuffer; coarsePNext: GPUBuffer; coarseRhs: GPUBuffer;
     resid: GPUBuffer; coarseZero: GPUBuffer;
     surfReadback: GPUBuffer;
+    traceA: GPUBuffer; traceB: GPUBuffer; traceANext: GPUBuffer; traceBNext: GPUBuffer;
+    traceUniforms: GPUBuffer; airBuf: GPUBuffer; edgeBuf: GPUBuffer;
+    airReadback: GPUBuffer; edgeReadback: GPUBuffer;
   } | null = null;
   private readback: {
     theta: GPUBuffer; qv: GPUBuffer; qc: GPUBuffer; qr: GPUBuffer; p: GPUBuffer;
@@ -778,6 +806,10 @@ export class WebGPUBackend implements SimBackend {
   private packUnifLayout: GPUBindGroupLayout | null = null;
   private microUnifBG: GPUBindGroup | null = null;
   private surfUnifBG: GPUBindGroup | null = null;
+  private traceUnifBG: GPUBindGroup | null = null;
+  /** Which of the two buffer pairs holds the newest distances. */
+  private traceFlip = false;
+  private airCache: AirPack | null = null;
   private coarseNx = 1;
   private coarseNy = 1;
   private lastSurfaceDth = 0;
@@ -903,6 +935,8 @@ export class WebGPUBackend implements SimBackend {
     const theta = mk(g.n, "theta");
     if (!theta) return null;
     const edgeCount = 2 * g.ny * g.nz + 2 * g.nx * g.nz;
+    const stride = traceStride(g.nx, g.ny);
+    const airCells = Math.floor(g.nx / stride) * Math.floor(g.ny / stride) * g.nz;
     return {
       theta, qv: mk(g.n, "qv")!, qc: mk(g.n, "qc")!, qr: mk(g.n, "qr")!, p: mk(g.n, "p")!,
       qi: mk(g.n, "qi")!, qs: mk(g.n, "qs")!, qg: mk(g.n, "qg")!, qh: mk(g.n, "qh")!, ni: mk(g.n, "ni")!,
@@ -945,6 +979,15 @@ export class WebGPUBackend implements SimBackend {
       surfReadback: d.createReadbackBuffer(this.byteLen(colCount)),
       ground: mk(colCount * GROUND_FLOATS, "ground")!,
       surfUniforms: d.createBuffer(this.byteLen(UNIFORM_COUNT), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+      traceA: mk(g.n * 4, "traceA")!,
+      traceB: mk(g.n * 4, "traceB")!,
+      traceANext: mk(g.n * 4, "traceANext")!,
+      traceBNext: mk(g.n * 4, "traceBNext")!,
+      traceUniforms: d.createBuffer(this.byteLen(UNIFORM_COUNT), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+      airBuf: mk(airCells * 4, "air")!,
+      edgeBuf: mk(packCount, "edge")!,
+      airReadback: d.createReadbackBuffer(this.byteLen(airCells * 4)),
+      edgeReadback: d.createReadbackBuffer(this.byteLen(packCount)),
     };
   }
 
@@ -1323,6 +1366,12 @@ export class WebGPUBackend implements SimBackend {
       layout: this.unifLayout!,
       entries: [{ binding: 0, resource: { buffer: b.surfUniforms, offset: 0, size: this.byteLen(UNIFORM_COUNT) } }],
     });
+    this.traceUnifBG = d.device.createBindGroup({
+      layout: this.unifLayout!,
+      entries: [{ binding: 0, resource: { buffer: b.traceUniforms, offset: 0, size: this.byteLen(UNIFORM_COUNT) } }],
+    });
+    this.traceFlip = false;
+    this.airCache = null;
     this.packDirty = true;
     this.packCache = null;
     this.mapCache = null;
@@ -1351,9 +1400,55 @@ export class WebGPUBackend implements SimBackend {
     if (this.b) {
       this.uploadFields(this.fields, this.grid, this.b);
       this.uploadBalancedEnvironment();
+      this.clearTrace();
       this.gpuStepped = false;
       this.packDirty = true;
     }
+  }
+
+  private clearTrace(): void {
+    const { b } = this;
+    if (!b) return;
+    const enc = this.dev().device.createCommandEncoder();
+    for (const buf of [b.traceA, b.traceB, b.traceANext, b.traceBNext]) enc.clearBuffer(buf);
+    this.dev().queue.submit([enc.finish()]);
+  }
+
+  private setTraceUniforms(g: Grid3D, dt: number, resetA = false, resetB = false): void {
+    const disp = volumeDisplaySize(g.nx, g.ny, g.nz);
+    this.writeBuffer(this.b!.traceUniforms, new Float32Array([
+      g.nx, g.ny, g.nz, dt,
+      g.dx, g.dy, g.dz, traceStride(g.nx, g.ny),
+      resetA ? 1 : 0, resetB ? 1 : 0, EDGE_DRY, EDGE_WET,
+      disp.nx, disp.ny, disp.nz, traceShare(this.time),
+      g.wrap ? 1 : 0, 0, 0, 0,
+    ]));
+  }
+
+  /** Carry the distances the air has travelled over the stretch just simulated. */
+  private traceAir(from: number, elapsed: number): void {
+    const b = this.b!;
+    const g = this.grid;
+    const d = this.dev();
+    for (const t of traceSteps(from, elapsed)) {
+      this.setTraceUniforms(g, t.dt, t.resetA, t.resetB);
+      const enc = d.device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(this.pipe.get("airTrace")!);
+      pass.setBindGroup(0, this.traceUnifBG!);
+      pass.setBindGroup(1, this.traceFlip
+        ? this.cachedBG("airTrace:1", "airTrace", [b.u, b.v, b.w, b.traceANext, b.traceBNext, b.traceA, b.traceB])
+        : this.cachedBG("airTrace:0", "airTrace", [b.u, b.v, b.w, b.traceA, b.traceB, b.traceANext, b.traceBNext]));
+      pass.dispatchWorkgroups(Math.ceil(g.nx / 8), Math.ceil(g.ny / 8), Math.ceil(g.nz / 4));
+      pass.end();
+      d.queue.submit([enc.finish()]);
+      this.traceFlip = !this.traceFlip;
+    }
+  }
+
+  /** Air history and cloud edge that go with the newest cloud volume. */
+  packAir(): AirPack | null {
+    return this.airCache;
   }
 
   private startUpstream(): void {
@@ -1878,6 +1973,7 @@ export class WebGPUBackend implements SimBackend {
       dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
     }
     flushPass();
+    this.traceAir(this.time, h * sub);
 
     // Waits for the step to finish, and measures the winds the next one needs, in
     // one round trip: each trip queues behind a drawn frame.
@@ -1973,6 +2069,24 @@ export class WebGPUBackend implements SimBackend {
     const packCount = disp.nx * disp.ny * disp.nz;
     pass.dispatchWorkgroups(Math.max(1, Math.ceil(packCount / COPY_TILE)), 1, 1);
 
+    this.setTraceUniforms(g, 0);
+    const line = (key: string, unif: GPUBindGroup, tag: string, bufs: GPUBuffer[], count: number) => {
+      pass.setPipeline(this.pipe.get(key)!);
+      pass.setBindGroup(0, unif);
+      pass.setBindGroup(1, this.cachedBG(tag, key, bufs));
+      pass.dispatchWorkgroups(Math.max(1, Math.ceil(count / COPY_TILE)), 1, 1);
+    };
+    line("packWarm", this.unifBG!, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack], g.n);
+    line("packCold", this.unifBG!, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack], g.n);
+    const stride = traceStride(g.nx, g.ny);
+    const airNx = Math.floor(g.nx / stride);
+    const airNy = Math.floor(g.ny / stride);
+    const airCells = airNx * airNy * g.nz;
+    line("packTrace", this.traceUnifBG!, `packTrace:${this.traceFlip}`,
+      this.traceFlip ? [b.traceANext, b.traceBNext, b.airBuf] : [b.traceA, b.traceB, b.airBuf], airCells);
+    line("packEdge", this.traceUnifBG!, "packEdge",
+      [b.warmPack, b.coldPack, b.colThermo, b.u, b.v, b.w, b.edgeBuf], packCount);
+
     const statsPipe = this.pipe.get("columnStats")!;
     pass.setPipeline(statsPipe);
     pass.setBindGroup(0, this.unifBG!);
@@ -1998,11 +2112,14 @@ export class WebGPUBackend implements SimBackend {
     enc.copyBufferToBuffer(b.mapBuf, 0, b.groundReadback, 0, groundBytes);
     const packBytes = disp.nx * disp.ny * disp.nz * 4;
     enc.copyBufferToBuffer(b.packBuf, 0, b.packReadback, 0, packBytes);
+    enc.copyBufferToBuffer(b.airBuf, 0, b.airReadback, 0, airCells * 16);
+    enc.copyBufferToBuffer(b.edgeBuf, 0, b.edgeReadback, 0, packBytes);
+    const packedAt = this.time;
     enc.copyBufferToBuffer(b.colStats, 0, b.statsReadback, 0, this.byteLen(g.nx * g.ny * 4));
     enc.copyBufferToBuffer(b.theta, 0, b.surfReadback, 0, this.byteLen(g.nx * g.ny));
     d.queue.submit([enc.finish()]);
     await Promise.all(
-      [b.packReadback, b.statsReadback, b.surfReadback, b.groundReadback].map((buf) => buf.mapAsync(GPUMapMode.READ)),
+      [b.packReadback, b.statsReadback, b.surfReadback, b.groundReadback, b.airReadback, b.edgeReadback].map((buf) => buf.mapAsync(GPUMapMode.READ)),
     );
     this.groundCache = new Uint8Array(b.groundReadback.getMappedRange()).slice(0, groundBytes);
     b.groundReadback.unmap();
@@ -2012,6 +2129,14 @@ export class WebGPUBackend implements SimBackend {
     this.packCacheNy = disp.ny;
     this.packCacheNz = disp.nz;
     b.packReadback.unmap();
+    const air = new Uint16Array(b.airReadback.getMappedRange());
+    this.airCache = {
+      nx: airNx, ny: airNy, nz: g.nz, time: packedAt,
+      air: air.slice(0, airCells * 8),
+      edge: new Uint8Array(b.edgeReadback.getMappedRange()).slice(0, packBytes),
+    };
+    b.airReadback.unmap();
+    b.edgeReadback.unmap();
 
     const colsView = new Float32Array(b.statsReadback.getMappedRange());
     const cols = colsView.slice(0);
