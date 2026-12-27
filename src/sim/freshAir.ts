@@ -13,11 +13,14 @@ import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import { packedParams } from "./webgpuWarmPack";
 
-/** Speed of the waves that spread a storm's warmth, and of the wind, m/s. */
-const WAVE_SPEED = 30;
+/**
+ * Speed of the waves that spread a storm's warmth, and of the wind, m/s. Heating as deep
+ * as a storm sends out waves at N H / pi: 0.012 /s times 12 km over pi.
+ */
+const WAVE_SPEED = 45;
 const AIR_SPEED = 15;
 /** Shortest time in which the air is exchanged, s. */
-const FASTEST = 1800;
+const FASTEST = 900;
 /** Below this the exchange takes as long as the wind needs, m. */
 const LOW = 1500;
 
