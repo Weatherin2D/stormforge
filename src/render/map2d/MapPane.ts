@@ -29,6 +29,7 @@ import {
   type MapBox,
   type TornadoOverlay,
 } from "./overlays";
+import { drawBubble } from "../spotMap";
 import { Palette, formatValue } from "./palette";
 import { RadarScan, isRadarProduct, needsEcho, type ScanVortex } from "./radarScan";
 
@@ -70,6 +71,12 @@ export interface MapShared {
   pin: Cell | null;
   secA: Cell | null;
   secB: Cell | null;
+  /** Placing warm bubbles: the pointer carries the outline of one. */
+  placing: boolean;
+  /** Radius of a placed bubble, metres. */
+  bubbleRadius: number;
+  /** Bubbles placed a moment ago, in parent-domain coordinates (y from the north). */
+  bubbles: { x: number; y: number }[];
   /** Shoreline in parent-domain coordinates. */
   coast: number[][];
   nestBox: { x0: number; y0: number; x1: number; y1: number } | null;
@@ -201,6 +208,11 @@ export class MapPane {
       this.history.add({ time, hour, rgba, echo: this.liveEcho ?? undefined, vortices, winds, fronts });
     }
     if (this.shared.replay === null && !this.shared.hidden) this.showLive(winds, fronts);
+  }
+
+  /** Colours of the newest map, also while the maps are closed. */
+  latest(): Uint8Array | null {
+    return this.liveRgba;
   }
 
   /** Velocity drawn as gates also needs to know where the echoes are. */
@@ -490,6 +502,12 @@ export class MapPane {
     }
     if (s.secA) drawSectionLine(ctx, at(s.secA), s.secB ? at(s.secB) : null);
     if (s.pin) drawPin(ctx, ...at(s.pin));
+    const rx = (s.bubbleRadius / s.extentX) * box.w;
+    const ry = (s.bubbleRadius / s.extentY) * box.h;
+    for (const b of s.bubbles) drawBubble(ctx, ...this.parentPx(box, b.x, b.y), rx, ry);
+    if (s.pointer && s.placing) {
+      drawBubble(ctx, box.x + s.pointer.x * box.w, box.y + s.pointer.y * box.h, rx, ry, false);
+    }
     if (s.pointer) {
       drawCross(ctx, box.x + s.pointer.x * box.w, box.y + s.pointer.y * box.h);
     }

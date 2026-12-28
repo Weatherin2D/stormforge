@@ -131,9 +131,30 @@ export function createFields(grid: Grid3D): SimFields {
   };
 }
 
+/** A place on the map, 0..1 from the west (x) and from the south (y). */
+export interface MapSpot {
+  x: number;
+  y: number;
+}
+
+/** Centre and radius of a warm bubble, metres from the south-west corner. */
+export interface BubbleShape {
+  bubbleR: number;
+  /** Half its height. */
+  bubbleH: number;
+  cx: number;
+  cy: number;
+  cz: number;
+}
+
+/** Size of the first bubble and of every bubble placed by hand. */
+export const BUBBLE_RADIUS_FRAC = 0.14;
+
 export interface InitOptions {
   bubbleStrength: number; // K at center
   bubbleRadiusFrac?: number; // fraction of domain
+  /** Where the bubble goes, 0..1 from the west and south. Omitted: the middle. */
+  bubbleAt?: MapSpot;
   /** Drawn fronts, highs, and lows. Omitted runs use the default pattern. */
   synoptic?: SynopticSetup;
   /** Painted height field, sea mask, SST, and one nest. */
@@ -142,14 +163,22 @@ export interface InitOptions {
   boundaries?: BoundarySoundingSetup;
 }
 
-/** Near-surface warm/moist bubble geometry (domain horizontal center). */
-export function bubbleGeometry(grid: Grid3D, radiusFrac = 0.14) {
+/** Near-surface warm/moist bubble geometry, in the middle of the domain unless placed. */
+export function bubbleGeometry(
+  grid: Grid3D,
+  radiusFrac = BUBBLE_RADIUS_FRAC,
+  at?: MapSpot,
+): BubbleShape {
   const bubbleR =
     radiusFrac * Math.min(grid.xExtent, grid.yExtent, grid.zTop);
+  const clip = (v: number) => Math.min(1, Math.max(0, v));
   return {
-    bubbleR,
-    cx: grid.xExtent / 2,
-    cy: grid.yExtent / 2,
+    // A picked spot can lie anywhere between cell centres, so on coarse maps the
+    // bubble grows until it is sure to reach some.
+    bubbleR: at ? Math.max(bubbleR, 1.5 * Math.max(grid.dx, grid.dy)) : bubbleR,
+    bubbleH: bubbleR * 0.65,
+    cx: at ? clip(at.x) * grid.xExtent : grid.xExtent / 2,
+    cy: at ? clip(at.y) * grid.yExtent : grid.yExtent / 2,
     cz: Math.min(1400, Math.max(grid.dz * 2.5, grid.zTop * 0.1)),
   };
 }
@@ -162,13 +191,14 @@ export function spawnInitBubble(
   grid: Grid3D,
   fields: SimFields,
   opts: InitOptions,
+  shape: BubbleShape = bubbleGeometry(grid, opts.bubbleRadiusFrac, opts.bubbleAt),
 ): void {
   if (opts.bubbleStrength <= 0) return;
   const { nx, ny, nz, dx, dy, dz } = grid;
-  const { bubbleR, cx, cy, cz } = bubbleGeometry(
-    grid,
-    opts.bubbleRadiusFrac ?? 0.14,
-  );
+  const { bubbleR, bubbleH, cx, cy, cz } = shape;
+  /** Shortest way to the centre, which on a wrapped map can lead over the edge. */
+  const across = (d: number, span: number) =>
+    grid.wrap ? d - span * Math.round(d / span) : d;
 
   for (let k = 0; k < nz; k++) {
     const z = (k + 0.5) * dz;
@@ -176,9 +206,9 @@ export function spawnInitBubble(
       const y = (j + 0.5) * dy;
       for (let i = 0; i < nx; i++) {
         const x = (i + 0.5) * dx;
-        const rx = (x - cx) / bubbleR;
-        const ry = (y - cy) / bubbleR;
-        const rz = (z - cz) / (bubbleR * 0.65);
+        const rx = across(x - cx, grid.xExtent) / bubbleR;
+        const ry = across(y - cy, grid.yExtent) / bubbleR;
+        const rz = (z - cz) / bubbleH;
         const r2 = rx * rx + ry * ry + rz * rz;
         if (r2 >= 1) continue;
 

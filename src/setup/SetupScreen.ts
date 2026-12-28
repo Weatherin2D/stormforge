@@ -1,3 +1,5 @@
+import { drawBubble, drawMapBase, spotAt, spotText } from "../render/spotMap";
+import { BUBBLE_RADIUS_FRAC, bubbleGeometry, type MapSpot } from "../sim/InitFromSounding";
 import {
   Grid3D,
   gridFromExtentAndResolution,
@@ -77,6 +79,8 @@ export interface SetupValues {
   nz: number;
   zTop: number;
   bubbleStrength: number;
+  /** Where the first bubble goes. Absent on older saves: the middle. */
+  bubbleAt?: MapSpot;
   /** Degrees north positive. */
   latitudeDeg: number;
   /** Calendar month 1–12. */
@@ -138,6 +142,9 @@ export class SetupScreen {
   private onStart: (values: SetupValues) => void;
   private creator: SoundingCreator;
   private sounding: SoundingLevel[];
+  /** Where the first bubble goes; the middle when not chosen. */
+  private bubbleAt: MapSpot | undefined;
+  private spotFrame = 0;
   private soundingFeed: ReturnType<typeof bindSoundingFeed> | null = null;
   private fronts: SynopticEditor;
   private terrain: TerrainEditor;
@@ -234,11 +241,19 @@ export class SetupScreen {
 
           <section class="setup-group">
             <h2>First storm</h2>
-                <label class="slide" title="A pocket of warm air in the middle that starts the first storm">
+                <label class="slide" title="A pocket of warm air that starts the first storm">
                   <span class="slide__name">Warm bubble</span>
                   <span class="slide__val"><span id="sf-bubble-val">3.0</span> K</span>
                   <input id="sf-bubble" type="range" min="0" max="8" step="0.25" value="3" />
                 </label>
+                <div class="bubble-spot" id="sf-bubble-spot">
+                  <canvas id="sf-bubble-map" width="264" height="264" aria-label="Map for choosing where the first storm starts"></canvas>
+                  <div class="bubble-spot__side">
+                    <span class="hint">Click the map to choose where it starts.</span>
+                    <span id="sf-bubble-where">Middle of the map</span>
+                    <button type="button" id="sf-bubble-middle">Move to middle</button>
+                  </div>
+                </div>
           </section>
 
           <section class="setup-group">
@@ -416,6 +431,16 @@ export class SetupScreen {
         bind();
       });
     }
+
+    const spotMap = this.root.querySelector("#sf-bubble-map") as HTMLCanvasElement;
+    spotMap.addEventListener("click", (e) => {
+      this.bubbleAt = spotAt(spotMap, e) ?? this.bubbleAt;
+      this.drawBubbleSpot();
+    });
+    this.root.querySelector("#sf-bubble-middle")!.addEventListener("click", () => {
+      this.bubbleAt = undefined;
+      this.drawBubbleSpot();
+    });
 
     this.root.querySelector("#sf-lock-square")?.addEventListener("change", () => {
       const lock = (
@@ -606,6 +631,7 @@ export class SetupScreen {
       bubbleStrength: Number(
         (this.root.querySelector("#sf-bubble") as HTMLInputElement).value,
       ),
+      bubbleAt: this.bubbleAt,
       latitudeDeg: Number(
         (this.root.querySelector("#sf-lat") as HTMLInputElement).value,
       ),
@@ -699,6 +725,8 @@ export class SetupScreen {
     );
     (this.root.querySelector("#sf-bubble-val") as HTMLElement).textContent =
       Number(v.bubbleStrength).toFixed(1);
+    const at = v.bubbleAt;
+    this.bubbleAt = at && Number.isFinite(at.x) && Number.isFinite(at.y) ? { x: at.x, y: at.y } : undefined;
 
     const hydro = this.root.querySelector(
       "#sf-hydrostatic",
@@ -893,8 +921,33 @@ export class SetupScreen {
     box.checked = Math.max(dxKm, dyKm) > 5;
   }
 
+  /** Redrawn once per frame at most, because painting land asks for it many times. */
+  private drawBubbleSpot(): void {
+    if (this.spotFrame) return;
+    this.spotFrame = requestAnimationFrame(() => {
+      this.spotFrame = 0;
+      const map = this.root.querySelector("#sf-bubble-map") as HTMLCanvasElement;
+      const ctx = map.getContext("2d");
+      if (!ctx) return;
+      const v = this.readValues();
+      const xKm = v.extentXKm ?? 64;
+      const yKm = v.extentYKm ?? 64;
+      const { width: w, height: h } = map;
+      drawMapBase(ctx, w, h, this.terrain.exportSurface(), xKm * 1000, null);
+      const at = this.bubbleAt ?? { x: 0.5, y: 0.5 };
+      if (v.bubbleStrength > 0) {
+        const { bubbleR } = bubbleGeometry(this.gridFromValues(v), BUBBLE_RADIUS_FRAC, at);
+        drawBubble(ctx, at.x * w, (1 - at.y) * h, (bubbleR / xKm / 1000) * w, (bubbleR / yKm / 1000) * h);
+      }
+      this.root.querySelector("#sf-bubble-spot")!.classList.toggle("off", !(v.bubbleStrength > 0));
+      this.root.querySelector("#sf-bubble-where")!.textContent = spotText(this.bubbleAt, xKm, yKm);
+      (this.root.querySelector("#sf-bubble-middle") as HTMLButtonElement).disabled = !this.bubbleAt;
+    });
+  }
+
   private updateWarn(): void {
     const v = this.readValues();
+    this.drawBubbleSpot();
     for (const btn of this.root.querySelectorAll<HTMLElement>("#sf-scale-buttons button")) {
       btn.classList.toggle("active", btn.dataset.scale === v.scale);
       btn.setAttribute("aria-pressed", String(btn.dataset.scale === v.scale));

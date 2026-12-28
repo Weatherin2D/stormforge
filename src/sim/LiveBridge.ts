@@ -1,5 +1,5 @@
 import { SoundingLevel } from "./thermo";
-import { InitOptions } from "./InitFromSounding";
+import { InitOptions, type MapSpot } from "./InitFromSounding";
 import { RadiationOptions } from "./SurfaceRadiation";
 import { MapProductId } from "./mapProducts";
 import { SurfaceWindSample } from "./surfaceWinds";
@@ -258,8 +258,9 @@ export class LiveBridge {
     this.worker.postMessage({ type: "tornado", wind, spin });
   }
 
-  bubble(strength: number): void {
-    this.worker.postMessage({ type: "bubble", strength });
+  /** Release a warm bubble at a place on the whole map, or in the middle. */
+  bubble(strength: number, at?: MapSpot): void {
+    this.worker.postMessage({ type: "bubble", strength, at });
   }
 
   radiation(radiation: Partial<RadiationOptions>): void {

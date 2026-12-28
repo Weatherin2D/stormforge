@@ -55,8 +55,8 @@ import {
 } from "./sim/AdvancedSettings";
 import { efClass, type TornadoReport } from "./sim/tornado";
 import { nestGrid, normalizeNest, setupNeedsCpu, type NestRect, type SurfaceSpec } from "./sim/surface";
-import { hasLand } from "./render/land/LandMap";
-import { drawSurfaceRelief } from "./setup/landRelief";
+import { drawBubble, drawMapBase, drawViewer, spotAt, spotText } from "./render/spotMap";
+import { BUBBLE_RADIUS_FRAC, bubbleGeometry, type MapSpot } from "./sim/InitFromSounding";
 import type { OverlayField } from "./render/fields";
 
 type SessionMode = "live" | "batching" | "playback";
@@ -112,6 +112,13 @@ export class App {
   /** Edge currently loaded in the sounding editor, if exactly one is selected. */
   private loadedBoundaryEdge: DomainEdge | null = null;
   private bubbleStrength = 3;
+  /** Strength of the bubbles added while the storm runs. */
+  private addStrength = 3;
+  /** Place map in the 3D view: what lies under the bubble, and when it was drawn. */
+  private readonly bubbleBase = document.createElement("canvas");
+  private bubbleBaseMs = 0;
+  private bubbleHover: MapSpot | null = null;
+  private bubbleMark: { at: MapSpot; until: number } | null = null;
   private paused = false;
   /** Freeze sun/clock only; simulation keeps running. */
   private clockPaused = false;
@@ -267,7 +274,7 @@ export class App {
                   <option value="5000">5,000×</option>
                 </select>
           </label>
-          <button type="button" id="btn-bubble" title="Release another warm bubble in the middle of the area">Add bubble</button>
+          <button type="button" id="btn-bubble" title="Choose where to release another warm bubble">Add bubble</button>
           <button type="button" id="btn-reset" title="Start this run again from the current sounding">Restart</button>
         </div>
         <div class="sim-bar__panels">
@@ -334,6 +341,23 @@ export class App {
                 <span id="teleport-alt-val">2 m</span>
               </label>
               <p class="hint" id="teleport-where">Center · 2 m</p>
+            </div>
+          </div>
+          <div id="bubble-panel" class="teleport-panel hidden">
+            <div class="teleport-card">
+              <div class="teleport-card__head">
+                <h3>Add a warm bubble</h3>
+                <button type="button" id="btn-bubble-close" class="icon-btn" aria-label="Close">×</button>
+              </div>
+              <p class="hint">Click the map to release it there. North is up, and the yellow dot is you.</p>
+              <canvas id="bubble-map" width="280" height="280"></canvas>
+              <label class="teleport-alt" title="How much warmer the bubble is than the air around it">
+                Warmth
+                <input id="bubble-strength" type="range" min="0.5" max="8" step="0.25" value="3" />
+                <span id="bubble-strength-val">3.0 K</span>
+              </label>
+              <p class="hint" id="bubble-where" aria-live="polite"></p>
+              <button type="button" id="btn-bubble-middle">Release in the middle</button>
             </div>
           </div>
           <div id="radar-legend" class="radar-legend hidden" aria-hidden="true">
@@ -833,6 +857,7 @@ export class App {
     const sunPanel = this.simScreen.querySelector(
       "#sun-panel",
     ) as HTMLElement | null;
+    if (lockPhysics) this.setBubblePanel(false);
     if (sunPanel) {
       for (const input of sunPanel.querySelectorAll("input")) {
         (input as HTMLInputElement).disabled = lockPhysics;
@@ -936,9 +961,10 @@ export class App {
 
     q("#btn-bubble").addEventListener("click", () => {
       if (this.sessionMode !== "live" || !this.solver) return;
-      this.solver.respawnBubble({ bubbleStrength: this.bubbleStrength });
-      this.live?.bubble(this.bubbleStrength);
+      if (this.showRadar2d) this.radar2d?.toggleBubbleTool();
+      else this.setBubblePanel(!this.bubblePanelOpen());
     });
+    this.bindBubblePanel();
 
     q("#btn-reset").addEventListener("click", () => {
       if (this.sessionMode !== "live" || !this.solver) return;
@@ -949,6 +975,7 @@ export class App {
         this.soundingFeed?.getState().synopticModel ?? false;
       const opts = {
         bubbleStrength: this.bubbleStrength,
+        bubbleAt: this.pendingSetup?.bubbleAt,
         synoptic: this.runSynoptic(),
         // Without it a new sounding would flatten the painted land.
         surface: this.surfaceOf(this.pendingSetup),
@@ -1064,6 +1091,7 @@ export class App {
 
     q("#btn-radar2d").addEventListener("click", () => {
       this.showRadar2d = !this.showRadar2d;
+      this.setBubblePanel(false);
       ensureOneView();
       syncViewToggles();
       if (this.sessionMode === "playback") {
@@ -1194,6 +1222,11 @@ export class App {
       }
       if (this.isDrawerOpen("#sim-menu")) {
         this.setSettingsOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (this.bubblePanelOpen()) {
+        this.setBubblePanel(false);
         e.preventDefault();
       }
     });
@@ -1404,6 +1437,98 @@ export class App {
     });
   }
 
+  private bubblePanelOpen(): boolean {
+    return !this.simScreen.querySelector("#bubble-panel")!.classList.contains("hidden");
+  }
+
+  private setBubblePanel(open: boolean): void {
+    this.simScreen.querySelector("#bubble-panel")!.classList.toggle("hidden", !open);
+    this.simScreen.querySelector("#btn-bubble")!.classList.toggle("active", open);
+    this.bubbleHover = null;
+    if (!open) return;
+    // Both sit in the same corner.
+    if (!this.simScreen.querySelector("#teleport-panel")!.classList.contains("hidden")) {
+      (this.simScreen.querySelector("#btn-teleport") as HTMLElement).click();
+    }
+    this.simScreen.querySelector("#bubble-where")!.textContent = "";
+    this.bubbleMark = null;
+    this.bubbleBaseMs = 0;
+    this.drawBubbleMap();
+  }
+
+  private bindBubblePanel(): void {
+    const q = <T extends HTMLElement>(s: string) => this.simScreen.querySelector(s) as T;
+    const map = q<HTMLCanvasElement>("#bubble-map");
+    const strength = q<HTMLInputElement>("#bubble-strength");
+    map.addEventListener("pointermove", (e) => {
+      this.bubbleHover = spotAt(map, e);
+      this.drawBubbleMap();
+    });
+    map.addEventListener("pointerleave", () => {
+      this.bubbleHover = null;
+      this.drawBubbleMap();
+    });
+    map.addEventListener("click", (e) => {
+      const at = spotAt(map, e);
+      if (at) this.releaseFromPanel(at);
+    });
+    strength.addEventListener("input", () => {
+      this.addStrength = Number(strength.value);
+      q("#bubble-strength-val").textContent = `${this.addStrength.toFixed(1)} K`;
+    });
+    q("#btn-bubble-middle").addEventListener("click", () => this.releaseFromPanel({ x: 0.5, y: 0.5 }));
+    q("#btn-bubble-close").addEventListener("click", () => this.setBubblePanel(false));
+  }
+
+  /** `at` is on the area that the 3D view shows, which can be a nest inside the whole one. */
+  private releaseFromPanel(at: MapSpot): void {
+    if (!this.solver) return;
+    const p = this.landPart ?? { x0: 0, y0: 0, x1: 1, y1: 1 };
+    this.releaseBubble({ x: p.x0 + at.x * (p.x1 - p.x0), y: p.y0 + at.y * (p.y1 - p.y0) });
+    this.bubbleMark = { at, until: performance.now() + 4000 };
+    const g = this.solver.grid;
+    const place = spotText(at, (g.xExtent * (p.x1 - p.x0)) / 1000, (g.yExtent * (p.y1 - p.y0)) / 1000);
+    this.simScreen.querySelector("#bubble-where")!.textContent =
+      `Released: ${place}.${this.paused ? " It rises once you resume." : ""}`;
+    this.drawBubbleMap();
+  }
+
+  /** Release a warm bubble at a place on the whole area. */
+  private releaseBubble(at: MapSpot): void {
+    if (this.sessionMode !== "live" || !this.solver) return;
+    this.live?.bubble(this.addStrength, at);
+  }
+
+  private drawBubbleMap(): void {
+    if (!this.renderer || !this.solver || !this.bubblePanelOpen()) return;
+    const map = this.simScreen.querySelector("#bubble-map") as HTMLCanvasElement;
+    const ctx = map.getContext("2d");
+    const base = this.bubbleBase;
+    if (!ctx) return;
+    const { width: w, height: h } = map;
+    const now = performance.now();
+    if (!this.bubbleBaseMs || now - this.bubbleBaseMs > 1000) {
+      this.bubbleBaseMs = now;
+      base.width = w;
+      base.height = h;
+      const echoes = this.landPart ? null : this.radar2d?.echoes();
+      drawMapBase(base.getContext("2d")!, w, h, this.surfaceOf(this.pendingSetup), this.solver.grid.xExtent, this.landPart, echoes);
+    }
+    ctx.drawImage(base, 0, 0);
+    const me = this.renderer.playerState();
+    drawViewer(ctx, me.xn * w, (1 - me.yn) * h);
+    const p = this.landPart ?? { x0: 0, y0: 0, x1: 1, y1: 1 };
+    const g = this.solver.grid;
+    const r = bubbleGeometry(g, BUBBLE_RADIUS_FRAC, { x: 0.5, y: 0.5 }).bubbleR;
+    const rx = (r / (g.xExtent * (p.x1 - p.x0))) * w;
+    const ry = (r / (g.yExtent * (p.y1 - p.y0))) * h;
+    if (this.bubbleMark && now > this.bubbleMark.until) this.bubbleMark = null;
+    const mark = this.bubbleMark?.at;
+    if (mark) drawBubble(ctx, mark.x * w, (1 - mark.y) * h, rx, ry);
+    const hover = this.bubbleHover;
+    if (hover) drawBubble(ctx, hover.x * w, (1 - hover.y) * h, rx, ry, false);
+  }
+
   private bindTeleport(): void {
     const panel = this.simScreen.querySelector("#teleport-panel") as HTMLElement;
     const map = this.simScreen.querySelector("#teleport-map") as HTMLCanvasElement;
@@ -1414,6 +1539,7 @@ export class App {
     btn.addEventListener("click", () => {
       const open = panel.classList.toggle("hidden") === false;
       btn.classList.toggle("active", open);
+      if (open) this.setBubblePanel(false);
       if (!open || !this.renderer) return;
       const st = this.renderer.playerState();
       alt.value = String(Math.round(st.altitudeM));
@@ -1448,49 +1574,10 @@ export class App {
     if (!map || !ctx || !this.renderer) return;
     const w = map.width;
     const h = map.height;
-    ctx.clearRect(0, 0, w, h);
-    const land = this.surfaceOf(this.pendingSetup);
-    if (hasLand(land)) {
-      drawSurfaceRelief(ctx, w, h, land, (this.pendingSetup?.extentXKm ?? 64) * 1000, this.landPart);
-    } else {
-      ctx.fillStyle = "#1d4a30";
-      ctx.fillRect(0, 0, w, h);
-    }
-    ctx.strokeStyle = "rgba(190, 230, 200, 0.28)";
-    ctx.lineWidth = 1;
-    for (let i = 1; i < 8; i++) {
-      const x = (i / 8) * w;
-      const y = (i / 8) * h;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
-    }
-    ctx.strokeStyle = "#e4f2e8";
-    ctx.strokeRect(1, 1, w - 2, h - 2);
-    ctx.fillStyle = "#e8eef8";
-    ctx.font = "12px Segoe UI, sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "top";
-    ctx.fillText("N", w / 2, 6);
-    ctx.textBaseline = "bottom";
-    ctx.fillText("S", w / 2, h - 4);
-    ctx.textBaseline = "middle";
-    ctx.textAlign = "left";
-    ctx.fillText("E", w - 16, h / 2);
-    ctx.textAlign = "right";
-    ctx.fillText("W", 16, h / 2);
-
+    const spanM = (this.pendingSetup?.extentXKm ?? 64) * 1000;
+    drawMapBase(ctx, w, h, this.surfaceOf(this.pendingSetup), spanM, this.landPart);
     const p = this.renderer.playerState();
-    ctx.fillStyle = "#ffd36a";
-    ctx.beginPath();
-    ctx.arc(p.xn * w, (1 - p.yn) * h, 5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = "#1a1408";
-    ctx.stroke();
+    drawViewer(ctx, p.xn * w, (1 - p.yn) * h);
   }
 
   private refreshPlayerHud(): void {
@@ -1503,6 +1590,7 @@ export class App {
     const place = `${fmt(east, "E", "W")} · ${fmt(north, "N", "S")} · ${Math.round(p.altitudeM)} m`;
     const where = this.simScreen.querySelector("#player-where");
     if (where) where.textContent = place;
+    this.drawBubbleMap();
     const spot = this.simScreen.querySelector("#teleport-where");
     if (spot && !this.simScreen.querySelector("#teleport-panel")?.classList.contains("hidden")) {
       spot.textContent = place;
@@ -1630,6 +1718,10 @@ export class App {
   private async startRun(values: SetupValues): Promise<void> {
     this.runName = values.name;
     this.bubbleStrength = values.bubbleStrength;
+    this.addStrength = values.bubbleStrength > 0 ? Math.max(0.5, values.bubbleStrength) : 3;
+    (this.simScreen.querySelector("#bubble-strength") as HTMLInputElement).value = String(this.addStrength);
+    this.simScreen.querySelector("#bubble-strength-val")!.textContent = `${this.addStrength.toFixed(1)} K`;
+    this.setBubblePanel(false);
     this.pendingSetup = values;
     this.outputIntervalSec = Math.max(0.5, values.outputIntervalSec);
     this.frameStore = null;
@@ -1674,6 +1766,7 @@ export class App {
     const surface = this.surfaceOf(values);
     this.solver.rebuild(grid, this.sounding, {
       bubbleStrength: values.bubbleStrength,
+      bubbleAt: values.bubbleAt,
       synoptic,
       surface,
       boundaries: this.boundaries,
@@ -1708,6 +1801,7 @@ export class App {
       sounding: this.sounding,
       opts: {
         bubbleStrength: values.bubbleStrength,
+        bubbleAt: values.bubbleAt,
         synoptic,
         surface,
         boundaries: this.boundaries,
@@ -1953,6 +2047,8 @@ export class App {
         this.showPlaybackFrame(this.playbackIndex);
       }
     });
+    this.radar2d.setOnBubble((at) => this.releaseBubble(at));
+    this.radar2d.setBubbleRadius(bubbleGeometry(grid, BUBBLE_RADIUS_FRAC, { x: 0.5, y: 0.5 }).bubbleR);
     this.radar2d.setOnClose(() => this.closeMaps2d());
     this.radar2d.setOnWindsToggle(() => {
       (this.simScreen.querySelector("#btn-winds") as HTMLElement).click();

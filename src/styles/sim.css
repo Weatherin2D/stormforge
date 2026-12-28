@@ -252,6 +252,13 @@
   font-weight: 600;
 }
 
+.teleport-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+#bubble-map,
 #teleport-map {
   display: block;
   width: 100%;
