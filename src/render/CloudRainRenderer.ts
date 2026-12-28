@@ -37,6 +37,7 @@ import {
   shaftVertexShader,
   tornadoFragmentShader,
 } from "./shaft/shaftShader";
+import { HAIL_TILE } from "./shaft/hailShader";
 import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget } from "./shaft/shaftPasses";
 import {
   BETA_KM,
@@ -418,9 +419,6 @@ export class CloudRainRenderer {
   private temporal = true;
   private coverTex: THREE.DataTexture | null = null;
   private coverData = new Uint8Array(0);
-  private hailLay = new Float32Array(0);
-  private simHail = new Float32Array(0);
-  private hailClock = 0;
   private roar = 0;
   /** Compass bearing of that rain, degrees. */
   private roarDeg = 0;
@@ -508,6 +506,7 @@ export class CloudRainRenderer {
         uBow: { value: 1 },
         uFreeze: { value: 99 },
         uCover: { value: this.noCover },
+        uHailAt: { value: new THREE.Vector4() },
         uLand: { value: this.noLand },
         uLandK: { value: new THREE.Vector4() },
         uLandN: { value: 200 },
@@ -893,9 +892,10 @@ export class CloudRainRenderer {
 
   /**
    * What the simulation has left on the ground (nx x ny RGBA, south row first): R wetness, G snow
-   * depth (255 = 10 cm), B hail diameter, A hail frequency.
+   * depth (255 = 10 cm), B largest lying hailstone (255 = 12 cm), A share of the ground under hail.
+   * The hail stays on the ground when the map moves: `east` and `north` say how far, in maps.
    */
-  updateGroundCover(bytes: Uint8Array): void {
+  updateGroundCover(bytes: Uint8Array, east = 0, north = 0): void {
     const nx = this.gridNx;
     const ny = this.gridNy;
     if (bytes.length < nx * ny * 4) return;
@@ -904,13 +904,12 @@ export class CloudRainRenderer {
     for (let j = 0; j < ny; j++) {
       const from = j * nx * 4;
       const to = (ny - 1 - j) * nx * 4;
-      for (let i = 0; i < nx * 4; i += 4) {
-        out[to + i] = bytes[from + i];
-        out[to + i + 1] = bytes[from + i + 1];
-        this.simHail[(to + i) >> 2] = bytes[from + i + 3] / 255;
-      }
+      out.set(bytes.subarray(from, from + nx * 4), to);
     }
-    this.syncHailCover();
+    this.coverTex!.needsUpdate = true;
+    const at = this.presentMat.uniforms.uHailAt.value as THREE.Vector4;
+    at.x = east;
+    at.y = -north;
   }
 
   private ensureCover(): void {
@@ -919,44 +918,12 @@ export class CloudRainRenderer {
     if (this.coverTex && this.coverData.length === nx * ny * 4 && this.coverTex.image.width === nx) return;
     this.coverTex?.dispose();
     this.coverData = new Uint8Array(new ArrayBuffer(nx * ny * 4));
-    this.hailLay = new Float32Array(nx * ny);
-    this.simHail = new Float32Array(nx * ny);
     const t = new THREE.DataTexture(this.coverData, nx, ny, THREE.RGBAFormat, THREE.UnsignedByteType);
     t.minFilter = t.magFilter = THREE.LinearFilter;
     t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
     t.needsUpdate = true;
     this.coverTex = t;
     this.presentMat.uniforms.uCover.value = t;
-  }
-
-  /** The GPU solver keeps no hail count, so stones reaching the ground in the pack are also added up here. */
-  private layHail(dt: number): void {
-    if (!this.volumeData || !this.coverTex || this.rainFallMps <= 0) return;
-    this.hailClock += dt * Math.min(60, this.rainFallMps / 9);
-    if (this.hailClock < 1.5) return;
-    const step = Math.min(60, this.hailClock);
-    this.hailClock = 0;
-    const nx = this.gridNx;
-    const ny = this.gridNy;
-    const melt = Math.exp(-step / 1500);
-    for (let l = 0; l < ny; l++) {
-      const pl = Math.min(this.volNy - 1, Math.floor(((l + 0.5) / ny) * this.volNy));
-      for (let i = 0; i < nx; i++) {
-        const pi = Math.min(this.volNx - 1, Math.floor(((i + 0.5) / nx) * this.volNx));
-        const a = this.volumeData[(pl * this.volNz * this.volNx + pi) * 4 + 3] / 255;
-        const o = l * nx + i;
-        const h = this.hailLay[o] * melt;
-        this.hailLay[o] = a > 0.03 ? h + (1 - h) * (1 - Math.exp(-step * a * 0.012)) : h;
-      }
-    }
-    this.syncHailCover();
-  }
-
-  private syncHailCover(): void {
-    for (let o = 0; o < this.hailLay.length; o++) {
-      this.coverData[o * 4 + 3] = Math.round(255 * Math.min(1, Math.max(this.hailLay[o], this.simHail[o] * 0.8)));
-    }
-    if (this.coverTex) this.coverTex.needsUpdate = true;
   }
 
   /** Snow lying where the viewer stands, m. */
@@ -1815,6 +1782,10 @@ export class CloudRainRenderer {
 
     const u = this.presentMat.uniforms;
     (u.uCam.value as THREE.Vector3).copy(this.camera.position);
+    // Hailstones are millimetres across, too fine for 32-bit distances from the map's centre.
+    const hailAt = u.uHailAt.value as THREE.Vector4;
+    hailAt.z = THREE.MathUtils.euclideanModulo(this.camera.position.x, HAIL_TILE);
+    hailAt.w = THREE.MathUtils.euclideanModulo(this.camera.position.z, HAIL_TILE);
     (u.uSun.value as THREE.Vector3).copy(this.sunDir);
     (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
     u.uB.value = this.basis;
@@ -1848,7 +1819,6 @@ export class CloudRainRenderer {
     this.updateLight();
     this.updateNearField(dt);
     this.updateLandWind(dt);
-    this.layHail(dt);
     this.renderer.setRenderTarget(this.bloom.back);
     this.renderer.render(this.backScene, this.presentCam);
     if (u.uTorN.value > 0) {

@@ -348,6 +348,14 @@ export class FluidSolver implements SimBackend {
     this.mapDomain = domain;
   }
 
+  /** Lowest open level of each column over painted land, in the 3D area and in the mapped area. */
+  get displayOpenK(): Uint16Array | null {
+    return (this.child ?? this).openK;
+  }
+  get viewOpenK(): Uint16Array | null {
+    return this.viewSolver.openK;
+  }
+
   /** Point map and column products at the grid the user is looking at. */
   prepareView(): void {
     const s = this.viewSolver;

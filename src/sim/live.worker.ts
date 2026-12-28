@@ -33,6 +33,7 @@ import {
 import { HybridNestBackend } from "./HybridNestBackend";
 import { runBatch } from "./BatchRunner";
 import { setAdvanced, setToggles } from "./AdvancedSettings";
+import { GroundHail } from "./groundHail";
 import { largestHail } from "./hailSize";
 import { RainWrap } from "./rainWrap";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
@@ -122,6 +123,8 @@ function asLive(s: LiveSolver): {
   displayFields: import("./InitFromSounding").SimFields;
   viewGrid: Grid3D;
   viewFields: import("./InitFromSounding").SimFields;
+  displayOpenK?: Uint16Array | null;
+  viewOpenK?: Uint16Array | null;
   groundCoverOffset(): { east: number; north: number };
   rollDisplayLightning(dt: number): LightningStrike[];
   getNestInfo(): ReturnType<FluidSolver["getNestInfo"]>;
@@ -145,6 +148,9 @@ const rainWrap = new RainWrap();
 let watchedSync = -1;
 let watchedTime = -Infinity;
 let hail: { nx: number; ny: number; mm: Float32Array } | null = null;
+/** Hail on the ground of the 3D area, and of the whole map when that is another grid. */
+const lying = new GroundHail();
+const lyingAround = new GroundHail();
 
 function clearStormWatch(): void {
   tornadoes.clear(solver?.time ?? 0);
@@ -152,6 +158,8 @@ function clearStormWatch(): void {
   watchedSync = -1;
   watchedTime = -Infinity;
   hail = null;
+  lying.clear();
+  lyingAround.clear();
 }
 
 function shownFrame(s: LiveSolver): MapFrame {
@@ -168,7 +176,7 @@ function shownFrame(s: LiveSolver): MapFrame {
 }
 
 /** Look for tornadoes and size the hail, once for every new copy of the fields. */
-function watchStorms(wantHail: boolean): void {
+function watchStorms(): void {
   if (!solver) return;
   const onGpu = !!(solver as LiveSolver & { syncFields?: unknown }).syncFields;
   const elapsed = Math.abs(solver.time - watchedTime);
@@ -183,7 +191,23 @@ function watchStorms(wantHail: boolean): void {
     y: solver.grid.yExtent,
   });
   rainWrap.observe(grid, fields, shownFrame(solver));
-  if (wantHail) hail = { nx: grid.nx, ny: grid.ny, mm: largestHail(grid, fields, spin) };
+  hail = { nx: grid.nx, ny: grid.ny, mm: largestHail(grid, fields, spin) };
+  const live = asLive(solver);
+  const frame = shownFrame(solver);
+  const { sunFrac } = solver.getSolarStatus();
+  lying.observe(
+    grid, fields, hail.mm, solver.time, sunFrac,
+    frame.east + frame.groundEast, frame.north + frame.groundNorth, live.displayOpenK,
+  );
+  fields.hailLying = lying.mass;
+  const around = live.viewFields;
+  if (around === fields) return;
+  const wide = live.viewGrid;
+  lyingAround.observe(
+    wide, around, largestHail(wide, around, updraftHelicity(wide, around)), solver.time, sunFrac,
+    frame.groundEast, frame.groundNorth, live.viewOpenK,
+  );
+  around.hailLying = lyingAround.mass;
 }
 
 function publish(extra: {
@@ -254,6 +278,8 @@ function publish(extra: {
     rainWrap: wrapped,
     hail: extra.volume ? hail : null,
     ground: extra.ground ?? null,
+    hailEast: lying.nx ? lying.offI / lying.nx : 0,
+    hailNorth: lying.ny ? lying.offJ / lying.ny : 0,
     frameEast: fo.east,
     frameNorth: fo.north,
     followStorm: solver.getFollowStorm(),
@@ -706,7 +732,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     if (forLightning && lastFieldSyncMs !== lightningSync) publishLightningMap();
 
     live.prepareView();
-    watchStorms(data.wantVolume);
+    watchStorms();
     const shown = solver.displayGrid;
     const shownFields = live.displayFields;
     const mapped = live.viewGrid;
@@ -765,6 +791,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       } else if (!packedGround) {
         ground = null;
       }
+      if (ground) lying.pack(ground);
     }
     const probe = data.probe
       ? sampleColumn(mapped, overGround(mappedFields, solver.frameVelocity()), data.probe.i, data.probe.j, solver.time)

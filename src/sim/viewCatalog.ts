@@ -996,10 +996,10 @@ export const VIEW_CATALOG: CatalogView[] = [
   V(S7, "radar", "hail-accum", "Hail accumulation", "derived", "time", "time", "mm", {
     productId: "hailaccum",
     core: true,
-    definition: "Hail that has reached the ground, as liquid-equivalent millimetres.",
-    formula: "Σ (hail sedimentation flux). The 3D ground draws one white stone per fallen hailstone; stone diameter sets the dot size.",
-    assumptions: "Bulk exponential hail distribution. The map is mass, not stone count. Dot size uses the largest stone to reach that column; dot count uses the integrated number flux.",
-    aliases: "hail swath hail cover hailstones hail depth",
+    definition: "Hail lying on the ground now, as liquid-equivalent millimetres. It melts.",
+    formula: "Σ (hail flux where stones are 5 mm or more) − melting by air, damp, rain and sun.",
+    assumptions: "All stones lose the same thickness, so small ones go first, and in a thick layer only the top melts. Heat from the soil is left out. The 3D ground draws the stones at this size and cover.",
+    aliases: "hail accumulation hail swath hail cover hailstones hail depth",
   }),
   V(S7, "radar", "rainfall-rate", "Rainfall rate", "derived", "surface", "surface", "mm/h", {
     definition: "Liquid-equivalent rainfall rate at the ground.",

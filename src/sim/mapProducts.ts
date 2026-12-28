@@ -1057,7 +1057,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
   },
   hailaccum: {
     id: "hailaccum",
-    title: "Hail accumulation",
+    title: "Hail on the ground",
     units: "mm",
     legendCss: legendFromStops(HAIL_ACCUM_STOPS, 0, 40),
     ticks: ["0", "0.5", "2", "6", "15", "40"],
@@ -2661,7 +2661,7 @@ function packHailAccum(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const mm = Math.max(0, f.hailAccum[i + j * nx] || 0);
+      const mm = Math.max(0, (f.hailLying ?? f.hailAccum)[i + j * nx] || 0);
       lerpStops(
         clamp(mm, 0, 40),
         HAIL_ACCUM_STOPS,

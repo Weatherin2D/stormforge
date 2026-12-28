@@ -2688,7 +2688,7 @@ export class App {
       rainMax: st.rainMax,
       cloudMass: st.cloudMass,
     };
-    if (st.ground) this.renderer.updateGroundCover(st.ground);
+    if (st.ground) this.renderer.updateGroundCover(st.ground, st.hailEast, st.hailNorth);
     if (st.volume && this.showClouds && !this.showRadar2d) {
       this.liveVolumeSeen = true;
       const vol = st.volume;

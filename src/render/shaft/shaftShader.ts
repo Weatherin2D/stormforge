@@ -2,6 +2,7 @@ import { PATCH_N, PATCH_SLOTS } from "../../sim/rainWrap";
 import { DAMAGE_PATH_GLSL, TORNADO_GLSL, TORNADO_UNIFORMS_GLSL } from "./tornadoShader";
 import { GROWTH_GLSL, LAND_GLSL, LAND_SHADE_GLSL } from "../land/landShader";
 import { SEA_GLSL } from "../land/seaShader";
+import { HAIL_GLSL } from "./hailShader";
 
 /**
  * Fullscreen cloud & rain-shaft raymarcher, ported from the
@@ -261,7 +262,7 @@ uniform float uMoonK;
 uniform float uBow;
 /** Depth of mammatus pouches and waves on cloud undersides. */
 uniform float uMamma;
-/** What lies on the ground: R wetness, G snow depth (10 cm = 1), A hail cover. North edge at v = 0. */
+/** What lies on the ground: R wetness, G snow depth (10 cm = 1), B largest hailstone, A hail cover. North edge at v = 0. */
 uniform sampler2D uCover;
 uniform vec3 uCam;
 uniform vec3 uSun;
@@ -873,7 +874,7 @@ layout(location = 0) out vec4 o;
  * distance to the ground in storm units (3e4 for sky, below 0 over moving water), so only this pass has to look for the hills.
  */
 layout(location = 1) out vec4 oH;
-${LAND_GLSL}${GROWTH_GLSL}${LAND_SHADE_GLSL}${SEA_GLSL}
+${LAND_GLSL}${GROWTH_GLSL}${LAND_SHADE_GLSL}${SEA_GLSL}${HAIL_GLSL}
 void main() {
   float U = max(uUnit, 1.0);
   vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
@@ -988,22 +989,15 @@ void main() {
     float pond = smoothstep(0.80, 0.86, nz(vec3(gpl.xz * 0.22, 11.0))) * (1.0 - smoothstep(25.0, 60.0, tgU))
       * smoothstep(0.1, 0.5, wet) * smoothstep(0.985, 0.998, gn.y);
     vec4 cv = texture(uCover, guv.xz);
+    vec2 ice = texture(uCover, clamp(guv.xz + uHailAt.xy, 0.004, 0.996)).ba;
     // Ground stays damp where rain has fallen.
     wet = max(wet, 0.45 * smoothstep(0.03, 0.6, cv.r));
-    // Hail: single white stones up close, a white carpet further off.
     float foot = foot0 / sqrt(max(face, 0.004));
-    if (cv.a > 0.01) {
-      vec2 hq = gp.xz * 16.0;
-      vec2 hc = floor(hq);
-      // hash() falls into rows this far from the map centre, so the stones have their own.
-      vec3 hj = fract(vec3(mod(hc, 1024.0).xyx) * vec3(0.1031, 0.1030, 0.0973));
-      hj += dot(hj, hj.yzx + 33.33);
-      hj = fract((hj.xxy + hj.yzz) * hj.zyx);
-      float dot1 = step(hj.z, cv.a * 0.85) * (1.0 - smoothstep(0.26, 0.40, length(fract(hq) - 0.3 - 0.4 * hj.xy)));
-      float drift = smoothstep(0.25, 0.8, cv.a + 0.6 * (nz(vec3(gp.xz * 0.5, 51.0)) - 0.5));
-      float hl = mix(dot1, cv.a * 0.7, smoothstep(0.012, 0.05, foot));
-      hl = max(hl, drift * 0.8 * cv.a);
-      alb = mix(alb, vec3(0.66, 0.70, 0.75), clamp(hl, 0.0, 0.92));
+    if (ice.y > 0.004) {
+      vec4 hs = hailOnGround(uHailAt.zw + rd.xz * tg, gp.xz, rd, foot0, foot, ice.x, ice.y);
+      alb = mix(alb, hs.rgb, hs.a);
+      // Meltwater darkens the soil between the stones.
+      wet = max(wet, 0.5 * ice.y * (1.0 - hs.a));
     }
     // Snow: fills the hollows first, then everything; drifts and glints show up close.
     float depth = cv.g * 0.1;

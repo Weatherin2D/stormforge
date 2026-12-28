@@ -911,22 +911,16 @@ export function stepColdMicrophysics(
     dt,
     f.hailAccum,
     (q, rho) => hailFallSpeed(q, rho),
-    (ij, q, rho, _mm, share) => {
-      const dMm = hailMaxDiameter(q, rho) * 1000;
-      if (dMm > f.hailDiam[ij]) f.hailDiam[ij] = Math.min(150, dMm);
-      const stones = hailConcentration(q, rho) * grid.dz * share;
-      if (stones > 0) f.hailCount[ij] += stones;
-    },
   );
-  meltGroundCover(grid, f, dt, exner[0], sunFrac);
+  meltSnowCover(grid, f, dt, exner[0], sunFrac);
 }
 
 /**
- * Snow and hail already on the ground stay there. They melt where the
- * surface is warm, and faster where the sun reaches the ground.
- * Shade under a cloud keeps the cover. A cold night keeps it.
+ * Snow already on the ground stays there. It melts where the surface is warm,
+ * and faster where the sun reaches the ground. Shade under a cloud keeps the
+ * cover. A cold night keeps it. Lying hail is worked out in groundHail.ts.
  */
-function meltGroundCover(
+function meltSnowCover(
   grid: Grid3D,
   f: SimFields,
   dt: number,
@@ -941,9 +935,7 @@ function meltGroundCover(
     for (let i = 0; i < nx; i++) {
       const ij = i + j * nx;
       const snow = f.snowDepth[ij];
-      const hail = f.hailAccum[ij];
-      const count = f.hailCount[ij];
-      if (snow <= 0 && hail <= 0 && count <= 0) continue;
+      if (snow <= 0) continue;
       let waterPath = 0;
       for (let k = 0; k < nz; k++) {
         const id = ij + k * nxny;
@@ -958,21 +950,8 @@ function meltGroundCover(
       const solar = direct * (tC > -3 ? 1 : 0.25);
       const heat = warm + solar;
       if (heat <= 0) continue;
-      if (snow > 0) {
-        // Hot sun thins a few centimetres over several minutes, not one step.
-        f.snowDepth[ij] = Math.max(0, snow - Math.min(snow, heat * 2.5e-6 * dt));
-      }
-      if (hail > 0 || count > 0) {
-        const keep = Math.exp(-heat * 0.00015 * dt);
-        f.hailAccum[ij] = Math.max(0, hail) * keep;
-        f.hailCount[ij] = Math.max(0, count) * keep;
-        f.hailDiam[ij] = Math.max(0, f.hailDiam[ij]) * (0.55 + 0.45 * keep);
-        if (f.hailCount[ij] < 0.5 && f.hailAccum[ij] < 1e-3) {
-          f.hailCount[ij] = 0;
-          f.hailDiam[ij] = 0;
-          f.hailAccum[ij] = 0;
-        }
-      }
+      // Hot sun thins a few centimetres over several minutes, not one step.
+      f.snowDepth[ij] = Math.max(0, snow - Math.min(snow, heat * 2.5e-6 * dt));
     }
   }
 }

@@ -41,12 +41,10 @@ export interface SimFields {
   /** Surface sensible and latent heat flux, upward (W/m²), once running. */
   shf?: Float32Array;
   lhf?: Float32Array;
-  /** Surface hail accumulation, mm liquid equivalent (nx·ny). */
+  /** All hail that has reached the ground, mm liquid equivalent (nx·ny). It never shrinks. */
   hailAccum: Float32Array;
-  /** Hailstones that have reached the ground, per square metre (nx·ny). */
-  hailCount: Float32Array;
-  /** Largest hailstone diameter that has reached the ground, mm (nx·ny). */
-  hailDiam: Float32Array;
+  /** Hail still lying there, mm liquid equivalent (groundHail.ts), once running. */
+  hailLying?: Float32Array;
   /** Instantaneous surface precipitation rate, mm/h liquid equivalent (nx·ny). */
   precipRate: Float32Array;
   /** Anelastic pressure / π' at cell centers. */
@@ -121,8 +119,6 @@ export function createFields(grid: Grid3D): SimFields {
     snowAccum: new Float32Array(grid.nx * grid.ny),
     snowDepth: new Float32Array(grid.nx * grid.ny),
     hailAccum: new Float32Array(grid.nx * grid.ny),
-    hailCount: new Float32Array(grid.nx * grid.ny),
-    hailDiam: new Float32Array(grid.nx * grid.ny),
     precipRate: new Float32Array(grid.nx * grid.ny),
     p: new Float32Array(n),
     theta0: new Float32Array(nz),
@@ -294,8 +290,7 @@ export function initFromSounding(
   fields.shf = undefined;
   fields.lhf = undefined;
   fields.hailAccum.fill(0);
-  fields.hailCount.fill(0);
-  fields.hailDiam.fill(0);
+  fields.hailLying = undefined;
   fields.precipRate.fill(0);
 
   if (opts.bubbleStrength > 0) {

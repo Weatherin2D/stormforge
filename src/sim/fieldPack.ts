@@ -37,10 +37,7 @@ export function packRainSwath(
 
 /** ~10 cm of fresh snow reads as a full white cover. */
 const SNOW_FULL_M = 0.1;
-const HAIL_DIAM_FULL_MM = 80;
 const RAIN_FULL_MM = 16;
-/** Stones/m² that fill the ground with hail dots. Logarithmic so light and heavy swaths both show. */
-const HAIL_COUNT_FULL = 2e5;
 
 function coverByte(x: number): number {
   if (!(x > 0)) return 0;
@@ -55,7 +52,7 @@ function wrapIndex(i: number, n: number): number {
 /**
  * Per-column ground cover for the 3D surface.
  * Layout matches the ground shader: index i + j·nx is south-to-north (j = 0 at V = 0).
- * R = rain wetness, G = snow depth, B = hail diameter, A = hail frequency.
+ * R = rain wetness, G = snow depth. GroundHail.pack fills in B and A, the lying hail.
  * `shift` is how far the domain has travelled (metres). Deposits are written
  * at the earth coordinate, so they stay on the ground they fell on.
  */
@@ -77,13 +74,8 @@ export function packGroundCover(
     for (let i = 0; i < nx; i++) {
       const s = i + j * nx;
       const o = (wrapIndex(i + shiftI, nx) + tj * nx) * 4;
-      const count = Math.max(0, f.hailCount[s] || 0);
-      const freq =
-        count > 0 ? Math.log10(1 + count) / Math.log10(1 + HAIL_COUNT_FULL) : 0;
       out[o] = coverByte(Math.max(0, f.rainAccum[s] || 0) / RAIN_FULL_MM);
       out[o + 1] = coverByte(Math.max(0, f.snowDepth[s] || 0) / SNOW_FULL_M);
-      out[o + 2] = coverByte(Math.max(0, f.hailDiam[s] || 0) / HAIL_DIAM_FULL_MM);
-      out[o + 3] = coverByte(freq);
     }
   }
 }

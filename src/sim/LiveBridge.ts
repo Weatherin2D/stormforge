@@ -50,9 +50,12 @@ export interface LiveState {
   hail: { nx: number; ny: number; mm: Float32Array } | null;
   /**
    * Ground cover, nx·ny RGBA.
-   * R rain wetness, G snow depth, B hail diameter, A hail frequency.
+   * R rain wetness, G snow depth, B largest lying hailstone, A share of the ground under hail.
    */
   ground: Uint8Array | null;
+  /** How far the map has moved over the lying hail, as a share of the map. */
+  hailEast: number;
+  hailNorth: number;
   /** Domain travel over the ground while follow-storm is on (metres). */
   frameEast: number;
   frameNorth: number;
