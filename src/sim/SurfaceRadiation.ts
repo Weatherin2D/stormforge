@@ -9,9 +9,9 @@ export interface RadiationOptions {
   /** Local solar hour [0, 24). */
   solarHour: number;
   /**
-   * How many solar seconds advance per physics second. The app uses 1 so the
-   * sun is locked 1:1 to sim time; Speed alone sets how fast a day passes.
-   * Radiation tendencies scale with this if a caller compresses the clock.
+   * How many solar seconds advance per physics second: 24 h over the chosen
+   * day length (`diurnalSpeedFor`). 1 is a true day. The ground's heat storage
+   * keeps up with it; fluxes into the air stay at their natural rate.
    */
   diurnalSpeed: number;
 }
@@ -24,6 +24,30 @@ export const DEFAULT_RADIATION: RadiationOptions = {
   solarHour: 15,
   diurnalSpeed: 1,
 };
+
+/** Day lengths on offer, in hours of storm time. 24 is a true day. */
+export const DAY_LENGTHS = [1, 2, 3, 4, 6, 8, 12, 24];
+export const DEFAULT_DAY_LENGTH = 2;
+
+/** Place of the nearest offered day length, for the sliders. */
+export function dayLengthIndex(hours: number | undefined): number {
+  const h = hours && hours > 0 ? hours : DEFAULT_DAY_LENGTH;
+  let best = 0;
+  for (let i = 1; i < DAY_LENGTHS.length; i++) {
+    if (Math.abs(DAY_LENGTHS[i] - h) < Math.abs(DAY_LENGTHS[best] - h)) best = i;
+  }
+  return best;
+}
+
+/** Solar seconds per storm second when a full day takes this many storm hours. */
+export function diurnalSpeedFor(dayLengthH: number): number {
+  return 24 / dayLengthH;
+}
+
+/** Solar hour at a storm time near one whose hour is known. */
+export function solarHourAt(hour: number, elapsed: number, diurnalSpeed: number): number {
+  return (((hour + (elapsed * diurnalSpeed) / 3600) % 24) + 24) % 24;
+}
 
 const DEG2RAD = Math.PI / 180;
 
@@ -209,6 +233,5 @@ export function advanceSolarHour(
   physicsDt: number,
   diurnalSpeed: number,
 ): number {
-  const dh = (physicsDt * diurnalSpeed) / 3600;
-  return ((hour + dh) % 24 + 24) % 24;
+  return solarHourAt(hour, physicsDt, diurnalSpeed);
 }

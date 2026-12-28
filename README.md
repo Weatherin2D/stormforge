@@ -91,7 +91,7 @@ Two regimes share the same fields and maps:
 
 Drawn highs, lows, and fronts set the **initial** air mass and a geostrophic / steering wind. They are not relaxed back onto the fields every step. Nested grids always run in storm mode inside the parent.
 
-Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave cooling from liquid/ice water path run on a slow clock (~2 minutes of simulated time).
+Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave cooling from liquid/ice water path run on a slow clock (~2 minutes of simulated time). The sun runs on simulated time too: **Day length** sets how many storm hours a full day takes (2 h to start with, 24 h for a true day), and on short days the graphics solver updates the ground up to four times as often.
 
 ## Notes
 

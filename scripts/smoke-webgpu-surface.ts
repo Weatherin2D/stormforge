@@ -41,10 +41,12 @@ await gpu.whenReady();
 if (!gpu.available) fail(`WebGPU unavailable (${gpu.initFailure ?? "unknown"})`);
 
 const bad: string[] = [];
-for (const hour of [12, 23]) {
+// The last case is a two hour day, where the ground has to keep up with a fast sun. Its steps
+// are as long as the GPU then waits between two updates of the ground.
+for (const [hour, diurnalSpeed, dt] of [[12, 1, 120], [23, 1, 120], [15, 12, 30]]) {
   // The CPU rebuild reseeds the ground mottling; the GPU then reuses it.
   const cpu = new FluidSolver(g);
-  const rad = { latitudeDeg: 35, month: 7, solarHour: hour };
+  const rad = { latitudeDeg: 35, month: 7, solarHour: hour, diurnalSpeed };
   cpu.rebuild(g, defaultSounding(12000, 41), opts);
   cpu.setRadiation(rad);
   gpu.rebuild(g, defaultSounding(12000, 41), opts);
@@ -53,10 +55,10 @@ for (const hour of [12, 23]) {
   // One step from identical air isolates the ground code. After half an hour
   // small differences in the wind solvers add up, so the limits are wider.
   let done = 0;
-  for (const [steps, slack] of [[1, 1], [15, 1.5]]) {
+  for (const [steps, slack] of [[120 / dt, 1], [1800 / dt, 1.5]]) {
     for (; done < steps; done++) {
-      cpu.step(120);
-      await gpu.step(120);
+      cpu.step(dt);
+      await gpu.step(dt);
     }
   const errs = gpu.validationErrors();
   if (errs.length) fail(errs[0]);
@@ -85,9 +87,9 @@ for (const hour of [12, 23]) {
       mb += b(s) / cols;
     }
     console.log(
-      `${hour}h +${steps * 2}min ${name}: CPU ${ma.toFixed(2)} GPU ${mb.toFixed(2)} mean error ${err.toFixed(2)} (limit ${(tol * slack).toFixed(2)})`,
+      `${hour}h +${(steps * dt) / 60}min ${name}: CPU ${ma.toFixed(2)} GPU ${mb.toFixed(2)} mean error ${err.toFixed(2)} (limit ${(tol * slack).toFixed(2)})`,
     );
-    if (err > tol * slack) bad.push(`${hour}h +${steps * 2}min ${name} differs by ${err.toFixed(2)}`);
+    if (err > tol * slack) bad.push(`${hour}h +${(steps * dt) / 60}min ${name} differs by ${err.toFixed(2)}`);
   }
   }
 }
