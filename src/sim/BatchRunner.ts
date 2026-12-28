@@ -63,11 +63,13 @@ export async function runBatch(
   const store = new FrameStore(disp.nx, disp.ny, disp.nz);
   const gpu = solver as SimBackend & {
     syncDisplay?: () => Promise<void>;
+    syncFields?: () => Promise<void>;
     packGpuMap?: (id: "refl", out: Uint8Array) => Promise<boolean>;
   };
 
   const capture = async (): Promise<void> => {
-    if (gpu.syncDisplay) await gpu.syncDisplay();
+    // The radar map sizes its hail from the copy of the fields.
+    await Promise.all([gpu.syncDisplay?.(), gpu.syncFields?.()]);
     const volume = new Uint8Array(disp.nx * disp.ny * disp.nz * 4);
     const radar = new Uint8Array(shown.nx * shown.ny * 4);
     solver.packVolumeRGBA(volume);

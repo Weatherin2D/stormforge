@@ -8,6 +8,8 @@
  * one vec4 per level (p0, exner, rho0, unused).
  */
 
+import { REFL_STOPS } from "./mapProducts";
+import { reflectivityWgsl } from "./reflectivity";
 import { calmEdgeWgsl } from "./edgeCalm";
 import { NU_CAP_FRAC, PR } from "./turbulence";
 
@@ -821,47 +823,34 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
+const colour = (stop: readonly number[]): string =>
+  `vec3<f32>(${stop.slice(1, 4).map((c) => c.toFixed(1)).join(", ")})`;
+
+/** Column-max reflectivity in the colours of the map's scale, as packReflectivity() on the CPU. */
 export const mapReflWgsl = /* wgsl */ `
 ${packedParams}
-@group(1) @binding(0) var<storage, read> qc: array<f32>;
+@group(1) @binding(0) var<storage, read> theta: array<f32>;
 @group(1) @binding(1) var<storage, read> qr: array<f32>;
 @group(1) @binding(2) var<storage, read> qi: array<f32>;
 @group(1) @binding(3) var<storage, read> qs: array<f32>;
 @group(1) @binding(4) var<storage, read> qg: array<f32>;
 @group(1) @binding(5) var<storage, read> qh: array<f32>;
-@group(1) @binding(6) var<storage, read> w: array<f32>;
+// Largest hailstone of every column (mm), then Exner function and density of every level.
+@group(1) @binding(6) var<storage, read> aux: array<f32>;
 @group(1) @binding(7) var<storage, read_write> outMap: array<u32>;
 
-fn dbzOf(qr: f32, qc: f32, cold: f32, ww: f32) -> f32 {
-  let qrp = max(qr, 0.0);
-  let qcp = max(qc, 0.0);
-  let qip = max(cold, 0.0);
-  if (qrp < 1e-8 && qcp < 5e-5 && qip < 1e-9) { return -30.0; }
-  let ze = 8.0e8 * pow(qrp, 1.6) + 2.0e5 * qcp * qcp + 4.0e9 * pow(qip, 1.6);
-  var dbz = 10.0 * log(max(ze, 1e-8)) / log(10.0);
-  if (ww > 4.0 && qrp > 2e-4) {
-    let up = min(1.0, (ww - 4.0) / 12.0);
-    let rain = min(1.0, qrp / 0.004);
-    dbz = dbz + 16.0 * up * rain;
-  }
-  return dbz;
-}
+${reflectivityWgsl}
 
 fn reflRgba(dbz: f32) -> u32 {
-  var r = 0u; var g = 0u; var b = 0u; var a = 0u;
-  if (dbz < 5.0) { return 10u | (16u << 8u) | (28u << 16u) | (255u << 24u); }
-  a = 255u;
-  if (dbz < 17.5) { r = 29u; g = 37u; b = 60u; }
-  else if (dbz < 22.5) { r = 89u; g = 155u; b = 171u; }
-  else if (dbz < 32.5) { r = 33u; g = 186u; b = 72u; }
-  else if (dbz < 37.5) { r = 5u; g = 101u; b = 1u; }
-  else if (dbz < 42.5) { r = 251u; g = 252u; b = 0u; }
-  else if (dbz < 50.0) { r = 253u; g = 149u; b = 2u; }
-  else if (dbz < 60.0) { r = 253u; g = 38u; b = 0u; }
-  else if (dbz < 70.0) { r = 193u; g = 148u; b = 179u; }
-  else if (dbz < 75.0) { r = 165u; g = 2u; b = 215u; }
-  else { r = 135u; g = 255u; b = 253u; }
-  return r | (g << 8u) | (b << 16u) | (a << 24u);
+  var c = ${colour(REFL_STOPS[0])};
+${REFL_STOPS.slice(1)
+  .map((b, n) => {
+    const a = REFL_STOPS[n];
+    return `  c = select(c, mix(${colour(a)}, ${colour(b)}, clamp((dbz - ${a[0].toFixed(1)}) / ${(b[0] - a[0]).toFixed(1)}, 0.0, 1.0)), dbz > ${a[0].toFixed(1)});`;
+  })
+  .join("\n")}
+  let p = vec3<u32>(select(vec3<f32>(10.0, 16.0, 28.0), c, dbz >= ${REFL_STOPS[0][0].toFixed(1)}));
+  return p.x | (p.y << 8u) | (p.z << 16u) | (255u << 24u);
 }
 
 @compute @workgroup_size(16, 16)
@@ -872,17 +861,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let ny = i32(par.ny);
   let nz = i32(par.nz);
   if (i >= nx || j >= ny) { return; }
-  var maxDbz = -30.0;
-  let stepK = select(1, (nz + 47) / 48, nz > 48);
-  for (var k: i32 = 0; k < nz; k = k + stepK) {
-    let cid = i + nx * (j + ny * k);
-    let cold = qi[cid] + 0.6 * qs[cid] + 2.0 * qg[cid] + 3.5 * qh[cid];
-    let ww = 0.5 * (w[cid] + w[cid + nx * ny]);
-    let dbz = dbzOf(qr[cid], qc[cid], cold, ww);
-    if (dbz > maxDbz) { maxDbz = dbz; }
+  let col = i + nx * j;
+  let hail = aux[col];
+  var best = 1e-3;
+  for (var k: i32 = 0; k < nz; k = k + 1) {
+    let cid = col + nx * ny * k;
+    let level = nx * ny + 2 * k;
+    let tc = theta[cid] * aux[level] - 273.15;
+    best = max(best, echoOf(qr[cid], qi[cid], qs[cid], qg[cid], qh[cid], aux[level + 1], tc, hail));
   }
   let row = ny - 1 - j;
-  outMap[i + nx * row] = reflRgba(maxDbz);
+  outMap[i + nx * row] = reflRgba(10.0 * log(best) / log(10.0));
 }
 `;
 

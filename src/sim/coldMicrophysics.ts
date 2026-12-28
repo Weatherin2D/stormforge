@@ -85,7 +85,6 @@ export const HAIL_CONVERSION_TIME = 60;
  * hail even when the bulk wet-growth test is dry (unresolved lofting cycles).
  */
 export const HAIL_RECYCLE_GRAUPEL = 1.5e-3;
-const HAIL_SAMPLE_VOLUME = 10;
 
 /** Saturation mixing ratio over ice. `tc` in °C, `p` in Pa. */
 export function qsatIce(tc: number, p: number): number {
@@ -184,13 +183,6 @@ export function hailFallSpeed(hail: number, rho: number): number {
     (fallCoefficient(air, RHO_H) * GAMMA_45) / 6 *
     hailSlope(hail, air) ** -0.5
   );
-}
-
-/** Diameter of the largest hailstone, m. */
-export function hailMaxDiameter(hail: number, rho: number): number {
-  if (!(hail > 1e-9)) return 0;
-  const lambda = hailSlope(hail, rho);
-  return Math.max(0, Math.log((N0H * HAIL_SAMPLE_VOLUME) / lambda) / lambda);
 }
 
 /** Total hail number concentration, m⁻³. */
