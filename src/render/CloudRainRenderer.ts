@@ -73,6 +73,11 @@ const TOWER_ROOT = 4500;
  * lower, with its pouches, so the channel shows along the underside and dips into the cloud here and there.
  */
 const CRAWL_DROP = 390;
+/** Crawlers keep this far inside the edge of cloud that hides the sky, m, and dim and climb into it from CRAWL_FADE on. */
+const CRAWL_EDGE = 500;
+const CRAWL_FADE = 1900;
+/** Straight up through a column of cloud, how much of it (optical depth) it takes to hide the sky behind a channel. */
+const SKY_HIDDEN = 0.8;
 /** How far inside the anvil a flash to the ground starts, m, so that it always comes out of cloud. */
 const ANVIL_SINK = 60;
 const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
@@ -112,6 +117,8 @@ interface AirShown {
   edge: THREE.Data3DTexture;
   time: number;
   pack: AirPack;
+  /** How far the high air as a whole has come, m: see highCarry. */
+  carry: [number, number, number, number];
 }
 
 interface LiveBolt {
@@ -167,9 +174,9 @@ export class CloudRainRenderer {
   private highWindSet = false;
   /**
    * Storm anvils in the pack on screen: height of the underside per column (-1 = none), the list of those
-   * columns, and solid: 1 for every column of anvil or tower that is drawn as thick cloud and not as a thin veil.
+   * columns, and room: how far each column of anvil or tower lies inside the edge of cloud that hides the sky, m.
    */
-  private anvils: { under: Float32Array; top: Float32Array; cells: number[]; solid: Uint8Array; nx: number; nz: number } | null = null;
+  private anvils: { under: Float32Array; top: Float32Array; cells: number[]; room: Float32Array; nx: number; nz: number } | null = null;
   /** A pack that arrived mid-fade waits here (CPU only) and starts the instant the fade ends. */
   private volumeDataNext: Uint8Array | null = null;
   private nextPending = false;
@@ -531,6 +538,7 @@ export class CloudRainRenderer {
         uHaze: { value: 1 },
         uCirrus: { value: 1 },
         uHigh: { value: new THREE.Vector2(1, 0) },
+        uCarry: { value: new THREE.Vector4() },
         uDawn: { value: 0 },
         uFI: { value: this.flashFI },
         uBC: { value: this.flashBC },
@@ -1528,13 +1536,14 @@ export class CloudRainRenderer {
       old?.edge.dispose();
       return;
     }
-    this.findHighWind(pack);
+    const carry = this.highCarry(pack);
     if (old && old.air.image.width === pack.nx && old.air.image.height === pack.nz) {
       old.air.image.data = pack.air as unknown as Uint8ClampedArray;
       old.edge.image.data = pack.edge as unknown as Uint8ClampedArray;
       old.air.needsUpdate = old.edge.needsUpdate = true;
       old.time = pack.time;
       old.pack = pack;
+      old.carry = carry;
       this.air = old;
       return;
     }
@@ -1554,43 +1563,41 @@ export class CloudRainRenderer {
       edge: make(pack.edge as unknown as BufferSource, this.volNx, this.volNz, this.volNy, THREE.UnsignedByteType),
       time: pack.time,
       pack,
+      carry,
     };
   }
 
   /**
-   * The wind up where the ice is, from how far the air there has come. Found once per run and then kept:
-   * the fibres lie along it, and turning them later would swing them across the sky.
+   * How far the air up where the ice is has come on average, m: east and south for set A, then for set B.
+   * The first one of a run with some way behind it also gives the direction the fibres lie along. That is then
+   * kept: turning them later would swing them across the sky.
    */
-  private findHighWind(pack: AirPack): void {
-    if (this.highWindSet) return;
-    let x = 0;
-    let z = 0;
-    let most = 0;
+  private highCarry(pack: AirPack): [number, number, number, number] {
+    const out: [number, number, number, number] = [0, 0, 0, 0];
     for (let set = 0; set < 2; set++) {
-      let sx = 0;
-      let sz = 0;
       let n = 0;
       // The volume is stored x, up, z: rows of height inside each slice.
-      for (let l = 0; l < pack.ny; l += 2) {
+      for (let l = 1; l < pack.ny; l += 4) {
         for (let j = Math.floor(pack.nz * 0.5); j < Math.floor(pack.nz * 0.8); j++) {
-          for (let i = 0; i < pack.nx; i += 2) {
+          for (let i = 1; i < pack.nx; i += 4) {
             const o = (((set * pack.ny + l) * pack.nz + j) * pack.nx + i) * 4;
-            sx += THREE.DataUtils.fromHalfFloat(pack.air[o]);
-            sz += THREE.DataUtils.fromHalfFloat(pack.air[o + 2]);
+            out[set * 2] += THREE.DataUtils.fromHalfFloat(pack.air[o]);
+            out[set * 2 + 1] += THREE.DataUtils.fromHalfFloat(pack.air[o + 2]);
             n++;
           }
         }
       }
-      const d = Math.hypot(sx, sz) / Math.max(1, n);
-      if (d > most) {
-        most = d;
-        x = sx;
-        z = sz;
+      out[set * 2] /= Math.max(1, n);
+      out[set * 2 + 1] /= Math.max(1, n);
+    }
+    if (!this.highWindSet) {
+      const far = Math.hypot(out[0], out[1]) > Math.hypot(out[2], out[3]) ? 0 : 2;
+      if (Math.hypot(out[far], out[far + 1]) > 1500) {
+        (this.presentMat.uniforms.uHigh.value as THREE.Vector2).set(out[far], out[far + 1]).normalize();
+        this.highWindSet = true;
       }
     }
-    if (!(most > 1500)) return;
-    (this.presentMat.uniforms.uHigh.value as THREE.Vector2).set(x, z).normalize();
-    this.highWindSet = true;
+    return out;
   }
 
   private updateAirShare(): void {
@@ -1606,6 +1613,10 @@ export class CloudRainRenderer {
     u.uEdge.value = now.edge;
     u.uEdgePrev.value = from.edge;
     u.uAirShare.value = traceShareBetween(from.time, now.time, Math.min(this.volumeMix, 1));
+    // Blended just as the picture blends the distances of the two packs.
+    const m = Math.min(1.6, Math.max(0, this.volumeMix));
+    const c = from.carry.map((v, k) => v + (now.carry[k] - v) * m);
+    (u.uCarry.value as THREE.Vector4).fromArray(c).divideScalar(Math.max(this.unit, 1));
   }
 
   private dropAir(): void {
@@ -2377,20 +2388,33 @@ export class CloudRainRenderer {
     const thin = 80 / this.presentMat.uniforms.uFieldGain.value;
     const queue: number[] = [];
     const joined = new Uint8Array(nx * nz);
-    const solid = new Uint8Array(nx * nz);
+    const room = new Float32Array(nx * nz);
+    const u = this.presentMat.uniforms;
+    const gain = u.uFieldGain.value / 255;
+    // Optical depth of one layer at full density, as the picture draws it (SC in the shader).
+    const full = (4.5 * u.uDens.value * dy) / Math.max(1, this.unit);
+    const ramp = (a: number, b: number, x: number) => {
+      const t = clamp01((x - a) / (b - a));
+      return t * t * (3 - 2 * t);
+    };
     for (let l = 0; l < nz; l++) {
       for (let i = 0; i < nx; i++) {
         const c = l * nx + i;
         // The topmost layer of cloud, from its top down.
         let hi = -1;
         let lo = -1;
-        let most = 0;
+        let hides = 0;
         let base = -1;
         for (let j = nUp - 1; j >= 0; j--) {
           const o = ((l * nUp + j) * nx + i) * 4;
           const v = Math.max(vol[o], vol[o + 1]);
           if (v >= thin) {
-            most = Math.max(most, v);
+            // High ice is drawn far thinner than cloud of drops, the more so where there is little of it.
+            const cloud = Math.min(1, v * gain);
+            const ice = ramp(0.5, 0.85, vol[o + 1] / (vol[o] + vol[o + 1] + 1)) * ramp(5800, 8000, (j + 0.5) * dy);
+            const veil = 1 - ramp(0.3, 0.9, cloud);
+            const drawn = Math.max(0, cloud * 1.1 - 0.05 - 0.2 * veil) * (0.7 - 0.625 * veil) * 0.55 * u.uCirrus.value;
+            hides += full * (0.8 * cloud + (drawn - 0.8 * cloud) * ice);
             if (v >= 1.4 * thin) base = j;
             if (hi < 0) hi = j;
             lo = j;
@@ -2400,7 +2424,7 @@ export class CloudRainRenderer {
           }
         }
         if (hi < 0 || (hi + 1) * dy < ANVIL_TOP) continue;
-        solid[c] = most >= 2 * thin ? 1 : 0;
+        room[c] = hides >= SKY_HIDDEN ? 1e6 : 0;
         if (lo * dy >= ANVIL_UNDER) {
           if ((hi + 1 - lo) * dy < 400) continue;
           // The thin veil that trails below is hardly seen, so the underside is where the cloud thickens.
@@ -2425,11 +2449,30 @@ export class CloudRainRenderer {
         const n = nl * nx + ni;
         if (joined[n] || under[n] < 0) continue;
         joined[n] = 1;
-        if (solid[n]) cells.push(n);
+        if (room[n] > 0) cells.push(n);
         queue.push(n);
       }
     }
-    for (let c = 0; c < under.length; c++) if (!joined[c]) { under[c] = -1; solid[c] = 0; }
+    for (let c = 0; c < under.length; c++) if (!joined[c]) { under[c] = -1; room[c] = 0; }
+    // Distance from every column to the nearest one the sky shows through, passed on from neighbour to neighbour.
+    const cw = this.spanX / nx;
+    const cd = this.spanZ / nz;
+    const step = [[1, 0, cw], [0, 1, cd], [1, 1, Math.hypot(cw, cd)], [-1, 1, Math.hypot(cw, cd)]];
+    for (const way of [-1, 1]) {
+      for (let k = 0; k < nx * nz; k++) {
+        const c = way < 0 ? k : nx * nz - 1 - k;
+        const i = c % nx;
+        const l = (c - i) / nx;
+        for (const [di, dl, far] of step) {
+          const p = i + way * di;
+          const q = l + way * dl;
+          const from = p < 0 || q < 0 || p >= nx || q >= nz ? 0 : room[q * nx + p];
+          room[c] = Math.min(room[c], from + far);
+        }
+      }
+    }
+    const half = 0.5 * Math.min(cw, cd);
+    for (let c = 0; c < room.length; c++) room[c] = Math.max(0, room[c] - half);
     // Where the underside climbs from one column to the next, the higher one counts: a channel then dips into
     // the cloud there instead of hanging under it.
     const low = under.slice();
@@ -2442,7 +2485,7 @@ export class CloudRainRenderer {
         }
       }
     }
-    this.anvils = { under, top, cells, solid, nx, nz };
+    this.anvils = { under, top, cells: cells.filter((c) => room[c] >= CRAWL_EDGE), room, nx, nz };
     return this.anvils;
   }
 
@@ -2506,7 +2549,7 @@ export class CloudRainRenderer {
       for (let k = 1; k <= 10; k++) {
         const x = ax + ((ex - ax) * k) / 10;
         const z = az + ((ez - az) * k) / 10;
-        if (this.anvilUnder(x, z) >= 0 && this.stormOver(x, z)) ok++;
+        if (this.anvilUnder(x, z) >= 0 && this.anvilRoom(x, z) >= CRAWL_EDGE) ok++;
       }
       if (ok < 9) continue;
       const s = d * f * (0.5 + Math.random());
@@ -2528,42 +2571,43 @@ export class CloudRainRenderer {
     return u >= 0 ? Math.max(0, y - this.groundY - u) : 0;
   };
 
-  /** Whether the storm's cloud, anvil or tower, is solid over x, z. */
-  private stormOver(x: number, z: number): boolean {
+  /** How far x, z lies inside the edge of storm cloud, anvil or tower, that hides the sky, m. */
+  private anvilRoom(x: number, z: number): number {
     const m = this.stormAnvils();
-    if (!m) return false;
+    if (!m) return 0;
     const fx = (x / this.spanX + 0.5) * m.nx - 0.5;
     const fz = (z / this.spanZ + 0.5) * m.nz - 0.5;
     const i0 = Math.floor(fx);
     const l0 = Math.floor(fz);
-    let share = 0;
+    let sum = 0;
     for (let k = 0; k < 4; k++) {
       const i = i0 + (k & 1);
       const l = l0 + (k >> 1);
-      if (i < 0 || l < 0 || i >= m.nx || l >= m.nz || !m.solid[l * m.nx + i]) continue;
-      share += (k & 1 ? fx - i0 : 1 - fx + i0) * (k >> 1 ? fz - l0 : 1 - fz + l0);
+      if (i < 0 || l < 0 || i >= m.nx || l >= m.nz) continue;
+      sum += m.room[l * m.nx + i] * (k & 1 ? fx - i0 : 1 - fx + i0) * (k >> 1 ? fz - l0 : 1 - fz + l0);
     }
-    return share > 0.6;
+    return sum;
   }
 
-  /** Bends a crawler's channel to the underside of the anvil, which is never quite level, and ends it where the cloud does. */
+  /** Bends a crawler's channel to the underside of the anvil, which is never quite level, and lets it fade up into the cloud before the cloud ends. */
   private hugAnvil(tree: BoltTree, y0: number, y1: number, ax: number, az: number, bx: number, bz: number): void {
     const dx = bx - ax;
     const dz = bz - az;
     const l2 = Math.max(1, dx * dx + dz * dz);
+    const open = (x: number, z: number): number => clamp01((this.anvilRoom(x, z) - CRAWL_EDGE) / (CRAWL_FADE - CRAWL_EDGE));
     const lift = (x: number, y: number, z: number): number => {
       const u = this.anvilUnder(x, z);
       if (u < 0) return y;
       const t = clamp01(((x - ax) * dx + (z - az) * dz) / l2);
       // What the channel wanders up and down around its straight line is kept, but small.
       const off = Math.max(-150, Math.min(60, y - (y0 + (y1 - y0) * t)));
-      return this.groundY + u - CRAWL_DROP + off;
+      return this.groundY + u + ANVIL_SINK - (CRAWL_DROP + ANVIL_SINK) * open(x, z) + off;
     };
     // Branches that wander past the edge of the cloud would hang in clear air.
     const ends = [0, 0, 0, 0] as BoltTree["kindEdges"];
     let kept = 0;
     tree.segs = tree.segs.filter((s, k) => {
-      const keep = this.stormOver(s.ax, s.az) && this.stormOver(s.bx, s.bz);
+      const keep = this.anvilRoom(s.ax, s.az) >= CRAWL_EDGE && this.anvilRoom(s.bx, s.bz) >= CRAWL_EDGE;
       if (keep) kept++;
       for (let e = 0; e < 4; e++) if (k < tree.kindEdges[e]) ends[e] = kept;
       return keep;
@@ -2572,6 +2616,7 @@ export class CloudRainRenderer {
     for (const s of tree.segs) {
       s.ay = lift(s.ax, s.ay, s.az);
       s.by = lift(s.bx, s.by, s.bz);
+      s.bright *= 0.03 + 0.97 * open((s.ax + s.bx) / 2, (s.az + s.bz) / 2);
     }
     tree.mid[1] = lift(tree.mid[0], tree.mid[1], tree.mid[2]);
     for (let k = 0; k < tree.lights.length; k += 4) tree.lights[k + 1] = lift(tree.lights[k], tree.lights[k + 1], tree.lights[k + 2]);
