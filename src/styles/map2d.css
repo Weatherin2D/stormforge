@@ -97,7 +97,8 @@
 }
 
 .map2d[data-tool="probe"] .map-pane__top,
-.map2d[data-tool="section"] .map-pane__top {
+.map2d[data-tool="section"] .map-pane__top,
+.map2d[data-tool="bubble"] .map-pane__top {
   cursor: crosshair;
 }
 

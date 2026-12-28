@@ -2308,7 +2308,12 @@ export class WebGPUBackend implements SimBackend {
 
   respawnBubble(opts?: Partial<InitOptions>): void {
     const strength = opts?.bubbleStrength ?? 3;
-    const merged: InitOptions = { bubbleStrength: strength, synoptic: undefined };
+    const merged: InitOptions = {
+      bubbleStrength: strength,
+      bubbleRadiusFrac: opts?.bubbleRadiusFrac,
+      bubbleAt: opts?.bubbleAt,
+      synoptic: undefined,
+    };
     spawnInitBubble(this.grid, this.fields, merged);
     if (this.b) {
       this.uploadFields(this.fields, this.grid, this.b);

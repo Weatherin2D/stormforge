@@ -11,10 +11,11 @@ import type {
   SectionRequest,
 } from "../sim/inspect";
 import { formatSolarClock } from "../sim/SurfaceRadiation";
+import type { MapSpot } from "../sim/InitFromSounding";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
 import { traceContour } from "./map2d/contours";
-import { MapPane, type Cell, type MapShared, type MapStyle, type RadarStyle } from "./map2d/MapPane";
+import { MapPane, paletteFor, type Cell, type MapShared, type MapStyle, type RadarStyle } from "./map2d/MapPane";
 import { MapSettings, readDisplay, type MapDisplay } from "./map2d/MapSettings";
 import { MAP_FONT, type LightningMark, type TornadoOverlay } from "./map2d/overlays";
 import { ProbePanel } from "./map2d/ProbePanel";
@@ -22,7 +23,7 @@ import { isRadarProduct } from "./map2d/radarScan";
 import { SectionView } from "./map2d/SectionView";
 import { ViewBrowser, cleanUnits } from "./map2d/ViewBrowser";
 
-type Tool = "pan" | "probe" | "section";
+type Tool = "pan" | "probe" | "section" | "bubble";
 type Layer = "grid" | "contours" | "winds" | "showFronts" | "showLightning" | "showTornadoes";
 type PaneCount = 1 | 2 | 4;
 
@@ -98,6 +99,7 @@ export class Radar2DView {
   private onProductChange: ((id: MapProductId) => void) | null = null;
   private onClose: (() => void) | null = null;
   private onWinds: ((on: boolean) => void) | null = null;
+  private onBubble: ((at: MapSpot) => void) | null = null;
 
   constructor(host: HTMLElement) {
     this.count = this.prefs.panes;
@@ -124,6 +126,9 @@ export class Radar2DView {
       pin: null,
       secA: null,
       secB: null,
+      placing: false,
+      bubbleRadius: 0,
+      bubbles: [],
       coast: [],
       nestBox: null,
       inNest: false,
@@ -146,6 +151,7 @@ export class Radar2DView {
           <button type="button" class="tool-btn active" data-tool="pan" title="Drag to move, scroll to zoom, double-click to fit">Move</button>
           <button type="button" class="tool-btn" data-tool="probe" title="Click a point for its sounding">Probe</button>
           <button type="button" class="tool-btn" data-tool="section" title="Click two points for a vertical slice">Cross-section</button>
+          <button type="button" class="tool-btn" data-tool="bubble" title="Click where a warm bubble should rise and start a storm">Bubble</button>
         </div>
         <div class="seg" role="group" aria-label="Number of maps">
           <button type="button" data-panes="1" title="One map">${paneIcon(1)}</button>
@@ -326,6 +332,10 @@ export class Radar2DView {
       from = null;
       if (!click) return;
       this.shared.pointer = pane.locate(e.clientX, e.clientY);
+      if (this.tool === "bubble") {
+        this.placeBubble();
+        return;
+      }
       const cell = this.pointerCell();
       if (cell) this.placePoint(cell);
     };
@@ -344,6 +354,7 @@ export class Radar2DView {
     e.preventDefault();
     if (this.browser.clearSearch()) return;
     if (this.root.classList.contains("browsing")) this.toggleBrowser(false);
+    else if (this.tool === "bubble") this.setTool("pan");
     else this.onClose?.();
   };
 
@@ -358,6 +369,21 @@ export class Radar2DView {
   /** The Wind button. The app owns that setting because the 3D view shares it. */
   setOnWindsToggle(cb: (on: boolean) => void): void {
     this.onWinds = cb;
+  }
+
+  /** A warm bubble was placed: 0..1 from the west and south of the whole area. */
+  setOnBubble(cb: (at: MapSpot) => void): void {
+    this.onBubble = cb;
+  }
+
+  /** Radius of a placed bubble, metres. */
+  setBubbleRadius(m: number): void {
+    this.shared.bubbleRadius = m;
+  }
+
+  /** Pick up the warm bubble tool, or put it down again. */
+  toggleBubbleTool(): void {
+    this.setTool(this.tool === "bubble" ? "pan" : "bubble");
   }
 
   // -- Views shown ---------------------------------------------------------------
@@ -615,7 +641,7 @@ export class Radar2DView {
     set("[data-layer]", (d) => this.shared[d.layer as Layer]);
     set("[data-domain]", (d) => d.domain === this.domain);
     for (const b of this.root.querySelectorAll<HTMLButtonElement>(
-      "[data-tool='probe'],[data-tool='section'],[data-panes='2'],[data-panes='4'],[data-layer='winds']",
+      "[data-tool='probe'],[data-tool='section'],[data-tool='bubble'],[data-panes='2'],[data-panes='4'],[data-layer='winds']",
     )) {
       b.disabled = this.recordedOnly;
     }
@@ -854,7 +880,57 @@ export class Radar2DView {
   private setTool(tool: Tool): void {
     this.tool = tool;
     this.root.dataset.tool = tool;
+    this.shared.placing = tool === "bubble";
+    // A bubble goes into the storm as it is now, not into the replay.
+    if (tool === "bubble" && this.shared.replay !== null) this.goLive();
     this.syncButtons();
+    this.dirtyTop = true;
+    this.schedule();
+  }
+
+  private placeBubble(): void {
+    const s = this.shared;
+    if (this.recordedOnly || !s.pointer) return;
+    if (s.replay !== null) this.goLive();
+    let { x, y } = s.pointer;
+    if (s.inNest && s.nestBox) {
+      const n = s.nestBox;
+      x = n.x0 + x * (n.x1 - n.x0);
+      y = 1 - (n.y0 + (1 - y) * (n.y1 - n.y0));
+    }
+    this.onBubble?.({ x, y: 1 - y });
+    // The mark says where it went; the air then carries the bubble off.
+    const mark = { x, y };
+    s.bubbles = [...s.bubbles, mark];
+    window.setTimeout(() => {
+      s.bubbles = s.bubbles.filter((b) => b !== mark);
+      this.dirtyTop = true;
+      this.schedule();
+    }, 4000);
+    this.dirtyTop = true;
+    this.schedule();
+  }
+
+  /** Rain and hail of the whole area on a clear ground, for the small place map. */
+  echoes(): HTMLCanvasElement | null {
+    const { nx, ny, inNest } = this.shared;
+    const rgba = this.visiblePanes().find((p) => p.product === "refl")?.latest();
+    if (inNest || !rgba || rgba.length !== nx * ny * 4) return null;
+    const palette = paletteFor("refl");
+    const level = new Float32Array(nx * ny);
+    palette.decode(rgba, level);
+    const out = document.createElement("canvas");
+    out.width = nx;
+    out.height = ny;
+    const ctx = out.getContext("2d")!;
+    const image = ctx.createImageData(nx, ny);
+    for (let n = 0; n < level.length; n++) {
+      if ((palette.value(level[n]) ?? 0) < 15) continue;
+      for (let c = 0; c < 3; c++) image.data[n * 4 + c] = rgba[n * 4 + c];
+      image.data[n * 4 + 3] = 215;
+    }
+    ctx.putImageData(image, 0, 0);
+    return out;
   }
 
   private placePoint(cell: Cell): void {

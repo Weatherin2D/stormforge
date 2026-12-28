@@ -104,6 +104,32 @@
   grid-column: 1 / -1;
 }
 
+/* Small map beside its words: where the first storm starts. */
+.bubble-spot {
+  display: grid;
+  grid-template-columns: 132px 1fr;
+  gap: 12px;
+}
+
+.bubble-spot canvas {
+  display: block;
+  width: 132px;
+  height: 132px;
+  border-radius: 6px;
+  cursor: crosshair;
+}
+
+.bubble-spot.off {
+  opacity: 0.45;
+}
+
+.bubble-spot__side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
 .cells-row {
   display: flex;
   align-items: center;

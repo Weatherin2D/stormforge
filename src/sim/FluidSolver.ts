@@ -5,6 +5,7 @@ import {
   SimFields,
   createFields,
   initFromSounding,
+  bubbleGeometry,
   spawnInitBubble,
   shiftBalancedWind,
   InitOptions,
@@ -154,6 +155,11 @@ interface MgLevel {
   /** Coarse right-hand side. Fine level uses div. */
   rhs: Float32Array | null;
   resid: Float32Array;
+}
+
+/** A bubble with a chosen place sits on the painted ground, so the ground has to be there first. */
+function bubbleWaitsForLand(opts: InitOptions): boolean {
+  return !!opts.bubbleAt && !!opts.surface;
 }
 
 /**
@@ -385,7 +391,7 @@ export class FluidSolver implements SimBackend {
     this.lastBubbleOpts = { ...opts };
     this.allocWork();
     this.prepareSurface(opts.surface, sounding);
-    initFromSounding(grid, sounding, this.fields, opts);
+    initFromSounding(grid, sounding, this.fields, bubbleWaitsForLand(opts) ? { ...opts, bubbleStrength: 0 } : opts);
     this.installBoundarySoundings(sounding, opts);
     this.finishSurface(opts.surface, sounding, opts);
     this.refreshLandMask();
@@ -404,7 +410,12 @@ export class FluidSolver implements SimBackend {
     const synoptic = opts.synoptic ?? this.lastBubbleOpts.synoptic;
     this.lastBubbleOpts = { ...opts, synoptic };
     this.prepareSurface(this.lastBubbleOpts.surface, sounding);
-    initFromSounding(this.grid, sounding, this.fields, this.lastBubbleOpts);
+    initFromSounding(
+      this.grid,
+      sounding,
+      this.fields,
+      bubbleWaitsForLand(opts) ? { ...this.lastBubbleOpts, bubbleStrength: 0 } : this.lastBubbleOpts,
+    );
     this.installBoundarySoundings(sounding, this.lastBubbleOpts);
     this.finishSurface(this.lastBubbleOpts.surface, sounding, this.lastBubbleOpts);
     this.refreshLandMask();
@@ -620,11 +631,38 @@ export class FluidSolver implements SimBackend {
     const merged: InitOptions = {
       ...this.lastBubbleOpts,
       ...opts,
+      // Without a place it goes to the middle, not to where the last one was put.
+      bubbleAt: opts?.bubbleAt,
       bubbleStrength: Math.max(0.5, strength),
       bubbleRadiusFrac: Math.max(0.05, Math.min(0.45, radius)),
     };
     this.lastBubbleOpts = merged;
-    spawnInitBubble(this.grid, this.fields, merged);
+    this.releaseBubble(merged);
+  }
+
+  /** Warm the air at the chosen spot, above the painted ground, here and in the nest. */
+  private releaseBubble(opts: InitOptions): void {
+    const g = this.grid;
+    const shape = bubbleGeometry(g, opts.bubbleRadiusFrac, opts.bubbleAt);
+    if (opts.bubbleAt && this.heightGrid) {
+      const i = Math.min(g.nx - 1, Math.floor(shape.cx / g.dx));
+      const j = Math.min(g.ny - 1, Math.floor(shape.cy / g.dy));
+      shape.cz = Math.min(g.zTop - g.dz, shape.cz + this.heightGrid[i + j * g.nx]);
+    }
+    spawnInitBubble(g, this.fields, opts, shape);
+    this.sealBuriedVelocity();
+    this.clearBuriedScalars();
+    const child = this.child;
+    const nest = this.nestRect;
+    if (!child || !nest) return;
+    // The nest only takes air from its parent at its rim, so it needs the bubble too.
+    spawnInitBubble(child.grid, child.fields, opts, {
+      ...shape,
+      cx: shape.cx - nest.x0 * g.xExtent,
+      cy: shape.cy - nest.y0 * g.yExtent,
+    });
+    child.sealBuriedVelocity();
+    child.clearBuriedScalars();
   }
 
   /** Advance simulation by dt seconds (CFL-split, never capped). */
@@ -2498,6 +2536,7 @@ export class FluidSolver implements SimBackend {
     this.nestSounding = sounding;
     if (!spec) return;
     this.installHeights(spec, 0, 0, 1, 1);
+    if (bubbleWaitsForLand(opts)) this.releaseBubble(opts);
     if (!spec.nest) return;
     this.mountNest(normalizeNest(spec.nest), sounding, opts, false);
   }

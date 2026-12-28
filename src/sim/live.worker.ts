@@ -2,7 +2,7 @@ import { Grid3D, volumeDisplaySize, setVolumeDisplayCaps } from "./Grid3D";
 import { FluidSolver, type LightningStrike } from "./FluidSolver";
 import type { AirPack, HydrostaticMode, SimBackend } from "./SimBackend";
 import { SoundingLevel } from "./thermo";
-import { InitOptions } from "./InitFromSounding";
+import { BUBBLE_RADIUS_FRAC, InitOptions, type MapSpot } from "./InitFromSounding";
 import { RadiationOptions } from "./SurfaceRadiation";
 import { MapProductId } from "./mapProducts";
 import { sampleSurfaceWinds, SurfaceWindSample } from "./surfaceWinds";
@@ -500,7 +500,7 @@ async function handleMessage(msg: unknown): Promise<void> {
         hydrostatic?: "on" | "off" | "auto";
       }
     | { type: "reset"; sounding: SoundingLevel[]; opts: InitOptions }
-    | { type: "bubble"; strength: number }
+    | { type: "bubble"; strength: number; at?: MapSpot }
     | { type: "tornado"; wind: number; spin?: 1 | -1 }
     | { type: "stormSettings"; tornadoStrength: number; hailLimitCm: number; enableTornadoes: boolean }
     | { type: "radiation"; radiation: Partial<RadiationOptions> }
@@ -587,7 +587,11 @@ async function handleMessage(msg: unknown): Promise<void> {
   }
   if (data.type === "bubble") {
     if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
-    solver.respawnBubble({ bubbleStrength: data.strength });
+    solver.respawnBubble({
+      bubbleStrength: data.strength,
+      bubbleRadiusFrac: BUBBLE_RADIUS_FRAC,
+      bubbleAt: data.at,
+    });
     return;
   }
   if (data.type === "tornado") {
