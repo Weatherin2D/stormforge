@@ -12,7 +12,7 @@ async function main(): Promise<string | null> {
   const s = WebGPUBackend.take();
   await s.whenReady();
   if (!s.available) return `no graphics card (${s.initFailure})`;
-  s.rebuild(g, weismanKlemp(16000, 40, 14, 25), { bubbleStrength: 4 });
+  s.rebuild(g, weismanKlemp(16000, 40, 14), { bubbleStrength: 4 });
   while (s.time < 1500) await s.step(6);
   await s.syncFields();
   const card = new Uint8Array(g.nx * g.ny * 4);

@@ -75,6 +75,7 @@ import { musclFace, clampIdx } from "./advection";
 import { stepSaturationAdjustment } from "./saturation";
 import { applyCoriolis, applySmagorinsky } from "./turbulence";
 import { stepSlowColumnPhysics } from "./boundaryLayer";
+import { calmCells, calmEdges } from "./edgeCalm";
 import { inflowThermals, openEdges } from "./openEdges";
 import { restoreProfile } from "./profileRestore";
 import { UpstreamAir } from "./upstreamAir";
@@ -829,7 +830,12 @@ export class FluidSolver implements SimBackend {
 
       this.enforceMoistureBounds();
       if (tog.enableProfileNudge) restoreProfile(this.grid, this.fields, h);
-      if (tog.enableSponge) this.applySponge(h);
+      if (tog.enableSponge) {
+        this.applySponge(h);
+        if (!this.nestChild) {
+          calmEdges(this.grid, f.w, h, calmCells(this.grid, isHydrostatic), adv.spongeStrength);
+        }
+      }
       this.applyTerrain(h);
       if (!this.nestChild && !this.clockPaused) {
         this.radiation.solarHour = advanceSolarHour(
