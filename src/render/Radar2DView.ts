@@ -127,6 +127,7 @@ export class Radar2DView {
       coast: [],
       nestBox: null,
       inNest: false,
+      hidden: true,
       lightning: [],
       tornadoes: { tracks: [], now: [] },
       replay: null,
@@ -430,9 +431,10 @@ export class Radar2DView {
 
   /**
    * Next product to ask the simulation for, one per message. Open maps take
-   * turns, so four maps cost no more per message than one.
+   * turns, so four maps cost no more per message than one. `radarOnly` leaves out
+   * the others, for the radar that keeps turning while the maps are closed.
    */
-  nextMap(bucket: number): MapProductId | null {
+  nextMap(bucket: number, radarOnly = false): MapProductId | null {
     // The stalest map first, so a slow machine still fills all four in turn.
     let next: MapProductId | null = null;
     let oldest = Infinity;
@@ -442,6 +444,7 @@ export class Radar2DView {
       next = id;
     };
     for (const p of this.visiblePanes()) {
+      if (radarOnly && !isRadarProduct(p.product)) continue;
       // Echoes first: a velocity map shows nothing without them.
       if (p.wantsEcho()) offer("refl", p.echoBucket);
       offer(p.product, p.bucket);
@@ -462,6 +465,7 @@ export class Radar2DView {
       p.bucket = bucket;
       p.accept(rgba, time, hour, this.winds, this.fronts, !this.recordedOnly);
     }
+    if (this.shared.hidden) return;
     this.syncTimeline();
     this.dirtyBase = true;
     this.schedule();
@@ -620,7 +624,13 @@ export class Radar2DView {
   setVisible(on: boolean): void {
     const was = !this.root.classList.contains("hidden");
     this.root.classList.toggle("hidden", !on);
-    if (on && !was) this.layout();
+    this.shared.hidden = !on;
+    if (on && !was) {
+      // Paint what arrived while the maps were closed.
+      for (const p of this.visiblePanes()) this.showMoment(p);
+      this.syncTimeline();
+      this.layout();
+    }
     if (!on) this.stopPlay();
   }
 

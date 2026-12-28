@@ -32,6 +32,8 @@ export interface LiveState {
   air: AirPack | null;
   map: Uint8Array | null;
   mapId: MapProductId | null;
+  /** Radar for the maps while they are closed, when it was asked for and at hand, and what it took. */
+  radar: { id: MapProductId; rgba: Uint8Array; ms: number } | null;
   winds: SurfaceWindSample[] | null;
   /** Where the fronts are now, so the map line follows the simulation. */
   fronts: DrawnFront[];
@@ -322,6 +324,8 @@ export class LiveBridge {
   view(payload: {
     wantVolume: boolean;
     map: MapProductId | null;
+    /** Radar for the closed maps. Left out of the answer when it would cost an extra read. */
+    radar?: MapProductId | null;
     winds: boolean;
     windStride?: number;
     wantSwath?: boolean;

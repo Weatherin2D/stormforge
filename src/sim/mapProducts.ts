@@ -1496,31 +1496,54 @@ function mapPix(i: number, j: number, nx: number, ny: number): number {
   return (i + (ny - 1 - j) * nx) * 4;
 }
 
-function packReflectivity(
+/**
+ * Column maximum. `stepped` gives each echo the colour its class starts with, the same bytes as the
+ * graphics card's map (mapReflWgsl), so pictures from either can follow each other in one replay.
+ */
+export function packReflectivity(
   grid: Grid3D,
   f: SimFields,
   out: Uint8Array,
+  stepped = false,
 ): void {
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
   const stepK = nz > 48 ? Math.ceil(nz / 48) : 1;
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      let maxDbz = -30;
-      for (let k = 0; k < nz; k += stepK) {
-        const id = grid.idx(i, j, k);
-        const ww = 0.5 * (f.w[id] + f.w[id + nxny]);
-        const dbz = reflectivityDbz(
-          f.qr[id],
-          f.qc[id],
-          ww,
-          coldReflectivityMass(f, id),
-        );
-        if (dbz > maxDbz) maxDbz = dbz;
-      }
-      dbzToRgba(maxDbz, out, mapPix(i, j, nx, ny));
+  const { qr, qc, qi, qs, qg, qh, w } = f;
+  // Level by level, the way the fields lie in memory. A cell that has no more of anything than the
+  // strongest one of its column so far cannot beat it, and most cells are settled by that.
+  const best = new Float64Array(nxny).fill(-30);
+  const top = new Float64Array(nxny * 4);
+  for (let k = 0; k < nz; k += stepK) {
+    for (let c = 0; c < nxny; c++) {
+      const id = c + k * nxny;
+      if (!(qr[id] >= 1e-8 || qc[id] >= 5e-5 || qi[id] > 0 || qs[id] > 0 || qg[id] > 0 || qh[id] > 0)) continue;
+      const ice = coldReflectivityMass(f, id);
+      const ww = 0.5 * (w[id] + w[id + nxny]);
+      const o = c * 4;
+      if (qr[id] <= top[o] && qc[id] <= top[o + 1] && ice <= top[o + 2] && ww <= top[o + 3]) continue;
+      const dbz = reflectivityDbz(qr[id], qc[id], ww, ice);
+      if (dbz <= best[c]) continue;
+      best[c] = dbz;
+      top[o] = qr[id];
+      top[o + 1] = qc[id];
+      top[o + 2] = ice;
+      top[o + 3] = Math.max(4, ww);
     }
   }
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const dbz = best[i + j * nx];
+      dbzToRgba(stepped ? classStart(dbz) : dbz, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/** Lowest value of the colour class an echo falls in. 75 dBZ and up are one class. */
+function classStart(dbz: number): number {
+  let start = dbz;
+  for (const [v] of REFL_STOPS) if (v <= dbz && v <= 75) start = v;
+  return start;
 }
 
 /** Visible satellite: column cloud thickness. Clear ground stays dark. */

@@ -74,6 +74,8 @@ export interface MapShared {
   coast: number[][];
   nestBox: { x0: number; y0: number; x1: number; y1: number } | null;
   inNest: boolean;
+  /** The maps are closed: new pictures are kept, but not painted until they open. */
+  hidden: boolean;
   lightning: LightningMark[];
   tornadoes: TornadoOverlay;
   /** Replay time in simulation seconds, or null for live. */
@@ -198,7 +200,7 @@ export class MapPane {
       const vortices = isRadarProduct(this.product) ? this.shared.tornadoes.radar : undefined;
       this.history.add({ time, hour, rgba, echo: this.liveEcho ?? undefined, vortices, winds, fronts });
     }
-    if (this.shared.replay === null) this.showLive(winds, fronts);
+    if (this.shared.replay === null && !this.shared.hidden) this.showLive(winds, fronts);
   }
 
   /** Velocity drawn as gates also needs to know where the echoes are. */
@@ -209,7 +211,7 @@ export class MapPane {
   acceptEcho(rgba: Uint8Array): void {
     if (rgba.length !== this.shared.nx * this.shared.ny * 4) return;
     this.liveEcho = rgba;
-    if (this.shared.replay === null && this.liveRgba) {
+    if (this.shared.replay === null && !this.shared.hidden && this.liveRgba) {
       this.load(this.liveRgba, this.liveEcho, this.liveTime, this.shared.tornadoes.radar);
     }
   }

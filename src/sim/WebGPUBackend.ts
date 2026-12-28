@@ -75,6 +75,7 @@ import {
   MapProductId,
   packLightning,
   packMapProduct as packMapProductRGBA,
+  packReflectivity,
 } from "./mapProducts";
 import { isPlannedProduct, packPlannedProduct } from "./mapPlanned";
 import {
@@ -2379,6 +2380,10 @@ export class WebGPUBackend implements SimBackend {
         this.sampleDisplayLightning();
       }
       packLightning(this.grid, this.lightningActivity, out);
+      return;
+    }
+    if (id === "refl") {
+      packReflectivity(this.grid, this.fields, out, true);
       return;
     }
     if (isPlannedProduct(id)) {
