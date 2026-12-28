@@ -1,14 +1,21 @@
 /**
- * Packers for formerly-planned 2D views that can be built from live solver fields.
- * Catalog rows gain a productId once their formula/assumptions are honest.
+ * 2D views worked out from the live fields: energy, boundaries, precipitation,
+ * charge and storm type. Every view fills one value per column; its range and
+ * units stand in `PLANNED_PRODUCT_META`, which the colours and the legend share.
  */
-import { coriolisF } from "./turbulence";
+import { brightnessTemperature, cloudAlbedo, cloudDepth } from "./cloudOptics";
+import { graupelFallSpeed, hailFallSpeed, snowFallSpeed } from "./coldMicrophysics";
+import type { Grid3D } from "./Grid3D";
+import { columnShear, stormMotion } from "./hodograph";
+import type { SimFields } from "./InitFromSounding";
+import { DERIVED_LEGENDS, columnEnergy, forEachLift } from "./mapDerived";
+import { rainFallSpeed } from "./Microphysics";
+import { cellDbz, radarHail } from "./reflectivity";
+import { columnBaseK, waterShare } from "./surface";
 import { getActiveSynoptic } from "./synoptic";
-import { Grid3D } from "./Grid3D";
-import { SimFields } from "./InitFromSounding";
-import { columnBaseK } from "./surface";
 import { G, RD, TFromTheta } from "./thermo";
-import { DERIVED_LEGENDS } from "./mapDerived";
+import { updraftHelicity } from "./tornado";
+import { coriolisF } from "./turbulence";
 
 export type PlannedProductId =
   | "theta"
@@ -122,27 +129,6 @@ function paintDiv(
   lerpStops(t, DIVERGING, out, o);
 }
 
-function uCenter(f: SimFields, g: Grid3D, i: number, j: number, k: number): number {
-  return 0.5 * (f.u[g.uIdx(i, j, k)] + f.u[g.uIdx(i + 1, j, k)]);
-}
-function vCenter(f: SimFields, g: Grid3D, i: number, j: number, k: number): number {
-  return 0.5 * (f.v[g.vIdx(i, j, k)] + f.v[g.vIdx(i, j + 1, k)]);
-}
-
-function bunkersMotion(f: SimFields, g: Grid3D): { u: number; v: number } {
-  const { nz, dz } = g;
-  const k6 = Math.min(nz - 1, Math.max(1, Math.round(6000 / Math.max(dz, 1))));
-  const um = 0.5 * (f.u0[0] + f.u0[k6]);
-  const vm = 0.5 * (f.v0[0] + f.v0[k6]);
-  const su = f.u0[k6] - f.u0[0];
-  const sv = f.v0[k6] - f.v0[0];
-  const sh = Math.hypot(su, sv) || 1;
-  // Right-mover: mean + 7.5 m/s perpendicular to shear (Bunkers simplified).
-  const pu = (-sv / sh) * 7.5;
-  const pv = (su / sh) * 7.5;
-  return { u: um + pu, v: vm + pv };
-}
-
 /** Pack charge column diagnostics. mode: abs / pos / neg. */
 export function packChargeProduct(
   grid: Grid3D,
@@ -153,6 +139,7 @@ export function packChargeProduct(
 ): void {
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
+  const max = PLANNED_PRODUCT_META.charge.max;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const ij = i + j * nx;
@@ -160,65 +147,23 @@ export function packChargeProduct(
       if (mode === "abs") {
         v = chargeCol[ij] ?? 0;
       } else {
-        let peak = 0;
-        for (let k = 0; k < nz; k++) {
-          const c = charge[ij + k * nxny];
-          if (mode === "pos" && c > peak) peak = c;
-          if (mode === "neg" && -c > peak) peak = -c;
-        }
-        v = peak;
+        const sign = mode === "pos" ? 1 : -1;
+        for (let k = 0; k < nz; k++) v = Math.max(v, sign * charge[ij + k * nxny]);
       }
-      paintNorm(v, 0, 40, SCALAR, out, mapPix(i, j, nx, ny));
+      paintNorm(v, 0, max, SCALAR, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 export function isPlannedProduct(id: string): id is PlannedProductId {
-  return (
-    id === "theta" ||
-    id === "tv" ||
-    id === "density" ||
-    id === "n2" ||
-    id === "tempadv" ||
-    id === "absvort" ||
-    id === "bunkers" ||
-    id === "charge" ||
-    id === "chargepos" ||
-    id === "chargeneg" ||
-    id === "hailconc" ||
-    id === "anvil" ||
-    id === "optdepth" ||
-    id === "solarinc" ||
-    id === "olr" ||
-    id === "gustpot" ||
-    id === "stormmot" ||
-    id === "lpi" ||
-    id === "cfl" ||
-    id === "horyort" ||
-    id === "dryline" ||
-    id === "gustfront" ||
-    id === "cipot" ||
-    id === "precipeff" ||
-    id === "fallspd" ||
-    id === "thundel" ||
-    id === "energybal" ||
-    id === "staticstab" ||
-    id === "efield" ||
-    id === "seabreeze" ||
-    id === "outflow" ||
-    id === "boundary" ||
-    id === "hailrate" ||
-    id === "evapcool" ||
-    id === "runoff" ||
-    id === "dropSize" ||
-    id === "derecho" ||
-    id === "bowecho" ||
-    id === "stormmode" ||
-    id === "frontogen" ||
-    id === "pv" ||
-    id === "et" ||
-    id === "masserr"
-  );
+  return id in PLANNED_PRODUCT_META;
+}
+
+export interface PlannedExtras {
+  /** Height of the sun: cosine of its angle from overhead. */
+  sunFrac?: number;
+  /** Lightning activity of every column. */
+  flash?: Float32Array;
 }
 
 export function packPlannedProduct(
@@ -226,395 +171,589 @@ export function packPlannedProduct(
   grid: Grid3D,
   f: SimFields,
   out: Uint8Array,
-  extras?: { sunFrac?: number; flash?: Float32Array },
+  extras: PlannedExtras = {},
 ): void {
-  const { nx, ny, nz, dx, dy, dz } = grid;
-  const k0 = (i: number, j: number) => columnBaseK(nx, i, j);
-  const sun = extras?.sunFrac ?? 0.6;
-  const flash = extras?.flash;
-
-  if (id === "stormmot" || id === "bunkers") {
-    const m = bunkersMotion(f, grid);
-    const spd = Math.hypot(m.u, m.v);
-    for (let j = 0; j < ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        paintNorm(spd, 0, 40, SCALAR, out, mapPix(i, j, nx, ny));
-      }
-    }
-    return;
-  }
-
-  if (id === "cfl") {
-    let maxW = 1;
-    for (let i = 0; i < f.u.length; i++) maxW = Math.max(maxW, Math.abs(f.u[i]));
-    for (let i = 0; i < f.v.length; i++) maxW = Math.max(maxW, Math.abs(f.v[i]));
-    for (let i = 0; i < f.w.length; i++) maxW = Math.max(maxW, Math.abs(f.w[i]));
-    const cfl = (maxW * 2) / Math.min(dx, dy, dz);
-    for (let j = 0; j < ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        paintNorm(cfl, 0, 2, SCALAR, out, mapPix(i, j, nx, ny));
-      }
-    }
-    return;
-  }
-
+  const { nx, ny } = grid;
+  const { min, max, legend } = PLANNED_PRODUCT_META[id];
+  const value = plannedField(id, grid, f, extras);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const o = mapPix(i, j, nx, ny);
-      const ks = k0(i, j);
-      const id0 = grid.idx(i, j, ks);
-      const th = f.theta[id0];
-      const qv = f.qv[id0];
-      const T = TFromTheta(th, f.p0[ks]);
-      const u = uCenter(f, grid, i, j, ks);
-      const v = vCenter(f, grid, i, j, ks);
-
-      switch (id) {
-        case "theta":
-          paintNorm(th, 280, 330, SCALAR, out, o);
-          break;
-        case "tv": {
-          const tv = T * (1 + 0.608 * qv);
-          paintNorm(tv - 273.15, -20, 45, SCALAR, out, o);
-          break;
-        }
-        case "density": {
-          const rho = f.p0[ks] / Math.max(1, RD * T * (1 + 0.608 * qv));
-          paintNorm(rho, 0.6, 1.3, SCALAR, out, o);
-          break;
-        }
-        case "n2":
-        case "staticstab": {
-          const k1 = Math.min(nz - 1, ks + 1);
-          const th1 = f.theta[grid.idx(i, j, k1)];
-          const n2 = (G / Math.max(1, th)) * ((th1 - th) / Math.max(dz, 1));
-          if (id === "n2") paintDiv(n2 * 1e4, 5, out, o);
-          else paintDiv(n2 * 1e4, 5, out, o);
-          break;
-        }
-        case "tempadv": {
-          const ip = Math.min(nx - 1, i + 1);
-          const im = Math.max(0, i - 1);
-          const jp = Math.min(ny - 1, j + 1);
-          const jm = Math.max(0, j - 1);
-          const dTdx =
-            (TFromTheta(f.theta[grid.idx(ip, j, ks)], f.p0[ks]) -
-              TFromTheta(f.theta[grid.idx(im, j, ks)], f.p0[ks])) /
-            (2 * dx);
-          const dTdy =
-            (TFromTheta(f.theta[grid.idx(i, jp, ks)], f.p0[ks]) -
-              TFromTheta(f.theta[grid.idx(i, jm, ks)], f.p0[ks])) /
-            (2 * dy);
-          const adv = -(u * dTdx + v * dTdy) * 3600; // K/h
-          paintDiv(adv, 5, out, o);
-          break;
-        }
-        case "absvort": {
-          const ip = Math.min(nx - 1, i + 1);
-          const im = Math.max(0, i - 1);
-          const jp = Math.min(ny - 1, j + 1);
-          const jm = Math.max(0, j - 1);
-          const dvdx =
-            (vCenter(f, grid, ip, j, ks) - vCenter(f, grid, im, j, ks)) /
-            (2 * dx);
-          const dudy =
-            (uCenter(f, grid, i, jp, ks) - uCenter(f, grid, i, jm, ks)) /
-            (2 * dy);
-          const fCor = coriolisF(getActiveSynoptic().latitudeDeg);
-          paintDiv((dvdx - dudy + fCor) * 1e5, 20, out, o);
-          break;
-        }
-        case "horyort": {
-          const k1 = Math.min(nz - 1, ks + 1);
-          const du =
-            (uCenter(f, grid, i, j, k1) - u) / Math.max(dz, 1);
-          const dv =
-            (vCenter(f, grid, i, j, k1) - v) / Math.max(dz, 1);
-          paintNorm(Math.hypot(du, dv) * 1000, 0, 20, SCALAR, out, o);
-          break;
-        }
-        case "hailconc": {
-          let qh = 0;
-          for (let k = ks; k < nz; k++) qh += f.qh[grid.idx(i, j, k)];
-          paintNorm(qh * 1000, 0, 5, SCALAR, out, o);
-          break;
-        }
-        case "hailrate": {
-          paintNorm(f.qh[id0] * 1000, 0, 2, SCALAR, out, o);
-          break;
-        }
-        case "anvil": {
-          let ice = 0;
-          const kAnv = Math.min(nz - 1, Math.max(ks + 1, Math.round(7000 / Math.max(dz, 1))));
-          for (let k = kAnv; k < nz; k++) {
-            const idk = grid.idx(i, j, k);
-            ice += f.qi[idk] + f.qs[idk];
-          }
-          paintNorm(ice * 1000, 0, 3, SCALAR, out, o);
-          break;
-        }
-        case "optdepth": {
-          let path = 0;
-          for (let k = ks; k < nz; k++) {
-            const idk = grid.idx(i, j, k);
-            path += (f.qc[idk] * 50 + (f.qi[idk] + f.qs[idk]) * 20) * dz;
-          }
-          paintNorm(path, 0, 80, SCALAR, out, o);
-          break;
-        }
-        case "solarinc": {
-          const land = 1; // heated columns; water contrast is soft
-          paintNorm(sun * land * 1000, 0, 1000, SCALAR, out, o);
-          break;
-        }
-        case "olr": {
-          let topK = ks;
-          for (let k = nz - 1; k >= ks; k--) {
-            const idk = grid.idx(i, j, k);
-            if (f.qc[idk] + f.qi[idk] > 1e-5) {
-              topK = k;
-              break;
-            }
-          }
-          const Tt = TFromTheta(f.theta[grid.idx(i, j, topK)], f.p0[topK]);
-          const olr = 5.67e-8 * Tt * Tt * Tt * Tt;
-          paintNorm(olr, 100, 350, SCALAR, out, o);
-          break;
-        }
-        case "gustpot": {
-          let wmax = 0;
-          for (let k = ks; k < Math.min(nz, ks + 8); k++) {
-            const ww = Math.abs(f.w[grid.wIdx(i, j, k)]);
-            if (ww > wmax) wmax = ww;
-          }
-          paintNorm(Math.hypot(u, v) + 1.5 * wmax, 0, 50, SCALAR, out, o);
-          break;
-        }
-        case "lpi": {
-          let ice = 0;
-          let rim = 0;
-          let wup = 0;
-          for (let k = ks; k < nz; k++) {
-            const idk = grid.idx(i, j, k);
-            ice += f.qi[idk] + f.qs[idk];
-            rim += f.qg[idk] + f.qh[idk];
-            wup = Math.max(wup, f.w[grid.wIdx(i, j, k)]);
-          }
-          paintNorm(Math.sqrt(Math.max(0, ice * rim)) * Math.max(0, wup) * 1e3, 0, 5, SCALAR, out, o);
-          break;
-        }
-        case "dryline": {
-          const ip = Math.min(nx - 1, i + 1);
-          const im = Math.max(0, i - 1);
-          const q1 = f.qv[grid.idx(ip, j, ks)];
-          const q0 = f.qv[grid.idx(im, j, ks)];
-          paintNorm(Math.abs(q1 - q0) * 1000 / Math.max(dx, 1) * 1000, 0, 5, SCALAR, out, o);
-          break;
-        }
-        case "gustfront":
-        case "outflow":
-        case "boundary": {
-          const dTh = f.theta0[ks] - th;
-          paintNorm(Math.max(0, dTh), 0, 8, SCALAR, out, o);
-          break;
-        }
-        case "seabreeze": {
-          // Proxy: onshore moisture/temperature contrast near coasts — use qv gradient.
-          const ip = Math.min(nx - 1, i + 1);
-          const im = Math.max(0, i - 1);
-          const jp = Math.min(ny - 1, j + 1);
-          const jm = Math.max(0, j - 1);
-          const gq = Math.hypot(
-            f.qv[grid.idx(ip, j, ks)] - f.qv[grid.idx(im, j, ks)],
-            f.qv[grid.idx(i, jp, ks)] - f.qv[grid.idx(i, jm, ks)],
-          );
-          paintNorm(gq * 1e5, 0, 3, SCALAR, out, o);
-          break;
-        }
-        case "cipot": {
-          const excess = Math.max(0, th - f.theta0[ks]);
-          const moist = Math.max(0, qv - f.qv0[ks]);
-          paintNorm(excess * 20 + moist * 2000, 0, 10, SCALAR, out, o);
-          break;
-        }
-        case "precipeff": {
-          const rain = f.precipRate[i + j * nx] ?? 0;
-          const cond = f.qc[id0] + f.qr[id0];
-          paintNorm(cond > 1e-5 ? rain / (cond * 1e4) : 0, 0, 5, SCALAR, out, o);
-          break;
-        }
-        case "fallspd": {
-          const hasHail = f.qh[id0] > 1e-5;
-          const hasSnow = f.qs[id0] + f.qi[id0] > 1e-5;
-          const vt = hasHail ? 25 : hasSnow ? 1.5 : f.qr[id0] > 1e-6 ? 8 : 0;
-          paintNorm(vt, 0, 30, SCALAR, out, o);
-          break;
-        }
-        case "dropSize": {
-          const qr = f.qr[id0];
-          paintNorm(qr > 0 ? Math.min(3, 0.5 + qr * 400) : 0, 0, 3, SCALAR, out, o);
-          break;
-        }
-        case "thundel": {
-          // Proxy delay (s) from domain centre using flash activity as a gate.
-          const cx = (nx - 1) * 0.5;
-          const cy = (ny - 1) * 0.5;
-          const dist = Math.hypot((i - cx) * dx, (j - cy) * dy);
-          const delay = dist / 340;
-          const active = flash ? flash[i + j * nx] > 0.05 : f.qg[id0] + f.qh[id0] > 1e-4;
-          paintNorm(active ? delay : 0, 0, 60, SCALAR, out, o);
-          break;
-        }
-        case "energybal":
-          paintDiv(f.shf?.[i + j * nx] ?? 0, 400, out, o);
-          break;
-        case "et":
-          paintDiv(f.lhf?.[i + j * nx] ?? 0, 600, out, o);
-          break;
-        case "efield": {
-          // Column charge magnitude as a soft E-field proxy.
-          let peak = 0;
-          for (let k = ks; k < nz; k++) {
-            // Without charge array here, use graupel/ice product as proxy when packing via planned path.
-            const idk = grid.idx(i, j, k);
-            peak = Math.max(peak, Math.sqrt(Math.max(0, f.qg[idk] * f.qi[idk])) * 1e4);
-          }
-          paintNorm(peak, 0, 5, SCALAR, out, o);
-          break;
-        }
-        case "evapcool": {
-          const cool = Math.max(0, f.theta0[ks] - th) * Math.min(1, f.qr[id0] * 500);
-          paintNorm(cool, 0, 6, SCALAR, out, o);
-          break;
-        }
-        case "runoff": {
-          paintNorm(f.rainAccum[i + j * nx] ?? 0, 0, 50, SCALAR, out, o);
-          break;
-        }
-        case "derecho": {
-          const spd = Math.hypot(u, v);
-          paintNorm(spd > 15 ? spd : 0, 0, 45, SCALAR, out, o);
-          break;
-        }
-        case "bowecho": {
-          // Reflectivity-like condensate with line curvature proxy via convergence of v.
-          const cond = (f.qc[id0] + f.qr[id0]) * 1000;
-          paintNorm(cond, 0, 8, SCALAR, out, o);
-          break;
-        }
-        case "stormmode": {
-          let wmax = 0;
-          let ice = 0;
-          for (let k = ks; k < nz; k++) {
-            wmax = Math.max(wmax, f.w[grid.wIdx(i, j, k)]);
-            ice += f.qi[grid.idx(i, j, k)] + f.qg[grid.idx(i, j, k)];
-          }
-          const mode = wmax > 15 && ice > 1e-4 ? 3 : wmax > 8 ? 2 : condMode(f, id0);
-          paintNorm(mode, 0, 3, SCALAR, out, o);
-          break;
-        }
-        case "frontogen": {
-          const ip = Math.min(nx - 1, i + 1);
-          const im = Math.max(0, i - 1);
-          const dT =
-            TFromTheta(f.theta[grid.idx(ip, j, ks)], f.p0[ks]) -
-            TFromTheta(f.theta[grid.idx(im, j, ks)], f.p0[ks]);
-          paintDiv((-u * dT) / Math.max(dx, 1) * 1e3, 2, out, o);
-          break;
-        }
-        case "pv": {
-          const k1 = Math.min(nz - 1, ks + 1);
-          const dth = f.theta[grid.idx(i, j, k1)] - th;
-          const ip = Math.min(nx - 1, i + 1);
-          const im = Math.max(0, i - 1);
-          const jp = Math.min(ny - 1, j + 1);
-          const jm = Math.max(0, j - 1);
-          const zeta =
-            (vCenter(f, grid, ip, j, ks) - vCenter(f, grid, im, j, ks)) / (2 * dx) -
-            (uCenter(f, grid, i, jp, ks) - uCenter(f, grid, i, jm, ks)) / (2 * dy);
-          const pv = -G * (zeta + 1e-4) * (dth / Math.max(dz, 1)) / Math.max(0.5, f.rho0[ks]);
-          paintDiv(pv * 1e6, 5, out, o);
-          break;
-        }
-        case "masserr": {
-          // Local continuity residual proxy |∂u/∂x + ∂v/∂y + ∂w/∂z|.
-          const ip = Math.min(nx - 1, i + 1);
-          const im = Math.max(0, i - 1);
-          const jp = Math.min(ny - 1, j + 1);
-          const jm = Math.max(0, j - 1);
-          const dudx =
-            (uCenter(f, grid, ip, j, ks) - uCenter(f, grid, im, j, ks)) / (2 * dx);
-          const dvdy =
-            (vCenter(f, grid, i, jp, ks) - vCenter(f, grid, i, jm, ks)) / (2 * dy);
-          const k1 = Math.min(nz - 1, ks + 1);
-          const dwdz =
-            (f.w[grid.wIdx(i, j, k1)] - f.w[grid.wIdx(i, j, ks)]) / Math.max(dz, 1);
-          paintNorm(Math.abs(dudx + dvdy + dwdz) * 1000, 0, 5, SCALAR, out, o);
-          break;
-        }
-        default:
-          out[o] = BG[1];
-          out[o + 1] = BG[2];
-          out[o + 2] = BG[3];
-          out[o + 3] = 255;
-      }
+      if (legend === "diverging") paintDiv(value[i + j * nx], max, out, o);
+      else paintNorm(value[i + j * nx], min, max, SCALAR, out, o);
     }
   }
 }
 
-function condMode(f: SimFields, id: number): number {
-  if (f.qh[id] > 1e-5) return 3;
-  if (f.qr[id] > 1e-4) return 2;
-  if (f.qc[id] > 1e-5) return 1;
-  return 0;
+const PER_HOUR = 3600;
+const PER_KM = 1000;
+const GRAMS = 1000;
+
+const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
+
+/** A quantity of a cell, by index and level. */
+type Cell = (id: number, k: number) => number;
+
+/** Slope toward the east and north of a quantity on one level, per metre. */
+function gradient(grid: Grid3D, i: number, j: number, k: number, of: Cell): { x: number; y: number } {
+  const { dx, dy } = grid;
+  const side = (n: number, i1: number, j1: number): number => of(grid.idx(grid.nearI(i + i1 * n), grid.nearJ(j + j1 * n), k), k);
+  const spanX = grid.wrap || (i > 0 && i < grid.nx - 1) ? 2 : 1;
+  const spanY = grid.wrap || (j > 0 && j < grid.ny - 1) ? 2 : 1;
+  return {
+    x: (side(1, 1, 0) - side(-1, 1, 0)) / (spanX * dx),
+    y: (side(1, 0, 1) - side(-1, 0, 1)) / (spanY * dy),
+  };
 }
 
-/** Meta used by MAP_PRODUCTS for planned-live products. */
-export const PLANNED_PRODUCT_META: Record<
-  PlannedProductId,
-  { title: string; units: string; ticks: string[]; min: number; max: number; legend: "scalar" | "diverging" }
-> = {
-  theta: { title: "θ", units: "K", ticks: ["280", "305", "330"], min: 280, max: 330, legend: "scalar" },
-  tv: { title: "Tv", units: "°C", ticks: ["-20", "10", "45"], min: -20, max: 45, legend: "scalar" },
-  density: { title: "Density", units: "kg/m³", ticks: ["0.6", "1.0", "1.3"], min: 0.6, max: 1.3, legend: "scalar" },
-  n2: { title: "N²", units: "10⁻⁴ s⁻²", ticks: ["-5", "0", "5"], min: -5, max: 5, legend: "diverging" },
-  tempadv: { title: "T adv", units: "K/h", ticks: ["-5", "0", "5"], min: -5, max: 5, legend: "diverging" },
-  absvort: { title: "Abs vort", units: "10⁻⁵ s⁻¹", ticks: ["-20", "0", "20"], min: -20, max: 20, legend: "diverging" },
-  bunkers: { title: "Bunkers", units: "m/s", ticks: ["0", "20", "40"], min: 0, max: 40, legend: "scalar" },
-  charge: { title: "Charge", units: "nC/m³", ticks: ["0", "20", "40"], min: 0, max: 40, legend: "scalar" },
-  chargepos: { title: "+Charge", units: "nC/m³", ticks: ["0", "20", "40"], min: 0, max: 40, legend: "scalar" },
-  chargeneg: { title: "−Charge", units: "nC/m³", ticks: ["0", "20", "40"], min: 0, max: 40, legend: "scalar" },
-  hailconc: { title: "Hail conc", units: "g/kg", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
-  anvil: { title: "Anvil", units: "g/kg", ticks: ["0", "1", "3"], min: 0, max: 3, legend: "scalar" },
-  optdepth: { title: "Optical depth", units: "—", ticks: ["0", "40", "80"], min: 0, max: 80, legend: "scalar" },
-  solarinc: { title: "Solar in", units: "W/m²", ticks: ["0", "500", "1000"], min: 0, max: 1000, legend: "scalar" },
-  olr: { title: "OLR", units: "W/m²", ticks: ["100", "220", "350"], min: 100, max: 350, legend: "scalar" },
-  gustpot: { title: "Gust pot", units: "m/s", ticks: ["0", "25", "50"], min: 0, max: 50, legend: "scalar" },
-  stormmot: { title: "Storm motion", units: "m/s", ticks: ["0", "20", "40"], min: 0, max: 40, legend: "scalar" },
-  lpi: { title: "LPI", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
-  cfl: { title: "CFL", units: "—", ticks: ["0", "1", "2"], min: 0, max: 2, legend: "scalar" },
-  horyort: { title: "Horiz vort", units: "10⁻³ s⁻¹", ticks: ["0", "10", "20"], min: 0, max: 20, legend: "scalar" },
-  dryline: { title: "Dryline", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
-  gustfront: { title: "Gust front", units: "K", ticks: ["0", "4", "8"], min: 0, max: 8, legend: "scalar" },
-  cipot: { title: "CI potential", units: "—", ticks: ["0", "5", "10"], min: 0, max: 10, legend: "scalar" },
-  precipeff: { title: "Precip eff", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
-  fallspd: { title: "Fall speed", units: "m/s", ticks: ["0", "15", "30"], min: 0, max: 30, legend: "scalar" },
-  thundel: { title: "Thunder delay", units: "s", ticks: ["0", "30", "60"], min: 0, max: 60, legend: "scalar" },
-  energybal: { title: "Sensible heat", units: "W/m²", ticks: ["-400", "0", "400"], min: -400, max: 400, legend: "diverging" },
-  staticstab: { title: "Stability", units: "10⁻⁴ s⁻²", ticks: ["-5", "0", "5"], min: -5, max: 5, legend: "diverging" },
-  efield: { title: "E-field proxy", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
-  seabreeze: { title: "Sea breeze", units: "—", ticks: ["0", "1", "3"], min: 0, max: 3, legend: "scalar" },
-  outflow: { title: "Outflow", units: "K", ticks: ["0", "4", "8"], min: 0, max: 8, legend: "scalar" },
-  boundary: { title: "Boundary", units: "K", ticks: ["0", "4", "8"], min: 0, max: 8, legend: "scalar" },
-  hailrate: { title: "Hail rate", units: "g/kg", ticks: ["0", "1", "2"], min: 0, max: 2, legend: "scalar" },
-  evapcool: { title: "Evap cooling", units: "K", ticks: ["0", "3", "6"], min: 0, max: 6, legend: "scalar" },
-  runoff: { title: "Runoff", units: "mm", ticks: ["0", "25", "50"], min: 0, max: 50, legend: "scalar" },
-  dropSize: { title: "Drop size", units: "mm", ticks: ["0", "1.5", "3"], min: 0, max: 3, legend: "scalar" },
-  derecho: { title: "Derecho env", units: "m/s", ticks: ["0", "20", "45"], min: 0, max: 45, legend: "scalar" },
-  bowecho: { title: "Bow echo", units: "g/kg", ticks: ["0", "4", "8"], min: 0, max: 8, legend: "scalar" },
-  stormmode: { title: "Storm mode", units: "class", ticks: ["0", "1", "2", "3"], min: 0, max: 3, legend: "scalar" },
-  frontogen: { title: "Frontogenesis", units: "—", ticks: ["-2", "0", "2"], min: -2, max: 2, legend: "diverging" },
-  pv: { title: "PV", units: "PVU", ticks: ["-5", "0", "5"], min: -5, max: 5, legend: "diverging" },
-  et: { title: "Evaporation heat", units: "W/m²", ticks: ["-600", "0", "600"], min: -600, max: 600, legend: "diverging" },
-  masserr: { title: "Mass residual", units: "—", ticks: ["0", "2", "5"], min: 0, max: 5, legend: "scalar" },
+/** Slopes of the wind on one level, per second. */
+function windSlopes(grid: Grid3D, f: SimFields, i: number, j: number, k: number): { ux: number; uy: number; vx: number; vy: number } {
+  const { nx, ny, dx, dy } = grid;
+  const iw = grid.nearI(i - 1);
+  const ie = grid.nearI(i + 1);
+  const js = grid.nearJ(j - 1);
+  const jn = grid.nearJ(j + 1);
+  const spanX = grid.wrap || (i > 0 && i < nx - 1) ? 2 : 1;
+  const spanY = grid.wrap || (j > 0 && j < ny - 1) ? 2 : 1;
+  return {
+    ux: (f.u[grid.uIdx(i + 1, j, k)] - f.u[grid.uIdx(i, j, k)]) / dx,
+    vy: (f.v[grid.vIdx(i, j + 1, k)] - f.v[grid.vIdx(i, j, k)]) / dy,
+    uy: (grid.uCenter(f.u, i, jn, k) - grid.uCenter(f.u, i, js, k)) / (spanY * dy),
+    vx: (grid.vCenter(f.v, ie, j, k) - grid.vCenter(f.v, iw, j, k)) / (spanX * dx),
+  };
+}
+
+function levelNear(f: SimFields, pPa: number): number {
+  let best = 0;
+  for (let k = 1; k < f.p0.length; k++) if (Math.abs(f.p0[k] - pPa) < Math.abs(f.p0[best] - pPa)) best = k;
+  return best;
+}
+
+/** Mean over a square of `reach` cells to each side. */
+function boxMean(src: Float32Array, grid: Grid3D, reach: number): Float32Array {
+  const { nx, ny } = grid;
+  const pass = (from: Float32Array, n: number, rows: number, step: number, rowStep: number): Float32Array => {
+    const to = new Float32Array(from.length);
+    const r = Math.min(reach, Math.floor((n - 1) / 2));
+    for (let row = 0; row < rows; row++) {
+      const at = row * rowStep;
+      let sum = 0;
+      let count = 0;
+      const add = (x: number, sign: number): void => {
+        if (!grid.wrap && (x < 0 || x >= n)) return;
+        sum += sign * from[at + ((x + n) % n) * step];
+        count += sign;
+      };
+      for (let x = -r; x < r; x++) add(x, 1);
+      for (let x = 0; x < n; x++) {
+        add(x + r, 1);
+        to[at + x * step] = sum / count;
+        add(x - r, -1);
+      }
+    }
+    return to;
+  };
+  return pass(pass(src, nx, ny, 1, nx), ny, nx, nx, 1);
+}
+
+/** Metres from every column to the nearest marked one, Infinity without any. */
+function distanceTo(marked: (c: number) => boolean, grid: Grid3D): Float32Array {
+  const { nx, ny, dx, dy } = grid;
+  const from = new Int32Array(nx * ny).fill(-1);
+  const away = new Float32Array(nx * ny).fill(Infinity);
+  for (let c = 0; c < away.length; c++) {
+    if (marked(c)) {
+      from[c] = c;
+      away[c] = 0;
+    }
+  }
+  const look = (i: number, j: number, a: number, b: number): void => {
+    if (a < 0 || a >= nx || b < 0 || b >= ny) return;
+    const src = from[a + b * nx];
+    if (src < 0) return;
+    const d = Math.hypot((i - (src % nx)) * dx, (j - Math.floor(src / nx)) * dy);
+    const c = i + j * nx;
+    if (d < away[c]) {
+      away[c] = d;
+      from[c] = src;
+    }
+  };
+  // Each column asks its neighbours for their nearest mark, sweeping there and back.
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      look(i, j, i - 1, j);
+      look(i, j, i, j - 1);
+      look(i, j, i - 1, j - 1);
+      look(i, j, i + 1, j - 1);
+    }
+    for (let i = nx - 1; i >= 0; i--) look(i, j, i + 1, j);
+  }
+  for (let j = ny - 1; j >= 0; j--) {
+    for (let i = nx - 1; i >= 0; i--) {
+      look(i, j, i + 1, j);
+      look(i, j, i, j + 1);
+      look(i, j, i - 1, j + 1);
+      look(i, j, i + 1, j + 1);
+    }
+    for (let i = 0; i < nx; i++) look(i, j, i - 1, j);
+  }
+  return away;
+}
+
+/** One value per column, west to east, then south to north, in the units of `PLANNED_PRODUCT_META`. */
+export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, extras: PlannedExtras = {}): Float32Array {
+  const { nx, ny, nz, dx, dy, dz } = grid;
+  const nxny = nx * ny;
+  const out = new Float32Array(nxny);
+
+  /** Fill the map from the lowest open cell of every column. */
+  const each = (value: (i: number, j: number, k0: number, id0: number, c: number) => number): Float32Array => {
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const k0 = columnBaseK(nx, i, j);
+        const c = i + j * nx;
+        out[c] = value(i, j, k0, c + k0 * nxny, c);
+      }
+    }
+    return out;
+  };
+  const up = (k0: number, height: number): number => Math.min(nz - 1, k0 + Math.max(1, Math.round(height / dz)));
+  const temperature: Cell = (n, k) => TFromTheta(f.theta[n], f.p0[k]);
+  const thetaV: Cell = (n) => f.theta[n] * (1 + 0.608 * f.qv[n]);
+  const speed = (i: number, j: number, k: number): number => Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k));
+  /** Water of any kind that falls, kg/kg. */
+  const falling = (n: number): number => f.qr[n] + f.qs[n] + f.qg[n] + f.qh[n];
+  const stability = (n: number, k: number, k1: number): number =>
+    ((G / thetaV(n, k)) * (thetaV(n + (k1 - k) * nxny, k1) - thetaV(n, k))) / Math.max(dz, (k1 - k) * dz);
+  /** Echo (dBZ) of every column about 1 km above the ground. */
+  const lowEcho = (): Float32Array => {
+    const hail = radarHail(grid, f);
+    const dbz = new Float32Array(nxny);
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const c = i + j * nx;
+        const k = up(columnBaseK(nx, i, j), 1000);
+        dbz[c] = cellDbz(f, c + k * nxny, k, hail[c]);
+      }
+    }
+    return dbz;
+  };
+
+  switch (id) {
+    case "theta":
+      return each((_i, _j, _k, n) => f.theta[n]);
+    case "tv":
+      return each((_i, _j, k, n) => temperature(n, k) * (1 + 0.608 * f.qv[n]) - 273.15);
+    case "density":
+      return each((_i, _j, k, n) => f.p0[k] / (RD * temperature(n, k) * (1 + 0.608 * f.qv[n])));
+    case "n2":
+      return each((_i, _j, k, n) => 1e4 * stability(n, k, up(k, dz)));
+    case "staticstab":
+      return each((_i, _j, k, n) => 1e4 * stability(n, k, up(k, 3000)));
+    case "tempadv":
+      return each((i, j, k) => {
+        const g = gradient(grid, i, j, k, temperature);
+        return -(grid.uCenter(f.u, i, j, k) * g.x + grid.vCenter(f.v, i, j, k) * g.y) * PER_HOUR;
+      });
+    case "absvort": {
+      const spin = coriolisF(getActiveSynoptic().latitudeDeg);
+      return each((i, j, k) => {
+        const s = windSlopes(grid, f, i, j, k);
+        return (s.vx - s.uy + spin) * 1e5;
+      });
+    }
+    case "pv": {
+      const spin = coriolisF(getActiveSynoptic().latitudeDeg);
+      const k500 = Math.min(nz - 2, Math.max(1, levelNear(f, 50000)));
+      return each((i, j, k0, _n, c) => {
+        const k = Math.min(nz - 2, Math.max(k500, k0 + 1));
+        const s = windSlopes(grid, f, i, j, k);
+        const lapse = (f.theta[c + (k + 1) * nxny] - f.theta[c + (k - 1) * nxny]) / (2 * dz);
+        return (((s.vx - s.uy + spin) * lapse) / f.rho0[k]) * 1e6;
+      });
+    }
+    case "horyort":
+      return each((i, j, k0) => {
+        const k = up(k0, 500);
+        return (Math.hypot(
+          grid.uCenter(f.u, i, j, k) - grid.uCenter(f.u, i, j, k0),
+          grid.vCenter(f.v, i, j, k) - grid.vCenter(f.v, i, j, k0),
+        ) / Math.max(dz, (k - k0) * dz)) * 1000;
+      });
+    case "stormmot":
+    case "bunkers": {
+      const m = stormMotion(grid, f);
+      return out.fill(Math.hypot(m.u, m.v));
+    }
+
+    // ── Boundaries ───────────────────────────────────────────────────────────
+    case "dryline":
+      return each((i, j, k) => {
+        const g = gradient(grid, i, j, k, (n) => f.qv[n]);
+        return Math.hypot(g.x, g.y) * GRAMS * PER_KM;
+      });
+    case "boundary":
+    case "gustfront":
+      return each((i, j, k, n) => {
+        const g = gradient(grid, i, j, k, thetaV);
+        const sharp = Math.hypot(g.x, g.y) * PER_KM;
+        if (id === "boundary") return sharp;
+        // The leading edge: air that has begun to cool, where the winds run together.
+        const s = windSlopes(grid, f, i, j, k);
+        const cooled = f.theta0[k] * (1 + 0.608 * f.qv0[k]) - thetaV(n, k);
+        return cooled > 0.5 && s.ux + s.vy < 0 ? sharp : 0;
+      });
+    case "outflow":
+      return each((_i, _j, k0, n) => {
+        let push = 0;
+        for (let k = k0; k < nz; k++) {
+          const m = n + (k - k0) * nxny;
+          const around = f.theta0[k] * (1 + 0.608 * f.qv0[k]);
+          const sink = (G * (around - thetaV(m, k))) / around;
+          // The pool ends where the air is less than about half a degree colder.
+          if (sink < 0.015) break;
+          push += sink * dz;
+        }
+        return Math.sqrt(2 * push);
+      });
+    case "frontogen":
+      return each((i, j, k) => {
+        const g = gradient(grid, i, j, k, (n) => f.theta[n]);
+        const steep = Math.hypot(g.x, g.y);
+        if (steep < 1e-7) return 0;
+        const s = windSlopes(grid, f, i, j, k);
+        const rate = -(g.x * g.x * s.ux + g.y * g.y * s.vy + g.x * g.y * (s.vx + s.uy)) / steep;
+        return rate * PER_KM * PER_HOUR;
+      });
+    case "seabreeze": {
+      const water = waterShare(grid);
+      if (!water) return out;
+      const reach = Math.max(1, Math.round(8000 / Math.min(dx, dy)));
+      const smooth = boxMean(water, grid, reach);
+      return each((i, j, k) => {
+        const g = gradient(grid, i, j, 0, (n) => smooth[n]);
+        const steep = Math.hypot(g.x, g.y);
+        // A straight coast has a slope of 1 across the box.
+        const near = clamp01(steep * 2 * reach * Math.min(dx, dy) * 2);
+        if (near < 0.05) return 0;
+        const inland = -(grid.uCenter(f.u, i, j, k) * g.x + grid.vCenter(f.v, i, j, k) * g.y) / steep;
+        return Math.max(0, inland) * near;
+      });
+    }
+    case "cipot":
+      forEachLift(grid, f, "mixed", (lift, i, j) => {
+        out[i + j * nx] = 10 * clamp01(lift.cape / 1500) * Math.exp(-lift.cin / 50);
+      });
+      return out;
+
+    // ── Sun and heat ─────────────────────────────────────────────────────────
+    case "optdepth":
+      return cloudDepth(grid, f).depth;
+    case "solarinc": {
+      const mu = extras.sunFrac ?? 0.6;
+      if (mu <= 0.01) return out;
+      const clear = 1098 * mu * Math.exp(-0.057 / mu);
+      const { depth } = cloudDepth(grid, f);
+      return each((_i, _j, _k, _n, c) => clear * (1 - cloudAlbedo(depth[c])));
+    }
+    case "olr": {
+      const seen = brightnessTemperature(grid, f);
+      return each((_i, _j, _k, _n, c) => {
+        const window = seen[c] + 273.15;
+        const flux = window * (1.228 - 1.106e-3 * window);
+        return 5.67e-8 * flux ** 4;
+      });
+    }
+    case "energybal":
+      return each((_i, _j, _k, _n, c) => f.shf?.[c] ?? 0);
+    case "et":
+      return each((_i, _j, _k, _n, c) => f.lhf?.[c] ?? 0);
+    case "evapcool":
+      return each((_i, _j, k, n) => {
+        const colder = Math.max(0, f.theta0[k] - f.theta[n]);
+        return colder * clamp01((falling(n) * f.rho0[k] * GRAMS) / 0.1);
+      });
+
+    // ── Precipitation ────────────────────────────────────────────────────────
+    case "hailconc":
+      return each((_i, _j, k0, _n, c) => {
+        let most = 0;
+        for (let k = k0; k < nz; k++) most = Math.max(most, f.rho0[k] * f.qh[c + k * nxny]);
+        return most * GRAMS;
+      });
+    case "hailrate":
+      return each((_i, _j, k, n) => f.rho0[k] * f.qh[n] * hailFallSpeed(f.qh[n], f.rho0[k]) * PER_HOUR);
+    case "anvil":
+      return each((_i, _j, k0, _n, c) => {
+        let path = 0;
+        for (let k = Math.max(k0, Math.round(7000 / dz)); k < nz; k++) {
+          path += f.rho0[k] * (f.qi[c + k * nxny] + f.qs[c + k * nxny]) * dz;
+        }
+        return path * GRAMS;
+      });
+    case "precipeff": {
+      const rising = new Float32Array(nxny);
+      const rain = new Float32Array(nxny);
+      each((i, j, k0, _n, c) => {
+        const k = up(k0, 1500);
+        rising[c] = Math.max(0, f.rho0[k] * f.qv[c + k * nxny] * grid.wCenter(f.w, i, j, k)) * PER_HOUR;
+        rain[c] = Math.max(0, f.precipRate[c] || 0);
+        return 0;
+      });
+      const reach = Math.max(1, Math.round(5000 / Math.min(dx, dy)));
+      const inflow = boxMean(rising, grid, reach);
+      const fallen = boxMean(rain, grid, reach);
+      return each((_i, _j, _k, _n, c) => (fallen[c] > 0.1 ? 100 * Math.min(1, fallen[c] / Math.max(1e-3, inflow[c])) : 0));
+    }
+    case "fallspd":
+      return each((_i, _j, k, n) => {
+        const rho = f.rho0[k];
+        const mass = falling(n);
+        if (mass < 1e-6) return 0;
+        return (
+          f.qr[n] * rainFallSpeed(f.qr[n], rho) +
+          f.qs[n] * snowFallSpeed(f.qs[n], rho, f.rho0[0]) +
+          f.qg[n] * graupelFallSpeed(f.qg[n], rho) +
+          f.qh[n] * hailFallSpeed(f.qh[n], rho)
+        ) / mass;
+      });
+    case "dropSize":
+      return each((_i, _j, k, n) => {
+        const water = f.rho0[k] * f.qr[n];
+        if (water < 1e-6) return 0;
+        // Marshall-Palmer: 8·10⁶ drops per m³ and metre of size, half the water in drops above 3.67/λ.
+        return (3.67 / Math.pow((Math.PI * 1000 * 8e6) / water, 0.25)) * 1000;
+      });
+    case "runoff": {
+      // USDA curve number 80: what soil and grass on ordinary ground hold back.
+      const store = 25400 / 80 - 254;
+      return each((_i, _j, _k, _n, c) => {
+        const rain = f.rainAccum[c] || 0;
+        const spare = rain - 0.2 * store;
+        return spare > 0 ? (spare * spare) / (spare + store) : 0;
+      });
+    }
+
+    // ── Wind and storm type ──────────────────────────────────────────────────
+    case "gustpot":
+      return each((i, j, k0) => {
+        let most = 0;
+        for (let k = k0; k <= up(k0, 1000); k++) {
+          const down = Math.max(0, -grid.wCenter(f.w, i, j, k));
+          most = Math.max(most, Math.hypot(speed(i, j, k), down));
+        }
+        return most;
+      });
+    case "derecho":
+      return each((i, j, k0) => {
+        const { mucape, dcape } = columnEnergy(grid, f, i, j);
+        const top = up(k0, 6000);
+        let u = 0;
+        let v = 0;
+        for (let k = k0; k <= top; k++) {
+          u += grid.uCenter(f.u, i, j, k);
+          v += grid.vCenter(f.v, i, j, k);
+        }
+        const mean = Math.hypot(u, v) / (top - k0 + 1);
+        return (dcape / 980) * (mucape / 2000) * (columnShear(grid, f, i, j, k0, 6000) / 10.3) * (mean / 8.2);
+      });
+    case "bowecho": {
+      const dbz = lowEcho();
+      return each((i, j, k0, _n, c) => {
+        if (dbz[c] < 35) return 0;
+        let most = 0;
+        for (let k = k0; k <= up(k0, 3000); k++) most = Math.max(most, speed(i, j, k));
+        return most;
+      });
+    }
+    case "stormmode": {
+      const uh = updraftHelicity(grid, f);
+      const dbz = lowEcho();
+      return each((_i, _j, k0, _n, c) => {
+        let rise = 0;
+        let rime = 0;
+        for (let k = k0; k < nz; k++) {
+          rise = Math.max(rise, f.w[c + k * nxny]);
+          if (f.p0[k] < 60000) rime = Math.max(rime, f.qg[c + k * nxny] + f.qh[c + k * nxny]);
+        }
+        if (Math.abs(uh[c]) > 150 && rise > 15) return 3;
+        if (rime > 5e-4 && (rise > 8 || dbz[c] > 35)) return 2;
+        return dbz[c] > 20 ? 1 : 0;
+      });
+    }
+
+    // ── Electricity ──────────────────────────────────────────────────────────
+    case "lpi":
+      return each((i, j, k0, _n, c) => {
+        let sum = 0;
+        let depth = 0;
+        for (let k = k0; k < nz; k++) {
+          const n = c + k * nxny;
+          const t = temperature(n, k) - 273.15;
+          if (t > 0 || t < -20) continue;
+          depth++;
+          const w = grid.wCenter(f.w, i, j, k);
+          if (w < 0.5) continue;
+          const rime = f.qg[n] + f.qh[n];
+          const share = (other: number): number => (rime + other > 1e-9 ? Math.sqrt(rime * other) / (rime + other) : 0);
+          const ice = rime * (share(f.qs[n]) + share(f.qi[n]));
+          const liquid = f.qc[n] + f.qr[n];
+          if (ice + liquid > 1e-9) sum += ((2 * Math.sqrt(ice * liquid)) / (ice + liquid)) * w * w;
+        }
+        return depth > 0 ? sum / depth : 0;
+      });
+    case "thundel": {
+      const { flash } = extras;
+      if (!flash) return out;
+      const away = distanceTo((c) => flash[c] > 0.05, grid);
+      const heard = PLANNED_PRODUCT_META.thundel.max * 340;
+      return each((_i, _j, _k, _n, c) => (away[c] <= heard ? away[c] / 340 : 0));
+    }
+    case "efield":
+      return each((_i, _j, k0, _n, c) => {
+        let most = 0;
+        for (let k = k0; k < nz; k++) {
+          const n = c + k * nxny;
+          most = Math.max(most, f.rho0[k] * Math.sqrt((f.qg[n] + f.qh[n]) * (f.qi[n] + f.qs[n])));
+        }
+        return most * GRAMS;
+      });
+    case "charge":
+    case "chargepos":
+    case "chargeneg":
+      return each((_i, _j, k0, _n, c) => estimatedCharge(id, c, k0));
+
+    // ── Checks on the simulation ─────────────────────────────────────────────
+    case "cfl": {
+      let most = 1e-9;
+      each((i, j, k0, _n, c) => {
+        let worst = 0;
+        for (let k = k0; k < nz; k++) {
+          const rate =
+            Math.abs(grid.uCenter(f.u, i, j, k)) / dx +
+            Math.abs(grid.vCenter(f.v, i, j, k)) / dy +
+            Math.abs(grid.wCenter(f.w, i, j, k)) / dz;
+          worst = Math.max(worst, rate);
+        }
+        most = Math.max(most, worst);
+        out[c] = worst;
+        return worst;
+      });
+      return out.map((x) => (100 * x) / most);
+    }
+    case "masserr":
+      return each((i, j, k0, _n, c) => {
+        let worst = 0;
+        for (let k = k0; k < nz; k++) {
+          const rho = f.rho0[k];
+          const below = k > 0 ? 0.5 * (rho + f.rho0[k - 1]) : rho;
+          const above = k < nz - 1 ? 0.5 * (rho + f.rho0[k + 1]) : rho;
+          const gain =
+            (f.u[grid.uIdx(i + 1, j, k)] - f.u[grid.uIdx(i, j, k)]) / dx +
+            (f.v[grid.vIdx(i, j + 1, k)] - f.v[grid.vIdx(i, j, k)]) / dy +
+            (above * f.w[c + (k + 1) * nxny] - below * f.w[c + k * nxny]) / (rho * dz);
+          worst = Math.max(worst, Math.abs(gain));
+        }
+        return worst * 1e4;
+      });
+  }
+
+  /**
+   * The graphics-card solver keeps no charge, so estimate the usual three layers:
+   * graupel carries negative charge between -10 and -25 °C and the crystals
+   * carry the positive charge above it, with a little positive charge below.
+   */
+  function estimatedCharge(kind: "charge" | "chargepos" | "chargeneg", c: number, k0: number): number {
+    let plus = 0;
+    let minus = 0;
+    for (let k = k0; k < nz; k++) {
+      const n = c + k * nxny;
+      const rubbing = f.rho0[k] * GRAMS * Math.sqrt((f.qg[n] + f.qh[n]) * (f.qi[n] + f.qs[n])) * CHARGE_PER_GRAM;
+      const t = temperature(n, k) - 273.15;
+      if (t < -25) plus = Math.max(plus, rubbing);
+      else if (t < -10) minus = Math.max(minus, rubbing);
+      else plus = Math.max(plus, 0.3 * rubbing);
+    }
+    return kind === "chargepos" ? plus : kind === "chargeneg" ? minus : Math.max(plus, minus);
+  }
+}
+
+/** Charge of a gram of graupel and crystals rubbing in a mature storm, nC. */
+const CHARGE_PER_GRAM = 10;
+
+interface PlannedMeta {
+  title: string;
+  units: string;
+  /** Marked values of the legend; the first and the last are its ends. */
+  values: number[];
+  /** Words in place of the numbers. */
+  labels?: string[];
+  legend?: "diverging";
+}
+
+const PLANNED: Record<PlannedProductId, PlannedMeta> = {
+  theta: { title: "Potential temperature", units: "K", values: [280, 290, 300, 310, 320, 330] },
+  tv: { title: "Virtual temperature", units: "°C", values: [-20, 0, 20, 45] },
+  density: { title: "Air density", units: "kg/m³", values: [0.8, 0.9, 1, 1.1, 1.2, 1.3] },
+  n2: { title: "Stability near the ground (N²)", units: "10⁻⁴ s⁻²", values: [-5, 0, 5], legend: "diverging" },
+  staticstab: { title: "Stability of the lowest 3 km (N²)", units: "10⁻⁴ s⁻²", values: [-3, 0, 3], legend: "diverging" },
+  tempadv: { title: "Temperature advection", units: "K/h", values: [-30, -15, 0, 15, 30], legend: "diverging" },
+  absvort: { title: "Absolute vorticity", units: "10⁻⁵ s⁻¹", values: [-500, -250, 0, 250, 500], legend: "diverging" },
+  bunkers: { title: "Supercell motion (Bunkers)", units: "m/s", values: [0, 10, 20, 30, 40] },
+  charge: { title: "Storm charge", units: "nC/m³", values: [0, 10, 20, 30, 40] },
+  chargepos: { title: "Positive charge", units: "nC/m³", values: [0, 10, 20, 30, 40] },
+  chargeneg: { title: "Negative charge", units: "nC/m³", values: [0, 10, 20, 30, 40] },
+  hailconc: { title: "Hail in the air (column maximum)", units: "g/m³", values: [0, 2, 4, 6, 8, 10] },
+  anvil: { title: "Anvil ice above 7 km", units: "g/m²", values: [0, 1000, 2000, 3000] },
+  optdepth: { title: "Cloud optical depth", units: "—", values: [0, 100, 200, 300, 400] },
+  solarinc: { title: "Sunlight at the ground", units: "W/m²", values: [0, 250, 500, 750, 1100] },
+  olr: { title: "Outgoing longwave radiation", units: "W/m²", values: [80, 140, 200, 260, 320] },
+  gustpot: { title: "Gust potential (lowest 1 km)", units: "m/s", values: [0, 10, 20, 30, 40, 50] },
+  stormmot: { title: "Expected storm speed", units: "m/s", values: [0, 10, 20, 30, 40] },
+  lpi: { title: "Lightning potential index", units: "J/kg", values: [0, 50, 100, 200, 300] },
+  cfl: { title: "Share of the time-step limit", units: "%", values: [0, 25, 50, 75, 100] },
+  horyort: { title: "Horizontal vorticity (lowest 500 m)", units: "10⁻³ s⁻¹", values: [0, 10, 20, 30, 40] },
+  dryline: { title: "Dryline (moisture gradient)", units: "g/kg per km", values: [0, 1, 2, 3, 4] },
+  gustfront: { title: "Gust front", units: "K/km", values: [0, 1, 2, 3, 4, 5] },
+  cipot: { title: "Chance of new storms", units: "0–10", values: [0, 2, 4, 6, 8, 10] },
+  precipeff: { title: "Precipitation efficiency", units: "%", values: [0, 25, 50, 75, 100] },
+  fallspd: { title: "Fall speed at the ground", units: "m/s", values: [0, 5, 10, 15, 20] },
+  thundel: { title: "Wait from lightning to thunder", units: "s", values: [0, 15, 30, 45, 60] },
+  energybal: { title: "Sensible heat flux", units: "W/m²", values: [-400, -200, 0, 200, 400], legend: "diverging" },
+  efield: { title: "Charging zone (ice and graupel together)", units: "g/m³", values: [0, 1, 2, 3, 4] },
+  seabreeze: { title: "Sea breeze (onshore wind)", units: "m/s", values: [0, 3, 6, 9, 12] },
+  outflow: { title: "Outflow speed of the cold pool", units: "m/s", values: [0, 10, 20, 30, 40] },
+  boundary: { title: "Boundary strength", units: "K/km", values: [0, 1, 2, 3, 4, 5] },
+  hailrate: { title: "Hail falling at the ground", units: "mm/h", values: [0, 25, 50, 75, 100] },
+  evapcool: { title: "Cooling where rain falls", units: "K", values: [0, 2, 4, 6, 8, 10] },
+  runoff: { title: "Runoff", units: "mm", values: [0, 10, 20, 30, 50] },
+  dropSize: { title: "Typical raindrop size", units: "mm", values: [0, 1, 2, 3, 4] },
+  derecho: { title: "Derecho composite", units: "—", values: [0, 1, 2, 4, 6, 10] },
+  bowecho: { title: "Wind inside the rain (bow echo)", units: "m/s", values: [0, 10, 20, 30, 40, 50] },
+  stormmode: { title: "Storm type", units: "", values: [0, 1, 2, 3], labels: ["none", "shower", "thunderstorm", "supercell"] },
+  frontogen: { title: "Frontogenesis", units: "K/km per h", values: [-30, -15, 0, 15, 30], legend: "diverging" },
+  pv: { title: "500 hPa potential vorticity", units: "PVU", values: [-10, -5, 0, 5, 10], legend: "diverging" },
+  et: { title: "Latent heat flux", units: "W/m²", values: [-600, -300, 0, 300, 600], legend: "diverging" },
+  masserr: { title: "Mass balance error (column maximum)", units: "10⁻⁴ s⁻¹", values: [0, 2, 4, 6, 8, 10] },
 };
+
+const signed = (v: number): string => (v > 0 ? `+${v}` : v < 0 ? `−${-v}` : "0");
+
+/** Meta used by MAP_PRODUCTS for these products. */
+export const PLANNED_PRODUCT_META = Object.fromEntries(
+  Object.entries(PLANNED).map(([id, m]) => [
+    id,
+    {
+      title: m.title,
+      units: m.units,
+      values: m.values,
+      ticks: m.labels ?? m.values.map(m.legend ? signed : String),
+      min: m.values[0],
+      max: m.values[m.values.length - 1],
+      legend: m.legend ?? "scalar",
+    },
+  ]),
+) as Record<
+  PlannedProductId,
+  { title: string; units: string; values: number[]; ticks: string[]; min: number; max: number; legend: "scalar" | "diverging" }
+>;

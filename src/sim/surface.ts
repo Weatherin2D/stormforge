@@ -121,6 +121,23 @@ export function marineFractionAt(xn: number, yn: number): number | null {
   return bilinear(editorWater, SURFACE_N, xn, yn);
 }
 
+/**
+ * Share of water in every column (0 to 1), or null on dry land: what the surface
+ * was built with, else the painted sea.
+ */
+export function waterShare(grid: Grid3D): Float32Array | null {
+  const { nx, ny } = grid;
+  if (drawW && drawW.length === nx * ny) return drawW;
+  if (!editorWater) return null;
+  const out = new Float32Array(nx * ny);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      out[i + j * nx] = marineFractionAt(i / Math.max(1, nx - 1), j / Math.max(1, ny - 1)) ?? 0;
+    }
+  }
+  return out;
+}
+
 export function bindColumnFloor(openK: Uint16Array | null, nx: number): void {
   floorK = openK;
   floorNx = nx;
