@@ -6,6 +6,7 @@
  */
 import * as THREE from "three";
 import { shaftVertexShader } from "../shaft/shaftShader";
+import type { PlantMask } from "../fx/plantMask";
 import type { LandMap } from "./LandMap";
 import { BLOCK, TREE_KINDS, farShape, growBlock, leafTexture, nearShape, tuftShape, type BlockTrees, type TreeKind } from "./plantShapes";
 import { hillFragment, hillVertex, layFragment, treeFragment, treeVertex, tuftFragment, tuftVertex } from "./plantShader";
@@ -79,8 +80,11 @@ export class Plants {
   drawn = 0;
 
   /** `shared` are the uniforms of the land pass, so plants stand in the same light. */
-  constructor(private readonly shared: Record<string, THREE.IUniform>) {
-    this.target = new THREE.WebGLRenderTarget(4, 4, { samples: 4, depthBuffer: true, generateMipmaps: false });
+  constructor(private readonly shared: Record<string, THREE.IUniform>, private readonly mask: PlantMask) {
+    const depth = new THREE.DepthTexture(4, 4, THREE.UnsignedIntType);
+    this.target = new THREE.WebGLRenderTarget(4, 4, { samples: 4, depthBuffer: true, depthTexture: depth, generateMipmaps: false });
+    mask.uPl.value = this.target.texture;
+    mask.uPd.value = depth;
   }
 
   setLand(land: LandMap | null): void {
@@ -219,6 +223,7 @@ export class Plants {
 
   render(renderer: THREE.WebGLRenderer, v: PlantView): void {
     this.drawn = 0;
+    this.mask.uPz.value.set(this.cam.near, this.cam.far, 0);
     if (!this.land || !this.visible || v.agl > HIGHEST) return;
     if (!this.building) this.build(renderer);
     if (!this.ready || !this.shapes) return;
@@ -292,12 +297,15 @@ export class Plants {
     renderer.autoClear = false;
     renderer.render(this.layScene, cam);
     renderer.autoClear = auto;
+    this.mask.uPz.value.z = 1;
   }
 
   private readonly clear = new THREE.Color();
 
   dispose(): void {
     this.setLand(null);
+    this.mask.uPz.value.z = 0;
+    this.target.depthTexture?.dispose();
     this.target.dispose();
     this.own.uLeaf.value?.dispose();
     for (const m of [this.nearMat, ...this.farMats]) m?.dispose();
