@@ -45,17 +45,20 @@ vec4 hailOnGround(vec2 q, vec2 far, vec3 rd, float px, float foot, float size, f
     float seen = smoothstep(0.7, 1.8, d / px);
     blur += share * (1.0 - seen);
     if (seen > 0.0 && share > 0.0005) {
-      vec2 c0 = floor(q / s - ahead - 0.5);
+      vec2 g = q / s - ahead - 0.5;
       for (int k = 0; k < uN4; k++) {
-        vec2 c = c0 + vec2(k & 1, k >> 1);
+        // Every row is pushed sideways by its own amount, or the stones would stand in ranks.
+        float row = floor(g.y) + float(k >> 1);
+        float push = fract(sin(mod(row, ${HAIL_TILE.toFixed(1)} / s) * 12.9898) * 437.585);
+        vec2 c = vec2(floor(g.x - push) + float(k & 1), row);
         vec3 h = hailRand(c, ${HAIL_TILE.toFixed(1)} / s, float(o) * 17.0);
         if (h.z > share * 2.8) continue;
         float h2 = fract(h.z * 91.7 + h.x * 7.3);
         float D = min(s * (0.45 + 0.45 * h2 * h2), big);
         float R = 0.5 * D;
-        vec2 at = (c + 0.5 + (h.xy - 0.5) * (1.0 - D / s)) * s;
+        vec2 at = (c + vec2(push + 0.5, 0.5) + (h.xy - 0.5) * (1.0 - D / s)) * s;
         vec3 oc = vec3(q.x - at.x, -0.8 * R, q.y - at.y);
-        shade = max(shade, seen * 0.55 * (1.0 - smoothstep(0.7 * R, 1.7 * R, length(oc.xz - light.xz * R * 0.6))));
+        shade = max(shade, seen * 0.55 * (1.0 - smoothstep(0.7 * R, 1.3 * R, length(oc.xz + light.xz * R * 0.3))));
         float b = dot(oc, rd);
         float miss = sqrt(max(dot(oc, oc) - b * b, 0.0));
         float a = seen * (1.0 - smoothstep(R - 0.6 * px, R + 0.6 * px, miss));

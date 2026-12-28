@@ -9,8 +9,12 @@ export const HAIL_MIN_MM = 5;
 export const HAIL_FULL_MM = 120;
 /** Stones thinner than this are gone, mm. */
 const GONE_MM = 1.5;
-/** Diameter that holds most of the mass, as a share of the largest stone. */
-const TYPICAL = 0.45;
+/** Less falling hail than this is a stray stone or melting ice in rain, not a hail shaft, kg/m³. */
+const SHAFT = 4e-5;
+/** A hail shaft holds at least this much ice for each kg of its rain. */
+const SHAFT_SHARE = 0.05;
+/** Less of the ground hidden than this is as good as none. */
+const GONE_SHARE = 0.003;
 /** Longest time one look at the falling hail may stand for, s. */
 const MAX_FALL = 120;
 /** Heat a 1 cm stone takes from the light wind among the grass, W/m²/K. */
@@ -21,6 +25,11 @@ const CONDENSE = 0.0155;
 const RAIN_FALL = 6;
 /** Overhead sun taken in by the whole surface of a white stone, W/m². */
 const SUN = 130;
+
+/** Diameter that holds most of the mass, mm. Even among giant stones most of the hail is small. */
+export function typicalStone(largest: number): number {
+  return (0.62 * largest) / (1 + largest / 40);
+}
 
 /** Heat reaching the surface of a stone lying on the ground, W/m². */
 export function meltHeat(tC: number, vapour: number, sun: number, rain: number, dMm: number): number {
@@ -123,10 +132,10 @@ export class GroundHail {
           );
           if (heat > 0) this.melt(ij, (2000 * heat * dt) / (RHO_H * LF));
         }
-        if (size < HAIL_MIN_MM || !(f.qh[id] > 1e-7)) continue;
+        if (size < HAIL_MIN_MM || f.qh[id] * rho < SHAFT || f.qh[id] < SHAFT_SHARE * f.qr[id]) continue;
         const landed = f.qh[id] * rho * hailFallSpeed(f.qh[id], rho) * fall;
         const all = mass[ij] + landed;
-        typical[ij] = (typical[ij] * mass[ij] + Math.max(HAIL_MIN_MM * 0.8, TYPICAL * size) * landed) / all;
+        typical[ij] = (typical[ij] * mass[ij] + typicalStone(size) * landed) / all;
         mass[ij] = all;
         largest[ij] = Math.max(largest[ij], size);
       }
@@ -140,13 +149,13 @@ export class GroundHail {
     const loss = thin / crowd;
     const big = this.largest[ij] - loss;
     const left = d - loss;
-    if (big < GONE_MM || left <= 0.1 * d || this.mass[ij] < 1e-4) {
+    if (big < GONE_MM || left <= 0.1 * d || hailCover(this.mass[ij], d) < GONE_SHARE) {
       this.mass[ij] = this.typical[ij] = this.largest[ij] = 0;
       return;
     }
     this.mass[ij] *= (left / d) ** 3;
     // What is left over are the bigger stones.
-    this.typical[ij] = Math.max(left, 0.3 * big);
+    this.typical[ij] = Math.max(left, 0.8 * typicalStone(big));
     this.largest[ij] = big;
   }
 
