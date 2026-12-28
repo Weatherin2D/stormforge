@@ -737,6 +737,11 @@ export class ShaftBloom {
     return this.scene.textures[1];
   }
 
+  /** The finished picture without glare, as it goes to the screen. */
+  get picture(): THREE.Texture {
+    return this.hist.texture;
+  }
+
   /** w, h: size of the march; ow, oh: size of the finished picture; grid: the march draws one pixel of every grid x grid block. */
   setSize(w: number, h: number, ow = w, oh = h, grid = 1): void {
     const qw = Math.max(1, (w * grid) >> 2);

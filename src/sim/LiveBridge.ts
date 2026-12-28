@@ -12,6 +12,7 @@ import { FrameStore } from "./FrameStore";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
 import type { RainPatches } from "./rainWrap";
 import type { TornadoReport } from "./tornado";
+import type { PrecipLoad } from "./precipLoad";
 import type { AirPack } from "./SimBackend";
 
 export interface LiveState {
@@ -50,6 +51,8 @@ export interface LiveState {
   rainWrap: RainPatches | null;
   /** Largest hailstone (mm) of every column of the 3D area, south row first. */
   hail: { nx: number; ny: number; mm: Float32Array } | null;
+  /** How hard it rains, hails and snows in every column, with no ceiling. */
+  load: PrecipLoad | null;
   /**
    * Ground cover, nx·ny RGBA.
    * R rain wetness, G snow depth, B largest lying hailstone, A share of the ground under hail.

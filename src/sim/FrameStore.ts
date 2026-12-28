@@ -1,9 +1,13 @@
+import type { PrecipLoad } from "./precipLoad";
+
 /** One recorded view frame for CM1-style batch review. */
 export interface RecordedFrame {
   t: number;
   solarHour: number;
   volume: Uint8Array;
   radar: Uint8Array;
+  /** How hard it rains, hails and snows in every column. */
+  load?: PrecipLoad;
 }
 
 /** Soft memory cap for the in-RAM frame strip (~512 MB). */
@@ -17,7 +21,8 @@ export function estimateBatchBytes(
 ): number {
   const volumeBytes = nx * ny * nz * 4;
   const radarBytes = nx * ny * 4;
-  return Math.max(0, frameCount) * (volumeBytes + radarBytes);
+  const loadBytes = nx * ny * 6 * 4;
+  return Math.max(0, frameCount) * (volumeBytes + radarBytes + loadBytes);
 }
 
 export function estimateFrameCount(

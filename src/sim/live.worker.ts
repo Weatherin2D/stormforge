@@ -35,6 +35,7 @@ import { runBatch } from "./BatchRunner";
 import { setAdvanced, setToggles } from "./AdvancedSettings";
 import { GroundHail } from "./groundHail";
 import { largestHail } from "./hailSize";
+import { precipLoad, type PrecipLoad } from "./precipLoad";
 import { RainWrap } from "./rainWrap";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
 
@@ -150,6 +151,8 @@ const rainWrap = new RainWrap();
 let watchedSync = -1;
 let watchedTime = -Infinity;
 let hail: { nx: number; ny: number; mm: Float32Array } | null = null;
+/** How hard it rains, hails and snows in every column, for the drops round the viewer. */
+let load: PrecipLoad | null = null;
 /** Hail on the ground of the 3D area, and of the whole map when that is another grid. */
 const lying = new GroundHail();
 const lyingAround = new GroundHail();
@@ -161,6 +164,7 @@ function clearStormWatch(): void {
   watchedTime = -Infinity;
   fieldSyncTime = -1;
   hail = null;
+  load = null;
   lying.clear();
   lyingAround.clear();
 }
@@ -196,6 +200,7 @@ function watchStorms(): void {
   rainWrap.observe(grid, fields, shownFrame(solver));
   hail = { nx: grid.nx, ny: grid.ny, mm: largestHail(grid, fields, spin) };
   const live = asLive(solver);
+  load = precipLoad(grid, fields, live.displayOpenK);
   const frame = shownFrame(solver);
   const { sunFrac } = solver.getSolarStatus();
   lying.observe(
@@ -283,6 +288,7 @@ function publish(extra: {
     tornadoes: twisters,
     rainWrap: wrapped,
     hail: extra.volume ? hail : null,
+    load: extra.volume ? load : null,
     ground: extra.ground ?? null,
     hailEast: lying.nx ? lying.offI / lying.nx : 0,
     hailNorth: lying.ny ? lying.offJ / lying.ny : 0,
@@ -421,6 +427,7 @@ async function runWorkerBatch(
       const frame = store.get(i)!;
       frames.push(frame);
       transfer.push(frame.volume.buffer, frame.radar.buffer);
+      if (frame.load) transfer.push(frame.load.low.buffer, frame.load.top.buffer);
     }
     post(
       {

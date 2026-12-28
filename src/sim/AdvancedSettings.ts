@@ -390,7 +390,7 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "advectionSharpness", category: "fluid", label: "Advection sharp", min: 0.5, max: 1.5, step: 0.05, default: 1, decimals: 2 },
 
   // Precip visual
-  { id: "precipSpawn", category: "precip", label: "Particle density", min: 0.2, max: 3, step: 0.05, default: 1, decimals: 2 },
+  { id: "precipSpawn", category: "precip", label: "Particle density", min: 0.2, max: 10, step: 0.05, default: 1, decimals: 2 },
   { id: "rainFallVisual", category: "precip", label: "Rain fall speed", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "snowFallVisual", category: "precip", label: "Snow fall speed", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "precipWindDrag", category: "precip", label: "Wind lean", min: 0.2, max: 2, step: 0.05, default: 1, decimals: 2 },
