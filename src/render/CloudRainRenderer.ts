@@ -517,6 +517,7 @@ export class CloudRainRenderer {
         uSeaMap: { value: this.sea.mapTexture },
         uSeaK: { value: this.sea.k },
         uSeaL: { value: this.sea.sizes },
+        uSeaH: { value: this.sea.made },
         uMamma: { value: 1 },
         uCam: { value: new THREE.Vector3() },
         uSun: { value: this.sunDir.clone() },
@@ -846,7 +847,7 @@ export class CloudRainRenderer {
 
   /** World Y of the ground, or of the wave tops on water. */
   private surfaceYAt(x: number, z: number): number {
-    const waves = this.sea.on && this.land!.shoreAt(x, z) > 0 ? this.sea.height * 0.8 : 0;
+    const waves = this.sea.on && this.land!.shoreAt(x, z) > 0 ? this.sea.height * 0.65 : 0;
     return this.groundY + this.landHeight(x, z) + waves;
   }
 

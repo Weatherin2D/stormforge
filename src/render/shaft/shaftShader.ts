@@ -890,6 +890,11 @@ void main() {
   float tf = min(min(mx.x, mx.y), mx.z);
 
   float tg = landHit(ro, rd);
+  // From a beach the waves can stand taller than the viewer, before the sky and whatever lies beyond.
+  bool low = uLandK.x > 0.5 && uSeaK.x > 0.08 && ro.y - uBoxMin.y < uSeaK.x;
+  bool overSea = uLandK.x > 0.5 && uSeaK.x > 0.0 && tg < 1e8;
+  if (overSea) overSea = shoreAt(ro.xz + rd.xz * tg, 4.0) > 8.0;
+  if (low || overSea) tg = seaHit(ro, rd, tg, low);
 
   // Turquoise peaks with the sun 5-25 deg up.
   float tqSun = mix(0.4, 1.0, smoothstep(0.0, 0.1, uSun.y) * (1.0 - smoothstep(0.35, 0.7, uSun.y)))
@@ -914,17 +919,11 @@ void main() {
     lb = landBAt(g0);
     shore = shoreAt(g0, f0);
     if (uSeaK.x > 0.0 && shore > -60.0) {
-      sm = seaMapAt(g0);
+      sm = seaMapAt(g0, 0.0);
       wetTo = 0.6 + 6.0 * min(sm.x, 3.0);
       float run = shore < 10.0 ? swash(g0, sm) : 0.0;
       float w = max(0.35, f0 * 1.5);
       water = smoothstep(-w, w, shore + run);
-      if (water > 0.5 && shore > 5.0) {
-        tg = seaHit(ro, rd, tg);
-        g0 = ro.xz + rd.xz * tg;
-        shore = shoreAt(g0, f0);
-        f0 = tg * 2.0 * uTanHalfFov / (uRes.y * uGrid);
-      }
       if (water > 0.0) {
         float fc = max(-rd.y, 0.004);
         vec2 al = normalize(rd.xz + 1e-6) * f0 / fc;
