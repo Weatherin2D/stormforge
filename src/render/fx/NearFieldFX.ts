@@ -13,6 +13,7 @@
  */
 import * as THREE from "three";
 import type { LocalWx } from "./localWeather";
+import { PLANT_MASK_GLSL, type PlantMask } from "./plantMask";
 
 const clamp = (x: number, a: number, b: number): number => Math.min(b, Math.max(a, x));
 const ss = (a: number, b: number, x: number): number => {
@@ -48,6 +49,10 @@ const BOXH = 26;
 /** Half-width and top (m) of the hail box. */
 const HB = 26;
 const HH = 36;
+/** Squares across the map of woodland round the viewer, and the heights (m) between which treetops catch what falls. */
+const WOODS = 9;
+const CROWN_LOW = 11;
+const CROWN_TOP = 19;
 
 interface Hail {
   x: number; y: number; z: number;
@@ -97,6 +102,8 @@ export interface FxFrame {
   streak: number;
   /** 0..1 overall opacity (fades while flying fast). */
   opacity: number;
+  /** 1 in a wood, 0 in the open, at metres east / south of the viewer. Null where no land is painted. */
+  woodAt: ((dx: number, dz: number) => number) | null;
   /** Light on the particles, linear 0..1.7 per channel. */
   lum: [number, number, number];
   /** Called when a stone lands: size cm, impact speed, offset east/south from the camera (m). */
@@ -113,12 +120,12 @@ const SVS =
   COMMON +
   /* glsl */ `
 in vec4 aP;in vec4 aV;in vec2 aA;in vec2 aS;
-out vec2 vC;out float vA,vT,vLw,vPx;out vec3 vS;out vec2 vDn;
+out vec2 vC;out float vA,vT,vLw,vPx,vZ;out vec3 vS;out vec2 vDn;
 void main(){
   float side=position.x*2.-1.,tail=position.y;
   float sp=length(aV.xyz);vec3 dir=sp>1e-3?aV.xyz/sp:vec3(0.,-1.,0.);
   float Ln=(aA.y>.5&&aA.y<1.5)?sp*aV.w:max(sp*aV.w,aP.w);vec3 hd=aP.xyz,tl=hd-dir*Ln;
-  vec3 ch=camv(hd),ct=camv(tl);vA=aA.x;vT=aA.y;vC=vec2(0.);vLw=1.;vPx=1.;vS=vec3(aS,aP.w);
+  vec3 ch=camv(hd),ct=camv(tl);vA=aA.x;vT=aA.y;vC=vec2(0.);vLw=1.;vPx=1.;vZ=1.;vS=vec3(aS,aP.w);
   if(ch.z<.08&&ct.z<.08){gl_Position=vec4(2.,2.,2.,1.);return;}
   if(ch.z<.08)ch=mix(ch,ct,(.08-ch.z)/(ct.z-ch.z));
   if(ct.z<.08)ct=mix(ct,ch,(.08-ct.z)/(ch.z-ct.z));
@@ -126,18 +133,22 @@ void main(){
   float zm=max(.5*(ch.z+ct.z),.1),wt=aP.w/zm*k,mn=vT<.5?1.3:(vT>2.5?1.7:2.3),wpx=max(vT<.5||vT>2.5&&aV.w>.004?min(wt,uH*.0045):wt,mn);vPx=wpx;vA*=mix(vT<.5?.4:.65,1.,clamp(wt/mn,0.,1.));
   vec2 d=ph-pt;float len=length(d);vec2 dn=len>1e-3?d/len:vec2(0.,-1.),nr=vec2(-dn.y,dn.x);
   vec2 pe=tail<.5?ph+dn*wpx*.5:pt-dn*wpx*.5;pe+=nr*side*wpx*.5;
-  vLw=len/wpx;vDn=dn;vC=vec2(side*.5,tail<.5?-.5:vLw+.5);
+  vZ=tail<.5?ch.z:ct.z;vLw=len/wpx;vDn=dn;vC=vec2(side*.5,tail<.5?-.5:vLw+.5);
   gl_Position=vec4(pe.x/(uAsp*uH*.5),pe.y/(uH*.5),0.,1.);
 }`;
 
+/** Draws what look() made, except where a plant stands in front of it. */
+const BEHIND = /* glsl */ `void main(){look();vec2 p=plantHere();o.a*=1.-p.y*smoothstep(-.1,.2,vZ-p.x);if(o.a<.004)discard;}`;
+
 const SFS = /* glsl */ `
 precision highp float;
-in vec2 vC;in float vA,vT,vLw,vPx;in vec3 vS;in vec2 vDn;uniform vec3 uLum;out vec4 o;
+in vec2 vC;in float vA,vT,vLw,vPx,vZ;in vec3 vS;in vec2 vDn;uniform vec3 uLum;out vec4 o;
+${PLANT_MASK_GLSL}
 float h31(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
 float vn(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
   return mix(mix(mix(h31(i),h31(i+vec3(1,0,0)),f.x),mix(h31(i+vec3(0,1,0)),h31(i+vec3(1,1,0)),f.x),f.y),
              mix(mix(h31(i+vec3(0,0,1)),h31(i+vec3(1,0,1)),f.x),mix(h31(i+vec3(0,1,1)),h31(i+vec3(1,1,1)),f.x),f.y),f.z);}
-void main(){
+void look(){
   float s=vC.y,sc=clamp(s,0.,vLw);vec2 q=vec2(vC.x,s-sc);float d=length(q);
   if(vT<.5){float m=smoothstep(.5,.26,d);if(m<.01)discard;float t=clamp(s/max(vLw,.001),0.,1.);o=vec4(uLum*1.45+.04,m*vA*mix(1.,.22,t));return;}
   if(vT>2.5){
@@ -185,21 +196,24 @@ void main(){
   float a=clr>.5?mix(.7,.98,clamp(core+fres*.8,0.,1.)):.97;
   float t=clamp(s/max(vLw,.001),0.,1.)*clamp(vLw*3.,0.,1.);
   o=vec4(col,m*vA*a*mix(1.,.45,t));
-}`;
+}
+${BEHIND}`;
 
 const RVS =
   COMMON +
   /* glsl */ `
-uniform float uM;in vec4 aR;out vec2 vq;out float vA;
+uniform float uM;in vec4 aR;out vec2 vq;out float vA,vZ;
 void main(){
   vec2 cn=position.xy*2.-1.;
-  vec3 w=vec3(aR.x+cn.x*aR.w,.012,aR.y+cn.y*aR.w);vec3 c=camv(w);vq=cn;vA=uM>.5?aR.z:(1.-aR.z)*(1.-aR.z)*.7;
+  vec3 w=vec3(aR.x+cn.x*aR.w,.012,aR.y+cn.y*aR.w);vec3 c=camv(w);vq=cn;vZ=c.z;vA=uM>.5?aR.z:(1.-aR.z)*(1.-aR.z)*.7;
   if(c.z<.1){gl_Position=vec4(2.,2.,2.,1.);return;}
   gl_Position=vec4(c.x/(c.z*uTN*uAsp),c.y/(c.z*uTN),0.,1.);}`;
 
 const RFS = /* glsl */ `
-precision highp float;in vec2 vq;in float vA;uniform vec3 uLum;uniform float uM;out vec4 o;
-void main(){float d=length(vq);if(uM>.5){float a=smoothstep(1.,.2,d)*vA;if(a<.01)discard;o=vec4(0.,0.,0.,a*.6);return;}float ring=exp(-pow((d-.78)/.13,2.));float a=ring*vA;if(a<.01)discard;o=vec4(uLum*1.1,a*.55);}`;
+precision highp float;in vec2 vq;in float vA,vZ;uniform vec3 uLum;uniform float uM;out vec4 o;
+${PLANT_MASK_GLSL}
+void look(){float d=length(vq);if(uM>.5){float a=smoothstep(1.,.2,d)*vA;if(a<.01)discard;o=vec4(0.,0.,0.,a*.6);return;}float ring=exp(-pow((d-.78)/.13,2.));float a=ring*vA;if(a<.01)discard;o=vec4(uLum*1.1,a*.55);}
+${BEHIND}`;
 
 function quad(): THREE.InstancedBufferGeometry {
   const g = new THREE.InstancedBufferGeometry();
@@ -263,13 +277,16 @@ export class NearFieldFX {
   private readonly sw = new Float32Array(NSN);
   private readonly sp = new Float32Array(NSN);
   private nsAct = 0;
+  /** Woodland round the viewer, and whether there is any. */
+  private readonly woods = new Float32Array(WOODS * WOODS);
+  private wooded = false;
   private snowT = 0;
   private hailAcc = 0;
   /** How far the rain sheets have swept east / south, m. */
   private sheetX = 0;
   private sheetZ = 0;
 
-  constructor() {
+  constructor(mask: PlantMask) {
     this.stoneBuf = new THREE.InstancedInterleavedBuffer(this.ibuf, STR, 1);
     this.stoneBuf.setUsage(THREE.DynamicDrawUsage);
     this.stoneGeo.setAttribute("aP", new THREE.InterleavedBufferAttribute(this.stoneBuf, 4, 0));
@@ -294,7 +311,7 @@ export class NearFieldFX {
         glslVersion: THREE.GLSL3,
         vertexShader: vs,
         fragmentShader: fs,
-        uniforms: { ...this.shared, ...extra },
+        uniforms: { ...this.shared, ...mask, ...extra },
         transparent: true,
         depthTest: false,
         depthWrite: false,
@@ -318,6 +335,39 @@ export class NearFieldFX {
     mk(this.shadeGeo, RVS, RFS, 0, { uM: { value: 1 } });
     mk(this.ripGeo, RVS, RFS, 1, { uM: { value: 0 } });
     mk(this.stoneGeo, SVS, SFS, 2);
+  }
+
+  private lookForWoods(at: FxFrame["woodAt"]): void {
+    this.wooded = false;
+    if (!at) return;
+    for (let o = 0; o < this.woods.length; o++) {
+      const v = at(((o % WOODS) / (WOODS - 1) - 0.5) * 2 * BOXF, (Math.floor(o / WOODS) / (WOODS - 1) - 0.5) * 2 * BOXF);
+      this.woods[o] = v;
+      if (v > 0.01) this.wooded = true;
+    }
+  }
+
+  /** Share of what falls that the treetops catch, at x, z and y metres over the ground. */
+  private caught(x: number, y: number, z: number): number {
+    if (!this.wooded || y > CROWN_TOP) return 0;
+    const s = (WOODS - 1) / (2 * BOXF);
+    const a = clamp((x + BOXF) * s, 0, WOODS - 1.001);
+    const b = clamp((z + BOXF) * s, 0, WOODS - 1.001);
+    const i = Math.floor(a);
+    const j = Math.floor(b);
+    const u = a - i;
+    const v = b - j;
+    const o = j * WOODS + i;
+    const w = this.woods;
+    const wood = (w[o] * (1 - u) + w[o + 1] * u) * (1 - v) + (w[o + WOODS] * (1 - u) + w[o + WOODS + 1] * u) * v;
+    return 0.75 * wood * (1 - ss(CROWN_LOW, CROWN_TOP, y));
+  }
+
+  /** 1 for a drop that gets through the treetops, 0 for one they catch. Drop i always decides the same way. */
+  private through(i: number, x: number, y: number, z: number): number {
+    if (!this.wooded) return 1;
+    const r = (i * 0.618034) % 1;
+    return 1 - ss(r - 0.06, r + 0.06, this.caught(x, y, z) * 1.06 - 0.06);
   }
 
   // ------------------------------------------------------------ particle spawn
@@ -496,6 +546,10 @@ export class NearFieldFX {
     const op = f.opacity;
     const force = clamp(f.force, 0, 1);
 
+    this.lookForWoods(f.woodAt);
+    // Height of the particle floor over the ground, m.
+    const floor = cy - cyP;
+
     // ---------- rain ----------
     const lv = clamp(lw.vis, 0, 1);
     const want =
@@ -515,7 +569,7 @@ export class NearFieldFX {
       const dz = rz[i];
       if (ry[i] < 0) {
         // Landing: a ripple and a few spray droplets close to the viewer.
-        if (!this.aloft && f.snowLying < 0.01 && dx * dx + dz * dz < 110 && dt > 0) {
+        if (!this.aloft && f.snowLying < 0.01 && dx * dx + dz * dz < 110 && dt > 0 && this.through(i, dx, 0, dz) > 0.5) {
           if (RND() < 0.65) {
             if (this.rips.length >= RM) this.rips.shift();
             this.rips.push({ x: rx[i], z: rz[i], t: 0, life: 0.4 + 0.25 * RND(), rad: 0.1 + 0.16 * RND() * (0.5 + lv) });
@@ -650,12 +704,14 @@ export class NearFieldFX {
     this.sheetX = (this.sheetX + wx * dt - f.moveX) % 1e5;
     this.sheetZ = (this.sheetZ + wz * dt - f.moveZ) % 1e5;
     for (let i = 0; i < this.nrAct; i++) {
+      const open = this.through(i, rx[i], ry[i] + floor, rz[i]);
+      if (open < 0.01) continue;
       const vy = -vtBase * rv[i];
       const al = rx[i] - this.sheetX;
       const ac = rz[i] - this.sheetZ;
       const wv = 0.6 * Math.sin(al * 0.33 + 0.9 * Math.sin(ac * 0.27)) * Math.sin(ac * 0.21 + 1) + 0.4 * Math.sin(al * 0.13 + ac * 0.15 + 2);
       const band = 1 + sheet * 0.62 * wv;
-      put(rx[i], ry[i], rz[i], rgx[i] * rk[i], vy, rgz[i] * rk[i], this.rw[i] * (0.8 + 0.7 * lv + 0.15 * force) * f.rainSize, 0.085 * f.streak, aR * this.ra[i] * band, 0);
+      put(rx[i], ry[i], rz[i], rgx[i] * rk[i], vy, rgz[i] * rk[i], this.rw[i] * (0.8 + 0.7 * lv + 0.15 * force) * f.rainSize, 0.085 * f.streak, aR * this.ra[i] * band * open, 0);
     }
     const wsx = wx;
     const wsz = wz;
@@ -666,7 +722,7 @@ export class NearFieldFX {
     const lift = cy > 5 ? cyP - Math.min(cyP, SNH * 0.5) : 0;
     for (let i = 0; i < this.nsAct; i++) {
       const edge = 1 - ss(SNR * 0.7, SNR, Math.hypot(sx[i], sz[i]));
-      put(sx[i], sy[i] + lift, sz[i], wsx, -this.sv[i], wsz, this.sw[i], smear * f.streak, (0.92 - 0.5 * gale) * fadeA * Math.max(0.12, edge), 3, (i * 0.618) % 1, this.sp[i] + sT * (0.4 + (i % 5) * 0.2));
+      put(sx[i], sy[i] + lift, sz[i], wsx, -this.sv[i], wsz, this.sw[i], smear * f.streak, (0.92 - 0.5 * gale) * fadeA * Math.max(0.12, edge) * this.through(i, sx[i], sy[i] + lift + floor, sz[i]), 3, (i * 0.618) % 1, this.sp[i] + sT * (0.4 + (i % 5) * 0.2));
     }
     const hf = clamp(lw.hs * 5, 0, 1);
     // Stones thin out toward the edge of their box instead of stopping at a line.
