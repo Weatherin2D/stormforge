@@ -94,6 +94,7 @@ function nestFrom(value: unknown): NestRect | null | undefined {
     x1,
     y1,
     refinement: refinement >= 3 ? 3 : 2,
+    follow: o["follow"] !== false,
   };
 }
 

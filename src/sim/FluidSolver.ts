@@ -1873,12 +1873,15 @@ export class FluidSolver implements SimBackend {
       out[o + 2] = rainByte(f.qr[id]);
       out[o + 3] = hailByte(f.qh[id]);
     };
+    // Cells inside a hill repeat the lowest open one, so the picture does not fade out at the slope.
+    const open = this.openK;
     if (out.length >= n * 4) {
       for (let k = 0; k < nz; k++) {
         for (let j = 0; j < ny; j++) {
           const row = k + nz * (ny - 1 - j);
           for (let i = 0; i < nx; i++) {
-            write(i + nx * (j + ny * k), k, (i + nx * row) * 4);
+            const ko = open ? Math.max(k, open[i + nx * j]) : k;
+            write(i + nx * (j + ny * ko), k, (i + nx * row) * 4);
           }
         }
       }
@@ -1892,7 +1895,8 @@ export class FluidSolver implements SimBackend {
         const row = k + d.nz * (d.ny - 1 - j);
         for (let i = 0; i < d.nx; i++) {
           const is = Math.min(nx - 1, i * d.sx);
-          write(is + nx * (js + ny * ks), ks, (i + d.nx * row) * 4);
+          const ko = open ? Math.max(ks, open[is + nx * js]) : ks;
+          write(is + nx * (js + ny * ko), ks, (i + d.nx * row) * 4);
         }
       }
     }

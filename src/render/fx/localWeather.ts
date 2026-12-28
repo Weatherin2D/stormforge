@@ -63,7 +63,10 @@ export class LocalWeather {
   /** Largest stone the storm drops on each column, mm (south row first). */
   private hailMap: { nx: number; ny: number; mm: Float32Array } | null = null;
 
-  /** Height of 0 deg C above the ground, m; snow only falls above it and a little way below. */
+  /** Height of the ground over the bottom of the model at x, z, m. */
+  landHeight: (x: number, z: number) => number = () => 0;
+
+  /** Height of 0 deg C above the bottom of the model, m; snow only falls above it and a little way below. */
   freezeM = 1e9;
 
   setDomain(spanX: number, spanZ: number, height: number): void {
@@ -131,20 +134,21 @@ export class LocalWeather {
    * so reading only the bottom slice made the ground look dry under a shaft that is plainly
    * falling. This keeps the drops tied to rain the sim has actually produced just above the ground.
    */
-  private ground(x: number, z: number, c: number): number {
+  private ground(x: number, z: number, land: number, c: number): number {
     const n = this.lowSlices();
+    const j0 = Math.floor((land * this.nUp) / this.height);
     let best = 0;
     for (let j = 0; j < n; j++) {
       const w = n > 1 ? 1 - 0.35 * (j / (n - 1)) : 1;
-      const v = this.slice(x, z, j, c) * w;
+      const v = this.slice(x, z, j0 + j, c) * w;
       if (v > best) best = v;
     }
     return best;
   }
 
-  /** Channel c at height agl (m) over the ground, interpolated between slices. */
-  private atAlt(x: number, z: number, agl: number, c: number): number {
-    const fy = agl / (this.height / Math.max(1, this.nUp)) - 0.5;
+  /** Channel c at height alt (m) over the bottom of the model, interpolated between slices. */
+  private atAlt(x: number, z: number, alt: number, c: number): number {
+    const fy = alt / (this.height / Math.max(1, this.nUp)) - 0.5;
     if (fy <= 0) return this.slice(x, z, 0, c);
     const j0 = Math.min(this.nUp - 1, Math.floor(fy));
     const j1 = Math.min(this.nUp - 1, j0 + 1);
@@ -156,20 +160,21 @@ export class LocalWeather {
    * What reaches a viewer standing at x, z and `agl` metres up: the air just above the ground when
    * they are near it, and the air at their own height when they are flying through a shaft.
    */
-  private reach(x: number, z: number, agl: number, c: number): number {
-    if (agl < 12) return this.ground(x, z, c);
-    const low = this.ground(x, z, c) * (1 - ss(30, 150, agl));
-    return Math.max(low, this.atAlt(x, z, agl, c));
+  private reach(x: number, z: number, land: number, agl: number, c: number): number {
+    if (agl < 12) return this.ground(x, z, land, c);
+    const low = this.ground(x, z, land, c) * (1 - ss(30, 150, agl));
+    return Math.max(low, this.atAlt(x, z, land + agl, c));
   }
 
   /** Weather at x, z, `agl` metres over the ground (0 = standing on it). */
   sample(x: number, z: number, agl = 0): LocalWx {
     if (!this.data) return DRY;
-    const rr = this.reach(x, z, agl, 2);
-    const ha = this.reach(x, z, agl, 3);
+    const land = this.landHeight(x, z);
+    const rr = this.reach(x, z, land, agl, 2);
+    const ha = this.reach(x, z, land, agl, 3);
     // The cold channel is ice and snow; below the melting layer what is left of it is slush, not flakes.
-    const cold = ss(this.freezeM - 420, this.freezeM - 60, agl);
-    const snow = cold > 0 ? cold * ss(0.05, 1, Math.pow(this.reach(x, z, agl, 1), 1.15)) : 0;
+    const cold = ss(this.freezeM - 420, this.freezeM - 60, land + agl);
+    const snow = cold > 0 ? cold * ss(0.05, 1, Math.pow(this.reach(x, z, land, agl, 1), 1.15)) : 0;
     if (rr < 0.006 && ha < 0.012) return snow > 0.004 ? { ...DRY, snow } : DRY;
     // Rain and hail water content -> reflectivity (Z in mm^6/m^3).
     const qr = RAIN_UNIT * Math.pow(rr, 1 / 0.65);
