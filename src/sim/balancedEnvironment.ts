@@ -37,7 +37,7 @@ export class BalancedEnvironment {
   /** Work out the values for the pattern as it will be after dt seconds. */
   prepare(g: Grid3D, f: SimFields, dt: number): void {
     if (!heldPattern()) return;
-    const next = nextSynoptic(dt, g.xExtent);
+    const next = nextSynoptic(dt, g.xExtent, g.yExtent);
     if (next) this.fill(g, f, next);
   }
 

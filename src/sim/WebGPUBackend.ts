@@ -746,7 +746,7 @@ export class WebGPUBackend implements SimBackend {
   hydrostatic: HydrostaticMode = "auto";
   private followStorm = false;
   private follower = new StormFollower();
-  /** Strongest vertical wind of every column, from the last step. */
+  /** Strongest updraft of every column, from the last step. */
   private colLift = new Float32Array(0);
   private stormLightningMemory: StormLightningMemory[] = [];
   private lightningActivity: Float32Array = new Float32Array(0);
@@ -1997,7 +1997,7 @@ export class WebGPUBackend implements SimBackend {
     }
     if (tog.enableSynoptic) {
       const at = patternStep();
-      advanceSynoptic(advanced, g.xExtent);
+      advanceSynoptic(advanced, g.xExtent, g.yExtent);
       if (patternStep() !== at) this.uploadEdgeWinds(b);
     }
     if (this.fullReadback) await this.readbackFields();
@@ -2029,7 +2029,7 @@ export class WebGPUBackend implements SimBackend {
     if (this.colLift.length !== nCol) this.colLift = new Float32Array(nCol);
     for (let i = 0; i < nCol; i++) {
       const o = i * 4;
-      this.colLift[i] = cols[o + 2];
+      this.colLift[i] = cols[o + 3];
       peak = Math.max(peak, cols[o], cols[o + 1], cols[o + 2]);
     }
     b.windReadback.unmap();

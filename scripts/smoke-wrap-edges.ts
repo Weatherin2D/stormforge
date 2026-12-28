@@ -16,7 +16,8 @@ import { overGround } from "../src/sim/groundWinds";
 import { sampleColumn } from "../src/sim/inspect";
 import type { SimFields } from "../src/sim/types";
 import { createFields, initFromSounding } from "../src/sim/InitFromSounding";
-import { defaultSynoptic } from "../src/sim/synoptic";
+import { advanceSynoptic, defaultSynoptic, getActiveSynoptic, setActiveSynoptic } from "../src/sim/synoptic";
+import { setBoundaryFrameShift } from "../src/sim/boundarySoundings";
 import { TornadoSystem, findSwirls } from "../src/sim/tornado";
 import { weismanKlemp } from "./weisman-klemp";
 
@@ -265,6 +266,7 @@ if (wanted("track")) {
     const frame = { u: 8, v: 4 };
     const gone = { east: 0, north: 0 };
     let far = 0;
+    let end = 0;
     let jerk = 0;
     follower.due(0);
     for (let t = 20; t <= minutes * 60; t += 20) {
@@ -287,11 +289,10 @@ if (wanted("track")) {
       frame.u += d.u;
       frame.v += d.v;
       jerk = Math.max(jerk, Math.hypot(d.u, d.v));
-      if (t > 2400) {
-        far = Math.max(far, Math.hypot(near(made[0].x - gone.east - 32000), near(made[0].y - gone.north - 32000)));
-      }
+      end = Math.hypot(near(made[0].x - gone.east - 32000), near(made[0].y - gone.north - 32000)) / 1000;
+      if (t > 2400) far = Math.max(far, end);
     }
-    return { far: far / 1000, jerk, u: frame.u, v: frame.v };
+    return { far, end, jerk, u: frame.u, v: frame.v };
   };
   const main = (t: number): Made => ({ x: 26000 + 14 * t, y: 30000 + 3 * t, w: 30 + 8 * Math.sin(t / 90) });
   for (const wrap of [false, true]) {
@@ -312,15 +313,24 @@ if (wanted("track")) {
       { ...main(t), y: 30000 + 3 * t - 3 * Math.max(0, t - 1500) },
       ...(t > 1500 ? [{ x: 26000 + 14 * t, y: 30000 + 3 * t + 8 * (t - 1500), w: 22 }] : []),
     ]);
-    check(split.far < 4, `${name}: after a split the map goes with the stronger half (${split.far.toFixed(1)} km off)`);
+    check(split.far < 9 && split.end < 3, `${name}: after a split the map keeps both halves, then goes with the stronger (at most ${split.far.toFixed(1)}, at last ${split.end.toFixed(1)} km off)`);
+    const pair = play(wrap, 90, (t) => [
+      { x: 24000 + 12 * t, y: 26000 + 8 * t, w: 25 },
+      { x: 40000 + 12 * t, y: 38000 + 8 * t, w: 25 },
+    ]);
+    check(Math.abs(pair.far - 10) < 1.5 && Math.abs(pair.end - 10) < 1.5, `${name}: two like storms are kept on either side of the middle (one is ${pair.end.toFixed(1)} km off, 10 when even)`);
+    const late = play(wrap, 40, (t) => [{ x: 45000 + 10 * t, y: 54000 + 12 * t, w: 30 }]);
+    check(late.end < 3, `${name}: a storm 26 km away is brought to the middle within 40 minutes (${late.end.toFixed(1)} km off)`);
+    const turn = play(wrap, 90, (t) => [{ x: 30000 + 12 * t, y: 30000 + 6 * Math.min(t, 2700) - 8 * Math.max(0, t - 2700), w: 30 }]);
+    check(turn.far < 7 && turn.end < 2, `${name}: the map turns with a storm that changes course (at most ${turn.far.toFixed(1)}, at last ${turn.end.toFixed(1)} km off)`);
     const lull = play(wrap, 90, (t) => [{ ...main(t), w: t % 1200 < 240 ? 3 : 30 }]);
     check(lull.far < 2, `${name}: a lull of four minutes does not lose the storm (${lull.far.toFixed(1)} km off)`);
     const gone = play(wrap, 120, (t) => (t < 2000
       ? [{ x: 40000 + 9 * t, y: 24000 + 6 * t, w: 20 }, main(t)]
       : [{ x: 40000 + 9 * t, y: 24000 + 6 * t, w: 20 }]).map((s) => s));
     check(Math.hypot(gone.u - 9, gone.v - 6) < 1, `${name}: when its storm dies the map takes the other one`);
-    const jerk = Math.max(one.jerk, busy.jerk, split.jerk, lull.jerk, gone.jerk);
-    check(jerk <= 0.51, `${name}: the map changes speed gently (at most ${jerk.toFixed(2)} m/s at once)`);
+    const jerk = Math.max(one.jerk, busy.jerk, split.jerk, lull.jerk, gone.jerk, pair.jerk, late.jerk, turn.jerk);
+    check(jerk <= 0.81, `${name}: the map changes speed gently (at most ${jerk.toFixed(2)} m/s at once)`);
   }
 }
 
@@ -336,6 +346,26 @@ if (wanted("fronts")) {
     apart = Math.max(apart, Math.abs(f.theta[c] - f.theta0[k]), 1000 * Math.abs(f.qv[c] - f.qv0[k]));
   }
   check(apart < 1e-3, `fronts that are switched off leave no trace in the starting air (${apart.toFixed(3)} K or g/kg)`);
+}
+
+if (wanted("fronts")) {
+  // Drawn fronts travel over the ground: a map that moves east faster than they do
+  // leaves them behind in the west, and one that moves north leaves them in the south.
+  const at = () => getActiveSynoptic().fronts[0].points[0];
+  const from = { ...defaultSynoptic().fronts[0].points[0] };
+  const travel = (u: number, v: number) => {
+    setActiveSynoptic(defaultSynoptic());
+    setBoundaryFrameShift(-u, -v);
+    advanceSynoptic(600, 60000, 30000);
+    const p = at();
+    setBoundaryFrameShift(0, 0);
+    return { x: (p.x - from.x) * 60000, y: (p.y - from.y) * 30000 };
+  };
+  const still = travel(0, 0);
+  const moving = travel(12, 5);
+  const speed = (35 / 3.6) * 600;
+  check(Math.abs(still.x - speed) < 1 && still.y === 0, `on a map at rest fronts travel east as set (${still.x.toFixed(0)} m in ten minutes)`);
+  check(Math.abs(moving.x + 7200 - speed) < 1 && Math.abs(moving.y + 3000) < 1, `on a moving map they keep that speed over the ground (${moving.x.toFixed(0)}, ${moving.y.toFixed(0)} m on the map)`);
 }
 
 if (wanted("air")) {

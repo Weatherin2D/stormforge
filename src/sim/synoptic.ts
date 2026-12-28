@@ -395,31 +395,47 @@ function spawnReplacement(): void {
 
 let patternShift = 0;
 
+/** Speed of the map over the ground, m/s, when it moves with a storm. */
+let mapSpeed = { u: 0, v: 0 };
+
+/** Drawn systems travel over the ground, so a moving map leaves them behind or meets them. */
+export function setPatternFrame(u: number, v: number): void {
+  mapSpeed = { u, v };
+}
+
+interface PatternShift {
+  x: number;
+  y: number;
+}
+
 /** Goes up by one each time the pattern has moved 1/128 of the map. */
 export function patternStep(): number {
   return Math.floor(patternShift * 128);
 }
 
-/** How far the pattern moves in dt seconds, as a share of the map width. */
-function patternMove(setup: SynopticSetup, dt: number, domainWidthM: number): number {
-  if (setup.enabled === false) return 0;
-  if (!setup.move) return 0;
-  const speedKmh =
-    setup.moveSpeed !== undefined ? Math.max(0, setup.moveSpeed) : 35;
-  if (speedKmh <= 0) return 0;
-  const width = Math.max(1, domainWidthM);
-  const dx = ((speedKmh * 1000) / 3600) * dt / width;
-  return Math.abs(dx) < 1e-12 ? 0 : dx;
+/** How far the pattern moves over the map in dt seconds, as a share of its sides. */
+function patternMove(
+  setup: SynopticSetup, dt: number, domainWidthM: number, domainHeightM: number,
+): PatternShift | null {
+  if (setup.enabled === false) return null;
+  const speedKmh = !setup.move ? 0
+    : setup.moveSpeed !== undefined ? Math.max(0, setup.moveSpeed) : 35;
+  const x = (((speedKmh * 1000) / 3600 - mapSpeed.u) * dt) / Math.max(1, domainWidthM);
+  const y = (-mapSpeed.v * dt) / Math.max(1, domainHeightM);
+  return Math.abs(x) + Math.abs(y) < 1e-12 ? null : { x, y };
 }
 
-function shiftFronts(setup: SynopticSetup, dx: number): void {
+function shiftFronts(setup: SynopticSetup, by: PatternShift): void {
   for (const front of setup.fronts) {
     if (!front.enabled || front.points.length < 2) continue;
-    for (const p of front.points) p.x += dx;
+    for (const p of front.points) {
+      p.x += by.x;
+      p.y += by.y;
+    }
   }
 }
 
-function wrapFrontsAndShiftCenters(setup: SynopticSetup, dx: number): void {
+function wrapFrontsAndShiftCenters(setup: SynopticSetup, by: PatternShift): void {
   // A front that has left the domain altogether comes back in on the
   // other side. A front that only partly leaves it keeps its shape: the
   // part that is off the map re-enters through the boundary.
@@ -440,7 +456,8 @@ function wrapFrontsAndShiftCenters(setup: SynopticSetup, dx: number): void {
   // Move pressure centers
   for (const c of setup.centers) {
     if (!c.enabled) continue;
-    c.x += dx;
+    c.x += by.x;
+    c.y += by.y;
     if (c.x > 1.05) c.x -= 1;
     else if (c.x < -0.05) c.x += 1;
   }
@@ -450,21 +467,21 @@ function wrapFrontsAndShiftCenters(setup: SynopticSetup, dx: number): void {
  * Where advanceSynoptic() will put the pattern after dt seconds, without moving
  * it. Null when that cannot be known, because new systems are drawn at random.
  */
-export function nextSynoptic(dt: number, domainWidthM: number): SynopticSetup | null {
+export function nextSynoptic(dt: number, domainWidthM: number, domainHeightM = domainWidthM): SynopticSetup | null {
   if (active.autoGenerate) return null;
-  const dx = patternMove(active, dt, domainWidthM);
+  const by = patternMove(active, dt, domainWidthM, domainHeightM);
   const next = cloneSynoptic(active);
-  if (dx === 0) return next;
-  shiftFronts(next, dx);
-  wrapFrontsAndShiftCenters(next, dx);
+  if (!by) return next;
+  shiftFronts(next, by);
+  wrapFrontsAndShiftCenters(next, by);
   return next;
 }
 
-export function advanceSynoptic(dt: number, domainWidthM: number): void {
-  const dx = patternMove(active, dt, domainWidthM);
-  if (dx === 0) return;
-  patternShift += dx;
-  shiftFronts(active, dx);
+export function advanceSynoptic(dt: number, domainWidthM: number, domainHeightM = domainWidthM): void {
+  const by = patternMove(active, dt, domainWidthM, domainHeightM);
+  if (!by) return;
+  patternShift += Math.abs(by.x) + Math.abs(by.y);
+  shiftFronts(active, by);
 
   // Spawner for auto-generated, non-repeating systems: detect systems that
   // have fully exited to the east (before wrapping) and replace them.
@@ -489,7 +506,7 @@ export function advanceSynoptic(dt: number, domainWidthM: number): void {
     for (let i = 0; i < exited.size && i < 3; i++) spawnReplacement();
   }
 
-  wrapFrontsAndShiftCenters(active, dx);
+  wrapFrontsAndShiftCenters(active, by);
 }
 
 export interface PolyHit {

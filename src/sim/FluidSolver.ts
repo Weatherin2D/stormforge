@@ -822,7 +822,7 @@ export class FluidSolver implements SimBackend {
           );
         }
         if (!this.nestChild && tog.enableSynoptic) {
-          advanceSynoptic(slowDt, this.grid.xExtent);
+          advanceSynoptic(slowDt, this.grid.xExtent, this.grid.yExtent);
         }
         if (tog.enableCharge) this.updateCharge(slowDt);
       }

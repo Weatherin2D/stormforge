@@ -3,13 +3,14 @@
  *
  * Updrafts are told apart as cells, and each cell is tracked over the ground with a
  * constant-velocity Kalman filter: a new updraft next to the storm, a pulse, or a
- * short lull does not look like motion. One track is the storm the map follows. It
- * stays chosen until it dies or another one is clearly stronger for a while, so the
- * map does not hunt between storms or settle in the empty middle between two.
+ * short lull does not look like motion. The map aims for the middle of the activity:
+ * the point with the most storm around it, where near storms count most. That point is
+ * among the storms, not in the empty gap between two far groups. Another group takes
+ * over when it has clearly more activity for a while.
  *
- * The map is then pulled to the storm like a damped spring, with a small limit on
- * its acceleration. Changing the speed of the map takes the same amount off every
- * wind, so the storm itself does not feel it.
+ * The map takes the speed of the storms round that point, and is pulled to it like a
+ * damped spring, with a small limit on its acceleration. Changing the speed of the map
+ * takes the same amount off every wind, so the storm itself does not feel it.
  */
 import type { Grid3D } from "./Grid3D";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
@@ -30,7 +31,6 @@ export interface StormCell {
 
 /** A cell followed over the ground. */
 interface Track {
-  id: number;
   /** Position over the ground, m, and motion, m/s. */
   x: number;
   y: number;
@@ -53,7 +53,7 @@ const STORM_LIFT = 5;
 const CELL_SIZE = 6000;
 /** Scatter of a measured storm position, m, and how fast storms change speed, m²/s³. */
 const POSITION_SCATTER = 700;
-const UNREST = 2.4e-4;
+const UNREST = 1e-3;
 /** Without better knowledge a storm drifts back to the motion the wind suggests, s. */
 const WIND_PULL = 1800;
 /** Uncertainty of the motion of a storm just found, m/s. */
@@ -62,21 +62,23 @@ const NEW_SPEED = 6;
 const REACH = 4000;
 /** A storm not seen for this long is gone, s. */
 const PATIENCE = 420;
-/** Another storm takes over when it is this much stronger for this long, s. */
-const STRONGER = 1.6;
-const TAKEOVER = 480;
+/** Another group takes over when it has this much more activity for this long, s. */
+const STRONGER = 1.3;
+const TAKEOVER = 240;
 /** A storm this old counts half as much as one that has always been there, s. */
-const MATURE = 900;
+const MATURE = 600;
 /** Time over which the strength is averaged, s. */
 const STRENGTH_MEMORY = 300;
-/** Time the map takes to settle on the storm, s. */
-const SETTLE = 600;
-/** A storm this far from the one followed counts half, m. */
-const NEARBY = 12000;
-/** The map is carried to its storm no faster than this, m/s. */
-const CHASE = 8;
+/** Time the map takes to settle on the activity, s. */
+const SETTLE = 300;
+/** Time in which the aim moves over to where the activity is now, s. */
+const AIM = 60;
+/** How far round the aim activity counts, as a share of the shorter side. */
+const AROUND = 0.25;
+/** The map is carried to the activity no faster than this, m/s. */
+const CHASE = 15;
 /** Largest acceleration, m/s², and speed, m/s, of the map. */
-const MAX_PULL = 0.025;
+const MAX_PULL = 0.04;
 const MAX_SPEED = 40;
 
 /**
@@ -153,11 +155,10 @@ export function findCells(grid: Grid3D, lift: (column: number) => number): Storm
 export class StormFollower {
   private looked: number | null = null;
   private tracks: Track[] = [];
-  private target: number | null = null;
-  /** Where the followed storm was last, m over the ground. */
-  private last: { x: number; y: number } | null = null;
-  private rival: { id: number; since: number } | null = null;
-  private count = 0;
+  /** Middle of the activity, m over the ground, and its motion, m/s. */
+  private aim: { x: number; y: number; u: number; v: number } | null = null;
+  /** Since when another group has had clearly more activity. */
+  private rival: number | null = null;
   private wind: Vec | null = null;
 
   /** Start afresh. `wind` is the storm motion that the wind profile suggests. */
@@ -165,8 +166,7 @@ export class StormFollower {
     this.wind = wind;
     this.looked = null;
     this.tracks = [];
-    this.target = null;
-    this.last = null;
+    this.aim = null;
     this.rival = null;
   }
 
@@ -178,10 +178,9 @@ export class StormFollower {
     return time - this.looked! >= INTERVAL;
   }
 
-  /** The storm the map follows: position over the ground, m, and motion, m/s. */
-  storm(): { id: number; x: number; y: number; u: number; v: number } | null {
-    const t = this.tracks.find((s) => s.id === this.target);
-    return t ? { id: t.id, x: t.x, y: t.y, u: t.u, v: t.v } : null;
+  /** The middle of the activity: position over the ground, m, and motion, m/s. */
+  centre(): { x: number; y: number; u: number; v: number } | null {
+    return this.aim && { ...this.aim };
   }
 
   /**
@@ -199,12 +198,10 @@ export class StormFollower {
     this.looked = time;
     this.follow(time, dt, grid, findCells(grid, lift), frame, gone);
     const middle = { x: gone.east + grid.xExtent / 2, y: gone.north + grid.yExtent / 2 };
-    this.choose(time, grid, middle);
-    const found = this.storm();
-    if (!found && !this.wind) return { u: 0, v: 0 };
-    this.last = found ? { x: found.x, y: found.y } : null;
+    this.choose(time, dt, grid);
+    if (!this.aim && !this.wind) return { u: 0, v: 0 };
     // With no storm in sight the map goes back to the motion the wind suggests.
-    const s = found ?? { ...middle, ...this.wind! };
+    const s = this.aim ?? { ...middle, ...this.wind! };
     let offX = apart(s.x, middle.x, grid.xExtent, grid.wrap);
     let offY = apart(s.y, middle.y, grid.yExtent, grid.wrap);
     const slow = Math.min(1, (2 * SETTLE * CHASE) / Math.max(1, Math.hypot(offX, offY)));
@@ -280,12 +277,12 @@ export class StormFollower {
     }
     for (const t of this.tracks) if (!met.has(t)) t.strength *= Math.exp(-dt / STRENGTH_MEMORY);
     this.tracks = this.tracks.filter((t) => time - t.seen <= Math.min(PATIENCE, 60 + (t.seen - t.born)));
-    // A new storm most likely moves like the one the map follows.
-    const lead = this.storm() ?? frame;
+    // A new storm most likely moves like the ones the map follows.
+    const lead = this.aim ?? frame;
     cells.forEach((cell, c) => {
       if (used.has(c) || this.tracks.length >= 60) return;
       this.tracks.push({
-        id: ++this.count, x: cell.x + gone.east, y: cell.y + gone.north, u: lead.u, v: lead.v,
+        x: cell.x + gone.east, y: cell.y + gone.north, u: lead.u, v: lead.v,
         pxx: POSITION_SCATTER ** 2, pxv: 0, pvv: NEW_SPEED ** 2,
         // Has to last to count: a short burst is not yet a storm.
         strength: 0.2 * cell.strength, born: time, seen: time,
@@ -293,31 +290,76 @@ export class StormFollower {
     });
   }
 
-  private choose(time: number, grid: Grid3D, middle: { x: number; y: number }): void {
-    const from = this.tracks.find((t) => t.id === this.target) ?? this.last ?? middle;
-    // Lasting storms count for more than bursts, and near ones for more than far ones:
-    // the storm that takes over from a dying one is mostly its neighbour.
-    const worth = (t: Track) => {
-      const d = Math.hypot(
-        apart(t.x, from.x, grid.xExtent, grid.wrap), apart(t.y, from.y, grid.yExtent, grid.wrap),
-      );
-      return (t.strength * (time - t.born + 60)) / (time - t.born + MATURE) / (1 + (d / NEARBY) ** 2);
+  /** Move the aim on, and towards the middle of the activity. */
+  private choose(time: number, dt: number, grid: Grid3D): void {
+    if (!this.tracks.length) {
+      this.aim = null;
+      this.rival = null;
+      return;
+    }
+    const { xExtent, yExtent, wrap } = grid;
+    const reach = AROUND * Math.min(xExtent, yExtent);
+    // Lasting storms count for more than bursts.
+    const worth = this.tracks.map((t) => (t.strength * (time - t.born + 60)) / (time - t.born + MATURE));
+    const around = (p: { x: number; y: number }) => {
+      let all = 0;
+      let dx = 0;
+      let dy = 0;
+      let u = 0;
+      let v = 0;
+      this.tracks.forEach((t, i) => {
+        const ox = apart(t.x, p.x, xExtent, wrap);
+        const oy = apart(t.y, p.y, yExtent, wrap);
+        const w = worth[i] * Math.exp(-(ox * ox + oy * oy) / (2 * reach * reach)) + 1e-9 * worth[i];
+        all += w;
+        dx += w * ox;
+        dy += w * oy;
+        u += w * t.u;
+        v += w * t.v;
+      });
+      return { all, dx: dx / all, dy: dy / all, u: u / all, v: v / all };
     };
-    const strongest = this.tracks.reduce<Track | null>((a, b) => (a && worth(a) >= worth(b) ? a : b), null);
-    const now = this.tracks.find((t) => t.id === this.target);
-    if (!now) {
-      this.target = strongest?.id ?? null;
+    /** Climb from a point to where the activity round it is densest. */
+    const climb = (from: { x: number; y: number }) => {
+      const p = { x: from.x, y: from.y };
+      let a = around(p);
+      for (let n = 0; n < 30 && Math.hypot(a.dx, a.dy) > 50; n++) {
+        p.x += a.dx;
+        p.y += a.dy;
+        a = around(p);
+      }
+      return { ...p, ...a };
+    };
+    let best = this.aim ? climb(this.aim) : null;
+    const here = best;
+    const starts = this.tracks.map((_, i) => i).sort((a, b) => worth[b] - worth[a]).slice(0, 6);
+    for (const i of starts) {
+      const peak = climb(this.tracks[i]);
+      if (!best || peak.all > best.all) best = peak;
+    }
+    if (!this.aim || !here || !best) {
+      this.aim = best && { x: best.x, y: best.y, u: best.u, v: best.v };
       this.rival = null;
       return;
     }
-    if (!strongest || worth(strongest) < STRONGER * worth(now)) {
-      this.rival = null;
-      return;
+    let goal = here;
+    if (best.all < STRONGER * here.all) this.rival = null;
+    else {
+      this.rival ??= time;
+      if (time - this.rival >= TAKEOVER) {
+        goal = best;
+        this.rival = null;
+        // The map must not swing round slowly through the gap between the two.
+        this.aim = { x: best.x, y: best.y, u: best.u, v: best.v };
+      }
     }
-    if (this.rival?.id !== strongest.id) this.rival = { id: strongest.id, since: time };
-    if (time - this.rival.since >= TAKEOVER) {
-      this.target = strongest.id;
-      this.rival = null;
-    }
+    const part = 1 - Math.exp(-dt / AIM);
+    const a = this.aim;
+    a.u += (goal.u - a.u) * part;
+    a.v += (goal.v - a.v) * part;
+    a.x += a.u * dt;
+    a.y += a.v * dt;
+    a.x += apart(goal.x, a.x, xExtent, wrap) * part;
+    a.y += apart(goal.y, a.y, yExtent, wrap) * part;
   }
 }

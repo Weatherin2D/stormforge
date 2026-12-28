@@ -22,6 +22,7 @@ import {
   getActiveSynoptic,
   patternColumn,
   patternStep,
+  setPatternFrame,
   samplePatternColumn,
   type PatternColumn,
 } from "./synoptic";
@@ -222,6 +223,7 @@ export function setBoundaryEvolution(edge: DomainEdge, change: EdgeEvolution | n
 export function setBoundaryFrameShift(du: number, dv: number): void {
   active.frameU = du;
   active.frameV = dv;
+  setPatternFrame(-du, -dv);
 }
 
 export function getActiveBoundarySoundings(): BoundarySoundingSetup {

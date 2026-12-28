@@ -482,7 +482,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   var mu = 0.0;
   var mv = 0.0;
   var mw = 0.0;
+  var up = 0.0;
   for (var k: i32 = 0; k < nz; k = k + 1) {
+    up = max(up, w[i + nx * (j + ny * k)]);
     mu = max(mu, abs(u[i + nu * (j + ny * k)]));
     mu = max(mu, abs(u[(i + 1) + nu * (j + ny * k)]));
     mv = max(mv, abs(v[i + nx * (j + nv * k)]));
@@ -490,7 +492,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     mw = max(mw, abs(w[i + nx * (j + ny * k)]));
     mw = max(mw, abs(w[i + nx * (j + ny * (k + 1))]));
   }
-  colWind[i + j * nx] = vec4<f32>(mu, mv, mw, 0.0);
+  colWind[i + j * nx] = vec4<f32>(mu, mv, mw, up);
 }
 `;
 
