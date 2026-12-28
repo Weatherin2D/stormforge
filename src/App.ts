@@ -33,7 +33,12 @@ import {
   soundingFeedMarkup,
 } from "./setup/SoundingFeedControls";
 import {
+  DAY_LENGTHS,
+  DEFAULT_DAY_LENGTH,
+  dayLengthIndex,
+  diurnalSpeedFor,
   formatSolarClock,
+  solarHourAt,
   sunDirection,
   type RadiationOptions,
 } from "./sim/SurfaceRadiation";
@@ -430,6 +435,11 @@ export class App {
                     Month
                     <input id="live-month" type="range" min="1" max="12" step="1" value="11" />
                     <span id="live-month-val">Nov</span>
+                  </label>
+                  <label title="Storm time a full day and night takes. 24 h is a true day; shorter days give the sun less time to heat the ground.">
+                    Day length
+                    <input id="live-day" type="range" min="0" max="${DAY_LENGTHS.length - 1}" step="1" value="${dayLengthIndex(DEFAULT_DAY_LENGTH)}" />
+                    <span id="live-day-val">${DEFAULT_DAY_LENGTH} h</span>
                   </label>
                   <label class="pause-time-label">
                     <input id="live-pause" type="checkbox" />
@@ -1340,14 +1350,15 @@ export class App {
     const liveHour = q("#live-hour") as HTMLInputElement;
     const liveLat = q("#live-lat") as HTMLInputElement;
     const liveMonth = q("#live-month") as HTMLInputElement;
+    const liveDay = q("#live-day") as HTMLInputElement;
 
     const applyLiveSun = (ev?: Event) => {
       if (!this.solver) return;
-      // The sun runs 1:1 with sim time (diurnalSpeed 1); Speed sets the rate.
+      // The sun runs on storm time: it pauses and speeds up with the simulation.
       const radiation: Partial<RadiationOptions> = {
         latitudeDeg: Number(liveLat.value),
         month: Number(liveMonth.value),
-        diurnalSpeed: 1,
+        diurnalSpeed: diurnalSpeedFor(DAY_LENGTHS[Number(liveDay.value)]),
       };
       // Only the Hour slider may move the clock. Other sliders must not
       // overwrite the sim's hour with the (slightly older) displayed one.
@@ -1369,6 +1380,7 @@ export class App {
     liveHour.addEventListener("input", applyLiveSun);
     liveLat.addEventListener("input", applyLiveSun);
     liveMonth.addEventListener("input", applyLiveSun);
+    liveDay.addEventListener("input", applyLiveSun);
 
     const advHost = this.simScreen.querySelector(
       "#advanced-settings-host",
@@ -1680,7 +1692,10 @@ export class App {
     this.radar2d?.setLatitude(rad.latitudeDeg);
     clockEl.classList.toggle("night", !st.isDay);
 
+    const day = dayLengthIndex(24 / rad.diurnalSpeed);
+    (this.simScreen.querySelector("#live-day-val") as HTMLElement).textContent = `${DAY_LENGTHS[day]} h`;
     if (fromSolver && !this.scrubbingSolar) {
+      (this.simScreen.querySelector("#live-day") as HTMLInputElement).value = String(day);
       const liveHour = this.simScreen.querySelector(
         "#live-hour",
       ) as HTMLInputElement;
@@ -1777,7 +1792,7 @@ export class App {
       latitudeDeg: values.latitudeDeg,
       month: values.month,
       solarHour: values.startHour,
-      diurnalSpeed: 1,
+      diurnalSpeed: diurnalSpeedFor(DAY_LENGTHS[dayLengthIndex(values.dayLengthH)]),
     };
     this.solver.setRadiation(radiation);
     this.liveDebt = 0;
@@ -2243,6 +2258,7 @@ export class App {
       latitudeDeg: this.solver.radiation.latitudeDeg,
       month: this.solver.radiation.month,
       startHour: this.solver.radiation.solarHour,
+      dayLengthH: 24 / this.solver.radiation.diurnalSpeed,
     };
 
     const save: StormforgeSave = {
@@ -2882,6 +2898,7 @@ export class App {
       st.frameNorth + (n ? Math.min(n.y0, n.y1) * yExtent : 0),
     );
     this.listTornadoes(report, st);
+    const sunRate = this.solver.radiation.diurnalSpeed;
     // Paths are fixed to the ground, and the map can travel over it.
     this.radar2d?.setTornadoes({
       tracks: report.tracks
@@ -2889,8 +2906,8 @@ export class App {
         .map((track) => ({
           spin: track.spin,
           onGround: track.onGround,
-          from: clockAt(st, track.points[0].t),
-          to: clockAt(st, track.points[track.points.length - 1].t),
+          from: clockAt(st, track.points[0].t, sunRate),
+          to: clockAt(st, track.points[track.points.length - 1].t, sunRate),
           points: track.points.map((p) => ({
             t: p.t,
             x: (p.x - st.frameEast) / xExtent,
@@ -2925,12 +2942,13 @@ export class App {
   private listTornadoes(report: TornadoReport, st: LiveState): void {
     const list = this.simScreen.querySelector("#tornado-log");
     if (!list) return;
+    const sunRate = this.solver?.radiation.diurnalSpeed ?? 1;
     const rows = [...report.tracks].reverse().filter((r) => r.points.length > 0).map((r) => {
       const from = r.points[0].t;
       const to = r.onGround ? st.time : r.points[r.points.length - 1].t;
       const wide = Math.round(r.maxWidth / 10) * 10;
       return [
-        `EF${Math.max(0, efClass(r.peakWind))} · ${clockAt(st, from)} · ${r.onGround ? "on the ground now" : `${Math.max(1, Math.round((to - from) / 60))} min`}`,
+        `EF${Math.max(0, efClass(r.peakWind))} · ${clockAt(st, from, sunRate)} · ${r.onGround ? "on the ground now" : `${Math.max(1, Math.round((to - from) / 60))} min`}`,
         `${(r.length / 1000).toFixed(1)} km long, ${wide} m wide, ${r.peakWind.toFixed(0)} m/s, ${r.spin > 0 ? "anticlockwise" : "clockwise"}`,
       ];
     });
@@ -3275,7 +3293,6 @@ export class App {
 }
 
 /** Clock time of a storm time near the state's own, as 15:04. */
-function clockAt(st: LiveState, t: number): string {
-  const min = Math.floor((((st.solarHour * 3600 - (st.time - t)) / 60) % 1440 + 1440) % 1440);
-  return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+function clockAt(st: LiveState, t: number, sunRate: number): string {
+  return formatSolarClock(solarHourAt(st.solarHour, t - st.time, sunRate)).slice(0, 5);
 }

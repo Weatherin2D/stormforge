@@ -1,3 +1,4 @@
+import { DAY_LENGTHS, DEFAULT_DAY_LENGTH, dayLengthIndex } from "../sim/SurfaceRadiation";
 import { drawBubble, drawMapBase, spotAt, spotText } from "../render/spotMap";
 import { BUBBLE_RADIUS_FRAC, bubbleGeometry, type MapSpot } from "../sim/InitFromSounding";
 import {
@@ -87,6 +88,8 @@ export interface SetupValues {
   month: number;
   /** Local solar start hour 0–24. */
   startHour: number;
+  /** Storm hours a full day takes. Absent on older saves: the default. */
+  dayLengthH?: number;
   runMode: RunMode;
   /** Batch: total sim seconds to integrate. */
   durationSec: number;
@@ -273,6 +276,11 @@ export class SetupScreen {
                   <span class="slide__val"><span id="sf-hour-val">15:00</span> local</span>
                   <input id="sf-hour" type="range" min="0" max="23.75" step="0.25" value="15" />
                 </label>
+                <label class="slide" title="Storm time a full day and night takes. 24 h is a true day; shorter days give the sun less time to heat the ground.">
+                  <span class="slide__name">Day length</span>
+                  <span class="slide__val"><span id="sf-day-val">${DEFAULT_DAY_LENGTH}</span> h</span>
+                  <input id="sf-day" type="range" min="0" max="${DAY_LENGTHS.length - 1}" step="1" value="${dayLengthIndex(DEFAULT_DAY_LENGTH)}" />
+                </label>
           </section>
 
           <section class="setup-group">
@@ -374,7 +382,7 @@ export class SetupScreen {
     const bind = () => this.updateWarn();
     for (const id of [
       "sf-nx", "sf-ny", "sf-nz", "sf-ztop", "sf-bubble",
-      "sf-lat", "sf-month", "sf-hour", "sf-duration", "sf-outint",
+      "sf-lat", "sf-month", "sf-hour", "sf-day", "sf-duration", "sf-outint",
       "sf-scale", "sf-extentx", "sf-extenty",
     ]) {
       this.root.querySelector("#" + id)?.addEventListener("input", () => {
@@ -409,6 +417,11 @@ export class SetupScreen {
           );
           (this.root.querySelector("#sf-hour-val") as HTMLElement).textContent =
             fmtHour(v);
+        }
+        if (id === "sf-day") {
+          (this.root.querySelector("#sf-day-val") as HTMLElement).textContent = String(
+            DAY_LENGTHS[Number((this.root.querySelector("#sf-day") as HTMLInputElement).value)],
+          );
         }
         if (id === "sf-scale") this.syncScaleUi();
         if (id === "sf-extentx" || id === "sf-extenty") {
@@ -641,6 +654,9 @@ export class SetupScreen {
       startHour: Number(
         (this.root.querySelector("#sf-hour") as HTMLInputElement).value,
       ),
+      dayLengthH: DAY_LENGTHS[
+        Number((this.root.querySelector("#sf-day") as HTMLInputElement).value)
+      ],
       runMode,
       durationSec: Number(
         (this.root.querySelector("#sf-duration") as HTMLInputElement).value,
@@ -759,6 +775,9 @@ export class SetupScreen {
     );
     (this.root.querySelector("#sf-hour-val") as HTMLElement).textContent =
       fmtHour(v.startHour);
+    const day = dayLengthIndex(v.dayLengthH);
+    (this.root.querySelector("#sf-day") as HTMLInputElement).value = String(day);
+    (this.root.querySelector("#sf-day-val") as HTMLElement).textContent = String(DAY_LENGTHS[day]);
 
     this.creator.setZTop(v.zTop);
     this.creator.setLevels(v.sounding);

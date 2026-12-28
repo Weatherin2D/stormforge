@@ -31,6 +31,7 @@
     "smoke-synoptic-low": "tsx scripts/smoke-synoptic-low.ts",
     "smoke-wind-direction": "tsx scripts/smoke-wind-direction.ts",
     "smoke-lightning": "tsx scripts/smoke-lightning.ts",
+    "smoke-day-length": "tsx scripts/smoke-day-length.ts",
     "smoke-pacing": "tsx scripts/smoke-pacing.ts",
     "smoke-storm-placement": "tsx scripts/smoke-storm-placement.ts",
     "smoke-storm-exit": "tsx scripts/smoke-storm-exit.ts",

@@ -1924,7 +1924,9 @@ export class WebGPUBackend implements SimBackend {
     }
 
     this.slowClock += h * sub;
-    if (tog.enableRadiation && this.slowClock >= 120) {
+    // On a shortened day the sun moves further between two updates of the ground, so they come sooner.
+    const groundEvery = 120 / Math.min(4, Math.max(1, this.radiation.diurnalSpeed));
+    if (tog.enableRadiation && this.slowClock >= groundEvery) {
       const slowDt = this.slowClock;
       this.slowClock = 0;
       this.upstream?.step(
