@@ -40,6 +40,8 @@ const BEFORE_START = 6 * 3600;
 const HOP = 0.25;
 /** The square that stands for the sea past the edge of the map. */
 const OUTER = SEA_N * SEA_N;
+/** Squares along a side with one more all round. */
+const RIM = SEA_N + 2;
 
 /** Wind at 10 m from the wind at height z, over water. */
 export function windAt10(z: number): number {
@@ -108,7 +110,9 @@ export class SeaState {
   private readonly travel = new Float64Array(NF);
   /** Per square and frequency: energy, and energy times its direction east and north. */
   private readonly parts = new Float32Array(OUTER * NF * 3);
-  private readonly before = new Float32Array(OUTER * SEA_DIRS);
+  /** One direction of one frequency before it moves, with the open sea in a rim around the map; and how much comes from each neighbour. */
+  private readonly before = new Float64Array(RIM * RIM);
+  private readonly come = new Float64Array(9);
   /** Per wet square and direction: how much of what comes from upwave gets past the land between. */
   private readonly open = new Float32Array(OUTER * SEA_DIRS);
   private readonly dx: number;
@@ -239,48 +243,47 @@ export class SeaState {
   private hop(k: number, way: number): void {
     const E = this.energy;
     const was = this.before;
-    for (const c of this.wetList) for (let d = 0; d < SEA_DIRS; d++) was[c * SEA_DIRS + d] = E[c * SEA_BINS + k * SEA_DIRS + d];
+    const w = this.come;
+    const wet = this.wetList;
+    const count = wet.length;
     for (let d = 0; d < SEA_DIRS; d++) {
-      const outer = E[OUTER * SEA_BINS + k * SEA_DIRS + d];
-      const angle = (d * 2 * Math.PI) / SEA_DIRS;
-      const sx = Math.abs(Math.cos(angle)) < 1e-6 ? 0 : -Math.sign(Math.cos(angle));
-      const sy = Math.abs(Math.sin(angle)) < 1e-6 ? 0 : -Math.sign(Math.sin(angle));
+      const at = k * SEA_DIRS + d;
+      // Land sends nothing.
+      was.fill(0);
+      const outer = E[OUTER * SEA_BINS + at];
+      for (let q = 0; q < RIM; q++) was[q] = was[q + RIM * (RIM - 1)] = was[RIM * q] = was[RIM * q + RIM - 1] = outer;
+      let any = outer;
+      for (let q = 0; q < count; q++) {
+        const c = wet[q];
+        const v = E[c * SEA_BINS + at];
+        was[c + 2 * Math.floor(c / SEA_N) + RIM + 1] = v;
+        any += v;
+      }
+      if (any === 0) continue;
       // A direction stands for a fan of them: its two halves spread, so swell from a small storm widens as it goes.
-      let stay = 0;
-      let side = 0;
-      let up = 0;
-      let both = 0;
-      let side2 = 0;
-      let up2 = 0;
+      w.fill(0);
       for (const off of [-0.25, 0.25]) {
-        const a = angle + (off * 2 * Math.PI) / SEA_DIRS;
+        const a = ((d + off) * 2 * Math.PI) / SEA_DIRS;
         const x = (-Math.cos(a) * way) / this.dx;
         const y = (-Math.sin(a) * way) / this.dy;
         const u = Math.abs(x);
         const v = Math.abs(y);
-        stay += 0.5 * (1 - u) * (1 - v);
-        // Along an axis the two halves lean to either side of it.
-        if (sx === 0 && x > 0) side2 += 0.5 * u * (1 - v);
-        else side += 0.5 * u * (1 - v);
-        if (sy === 0 && y > 0) up2 += 0.5 * v * (1 - u);
-        else up += 0.5 * v * (1 - u);
-        both += 0.5 * u * v;
+        const i = x < 0 ? 0 : 2;
+        const j = y < 0 ? 0 : 6;
+        w[4] += 0.5 * (1 - u) * (1 - v);
+        w[i + 3] += 0.5 * u * (1 - v);
+        w[1 + j] += 0.5 * v * (1 - u);
+        w[i + j] += 0.5 * u * v;
       }
-      const ix = sx || -1;
-      const iy = sy || -1;
-      const from = (i: number, j: number) => {
-        if (i < 0 || j < 0 || i >= SEA_N || j >= SEA_N) return outer;
-        const q = i + SEA_N * j;
-        return this.wet[q] ? was[q * SEA_DIRS + d] : 0;
-      };
-      for (const c of this.wetList) {
-        const i = c % SEA_N;
-        const j = (c - i) / SEA_N;
-        let come = side * from(i + ix, j) + up * from(i, j + iy);
-        if (sx === 0) come += side2 * from(i + 1, j) + 0.5 * both * (from(i - 1, j + iy) + from(i + 1, j + iy));
-        else if (sy === 0) come += up2 * from(i, j + 1) + 0.5 * both * (from(i + ix, j - 1) + from(i + ix, j + 1));
-        else come += both * from(i + ix, j + iy);
-        E[c * SEA_BINS + k * SEA_DIRS + d] = stay * was[c * SEA_DIRS + d] + this.open[c * SEA_DIRS + d] * come;
+      const [w0, w1, w2, w3, w4, w5, w6, w7, w8] = w;
+      for (let q = 0; q < count; q++) {
+        const c = wet[q];
+        const p = c + 2 * Math.floor(c / SEA_N) + RIM + 1;
+        const come = w0 * was[p - RIM - 1] + w1 * was[p - RIM] + w2 * was[p - RIM + 1] + w3 * was[p - 1]
+          + w5 * was[p + 1] + w6 * was[p + RIM - 1] + w7 * was[p + RIM] + w8 * was[p + RIM + 1];
+        const now = w4 * was[p] + this.open[c * SEA_DIRS + d] * come;
+        // Below any wave worth the name; numbers near zero would only slow the sums down.
+        E[c * SEA_BINS + at] = now < 1e-12 ? 0 : now;
       }
     }
   }
@@ -350,7 +353,7 @@ export class SeaState {
     for (let d = 0; d < SEA_DIRS; d++) {
       const s = c * SEA_BINS + k * SEA_DIRS + d;
       const cos = this.cosines[c * SEA_DIRS + d];
-      const limit = cos > 0 ? most * cos * cos : 0;
+      const limit = cos > 0 && most > 1e-12 ? most * cos * cos : 0;
       const now = E[s];
       if (limit > now) {
         const from = Math.max(now, limit * SEED);
