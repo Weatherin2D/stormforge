@@ -1,6 +1,6 @@
 import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
-import { LF, RHO_H, hailFallSpeed } from "./coldMicrophysics";
+import { LF, N0H, RHO_H, hailFallSpeed } from "./coldMicrophysics";
 import { TFromTheta } from "./thermo";
 
 /** Smaller ice than this is not hail. Traces melting inside rain stay below it. */
@@ -9,16 +9,16 @@ export const HAIL_MIN_MM = 5;
 export const HAIL_FULL_MM = 120;
 /** Stones thinner than this are gone, mm. */
 const GONE_MM = 1.5;
-/** Less falling hail than this is a stray stone or melting ice in rain, not a hail shaft, kg/m³. */
-const SHAFT = 4e-5;
+/** With less of the falling ice in real stones than this, it is ice melting in rain, not a hail shaft. */
+const SHAFT = 0.25;
 /** A hail shaft holds at least this much ice for each kg of its rain. */
-const SHAFT_SHARE = 0.05;
+const SHAFT_SHARE = 0.1;
 /** Less of the ground hidden than this is as good as none. */
 const GONE_SHARE = 0.003;
 /** Longest time one look at the falling hail may stand for, s. */
 const MAX_FALL = 120;
 /** Heat a 1 cm stone takes from the light wind among the grass, W/m²/K. */
-const EXCHANGE = 20;
+const EXCHANGE = 23;
 /** Warming by vapour condensing on the ice, as K of air temperature per Pa. */
 const CONDENSE = 0.0155;
 /** Fall speed of steady rain, m/s. */
@@ -29,6 +29,13 @@ const SUN = 130;
 /** Diameter that holds most of the mass, mm. Even among giant stones most of the hail is small. */
 export function typicalStone(largest: number): number {
   return (0.62 * largest) / (1 + largest / 40);
+}
+
+/** Share of `content` kg/m³ of falling ice that is in stones of 5 mm or more, for the sizes the solvers assume. */
+export function stoneShare(content: number): number {
+  if (!(content > 0)) return 0;
+  const x = HAIL_MIN_MM * 1e-3 * ((Math.PI * RHO_H * N0H) / content) ** 0.25;
+  return Math.exp(-x) * (1 + x + (x * x) / 2 + (x * x * x) / 6);
 }
 
 /** Heat reaching the surface of a stone lying on the ground, W/m². */
@@ -132,8 +139,10 @@ export class GroundHail {
           );
           if (heat > 0) this.melt(ij, (2000 * heat * dt) / (RHO_H * LF));
         }
-        if (size < HAIL_MIN_MM || f.qh[id] * rho < SHAFT || f.qh[id] < SHAFT_SHARE * f.qr[id]) continue;
-        const landed = f.qh[id] * rho * hailFallSpeed(f.qh[id], rho) * fall;
+        if (size < HAIL_MIN_MM || f.qh[id] < SHAFT_SHARE * f.qr[id]) continue;
+        const real = stoneShare(f.qh[id] * rho);
+        if (real < SHAFT) continue;
+        const landed = real * f.qh[id] * rho * hailFallSpeed(f.qh[id], rho) * fall;
         const all = mass[ij] + landed;
         typical[ij] = (typical[ij] * mass[ij] + typicalStone(size) * landed) / all;
         mass[ij] = all;

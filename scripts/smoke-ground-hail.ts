@@ -60,7 +60,7 @@ function lifetime(mm: number, tC: number, opts: { sun?: number; rain?: number; f
   f.qh.fill(1e-3);
   const g = new GroundHail();
   for (let t = 0; t <= 300; t += 10) g.observe(grid, f, sizes(20), t, 0);
-  check("hail piles up", g.mass[at] > 2 && g.mass[at] < 8 && g.largest[at] > 18, `${g.mass[at].toFixed(1)} mm, ${g.largest[at].toFixed(1)} mm stones, ${(100 * hailCover(g.mass[at], g.typical[at])).toFixed(0)}% covered`);
+  check("hail piles up", g.mass[at] > 1.5 && g.mass[at] < 8 && g.largest[at] > 18, `${g.mass[at].toFixed(1)} mm, ${g.largest[at].toFixed(1)} mm stones, ${(100 * hailCover(g.mass[at], g.typical[at])).toFixed(0)}% covered`);
   const out = new Uint8Array(n * 4);
   g.pack(out);
   check("cover is packed", out[at * 4 + 2] > 35 && out[at * 4 + 3] > 40, `size ${out[at * 4 + 2]}, cover ${out[at * 4 + 3]}`);

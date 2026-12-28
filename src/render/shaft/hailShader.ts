@@ -52,29 +52,31 @@ vec4 hailOnGround(vec2 q, vec2 far, vec3 rd, float px, float foot, float size, f
         float push = fract(sin(mod(row, ${HAIL_TILE.toFixed(1)} / s) * 12.9898) * 437.585);
         vec2 c = vec2(floor(g.x - push) + float(k & 1), row);
         vec3 h = hailRand(c, ${HAIL_TILE.toFixed(1)} / s, float(o) * 17.0);
-        if (h.z > share * 2.8) continue;
+        // No jump out of the loop here: the Windows shader compiler then draws rims of stones that are not there.
+        float on = seen * step(h.z, share * 2.8);
         float h2 = fract(h.z * 91.7 + h.x * 7.3);
         float D = min(s * (0.45 + 0.45 * h2 * h2), big);
         float R = 0.5 * D;
         vec2 at = (c + vec2(push + 0.5, 0.5) + (h.xy - 0.5) * (1.0 - D / s)) * s;
         vec3 oc = vec3(q.x - at.x, -0.8 * R, q.y - at.y);
-        shade = max(shade, seen * 0.55 * (1.0 - smoothstep(0.7 * R, 1.3 * R, length(oc.xz + light.xz * R * 0.3))));
+        shade = max(shade, on * 0.55 * (1.0 - smoothstep(0.7 * R, 1.3 * R, length(oc.xz + light.xz * R * 0.3))));
         float b = dot(oc, rd);
         float miss = sqrt(max(dot(oc, oc) - b * b, 0.0));
-        float a = seen * (1.0 - smoothstep(R - 0.6 * px, R + 0.6 * px, miss));
-        if (a <= 0.0) continue;
+        float a = on * (1.0 - smoothstep(R - 0.6 * px, R + 0.6 * px, miss));
         float t = -b - sqrt(max(R * R - miss * miss, 0.0));
-        if (t < nearest || a > solid) {
-          nearest = t;
-          vec3 n = normalize(oc + rd * t);
-          float face = clamp(-dot(n, rd), 0.0, 1.0);
-          // Small stones are milky; big ones are knobbly, with clear ice round a white core.
-          float large = smoothstep(0.02, 0.06, D);
-          float knob = large > 0.0 ? nz(n * 3.2 + h * 40.0) - 0.5 : 0.0;
-          vec3 ice = mix(vec3(0.68, 0.72, 0.76), mix(vec3(0.36, 0.45, 0.52), vec3(0.74, 0.77, 0.80), smoothstep(0.35, 0.85, face + 0.5 * knob)), large);
-          stone = ice * (0.36 + 0.80 * max(dot(n, light), 0.0)) * (1.0 + 0.5 * knob);
-        }
-        solid = max(solid, a);
+        vec3 n = normalize(oc + rd * t);
+        float face = clamp(-dot(n, rd), 0.0, 1.0);
+        // Small stones are milky; big ones are knobbly, with clear ice round a white core.
+        float large = smoothstep(0.02, 0.06, D);
+        float knob = large * a > 0.0 ? nz(n * 3.2 + h * 40.0) - 0.5 : 0.0;
+        vec3 ice = mix(vec3(0.68, 0.72, 0.76), mix(vec3(0.36, 0.45, 0.52), vec3(0.74, 0.77, 0.80), smoothstep(0.35, 0.85, face + 0.5 * knob)), large);
+        ice *= (0.36 + 0.80 * max(dot(n, light), 0.0)) * (1.0 + 0.5 * knob);
+        // A nearer stone covers what is there; one behind only fills what is left.
+        float front = step(t, nearest);
+        float all = a + solid * (1.0 - a);
+        stone = mix(stone, ice, front > 0.5 ? a / max(all, 1e-4) : a * (1.0 - solid) / max(all, 1e-4));
+        if (a > 0.5) nearest = min(nearest, t);
+        solid = all;
       }
     }
     s *= 0.5;
