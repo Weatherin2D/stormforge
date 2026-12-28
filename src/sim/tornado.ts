@@ -125,21 +125,32 @@ function swathFactor(wind: number): number {
 /** Coarsest grid whose storms still show a low-level mesocyclone, m. */
 const MAX_CELL = 3000;
 /** Angular momentum near the ground a storm needs before a vortex starts, m²/s. */
-const GENESIS_SPIN = 5500;
+const GENESIS_SPIN = 7000;
 /**
  * 2 to 5 km updraft helicity that marks a rotating storm on 1 km cells, m²/s².
  * Finer cells hold tighter and stronger updrafts, so the same storm scores
  * higher there: the limit goes up as the cells get smaller.
  */
-const ROTATING_UPDRAFT = 150;
+const ROTATING_UPDRAFT = 250;
 /** Cloud base above which the air under it is too dry and cold to be drawn up, m. */
 const MAX_BASE = MAX_ROOF;
+/** The same for a new tornado: most form under a cloud base lower than this, in moist air, m. */
+const GENESIS_BASE = 1500;
+/** Updraft one kilometre up that a new tornado needs to stretch its spin, m/s. */
+const GENESIS_LIFT = 5;
+/** How long a storm has to hold all of this together in one place before a vortex starts, s. */
+const GENESIS_TIME = 240;
+/** How far such a place moves between two looks at most, m. */
+const GENESIS_REACH = 2500;
+/** After a tornado its storm is wrapped in rain-cooled air, and needs this long to build the next one, s. */
+const RECOVERY = 1200;
+const RECOVERY_REACH = 8000;
 /** How far a tornado leans at most: sideways distance from foot to cloud, as a share of the cloud base. */
 const LEAN = 0.8;
 /** How long a vortex lasts once there is no cloud over it, s. */
 const BARE_TIME = 40;
-/** Air colder than this next to the ground is too heavy to lift, K. */
-const MAX_COLD = -9;
+/** Air colder than this next to the ground is too heavy to lift, K. Most storms fail here. */
+const MAX_COLD = -6;
 /** Turbulent mixing that stops the core from shrinking, m²/s. */
 const MIXING = 15;
 const START_CORE = 500;
@@ -185,6 +196,17 @@ export interface Swirl {
   /** Updraft helicity of the storm, as it would be on cells of 1 km or its own if wider, m²/s². */
   helicity: number;
   cold: number;
+}
+
+/** A place that could make a tornado, or a storm that has just made one. */
+interface Spot {
+  x: number;
+  y: number;
+  u: number;
+  v: number;
+  spin: 1 | -1;
+  /** Seconds it has held together, or still has to wait. */
+  time: number;
 }
 
 interface Vortex extends TornadoState {
@@ -462,6 +484,8 @@ const STILL: MapFrame = { east: 0, north: 0, groundEast: 0, groundNorth: 0 };
 /** Follows every vortex from the first funnel to the last rope. */
 export class TornadoSystem {
   private vortices: Vortex[] = [];
+  private ripe: Spot[] = [];
+  private spent: Spot[] = [];
   private tracks: TornadoTrack[] = [];
   private nextId = 1;
   private time = 0;
@@ -472,6 +496,8 @@ export class TornadoSystem {
 
   clear(time = 0): void {
     this.vortices = [];
+    this.ripe = [];
+    this.spent = [];
     this.tracks = [];
     this.nextId = 1;
     this.time = time;
@@ -487,6 +513,10 @@ export class TornadoSystem {
       s.v -= dv;
       s.driftU -= du;
       s.driftV -= dv;
+    }
+    for (const s of this.spent) {
+      s.u -= du;
+      s.v -= dv;
     }
     this.frame = frame;
   }
@@ -554,9 +584,26 @@ export class TornadoSystem {
       follow(s, { ...best, x, y, topX: x + best.topX - best.x, topY: y + best.topY - best.y }, dt);
       if (frame.wrap) this.bringRound(s);
     }
+    const ripe: Spot[] = [];
     for (const c of swirls) {
       if (this.vortices.length >= MAX_VORTICES) break;
-      if (taken.has(c) || !canFeed(c, 1)) continue;
+      if (taken.has(c)) continue;
+      // The spot has to last. A short lapse sets it back, and only a long one ends it.
+      const away = (o: Spot): number => {
+        const to = this.gap(o, c);
+        return Math.hypot(to.x, to.y);
+      };
+      const old = this.ripe
+        .filter((o) => o.spin === c.spin && away(o) < GENESIS_REACH)
+        .sort((a, b) => away(a) - away(b))[0];
+      const ready = canFeed(c, 1);
+      const held = old ? old.time + (ready ? Math.min(60, dt) : -2 * dt) : 0;
+      if (!ready && held <= 0) continue;
+      if (held < GENESIS_TIME || !ready) {
+        ripe.push({ x: c.x, y: c.y, u: 0, v: 0, spin: c.spin, time: Math.min(held, GENESIS_TIME) });
+        continue;
+      }
+      if (this.spent.some((o) => away(o) < RECOVERY_REACH)) continue;
       // A storm that has just choked one off needs a fresh swirl away from its cold air.
       if (
         this.vortices.some((s) => {
@@ -566,6 +613,7 @@ export class TornadoSystem {
       ) continue;
       this.vortices.push(this.make(c));
     }
+    this.ripe = ripe;
     this.hang(clouds, frame, dt);
   }
 
@@ -723,14 +771,27 @@ export class TornadoSystem {
     while (left > 1e-6) {
       const h = Math.min(5, left);
       left -= h;
+      for (const s of this.spent) {
+        s.x += s.u * h;
+        s.y += s.v * h;
+        s.time -= h;
+      }
       for (const s of this.vortices) {
         this.stepVortex(s, h, time - left);
         if (this.frame.wrap) this.bringRound(s);
       }
     }
+    this.spent = this.spent.filter((s) => s.time > 0);
     this.vortices = this.vortices.filter((s) => {
       if (s.x < 0 || s.y < 0 || s.x > this.extentX || s.y > this.extentY) return false;
-      if (s.stage === "dying") return s.wind > 12 && s.core > 14;
+      if (s.stage === "dying") {
+        if (s.wind > 12 && s.core > 14) return true;
+        // One the user asked for says nothing about the storm.
+        if (s.peakWind > 0 && !s.forcedWind) {
+          this.spent.push({ x: s.topX, y: s.topY, u: s.u, v: s.v, spin: s.spin, time: RECOVERY });
+        }
+        return false;
+      }
       return s.onGround || s.starved < 240;
     });
   }
@@ -912,8 +973,8 @@ function canFeed(s: Swirl, share: number): boolean {
     s.momentum >= GENESIS_SPIN * share &&
     s.helicity >= ROTATING_UPDRAFT * share &&
     s.inflow > (share < 1 ? -0.3 : 0.3) &&
-    s.lift >= 2.5 * share &&
-    s.base <= MAX_BASE &&
+    s.lift >= GENESIS_LIFT * share &&
+    s.base <= (share < 1 ? MAX_BASE : GENESIS_BASE) &&
     s.cold >= MAX_COLD - (share < 1 ? 1.5 : 0)
   );
 }
