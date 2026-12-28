@@ -7,6 +7,8 @@
  *  - It always hangs from low cloud, even when the cloud is off to one side, and
  *    it dies when that cloud is gone.
  *  - No tornado without the swirl, without rotation aloft, or with a high base.
+ *  - No tornado from a swirl that does not last, and the storm needs time before
+ *    it makes the next one.
  *  - Hail grows with the updraft: well past 5 cm in a violent storm, small in a
  *    weak one, and never past the limit in the settings.
  */
@@ -145,11 +147,35 @@ for (const [text, s] of [
   ["without a swirl at the ground", { ...classic, low: 1 }],
   ["without rotation aloft", { ...classic, mid: 0.3 }],
   ["under a cloud base at 3 km", { ...classic, base: 3000 }],
+  ["under a cloud base at 2 km", { ...classic, base: 2000 }],
+  ["in air 8 K too cold", { ...classic, cold: -8 }],
+  ["with a weak swirl", { ...classic, low: 2.5 }],
   ["with air flowing out at the ground", { ...classic, inflow: -4 }],
 ] as [string, Storm][]) {
   const tor = new TornadoSystem();
   for (let t = 0; t <= 1500; t += 20) tor.observe(grid, storm(s), t);
   check(tor.report().tracks.length === 0, `no tornado ${text}`);
+}
+
+{
+  // Three minutes of good conditions at a time, with three minutes between.
+  const brief = new TornadoSystem();
+  for (let t = 0; t <= 2400; t += 20) brief.observe(grid, storm({ ...classic, low: t % 360 < 180 ? classic.low : 1 }), t);
+  check(brief.report().tracks.length === 0, "no tornado from a swirl that comes and goes");
+
+  const again = new TornadoSystem();
+  const starts: number[] = [];
+  let ended = 0;
+  for (let t = 0; t <= 5400 && starts.length < 2; t += 20) {
+    // The inflow is cut off for ten minutes and then comes back.
+    const cut = t > 1200 && t < 1800;
+    again.observe(grid, storm(cut ? { ...classic, low: 0.5, inflow: -3, cold: -12 } : classic), t);
+    const r = again.report();
+    if (r.tracks.length > starts.length) starts.push(t);
+    if (starts.length === 1 && !ended && !r.tracks[0].onGround) ended = t;
+  }
+  const wait = starts[1] - ended;
+  check(starts.length === 2 && wait > 900, `the same storm needs time before its next tornado (${(wait / 60).toFixed(0)} min)`);
 }
 
 {
