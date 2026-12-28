@@ -12,6 +12,7 @@ import {
   type V3,
 } from "../audio/StormAudio";
 import { NearFieldFX } from "./fx/NearFieldFX";
+import { plantMask } from "./fx/plantMask";
 import { RainVeil, murk } from "./fx/RainVeil";
 import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
 import { MILD, type LandClimate } from "./land/LandMap";
@@ -315,8 +316,10 @@ export class CloudRainRenderer {
 
   /** Local weather read from the volume, near-field particles and sound. */
   private readonly lw = new LocalWeather();
-  private readonly fx = new NearFieldFX();
-  private readonly veil = new RainVeil();
+  /** Lets the rain, hail and snow pass behind trees and grass. */
+  private readonly mask = plantMask();
+  private readonly fx = new NearFieldFX(this.mask);
+  private readonly veil = new RainVeil(this.mask);
   /** How much rain, hail and snow hide per metre: here, its change per metre east / south, the most nearby. */
   private readonly murkNow = { ext: 0, gx: 0, gz: 0, max: 0, shade: 1 };
   private readonly tornadoes = new TornadoView();
@@ -797,7 +800,7 @@ export class CloudRainRenderer {
     (u.uClim.value as THREE.Vector4).x = climate.tempC;
     this.sea.setLand(m, this.spanX, this.spanZ);
     this.seaStarts = 2;
-    if (m && !this.plants) this.plants = new Plants(u);
+    if (m && !this.plants) this.plants = new Plants(u, this.mask);
     this.plants?.setLand(m);
     // The viewer stays as high over the ground as before.
     p.y = this.surfaceYAt(p.x, p.z) + Math.max(this.eyeM, agl);
@@ -2115,7 +2118,10 @@ export class CloudRainRenderer {
     const fdt = this.rainFallMps > 0 ? dt : 0;
     const M = this.murkNow;
     const P = this.precip;
-    const thick = Math.min(1.6, P.density);
+    // Under treetops there is less rain in the air.
+    const wood = this.land && this.plants?.visible ? this.land : null;
+    const shelter = wood ? wood.woodAt(cam.x, cam.z) * (1 - smooth(9, 18, agl)) : 0;
+    const thick = Math.min(1.6, P.density) * (1 - 0.45 * shelter);
     const windX = Math.max(-34, Math.min(34, wind.x));
     const windZ = Math.max(-34, Math.min(34, wind.z));
     // Light bounces about between the drops, so thick rain glows paler than the ground under it.
@@ -2137,7 +2143,7 @@ export class CloudRainRenderer {
       gradZ: M.gz * thick,
       extMax: M.max * thick,
       snow: this.wx.snow / Math.max(0.02, this.wx.snow + this.wx.vis),
-      mist: 0.5 * smooth(0.0012, 0.012, M.ext) * (0.35 + 0.65 * smooth(6, 24, Math.hypot(windX, windZ))),
+      mist: 0.5 * (1 - 0.9 * shelter) * smooth(0.0012, 0.012, M.ext) * (0.35 + 0.65 * smooth(6, 24, Math.hypot(windX, windZ))),
       opacity: on ? P.opacity : 0,
       lum: [amb * veilLum + near * 0.9, amb * 1.03 * veilLum + near * 0.93, amb * 1.1 * veilLum + near],
     });
@@ -2164,6 +2170,7 @@ export class CloudRainRenderer {
       rainSize: this.precip.rainSize,
       streak: this.precip.streak,
       opacity: opacity * this.precip.opacity,
+      woodAt: wood ? (dx, dz) => wood.woodAt(cam.x + dx, cam.z + dz) : null,
       lum,
       onHail: doHail,
     });

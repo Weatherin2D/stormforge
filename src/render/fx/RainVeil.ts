@@ -12,6 +12,7 @@
  */
 import * as THREE from "three";
 import type { LocalWx } from "./localWeather";
+import { PLANT_MASK_GLSL, type PlantMask } from "./plantMask";
 
 const ss = (a: number, b: number, x: number): number => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
@@ -55,6 +56,7 @@ precision highp float;
 in vec2 vN;out vec4 o;
 uniform mat3 uB,uF,uF2;uniform vec3 uLum;uniform float uMix;uniform vec2 uTan,uG,uOff;
 uniform float uAgl,uE,uEmax,uFall,uCurt,uMist,uSnow,uAlpha,uSeed;uniform int uN;
+${PLANT_MASK_GLSL}
 float h21(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 float vn(vec2 p){vec2 i=mod(floor(p),64.),f=fract(p);f=f*f*(3.-2.*f);vec2 j=mod(i+1.,64.);
   return mix(mix(h21(i),h21(vec2(j.x,i.y)),f.x),mix(h21(vec2(i.x,j.y)),h21(j),f.x),f.y);}
@@ -77,9 +79,12 @@ vec4 around(mat3 F,vec3 rd){
 }
 void main(){
   vec3 rd=normalize(uB*vec3(vN*uTan,1.));
-  float tg=rd.y<-1e-4?uAgl/-rd.y:1e5;
+  float tf=rd.y<-1e-4?uAgl/-rd.y:1e5,tg=tf;
+  // Only the air in front of a plant hides it. Leaf edges are a mix of the plant and what is behind.
+  vec2 pl=foliageHere();float pa=pl.y,pd=pl.x*length(vec3(vN*uTan,1.));
+  if(pa>.5)tg=max(tg,pd);
   vec4 p1=around(uF,rd),p2=uMix>0.?around(uF2,rd):p1;
-  float T=1.,a=0.,b=13.,cols=420.,len=3.;vec3 C=vec3(0.);
+  float T=1.,Tp=1.,a=0.,b=13.,cols=420.,len=3.;vec3 C=vec3(0.),Cp=vec3(0.);
   for(int k=0;k<uN;k++){
     float e1=min(b,tg);if(e1<=a||T<.004)break;
     float m=mix(a,e1,.55);vec3 q=rd*m;
@@ -90,19 +95,25 @@ void main(){
     float e=clamp(uE+dot(uG,q.xz),0.,uEmax)*mix(1.,.14+1.9*cu,uCurt);
     // The nearest shell is where the single drops are, and far off they blur together: fewer streaks in both.
     float st=fa.y*(1.-.55*uSnow)*(k==0?.45:min(1.,1.35-.2*float(k)));
-    float s=1.-exp(-e*(e1-a)*(1.+1.5*st));
-    C+=T*s*uLum*(.86+.22*cu+.3*st);T*=1.-s;
+    float s=1.-exp(-e*(e1-a)*(1.+1.5*st));vec3 L=uLum*(.86+.22*cu+.3*st);
+    if(pa>0.&&pd>a){float sp=1.-exp(-e*(min(e1,pd)-a)*(1.+1.5*st));Cp=C+T*sp*L;Tp=T*(1.-sp);}
+    C+=T*s*L;T*=1.-s;
+    if(pa>.98&&pd<=b)break;
     a=b;b*=2.35;cols=floor(cols*1.3);len*=(k<3?2.:1.);
   }
   // Spray torn off the ground by drops, stones and wind.
-  if(uMist>.001&&tg<600.){
-    vec2 w=rd.xz*tg+uOff;
+  if(uMist>.001&&tf<600.){
+    vec2 w=rd.xz*tf+uOff;
     float n=vn(w/8.)*.6+vn(w/2.+9.)*.4;
     // Far off the wisps run together.
-    n=mix(.12+.88*smoothstep(.2,.85,n),.5,smoothstep(8.,45.,tg));
-    float s=1.-exp(-uMist*n*min(1.1/max(-rd.y,.01),30.)*smoothstep(1.,7.,tg));
+    n=mix(.12+.88*smoothstep(.2,.85,n),.5,smoothstep(8.,45.,tf));
+    float D=uMist*n*min(1.1/max(-rd.y,.01),30.)*smoothstep(1.,7.,tf),s=1.-exp(-D);
+    // The spray is a metre deep: a plant hides the part of it that lies behind.
+    float t1=max(uAgl-1.1,0.)/max(-rd.y,1e-4),sp=1.-exp(-D*clamp((pd-t1)/max(tf-t1,.01),0.,1.));
+    Cp+=Tp*sp*uLum*1.04;Tp*=1.-sp;
     C+=T*s*uLum*1.04;T*=1.-s;
   }
+  C=mix(C,Cp,pa);T=mix(T,Tp,pa);
   float al=1.-T;if(al<.002)discard;
   // A little grain, so the smooth grey shows no bands.
   o=vec4(C/al+(h21(gl_FragCoord.xy+uSeed)-.5)/200.,al*uAlpha);
@@ -151,12 +162,13 @@ export class RainVeil {
   /** Opacity eased in after the shader is built, so it never pops on. */
   private shown = 0;
 
-  constructor() {
+  constructor(mask: PlantMask) {
     this.mat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: VS,
       fragmentShader: FS,
       uniforms: {
+        ...mask,
         uB: { value: new THREE.Matrix3() },
         uF: { value: new THREE.Matrix3() },
         uF2: { value: new THREE.Matrix3() },
