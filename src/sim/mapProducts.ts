@@ -1,7 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
-import { hailMaxDiameter } from "./coldMicrophysics";
 import { largestHail } from "./hailSize";
+import { cellDbz, cellZ, columnVil, echoTopHeight, radarHail, zToDbz } from "./reflectivity";
 import { lowLevelRotation, updraftHelicity } from "./tornado";
 import { integrateCapeCin } from "./cape";
 import {
@@ -213,7 +213,7 @@ function legendFromStops(stops: RgbaStop[], min: number, max: number): string {
 /**
  * RadarScope standard reflectivity (WxTools / GRLevelX Color table), 5–80 dBZ.
  */
-const REFL_STOPS: RgbaStop[] = [
+export const REFL_STOPS: RgbaStop[] = [
   [5, 29, 37, 60],
   [17.5, 89, 155, 171],
   [22.5, 33, 186, 72],
@@ -461,12 +461,12 @@ const VIL_STOPS: RgbaStop[] = [
 const PRECIP_STOPS: RgbaStop[] = [
   [0, 22, 32, 48],
   [0.5, 165, 212, 165],
-  [2, 106, 162, 106],
-  [6, 232, 209, 134],
-  [12, 226, 123, 18],
-  [25, 220, 65, 16],
-  [40, 148, 15, 73],
-  [60, 195, 121, 210],
+  [3, 106, 162, 106],
+  [10, 232, 209, 134],
+  [25, 226, 123, 18],
+  [50, 220, 65, 16],
+  [100, 148, 15, 73],
+  [150, 195, 121, 210],
 ];
 
 /** Storm-total accumulation — Pivotal QPF family. */
@@ -1035,9 +1035,9 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "precip",
     title: "Surface precipitation rate",
     units: "mm/h",
-    legendCss: legendFromStops(PRECIP_STOPS, 0, 60),
-    ticks: ["0", "2", "6", "12", "25", "40", "60"],
-    scale: { min: 0, max: 60, values: [0, 2, 6, 12, 25, 40, 60] },
+    legendCss: legendFromStops(PRECIP_STOPS, 0, 150),
+    ticks: ["0", "10", "25", "50", "100", "150"],
+    scale: { min: 0, max: 150, values: [0, 10, 25, 50, 100, 150] },
   },
   paccum: {
     id: "paccum",
@@ -1496,73 +1496,73 @@ function mapPix(i: number, j: number, nx: number, ny: number): number {
   return (i + (ny - 1 - j) * nx) * 4;
 }
 
-/**
- * Column maximum. `stepped` gives each echo the colour its class starts with, the same bytes as the
- * graphics card's map (mapReflWgsl), so pictures from either can follow each other in one replay.
- */
-export function packReflectivity(
-  grid: Grid3D,
-  f: SimFields,
-  out: Uint8Array,
-  stepped = false,
-): void {
+/** Column maximum. The graphics card packs the same picture (mapReflWgsl). */
+export function packReflectivity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
-  const stepK = nz > 48 ? Math.ceil(nz / 48) : 1;
-  const { qr, qc, qi, qs, qg, qh, w } = f;
-  // Level by level, the way the fields lie in memory. A cell that has no more of anything than the
-  // strongest one of its column so far cannot beat it, and most cells are settled by that.
-  const best = new Float64Array(nxny).fill(-30);
-  const top = new Float64Array(nxny * 4);
-  for (let k = 0; k < nz; k += stepK) {
+  const hail = radarHail(grid, f);
+  const best = new Float64Array(nxny);
+  for (let k = 0; k < nz; k++) {
+    for (let c = 0; c < nxny; c++) {
+      const z = cellZ(f, c + k * nxny, k, hail[c]);
+      if (z > best[c]) best[c] = z;
+    }
+  }
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      dbzToRgba(zToDbz(best[i + j * nx]), out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/** Optical depth per g/m² of water: 10 µm droplets, 40 µm crystals, coarser snow and rain. */
+const TAU_LIQUID = 0.15;
+const TAU_ICE = 0.04;
+const TAU_SNOW = 0.01;
+const TAU_COARSE = 0.003;
+/** Sunlight from the south-west, a third of the way up: rise of a slope that faces it. */
+const SUN_SLOPE = 0.35;
+
+/**
+ * Visible satellite: sunlight a cloud sends back, from its optical depth. Clear
+ * ground stays dark. Slopes of the cloud top that face the sun are brighter and
+ * those behind are in shade, which is what makes towers stand out of an anvil.
+ */
+function packVisible(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz, dz, dx, dy } = grid;
+  const nxny = nx * ny;
+  const depth = new Float32Array(nxny);
+  const top = new Float32Array(nxny);
+  for (let k = nz - 1; k >= 0; k--) {
+    const grams = f.rho0[k] * dz * 1000;
     for (let c = 0; c < nxny; c++) {
       const id = c + k * nxny;
-      if (!(qr[id] >= 1e-8 || qc[id] >= 5e-5 || qi[id] > 0 || qs[id] > 0 || qg[id] > 0 || qh[id] > 0)) continue;
-      const ice = coldReflectivityMass(f, id);
-      const ww = 0.5 * (w[id] + w[id + nxny]);
-      const o = c * 4;
-      if (qr[id] <= top[o] && qc[id] <= top[o + 1] && ice <= top[o + 2] && ww <= top[o + 3]) continue;
-      const dbz = reflectivityDbz(qr[id], qc[id], ww, ice);
-      if (dbz <= best[c]) continue;
-      best[c] = dbz;
-      top[o] = qr[id];
-      top[o + 1] = qc[id];
-      top[o + 2] = ice;
-      top[o + 3] = Math.max(4, ww);
+      const tau =
+        grams *
+        (TAU_LIQUID * f.qc[id] +
+          TAU_ICE * f.qi[id] +
+          TAU_SNOW * f.qs[id] +
+          TAU_COARSE * (f.qr[id] + f.qg[id] + f.qh[id]));
+      if (!(tau > 0)) continue;
+      // The top is where the sight line from above has passed one optical depth.
+      if (depth[c] < 1) top[c] = (k + (depth[c] + tau >= 1 ? Math.min(1, 1 - (1 - depth[c]) / tau) : 0)) * dz;
+      depth[c] += tau;
     }
   }
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const dbz = best[i + j * nx];
-      dbzToRgba(stepped ? classStart(dbz) : dbz, out, mapPix(i, j, nx, ny));
-    }
-  }
-}
-
-/** Lowest value of the colour class an echo falls in. 75 dBZ and up are one class. */
-function classStart(dbz: number): number {
-  let start = dbz;
-  for (const [v] of REFL_STOPS) if (v <= dbz && v <= 75) start = v;
-  return start;
-}
-
-/** Visible satellite: column cloud thickness. Clear ground stays dark. */
-function packVisible(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
-  const nxny = nx * ny;
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      let tau = 0;
-      for (let k = 0; k < nz; k++) {
-        const id = i + j * nx + k * nxny;
-        tau +=
-          f.qc[id] * 520 +
-          f.qr[id] * 180 +
-          (f.qi[id] + f.qs[id]) * 400 +
-          (f.qg[id] + f.qh[id]) * 520;
+      const c = i + j * nx;
+      const tau = depth[c];
+      let alb = tau / (13 + tau);
+      const west = i > 0 ? c - 1 : c;
+      const east = i < nx - 1 ? c + 1 : c;
+      const south = j > 0 ? c - nx : c;
+      const north = j < ny - 1 ? c + nx : c;
+      if (tau > 1 && Math.min(depth[west], depth[east], depth[south], depth[north]) > 1) {
+        const rise = (top[east] - top[west]) / (2 * dx) + (top[north] - top[south]) / (2 * dy);
+        alb *= 1 + SUN_SLOPE * clamp(rise, -1, 0.5);
       }
-      const alb = 1 - Math.exp(-tau);
-      const g = (18 + alb * 237) | 0;
+      const g = (18 + clamp(alb, 0, 1) * 237) | 0;
       const o = mapPix(i, j, nx, ny);
       out[o] = g;
       out[o + 1] = g;
@@ -1841,50 +1841,6 @@ export function dbzOpacity(dbz: number): number {
   return 0.95 + (1.0 - 0.95) * t;
 }
 
-/**
- * Reflectivity from bulk mixing ratios.
- * The prefactor maps the rain this model actually holds onto 5–70 dBZ.
- * A strong updraft over heavy rain adds a compact core so pink and white
- * stay inside the updraft instead of painting the whole echo.
- * `ice` is a pre-weighted cold-species mass (see `coldReflectivityMass`):
- * snow contributes little, graupel and hail a lot.
- */
-export function reflectivityDbz(
-  qr: number,
-  qc: number,
-  w = 0,
-  ice = 0,
-): number {
-  const qrp = Math.max(0, qr);
-  const qcp = Math.max(0, qc);
-  const qip = Math.max(0, ice);
-  if (qrp < 1e-8 && qcp < 5e-5 && qip < 1e-9) return -30;
-  const ze =
-    8.0e8 * Math.pow(qrp, 1.6) +
-    2.0e5 * qcp * qcp +
-    4.0e9 * Math.pow(qip, 1.6);
-  let dbz = 10 * Math.log10(Math.max(ze, 1e-8));
-  if (w > 4 && qrp > 2e-4) {
-    const up = Math.min(1, (w - 4) / 12);
-    const rain = Math.min(1, qrp / 0.004);
-    dbz += 16 * up * rain;
-  }
-  return dbz;
-}
-
-/**
- * Radar-relevant cold mass: cloud ice at face value, snow heavily discounted
- * for its low density, graupel and hail boosted.
- */
-export function coldReflectivityMass(f: SimFields, id: number): number {
-  return (
-    Math.max(0, f.qi[id]) +
-    0.6 * Math.max(0, f.qs[id]) +
-    2.0 * Math.max(0, f.qg[id]) +
-    3.5 * Math.max(0, f.qh[id])
-  );
-}
-
 /** Same reflectivity colors as the column-max map. */
 export function writeReflectivityRgba(
   dbz: number,
@@ -2019,8 +1975,6 @@ function lerpStops(
 
 /** Cloud and rain are treated as "present" above this mixing ratio (kg/kg). */
 const CLOUD_THRESHOLD = 1e-4;
-/** Echo top uses this radar-equivalent threshold. */
-const ECHO_TOP_DBZ = 18;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -2541,7 +2495,7 @@ function packLiquidWaterPath(
   }
 }
 
-/** Reflectivity at a fixed height (used for the 1 km product). */
+/** Reflectivity on the level nearest a fixed height (used for the 1 km product). */
 function packReflectivityAt(
   grid: Grid3D,
   f: SimFields,
@@ -2549,74 +2503,34 @@ function packReflectivityAt(
   zM: number,
 ): void {
   const { nx, ny, nz, dz } = grid;
-  const k = Math.min(nz - 1, Math.max(0, Math.round(zM / Math.max(dz, 1))));
+  const k = clamp(Math.round(zM / Math.max(dz, 1) - 0.5), 0, nz - 1);
+  const hail = radarHail(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const id = grid.idx(i, j, k);
-      const w = grid.wCenter(f.w, i, j, k);
-      dbzToRgba(
-        reflectivityDbz(
-          f.qr[id],
-          f.qc[id],
-          w,
-          coldReflectivityMass(f, id),
-        ),
-        out,
-        mapPix(i, j, nx, ny),
-      );
+      const c = i + j * nx;
+      dbzToRgba(cellDbz(f, c + k * nx * ny, k, hail[c]), out, mapPix(i, j, nx, ny));
     }
   }
 }
 
-/** Highest level whose radar-equivalent reflectivity reaches 18 dBZ. */
 function packEchoTop(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny } = grid;
+  const hail = radarHail(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      let top = 0;
-      for (let k = 0; k < nz; k++) {
-        const id = grid.idx(i, j, k);
-        const w = grid.wCenter(f.w, i, j, k);
-        if (
-          reflectivityDbz(
-            f.qr[id],
-            f.qc[id],
-            w,
-            coldReflectivityMass(f, id),
-          ) >= ECHO_TOP_DBZ
-        ) {
-          top = (k + 0.5) * dz;
-        }
-      }
-      lerpStops(
-        clamp(top, 0, 15000),
-        TOP_STOPS,
-        out,
-        mapPix(i, j, nx, ny),
-        255,
-      );
+      const c = i + j * nx;
+      topToRgba(echoTopHeight(grid, f, c, hail[c]), out, mapPix(i, j, nx, ny));
     }
   }
 }
 
-/** Vertically integrated liquid water (kg/m²). */
 function packVil(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny } = grid;
+  const hail = radarHail(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      let vil = 0;
-      for (let k = 0; k < nz; k++) {
-        const id = grid.idx(i, j, k);
-        vil +=
-          f.rho0[k] *
-          (Math.max(0, f.qr[id]) +
-            Math.max(0, f.qi[id]) +
-            Math.max(0, f.qs[id]) +
-            Math.max(0, f.qg[id]) +
-            Math.max(0, f.qh[id])) *
-          dz;
-      }
-      lerpStops(clamp(vil, 0, 80), VIL_STOPS, out, mapPix(i, j, nx, ny), 255);
+      const c = i + j * nx;
+      lerpStops(clamp(columnVil(grid, f, c, hail[c]), 0, 80), VIL_STOPS, out, mapPix(i, j, nx, ny), 255);
     }
   }
 }
@@ -2640,7 +2554,7 @@ function packPrecip(grid: Grid3D, f: SimFields, out: Uint8Array): void {
     for (let i = 0; i < nx; i++) {
       const rate = Math.max(0, f.precipRate[i + j * nx] || 0);
       lerpStops(
-        clamp(rate, 0, 60),
+        clamp(rate, 0, 150),
         PRECIP_STOPS,
         out,
         mapPix(i, j, nx, ny),
@@ -2809,16 +2723,20 @@ function packMslp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
  */
 function packPrecipType(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny, nz } = grid;
+  const hail = largestHail(grid, f, updraftHelicity(grid, f));
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const s = i + j * nx;
       const rate = Math.max(0, f.precipRate[s] || 0);
-      const accum = surfacePrecipMm(f, s);
-      const code = precipTypeCode(grid, f, i, j, nz, rate, accum);
+      const code = precipTypeCode(grid, f, i, j, nz, rate, hail[s]);
       lerpStops(code * 26, PRECIP_TYPE_STOPS, out, mapPix(i, j, nx, ny), 255);
     }
   }
 }
+
+/** Stones (mm) and hail water (kg/m³) at the ground that count as hail. */
+const HAIL_ON_GROUND_MM = 5;
+const HAIL_ON_GROUND = 2e-5;
 
 /** 0 none, 1 snow, 2 mixed, 3 rain, 4 hail — on the legend's 0–100 scale. */
 function precipTypeCode(
@@ -2828,9 +2746,13 @@ function precipTypeCode(
   j: number,
   nz: number,
   rate: number,
-  accum: number,
+  hailMm: number,
 ): number {
-  if (rate < 0.05 && accum < 0.01) return 0;
+  if (rate < 0.05) return 0;
+
+  // Stones that reach the ground, not hail that is still high in the storm.
+  const kGround = Math.min(nz - 1, columnBaseK(grid.nx, i, j));
+  if (hailMm >= HAIL_ON_GROUND_MM && f.qh[grid.idx(i, j, kGround)] * f.rho0[kGround] > HAIL_ON_GROUND) return 4;
 
   let kLow = -1;
   for (let k = 0; k < nz; k++) {
@@ -2845,17 +2767,6 @@ function precipTypeCode(
   }
   const s = i + j * grid.nx;
   const tSfc = TFromTheta(f.theta[s], f.p0[0]) - 273.15;
-
-  let hailMM = 0;
-  for (let k = 0; k < nz; k++) {
-    const id = grid.idx(i, j, k);
-    const qh = Math.max(0, f.qh[id]);
-    if (qh > 0) {
-      const mm = hailMaxDiameter(qh, f.rho0[k]) * 1000;
-      if (mm > hailMM) hailMM = mm;
-    }
-  }
-  if (hailMM >= 10) return 4;
 
   if (kLow >= 0) {
     const id = grid.idx(i, j, kLow);

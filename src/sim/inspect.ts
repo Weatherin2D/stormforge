@@ -7,11 +7,8 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { columnIndices, type ColumnIndices } from "./mapDerived";
-import {
-  coldReflectivityMass,
-  reflectivityDbz,
-  writeReflectivityRgba,
-} from "./mapProducts";
+import { writeReflectivityRgba } from "./mapProducts";
+import { NO_ECHO, cellDbz, radarHail } from "./reflectivity";
 import { columnBaseK } from "./surface";
 import { CP, LV, TFromTheta, dewpointFromE } from "./thermo";
 
@@ -109,7 +106,8 @@ export function sampleColumn(
   const { nz, dx, dy } = grid;
   const levels = new Float32Array(nz * 6);
   const k0 = columnBaseK(grid.nx, i, j);
-  let dbz = -30;
+  const hail = radarHail(grid, f)[i + j * grid.nx];
+  let dbz = NO_ECHO;
   let wMax = 0;
   const openId = grid.idx(i, j, k0);
   const openP = f.p0[k0];
@@ -135,7 +133,7 @@ export function sampleColumn(
     levels[o + 5] = v;
     if (blocked) continue;
     if (w > wMax) wMax = w;
-    const refl = reflectivityDbz(f.qr[id], f.qc[id], w, coldReflectivityMass(f, id));
+    const refl = cellDbz(f, id, k, hail);
     if (refl > dbz) dbz = refl;
   }
   return {
@@ -175,6 +173,7 @@ export function sampleSection(
   const width = clamp(Math.round(cells) + 1, 2, 160);
   const rgba = new Uint8Array(width * nz * 4);
   const variable = req.variable;
+  const hail = variable === "refl" ? radarHail(grid, f) : null;
   for (let s = 0; s < width; s++) {
     const t = width === 1 ? 0 : s / (width - 1);
     const i = clamp(Math.round(i0 + (i1 - i0) * t), 0, nx - 1);
@@ -191,12 +190,7 @@ export function sampleSection(
         continue;
       }
       if (variable === "refl") {
-        const w = grid.wCenter(f.w, i, j, k);
-        writeReflectivityRgba(
-          reflectivityDbz(f.qr[id], f.qc[id], w, coldReflectivityMass(f, id)),
-          rgba,
-          o,
-        );
+        writeReflectivityRgba(cellDbz(f, id, k, hail![i + j * nx]), rgba, o);
       } else if (variable === "thetae") {
         const te = thetaE(f, id, k);
         paintRamp((te - 320) / 60, THETAE_STOPS, rgba, o);

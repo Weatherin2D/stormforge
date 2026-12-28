@@ -1,14 +1,12 @@
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding, TFromTheta, esatFast, mixingRatio } from "../src/sim/thermo";
-import {
-  coldReflectivityMass,
-  reflectivityDbz,
-} from "../src/sim/mapProducts";
+import { cellDbz, radarHail } from "../src/sim/reflectivity";
 import { setActiveSynoptic, defaultSynoptic } from "../src/sim/synoptic";
 
 function echoStats(s: FluidSolver, g: Grid3D) {
   const f = s.fields;
+  const hail = radarHail(g, f);
   let echo20 = 0;
   let echo35 = 0;
   let maxDbz = -30;
@@ -24,10 +22,7 @@ function echoStats(s: FluidSolver, g: Grid3D) {
         qi += f.qi[id];
         qc += f.qc[id];
         qr += f.qr[id];
-        colDbz = Math.max(
-          colDbz,
-          reflectivityDbz(f.qr[id], f.qc[id], 0, coldReflectivityMass(f, id)),
-        );
+        colDbz = Math.max(colDbz, cellDbz(f, id, k, hail[i + g.nx * j]));
       }
       if (colDbz >= 20) echo20++;
       if (colDbz >= 35) echo35++;

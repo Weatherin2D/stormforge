@@ -25,11 +25,12 @@ async function main(): Promise<string | null> {
   let off = 0;
   for (let i = 0; i < card.length; i += 4) {
     if (card[i] !== 10) echoes++;
-    if (card[i] !== copy[i] || card[i + 1] !== copy[i + 1] || card[i + 2] !== copy[i + 2]) off++;
+    // The card rounds a little differently; 4 steps of colour are about a quarter of a dB.
+    if ([0, 1, 2].some((c) => Math.abs(card[i + c] - copy[i + c]) > 4)) off++;
   }
   console.log(`${echoes} cells with echo, ${off} differ, packed in ${ms.toFixed(1)} ms`);
   if (echoes < 20) return "no storm to compare";
-  // A cell that sits right on the edge between two classes can fall either way.
+  // An echo right at the 5 dBZ floor can fall either way.
   return off > echoes * 0.01 ? `${off} of ${echoes} cells differ` : null;
 }
 

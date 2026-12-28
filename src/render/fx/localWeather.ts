@@ -9,6 +9,7 @@
  * R = cloud liquid, G = cold / ice cloud, B = rain ((qr/1.5 g/kg)^0.65),
  * A = hail core ((qh/0.8 g/kg)^0.65).
  */
+import { hailZ, rainZ, zToDbz } from "../../sim/reflectivity";
 
 const clamp = (x: number, a: number, b: number): number => Math.min(b, Math.max(a, x));
 const ss = (a: number, b: number, x: number): number => {
@@ -185,7 +186,10 @@ export class LocalWeather {
     // Ice reflects less per gram than rain, but hail stones are far bigger.
     const zh = mh > 1e-6 ? Math.pow(10, (49 + 17.5 * Math.log10(mh)) / 10) : 0;
     const zt = zr + zh;
-    const dbz = zt > 1 ? 10 * Math.log10(zt) : 0;
+    // The same echo the radar maps show, with the size of the stones in it.
+    const hail = ha > 0.02 ? this.hailCm(x, z, ha) : 0;
+    const wet = 1 - ss(this.freezeM - 250, this.freezeM, land + agl);
+    const dbz = Math.max(0, zToDbz(rainZ(mr) + (mh > 1e-6 ? hailZ(mh, hail * 10, wet) : 0)));
     // Marshall-Palmer all the way down: light rain is light, not zero.
     const rate = zt > 0.02 ? Math.min(200, Math.pow(zt / 200, 0.625)) : 0;
     const lvRate = clamp(Math.log10(1 + rate) / 2.3, 0, 1);
@@ -198,7 +202,7 @@ export class LocalWeather {
       rate,
       vis: Math.max(lvRate, lvSeen),
       hs,
-      hail: hs > 0 ? this.hailCm(x, z, ha) : 0,
+      hail: hs > 0 ? hail : 0,
       prox: ss(0.012, 0.15, ha),
       snow,
     };

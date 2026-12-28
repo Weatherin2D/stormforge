@@ -9,6 +9,7 @@
  */
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
+import { columnVil, echoTopHeight, radarHail } from "./reflectivity";
 import { columnBaseK } from "./surface";
 import {
   CP,
@@ -517,20 +518,6 @@ function waterPath(
     path += f.rho0[k] * Math.max(0, pick(grid.idx(i, j, k))) * grid.dz * 1000;
   }
   return path;
-}
-
-function echoTopM(grid: Grid3D, f: SimFields, i: number, j: number): number {
-  let top = 0;
-  for (let k = 0; k < grid.nz; k++) {
-    const id = grid.idx(i, j, k);
-    const q =
-      Math.max(0, f.qr[id]) +
-      0.6 * Math.max(0, f.qs[id]) +
-      2 * Math.max(0, f.qg[id]) +
-      3.5 * Math.max(0, f.qh[id]);
-    if (q > 1e-5) top = (k + 0.5) * grid.dz;
-  }
-  return top;
 }
 
 /* ── individual products ────────────────────────────────────────────────── */
@@ -1143,22 +1130,12 @@ function packVirga(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 function packVilDensity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
+  const hail = radarHail(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      let vil = 0;
-      for (let k = 0; k < grid.nz; k++) {
-        const id = grid.idx(i, j, k);
-        vil +=
-          f.rho0[k] *
-          (Math.max(0, f.qr[id]) +
-            Math.max(0, f.qi[id]) +
-            Math.max(0, f.qs[id]) +
-            Math.max(0, f.qg[id]) +
-            Math.max(0, f.qh[id])) *
-          grid.dz;
-      }
-      const topKm = Math.max(1, echoTopM(grid, f, i, j) / 1000);
-      paintNorm(vil / topKm, 0, 5, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const c = i + j * nx;
+      const topKm = Math.max(1, echoTopHeight(grid, f, c, hail[c]) / 1000);
+      paintNorm(columnVil(grid, f, c, hail[c]) / topKm, 0, 5, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }

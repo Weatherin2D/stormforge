@@ -37,6 +37,7 @@ import {
   buildLandMask,
   advanceSolarHour,
 } from "./SurfaceRadiation";
+import { radarHail } from "./reflectivity";
 import { TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { advectColdWgsl, advectWarmWgsl } from "./scalarAdvectionWgsl";
 import { coldMicroWgsl } from "./coldMicroWgsl";
@@ -776,7 +777,7 @@ export class WebGPUBackend implements SimBackend {
     edgeUV: GPUBuffer;
     vortices: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; landMask: GPUBuffer;
     rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
-    mapBuf: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
+    mapBuf: GPUBuffer; radarAux: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
     windReadback: GPUBuffer;
     microUniforms: GPUBuffer;
     ground: GPUBuffer; surfUniforms: GPUBuffer;
@@ -977,6 +978,7 @@ export class WebGPUBackend implements SimBackend {
       precipRate: mk(colCount, "precipRate")!,
       snowDepth: mk(colCount, "snowDepth")!,
       mapBuf: mk(colCount, "map")!,
+      radarAux: mk(colCount + 2 * g.nz, "radarAux")!,
       mapReadback,
       groundReadback,
       windReadback,
@@ -2166,19 +2168,30 @@ export class WebGPUBackend implements SimBackend {
     return this.lastSurfaceDth;
   }
 
-  /** GPU reflectivity map. Returns false if the product is not packed on device. */
+  /**
+   * GPU reflectivity map. Returns false if the product is not packed on device.
+   * Hail sizes come from the last copy of the fields, so that copy must be recent.
+   */
   async packGpuMap(id: MapProductId, out: Uint8Array): Promise<boolean> {
     if (!this.b || id !== "refl") return false;
     const g = this.grid;
     const b = this.b;
     const d = this.dev();
     this.setUniforms(g, 1);
+    const columns = g.nx * g.ny;
+    const aux = new Float32Array(columns + 2 * g.nz);
+    aux.set(radarHail(g, this.fields));
+    for (let k = 0; k < g.nz; k++) {
+      aux[columns + 2 * k] = exnerFromP(this.fields.p0[k]);
+      aux[columns + 2 * k + 1] = this.fields.rho0[k];
+    }
+    this.writeBuffer(b.radarAux, aux);
     const enc = d.device.createCommandEncoder();
     const pass = enc.beginComputePass();
     pass.setPipeline(this.pipe.get("mapRefl")!);
     pass.setBindGroup(0, this.unifBG!);
     pass.setBindGroup(1, this.cachedBG("mapRefl", "mapRefl", [
-      b.qc, b.qr, b.qi, b.qs, b.qg, b.qh, b.w, b.mapBuf,
+      b.theta, b.qr, b.qi, b.qs, b.qg, b.qh, b.radarAux, b.mapBuf,
     ]));
     pass.dispatchWorkgroups(
       Math.max(1, Math.ceil(g.nx / TILE_X)),
@@ -2392,7 +2405,7 @@ export class WebGPUBackend implements SimBackend {
       return;
     }
     if (id === "refl") {
-      packReflectivity(this.grid, this.fields, out, true);
+      packReflectivity(this.grid, this.fields, out);
       return;
     }
     if (isPlannedProduct(id)) {
