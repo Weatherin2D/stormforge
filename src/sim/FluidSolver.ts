@@ -122,6 +122,8 @@ export interface LightningStrike {
   endI: number;
   endJ: number;
   endK: number;
+  /** Deep inside the cloud: it lights the cloud up without a channel to be seen. */
+  inside?: boolean;
 }
 
 /** Column that can flash, with a wall-clock rate in flashes per minute. */
@@ -2049,7 +2051,7 @@ export class FluidSolver implements SimBackend {
   /**
    * Discrete flashes from the charge field.
    * `dt` is wall seconds, so bolts appear at every sim speed.
-   * At most four channels per call. A strong +CG can also carry a sprite.
+   * A strong +CG can also carry a sprite.
    */
   /** Flashes for the grid the 3D view is showing. */
   rollDisplayLightning(dt: number): LightningStrike[] {
@@ -2352,7 +2354,6 @@ export class FluidSolver implements SimBackend {
     const { nx, nz } = this.grid;
     const out: LightningStrike[] = [];
     for (const hit of hits) {
-      if (out.length >= 4) break;
       const frac =
         hit.kind === "ic" || hit.kind === "ribbon"
           ? 0.45
@@ -2388,7 +2389,6 @@ export class FluidSolver implements SimBackend {
         lightningTog.enableSprites &&
         (hit.kind === "poscg" || hit.kind === "anvil") &&
         hit.score > 8 &&
-        out.length < 4 &&
         Math.random() < 0.08
       ) {
         out.push({

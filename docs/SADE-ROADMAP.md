@@ -186,6 +186,9 @@ work together with the follow-storm frame.
 - A cloud flashes only when it holds graupel among ice crystals at -10 to -25 C,
   at a rate from the graupel carried up through -15 C (McCaul et al. 2009,
   `smoke-lightning`). Any brisk updraft or rain used to count.
+  The rate has no upper limit: it stopped at 90 a minute before, while violent
+  storms here reach 300 to 450. Above 60 a minute most of the extra flashes stay
+  inside the cloud and light it up without a channel (`flashSpawn.ts`).
 - `smoke-storm-placement` checks that storms start in every quarter of the map.
 
 With the Weisman and Klemp (1982) sounding the updraft stays above 23 m/s for

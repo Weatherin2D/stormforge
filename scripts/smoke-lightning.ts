@@ -1,10 +1,14 @@
 /**
  * Only real thunderstorms flash. Built clouds check the rule on both lightning
  * paths: warm cumulus, a weak shower with a little graupel, and a leftover
- * anvil stay quiet, a strong storm flashes at a realistic rate.
+ * anvil stay quiet, a strong storm flashes at a realistic rate, a violent one
+ * several hundred times a minute. The flashes that are really fired must keep
+ * that rate at any frame length, without a cap, and spread over the storm.
  */
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
+import type { LightningCandidate } from "../src/sim/FluidSolver";
+import { FlashSpawner, insideShare } from "../src/sim/flashSpawn";
 import { sampleProxyLightning } from "../src/sim/proxyLightning";
 import { TFromTheta, defaultSounding } from "../src/sim/thermo";
 
@@ -48,6 +52,7 @@ const cases: [string, Cloud, number, number][] = [
   ["leftover anvil", { w: 0, radius: 10, qi: 1.5e-3, top: -55 }, 0, 0],
   ["ordinary thunderstorm", { w: 12, radius: 2, qc: 1e-3, qr: 2e-3, qi: 3e-4, qg: 2e-3, top: -45 }, 0.5, 15],
   ["severe thunderstorm", { w: 30, radius: 4, qc: 2e-3, qr: 4e-3, qi: 1e-3, qg: 6e-3, top: -55 }, 30, 90],
+  ["violent supercell", { w: 60, radius: 6, qc: 3e-3, qr: 6e-3, qi: 2e-3, qg: 1e-2, top: -65 }, 400, 2500],
 ];
 let bad = 0;
 for (const [name, cloud, lo, hi] of cases) {
@@ -56,6 +61,51 @@ for (const [name, cloud, lo, hi] of cases) {
   if (!ok) bad++;
   console.log(`${ok ? "ok " : "BAD"} ${name}: ${cpu.toFixed(1)} and ${gpu.toFixed(1)} flashes/min, expected ${lo} to ${hi}`);
 }
+
+/** Fires a round storm of the given rate for some minutes, in steps of `dt` seconds. */
+function fire(rate: number, minutes: number, dt: number) {
+  const cells: LightningCandidate[] = [];
+  for (let j = 0; j < 9; j++) {
+    for (let i = 0; i < 9; i++) {
+      const product = rate * Math.exp(-((i - 4) ** 2 + (j - 4) ** 2) / 4);
+      cells.push({ i, j, k: 12, endI: i, endJ: j, endK: 1, kind: "negcg", polarity: -1, rate, score: 5, stormId: 1, product });
+    }
+  }
+  const spawner = new FlashSpawner();
+  spawner.setCandidates(cells);
+  let n = 0;
+  let inside = 0;
+  let near = 0;
+  let pairs = 0;
+  let last: { i: number; j: number } | null = null;
+  for (let t = 0; t < minutes * 60; t += dt) {
+    for (const hit of spawner.spawn(dt, 1000, 1000)) {
+      n++;
+      if (hit.inside) inside++;
+      if (last) {
+        pairs++;
+        if (Math.hypot(hit.i - last.i, hit.j - last.j) < 1.1) near++;
+      }
+      last = hit;
+    }
+  }
+  return { perMin: n / minutes, inside: inside / Math.max(1, n), near: near / Math.max(1, pairs) };
+}
+for (const [rate, minutes] of [[3, 400], [60, 60], [400, 15], [3000, 2]]) {
+  for (const dt of [1 / 120, 0.05]) {
+    const got = fire(rate, minutes, dt);
+    // Five standard deviations of chance.
+    const off = 5 * Math.sqrt(rate / minutes);
+    const share = insideShare(rate);
+    const ok = Math.abs(got.perMin - rate) < off && Math.abs(got.inside - share) < 0.05;
+    if (!ok) bad++;
+    console.log(`${ok ? "ok " : "BAD"} ${rate}/min in steps of ${(dt * 1000).toFixed(0)} ms: ${got.perMin.toFixed(1)}/min, ${(got.inside * 100).toFixed(0)}% inside the cloud`);
+  }
+}
+const calm = fire(3, 400, 0.05).near;
+const busy = fire(400, 15, 0.05).near;
+if (!(busy < calm * 0.75)) bad++;
+console.log(`${busy < calm * 0.75 ? "ok " : "BAD"} next flash on the same spot: ${(calm * 100).toFixed(0)}% in a calm storm, ${(busy * 100).toFixed(0)}% in a busy one`);
 if (bad) {
   console.log("FAIL: lightning");
   process.exit(1);

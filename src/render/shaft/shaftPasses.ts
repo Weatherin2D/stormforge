@@ -500,6 +500,14 @@ vec4 histAt(vec2 uv) {
   return max(s / w, 0.0);
 }
 
+/** Weight of a ray d rays away; the nine around a spot add up to 1, without a jump from spot to spot. */
+float spread(vec2 d) {
+  vec2 a = abs(d);
+  vec2 far = max(1.5 - a, 0.0);
+  vec2 w = mix(0.5 * far * far, 0.75 - a * a, step(a, vec2(0.5)));
+  return w.x * w.y;
+}
+
 void main() {
   vec2 suv = gl_FragCoord.xy * uTexel;
   // Where this pixel sits among the new frame's rays.
@@ -508,6 +516,7 @@ void main() {
   ivec2 hi = ivec2(uLow) - 1;
   vec3 m1 = vec3(0.0);
   vec3 m2 = vec3(0.0);
+  vec3 mT = vec3(0.0);
   vec3 cs = vec3(0.0);
   float ws = 0.0;
   vec3 csW = vec3(0.0);
@@ -526,6 +535,7 @@ void main() {
       cs += s.rgb * w;
       ws += w;
       m1 += s.rgb;
+      mT += s.rgb * spread(d);
       m2 += s.rgb * s.rgb;
       if (i == 0 && j == 0) depth = s.a;
     }
@@ -553,12 +563,17 @@ void main() {
   float flash = uFlash;
   if (uGrid > 1.5 && uFlash > 0.0) {
     // Few rays arrive per frame, too few to redraw the picture at every flicker. So the old one takes
-    // on the change of light around each spot at once, and keeps its detail.
+    // on the change of light around each spot at once, and keeps its detail. Both means fade out
+    // smoothly with distance: with nine equal weights fine stripes come out reversed, and frequent
+    // lightning made them grow all over the cloud.
     vec3 was = vec3(0.0);
     for (int j = -1; j <= 1; j++) {
-      for (int i = -1; i <= 1; i++) was += texture(uHist, puv + (vec2(ic + ivec2(i, j)) + 0.5 - q) / uLow).rgb;
+      for (int i = -1; i <= 1; i++) {
+        vec2 d = vec2(ic + ivec2(i, j)) + 0.5 - q;
+        was += texture(uHist, puv + d / uLow).rgb * spread(d);
+      }
     }
-    vec3 change = m1 - was / 9.0;
+    vec3 change = mT - was;
     vec3 size = abs(change);
     // Nine rays cannot tell a small change from their own grain.
     float grain = 0.006 + 0.4 * max(sig.r, max(sig.g, sig.b));
@@ -595,6 +610,8 @@ void main() {
   // A round takes longer than one whole frame would, and each frame of a moving view softens the old
   // picture a little, so a round counts for more: the picture then looks back over the same time.
   float quick = uGrid > 1.5 ? 1.5 + 1.5 * smoothstep(0.02, 0.6, px) : 1.0;
+  // While it flickers the picture also looks back less far, so what the change of light left behind goes.
+  if (uGrid > 1.5) quick *= 1.0 + 2.0 * uFlash;
   float a = max(got / (n + got), got * mix(mix(0.055, 0.035, flatK) * quick, 0.28, flash));
   float follow = mix(0.30, 0.65, smoothstep(0.08, 0.01, depth));
   if (uGrid < 1.5) a = max(a, follow * waves);

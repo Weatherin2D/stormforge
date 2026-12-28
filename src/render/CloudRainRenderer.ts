@@ -140,6 +140,8 @@ interface LiveBolt {
   brightness: number;
   course: LightningCourse;
   isCg: boolean;
+  /** Deep inside the cloud: it lights the cloud up, and its channel is never seen. */
+  inside?: boolean;
   /** A crawler in the anvil of a storm. */
   high?: boolean;
   tree: BoltTree;
@@ -147,6 +149,11 @@ interface LiveBolt {
   detail?: BoltDetail;
   /** Its own colour, picked once from its strength and the weather it strikes through. */
   tint?: [number, number, number];
+}
+
+/** A flash inside the cloud is mostly seen as the cloud itself lighting up. */
+function cloudGlow(b: LiveBolt): number {
+  return b.isCg || b.kind === "sprite" ? 1 : 2.2;
 }
 
 /**
@@ -275,6 +282,8 @@ export class CloudRainRenderer {
   private boltBrightScale = 1;
   private boltLifeScale = 1;
   private liveBolts: LiveBolt[] = [];
+  /** The bolt in each shader slot. */
+  private readonly slotBolts: (LiveBolt | null)[] = Array.from({ length: FLASH_SLOTS }, () => null);
   private readonly flashFI = new Float32Array(FLASH_SLOTS);
   /** How far off each flash is, m. */
   private readonly flashFar = new Float32Array(FLASH_SLOTS);
@@ -2268,6 +2277,7 @@ export class CloudRainRenderer {
     i: number;
     j: number;
     kind: LightningKind;
+    inside?: boolean;
     polarity?: 1 | -1;
     x: number;
     y: number;
@@ -2336,6 +2346,7 @@ export class CloudRainRenderer {
     const high = seat.high === true && kind === "spider";
     this.liveBolts.push({
       high,
+      inside: hit.inside,
       i: hit.i,
       j: hit.j,
       kind,
@@ -2364,10 +2375,6 @@ export class CloudRainRenderer {
       ),
     });
     if (high) this.hugAnvil(this.liveBolts[this.liveBolts.length - 1].tree, hit.y, endY, hit.x, hit.z, endX, endZ);
-    // Cap concurrent channels so the 4 GPU slots stay readable.
-    if (this.liveBolts.length > 12) {
-      this.liveBolts.splice(0, this.liveBolts.length - 12);
-    }
     this.fireThunder(this.liveBolts[this.liveBolts.length - 1]);
     return true;
   }
@@ -2989,7 +2996,11 @@ export class CloudRainRenderer {
     }) as [number, number, number];
   }
 
-  /** Push the strongest live bolts into the 4 shader flash slots. */
+  /**
+   * Push the strongest live bolts into the 4 shader flash slots. In a storm that flashes faster than
+   * that, the others light the cloud through the slots' light points, so none of them is lost and the
+   * march costs the same however many there are.
+   */
   private uploadFlashes(): void {
     const ranked = this.liveBolts
       .map((b) => {
@@ -2997,11 +3008,18 @@ export class CloudRainRenderer {
         return { b, br, pulse: br.main * b.brightness };
       })
       .filter((x) => x.pulse > 0.02)
-      .sort((a, b) => b.pulse - a.pulse);
+      // A bolt keeps its slot against slightly brighter ones, and channels go before mere glows.
+      .map((x) => ({ ...x, rank: x.pulse * (this.slotBolts.includes(x.b) ? 1.6 : 1) * (x.b.inside ? 0.5 : 1) }))
+      .sort((a, b) => b.rank - a.rank);
+    const slots: ((typeof ranked)[number] | undefined)[] = this.slotBolts.map((b) =>
+      ranked.slice(0, FLASH_SLOTS).find((x) => x.b === b),
+    );
+    for (const x of ranked.slice(0, FLASH_SLOTS)) if (!slots.includes(x)) slots[slots.indexOf(undefined)] = x;
+    for (let i = 0; i < FLASH_SLOTS; i++) this.slotBolts[i] = slots[i]?.b ?? null;
 
     const cam = this.camera.position;
     for (let i = 0; i < FLASH_SLOTS; i++) {
-      const slot = ranked[i];
+      const slot = slots[i];
       if (!slot) {
         this.flashFI[i] = 0;
         this.boltShows[i] = null;
@@ -3036,8 +3054,7 @@ export class CloudRainRenderer {
         Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) *
         (0.9 + 0.2 * b.tree.strength);
 
-      // A flash inside the cloud is mostly seen as the cloud itself lighting up.
-      const inside = b.isCg || b.kind === "sprite" ? 1 : 2.2;
+      const inside = cloudGlow(b);
       for (let k = 0; k < 6; k++) {
         const o = k * 4;
         this.flashLP[i * 6 + k].set(
@@ -3048,6 +3065,10 @@ export class CloudRainRenderer {
         );
       }
 
+      if (b.inside) {
+        this.boltShows[i] = null;
+        continue;
+      }
       b.detail ??= detailBolt(
         b.tree,
         b.seed,
@@ -3064,6 +3085,7 @@ export class CloudRainRenderer {
       show.width = this.flashBW[i];
       show.cool = br.reveal < 1 ? 0 : 1 - smooth(0.12, 0.55, br.main);
     }
+    this.shareLights(ranked.slice(FLASH_SLOTS));
 
     const u = this.presentMat.uniforms;
     u.uFI.value = this.flashFI;
@@ -3072,6 +3094,35 @@ export class CloudRainRenderer {
     u.uLP.value = this.flashLP;
     this.presentMat.uniformsNeedUpdate = true;
     this.backMat.uniformsNeedUpdate = true;
+  }
+
+  /** Lets the flashes without a slot of their own shine through light points of the four that have one. */
+  private shareLights(rest: { b: LiveBolt; pulse: number }[]): void {
+    if (!rest.length) return;
+    // Each slot keeps its light in three points and lends the other three.
+    for (let i = 0; i < FLASH_SLOTS; i++) {
+      for (let k = 0; k < 3; k++) {
+        const to = this.flashLP[i * 6 + k];
+        // The pairs are read before they are written: 0+1, 2+3, 4+5.
+        const p = this.flashLP[i * 6 + 2 * k];
+        const q = this.flashLP[i * 6 + 2 * k + 1];
+        const w = p.w + q.w;
+        const f = w > 0 ? q.w / w : 0;
+        to.set(p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, p.z + (q.z - p.z) * f, w);
+      }
+      for (let k = 3; k < 6; k++) this.flashLP[i * 6 + k].set(0, 0, 0, 0);
+    }
+    const room = FLASH_SLOTS * 3;
+    rest.forEach(({ b, pulse }, n) => {
+      const i = n % FLASH_SLOTS;
+      const at = this.flashLP[i * 6 + 3 + (Math.floor(n / FLASH_SLOTS) % 3)];
+      let sum = 0;
+      for (let k = 3; k < 24; k += 4) sum += b.tree.lights[k];
+      // One point shines hotter than six along a channel, hence the smaller share.
+      const w = (0.6 * sum * cloudGlow(b) * pulse * (0.55 + 0.9 * b.tree.strength)) / Math.max(0.02, this.flashFI[i]);
+      if (n < room) at.set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2], w);
+      else at.w += w;
+    });
   }
 
   dispose(): void {

@@ -217,7 +217,6 @@ export function rollProxyLightning(
   const hits = rollStormFlashes(sampleProxyLightning(grid, fields).candidates, dt);
   const out: LightningStrike[] = [];
   for (const hit of hits) {
-    if (out.length >= 4) break;
     out.push({
       i: hit.i,
       j: hit.j,
@@ -232,7 +231,6 @@ export function rollProxyLightning(
       tog.enableSprites &&
       (hit.kind === "poscg" || hit.kind === "anvil") &&
       hit.score > 6 &&
-      out.length < 4 &&
       Math.random() < 0.1
     ) {
       out.push({

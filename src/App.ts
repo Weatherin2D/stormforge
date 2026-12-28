@@ -11,7 +11,8 @@ import {
 } from "./sim/Grid3D";
 import { pictureInterval, pictureOwed, stepLength } from "./sim/pacing";
 import { LiveMeta } from "./sim/LiveMeta";
-import type { LightningCandidate, LightningKind, LightningStrike } from "./sim/FluidSolver";
+import type { LightningKind, LightningStrike } from "./sim/FluidSolver";
+import { FlashSpawner } from "./sim/flashSpawn";
 import type { SimBackend } from "./sim/SimBackend";
 import { LiveBridge, LiveState } from "./sim/LiveBridge";
 import { CloudRainRenderer } from "./render/CloudRainRenderer";
@@ -187,7 +188,7 @@ export class App {
   /** Strikes waiting to appear on a later display frame. */
   private pendingStrikes: { hit: LightningStrike; at: number }[] = [];
   /** Storm columns that can flash on any display frame. */
-  private lightningCandidates: LightningCandidate[] = [];
+  private readonly flashes = new FlashSpawner();
   /** Last worker message, so a view pack sits between physics steps. */
   private liveLastKind: "" | "step" | "view" | "flash" = "";
   /** A cloud volume has come back from the worker at least once. */
@@ -2332,7 +2333,7 @@ export class App {
     this.sessionMode = "live";
     this.pendingSetup = null;
     this.pendingLoadSave = null;
-    this.lightningCandidates = [];
+    this.flashes.setCandidates([]);
     this.batchCancel = false;
     this.renderer?.dispose();
     this.renderer = null;
@@ -2545,7 +2546,7 @@ export class App {
       this.live.onState = (state) => this.consumeLive(state);
       this.live.onLightning = (strikes) => this.queueStrikes(strikes, 0.04);
       this.live.onLightningMap = (candidates) => {
-        this.lightningCandidates = candidates;
+        this.flashes.setCandidates(candidates);
       };
       this.live.onSolverKind = (kind, volumeCaps) => {
         this.setSolverBadge(kind);
@@ -2606,6 +2607,7 @@ export class App {
       i: hit.i,
       j: hit.j,
       kind: hit.kind,
+      inside: hit.inside,
       polarity: hit.polarity,
       x: start.x,
       y: start.y,
@@ -2858,9 +2860,6 @@ export class App {
       if (this.lightningFreq < 1 && Math.random() >= this.lightningFreq) continue;
       this.pendingStrikes.push({ hit, at: now + Math.random() * span });
     }
-    if (this.pendingStrikes.length > 24) {
-      this.pendingStrikes.splice(0, this.pendingStrikes.length - 24);
-    }
   }
 
   private drainPendingStrikes(): void {
@@ -2883,59 +2882,12 @@ export class App {
   }
 
   private spawnWallLightning(wallSec: number): void {
-    if (this.paused || wallSec <= 0 || !this.lightningCandidates.length) return;
-    const storms = new Map<number, LightningCandidate[]>();
-    for (const hit of this.lightningCandidates) {
-      const id = hit.stormId || hit.i + hit.j * 1000;
-      const list = storms.get(id);
-      if (list) list.push(hit);
-      else storms.set(id, [hit]);
+    if (this.paused || !this.solver) return;
+    const g = this.liveStrikeGrid ?? this.solver.grid;
+    for (const hit of this.flashes.spawn(wallSec, g.xExtent / g.nx, g.yExtent / g.ny, getToggles().enableIC)) {
+      if (this.lightningFreq < 1 && Math.random() >= this.lightningFreq) continue;
+      this.placeStrike(hit);
     }
-    for (const cells of storms.values()) {
-      const rate = cells[0]?.rate ?? 0;
-      if (rate <= 0) continue;
-      const expected = (rate / 60) * wallSec;
-      let flashes = Math.floor(expected);
-      if (Math.random() < expected - flashes) flashes++;
-      flashes = Math.min(flashes, rate >= 40 ? 3 : rate >= 18 ? 2 : 1);
-      for (let n = 0; n < flashes; n++) {
-        if (this.lightningFreq < 1 && Math.random() >= this.lightningFreq) continue;
-        const hit = this.pickStormStrike(cells);
-        this.placeStrike(hit);
-        if (
-          (hit.kind === "poscg" || hit.kind === "anvil") &&
-          hit.score > 8 &&
-          Math.random() < 0.08
-        ) {
-          this.placeStrike({
-            i: hit.i,
-            j: hit.j,
-            k: hit.k,
-            kind: "sprite",
-            polarity: 1,
-            endI: hit.i,
-            endJ: hit.j,
-            endK: hit.endK,
-          });
-        }
-      }
-    }
-  }
-
-  private pickStormStrike(cells: LightningCandidate[]): LightningCandidate {
-    const weight = (cell: LightningCandidate) => {
-      const base = Math.max(0.05, cell.product || cell.score);
-      // Plain IC stays possible, but bolt variants get the flash.
-      return cell.kind === "ic" ? base * 0.28 : base * 1.35;
-    };
-    let total = 0;
-    for (const cell of cells) total += weight(cell);
-    let pick = Math.random() * total;
-    for (const cell of cells) {
-      pick -= weight(cell);
-      if (pick <= 0) return cell;
-    }
-    return cells[cells.length - 1];
   }
 
   private syncLightning(wallSec: number): void {

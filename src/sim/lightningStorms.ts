@@ -1,3 +1,4 @@
+import { poisson } from "./flashSpawn";
 import type { Grid3D } from "./Grid3D";
 import type { LightningCandidate } from "./FluidSolver";
 import type { SimFields } from "./InitFromSounding";
@@ -90,25 +91,27 @@ export function thunderstormFlashRates(grid: Grid3D, f: SimFields): Float32Array
 
 /**
  * Roll which columns flash within dt wall seconds. A storm's rate belongs to the
- * whole storm, so its columns share it by how active each one is.
+ * whole storm, so its columns share it by how active each one is. A column can
+ * flash more than once.
  */
 export function rollStormFlashes(candidates: LightningCandidate[], dt: number): LightningCandidate[] {
   const total = new Map<number, number>();
   for (const c of candidates) total.set(c.stormId, (total.get(c.stormId) ?? 0) + c.product);
-  return candidates.filter((c) => {
+  return candidates.flatMap((c) => {
     const share = c.product / Math.max(1e-9, total.get(c.stormId) ?? 0);
-    return Math.random() <= 1 - Math.exp(-((c.rate * share) / 60) * dt);
+    return Array<LightningCandidate>(poisson(((c.rate * share) / 60) * dt)).fill(c);
   });
 }
 
 /**
  * Storm flash rate (flashes per minute) read straight off the "Lightning
  * hotspots" product: the storm flashes as often as its hottest cell says.
- * The product already is a rate in /min, so there is no separate curve.
+ * The product already is a rate in /min, so there is no separate curve, and no
+ * upper limit: violent storms reach several hundred a minute, as real ones do.
  */
 export function stormFlashRate(productPeak: number): number {
   if (productPeak < MIN_RATE) return 0;
-  return Math.min(90, productPeak);
+  return productPeak;
 }
 
 /** Cluster electrified columns into storms and give each storm one flash rate. */
