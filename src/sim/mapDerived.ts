@@ -9,6 +9,8 @@
  */
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
+import { columnShear, columnSrh, favouredTurn, stormMotion } from "./hodograph";
+import { downdraftCape, liftParcel, mixedParcel, mostUnstableLevel, type Lift } from "./parcel";
 import { columnVil, echoTopHeight, radarHail } from "./reflectivity";
 import { columnBaseK } from "./surface";
 import {
@@ -21,13 +23,12 @@ import {
   TFromTheta,
   dewpointFromE,
   esatFast,
+  exnerFromP,
   qsat,
 } from "./thermo";
 
 export type DerivedProductId =
   // Instability and parcel diagnostics
-  | "mlcape"
-  | "mucape"
   | "li"
   | "showalter"
   | "kindex"
@@ -116,6 +117,8 @@ const DIVERGING_RAMP: Stop[] = [
   [1, 220, 65, 16],
 ];
 
+const UNSTABLE_RAMP: Stop[] = DIVERGING_RAMP.map(([t, ...c]) => [1 - t, ...c] as Stop).reverse();
+
 const COLD_RAMP: Stop[] = [
   [0, 233, 245, 245],
   [0.15, 128, 165, 210],
@@ -143,6 +146,9 @@ export const DERIVED_LEGENDS = {
     "linear-gradient(90deg,#0a101c 0%,#436075 12%,#a7c8ce 28%,#e8d186 42%,#e27b12 55%,#dc4110 70%,#940f49 85%,#c379d2 100%)",
   diverging:
     "linear-gradient(90deg,#2b6cb3 0%,#80a5d2 25%,#eeeeee 50%,#e27b12 75%,#dc4110 100%)",
+  /** Diverging with the warm colours at the low end, for indices that are unstable below zero. */
+  unstable:
+    "linear-gradient(90deg,#dc4110 0%,#e27b12 25%,#eeeeee 50%,#80a5d2 75%,#2b6cb3 100%)",
   cold:
     "linear-gradient(90deg,#e9f5f5 0%,#80a5d2 15%,#2c4096 30%,#762ba5 45%,#fa3024 60%,#ffb019 75%,#efcb01 90%,#a7bebc 100%)",
   hydro:
@@ -226,20 +232,6 @@ function pressureLevelK(f: SimFields, pPa: number): number {
   return best;
 }
 
-/** Interpolate the scratch profile pressure at geometric height `z`. */
-function pressureAtHeight(z: number): number {
-  if (profZ.length === 0) return P0;
-  if (z <= profZ[0]) return profP[0];
-  for (let k = 1; k < profZ.length; k++) {
-    if (profZ[k] >= z) {
-      const dz = Math.max(1e-3, profZ[k] - profZ[k - 1]);
-      const t = (z - profZ[k - 1]) / dz;
-      return profP[k - 1] + (profP[k] - profP[k - 1]) * t;
-    }
-  }
-  return profP[profP.length - 1];
-}
-
 function tempAt(f: SimFields, id: number, k: number): number {
   return TFromTheta(f.theta[id], f.p0[k]);
 }
@@ -262,7 +254,6 @@ function rhAt(f: SimFields, id: number, k: number): number {
 let profZ = new Float64Array(0);
 let profP = new Float64Array(0);
 let profT = new Float64Array(0);
-let profTd = new Float64Array(0);
 let profQv = new Float64Array(0);
 let profN = 0;
 
@@ -272,9 +263,12 @@ function ensureProfile(n: number): void {
   profZ = new Float64Array(n);
   profP = new Float64Array(n);
   profT = new Float64Array(n);
-  profTd = new Float64Array(n);
   profQv = new Float64Array(n);
 }
+
+/** Exner function of every level and the pressure it belongs to: the same for all columns. */
+let exner = new Float64Array(0);
+let exnerP = new Float64Array(0);
 
 function buildProfile(
   grid: Grid3D,
@@ -286,155 +280,57 @@ function buildProfile(
   const k0 = columnBaseK(grid.nx, i, j);
   const n = Math.max(1, nz - k0);
   ensureProfile(n);
+  if (exner.length < nz) {
+    exner = new Float64Array(nz);
+    exnerP = new Float64Array(nz);
+  }
   for (let k = 0; k < n; k++) {
     const src = k + k0;
     const id = grid.idx(i, j, src);
     profZ[k] = (src + 0.5) * grid.dz;
     profP[k] = f.p0[src];
-    profT[k] = TFromTheta(f.theta[id], f.p0[src]);
-    profTd[k] = Math.min(profT[k], dewpointAt(f, id, src));
+    if (exnerP[src] !== profP[k]) {
+      exnerP[src] = profP[k];
+      exner[src] = exnerFromP(profP[k]);
+    }
+    profT[k] = f.theta[id] * exner[src];
     profQv[k] = Math.max(0, f.qv[id]);
   }
   return n;
 }
 
-interface ParcelMetrics {
-  cape: number;
-  cin: number;
-  /** LCL height (m). */
-  lcl: number;
-  lfc: number;
-  el: number;
-  t500: number;
+/** Surface parcel of the column in the scratch profile. */
+function liftSurface(n: number): Lift {
+  return liftParcel(profZ, profP, profT, profQv, n, 0, profT[0], profQv[0]);
 }
 
-/** Saturated moist-adiabatic lapse rate (K/m). */
-function moistLapse(T: number, p: number): number {
-  const es = esatFast(Math.max(180, T));
-  const rs = (0.622 * es) / Math.max(p - es, 1);
-  const num = G * (1 + (LV * rs) / (RD * Math.max(T, 1)));
-  const den = CP + (LV * LV * rs) / (RV * Math.max(T, 1) * Math.max(T, 1));
-  return clamp(num / Math.max(den, 1), 0.002, 0.0098);
+function liftMixed(n: number): Lift {
+  const parcel = mixedParcel(profP, profT, profQv, n);
+  return liftParcel(profZ, profP, profT, profQv, n, 0, parcel.t, parcel.qv);
 }
 
-/**
- * Lift a parcel from `start` upward.  The parcel is dry-adiabatic to its LCL
- * and saturated above it; the environment is read from the scratch profile.
- */
-function parcelMetrics(
-  n: number,
-  start: number,
-  tStart: number,
-  tdStart: number,
-): ParcelMetrics {
-  const result: ParcelMetrics = {
-    cape: 0,
-    cin: 0,
-    lcl: 0,
-    lfc: 0,
-    el: 0,
-    t500: tStart,
-  };
-  if (n < 2 || start >= n - 1) return result;
+function liftMostUnstable(n: number): Lift {
+  const k = mostUnstableLevel(profP, profT, profQv, n);
+  return liftParcel(profZ, profP, profT, profQv, n, k, profT[k], profQv[k]);
+}
 
-  const tC = tStart - 273.15;
-  const tdC = Math.min(tStart, tdStart) - 273.15;
-  const lclZ = profZ[start] + Math.max(0, 125 * (tC - tdC));
-  result.lcl = lclZ;
-  const thetaP = tStart * Math.pow(P0 / Math.max(profP[start], 1), RD / CP);
-  const pLcl = pressureAtHeight(lclZ);
-  const tLcl = thetaP * Math.pow(Math.max(pLcl, 1) / P0, RD / CP);
-  let tp = tStart;
-  let zPrev = profZ[start];
-  let aboveLcl = false;
-  let bestP = Infinity;
-
-  for (let k = start + 1; k < n; k++) {
-    const dz = profZ[k] - profZ[k - 1];
-    if (dz <= 0) continue;
-    const zMid = 0.5 * (profZ[k] + profZ[k - 1]);
-    const pMid = 0.5 * (profP[k] + profP[k - 1]);
-    const tEnv = 0.5 * (profT[k] + profT[k - 1]);
-
-    let tParcel: number;
-    if (zMid < lclZ) {
-      tParcel = thetaP * Math.pow(Math.max(pMid, 1) / P0, RD / CP);
-      tp = tParcel;
-      zPrev = zMid;
-    } else {
-      if (!aboveLcl) {
-        tp = tLcl;
-        zPrev = lclZ;
-        aboveLcl = true;
-      }
-      const climb = Math.max(0, zMid - zPrev);
-      if (climb > 0) {
-        tp -= moistLapse(tp, pMid) * climb;
-        zPrev = zMid;
-      }
-      tParcel = tp;
-    }
-
-    if (Math.abs(pMid - 50000) < Math.abs(bestP - 50000)) {
-      bestP = pMid;
-      result.t500 = tParcel;
-    }
-
-    const buoyancy = G * ((tParcel - tEnv) / Math.max(tEnv, 1));
-    if (buoyancy > 0) {
-      if (result.lfc === 0) result.lfc = zMid;
-      result.el = zMid;
-      result.cape += buoyancy * dz;
-    } else if (result.lfc === 0) {
-      result.cin += -buoyancy * dz;
-    }
+/** One parcel lift per column, in map order (west to east, then south to north). */
+export function forEachLift(
+  grid: Grid3D,
+  f: SimFields,
+  parcel: "surface" | "mixed" | "unstable",
+  use: (lift: Lift, i: number, j: number) => void,
+): void {
+  const lift = parcel === "surface" ? liftSurface : parcel === "mixed" ? liftMixed : liftMostUnstable;
+  for (let j = 0; j < grid.ny; j++) {
+    for (let i = 0; i < grid.nx; i++) use(lift(buildProfile(grid, f, i, j)), i, j);
   }
-
-  result.cape = Math.max(0, result.cape);
-  result.cin = Math.max(0, result.cin);
-  return result;
 }
 
-function mixedLayerParcel(n: number): { t: number; td: number } {
-  const pSfc = profP[0];
-  const pTop = pSfc - 10000;
-  let thetaSum = 0;
-  let qvSum = 0;
-  let count = 0;
-  for (let k = 0; k < n; k++) {
-    if (profP[k] < pTop) break;
-    thetaSum += profT[k] * Math.pow(P0 / Math.max(profP[k], 1), RD / CP);
-    qvSum += profQv[k];
-    count++;
-  }
-  const thetaMean = count > 0 ? thetaSum / count : profT[0];
-  const qvMean = count > 0 ? qvSum / count : profQv[0];
-  const t = thetaMean * Math.pow(Math.max(pSfc, 1) / P0, RD / CP);
-  const e = (qvMean * pSfc) / (0.622 + qvMean);
-  return { t, td: Math.min(t, dewpointFromE(Math.max(1, e)) + 273.15) };
-}
-
-/** Best (highest θe) parcel in the lowest 3 km. */
-function mostUnstableParcel(n: number): { start: number; t: number; td: number } {
-  let bestStart = 0;
-  let bestThetaE = -Infinity;
-  for (let k = 0; k < n; k++) {
-    if (profZ[k] > 3000) break;
-    const T = profT[k];
-    const td = Math.min(T, profTd[k]);
-    const qv = Math.max(0, (0.622 * esatFast(td)) / Math.max(profP[k] - esatFast(td), 1));
-    const theta = T * Math.pow(P0 / Math.max(profP[k], 1), RD / CP);
-    const thetaE = theta * Math.exp((LV * qv) / (CP * Math.max(T, 1)));
-    if (thetaE > bestThetaE) {
-      bestThetaE = thetaE;
-      bestStart = k;
-    }
-  }
-  return {
-    start: bestStart,
-    t: profT[bestStart],
-    td: Math.min(profT[bestStart], profTd[bestStart]),
-  };
+/** What feeds the strongest updrafts and the downdrafts of a column, J/kg. */
+export function columnEnergy(grid: Grid3D, f: SimFields, i: number, j: number): { mucape: number; dcape: number } {
+  const n = buildProfile(grid, f, i, j);
+  return { mucape: liftMostUnstable(n).cape, dcape: downdraftCape(profZ, profP, profT, profQv, n) };
 }
 
 function wetBulbC(tC: number, rh: number): number {
@@ -448,38 +344,23 @@ function wetBulbC(tC: number, rh: number): number {
   );
 }
 
-function cloudTopIndex(f: SimFields, grid: Grid3D, i: number, j: number): number {
+/** Cloud (droplets, crystals and snow) this dense is opaque enough to have an edge, kg/kg. */
+const CLOUD_EDGE = 1e-5;
+
+/** Highest cloudy level, or -1. Rain and hail below or beside a cloud do not count. */
+export function cloudTopIndex(f: SimFields, grid: Grid3D, i: number, j: number): number {
   for (let k = grid.nz - 1; k >= 0; k--) {
     const id = grid.idx(i, j, k);
-    if (
-      Math.max(0, f.qc[id]) +
-        Math.max(0, f.qr[id]) +
-        Math.max(0, f.qi[id]) +
-        Math.max(0, f.qs[id]) +
-        Math.max(0, f.qg[id]) +
-        Math.max(0, f.qh[id]) >
-      1e-4
-    ) {
-      return k;
-    }
+    if (f.qc[id] + f.qi[id] + f.qs[id] > CLOUD_EDGE) return k;
   }
   return -1;
 }
 
-function cloudBaseIndex(f: SimFields, grid: Grid3D, i: number, j: number): number {
-  for (let k = 0; k < grid.nz; k++) {
+/** Lowest cloudy level, or -1. Falling snow is not cloud base. */
+export function cloudBaseIndex(f: SimFields, grid: Grid3D, i: number, j: number): number {
+  for (let k = columnBaseK(grid.nx, i, j); k < grid.nz; k++) {
     const id = grid.idx(i, j, k);
-    if (
-      Math.max(0, f.qc[id]) +
-        Math.max(0, f.qr[id]) +
-        Math.max(0, f.qi[id]) +
-        Math.max(0, f.qs[id]) +
-        Math.max(0, f.qg[id]) +
-        Math.max(0, f.qh[id]) >
-      1e-4
-    ) {
-      return k;
-    }
+    if (f.qc[id] + f.qi[id] > CLOUD_EDGE) return k;
   }
   return -1;
 }
@@ -522,52 +403,21 @@ function waterPath(
 
 /* ── individual products ────────────────────────────────────────────────── */
 
-function packMlcape(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny } = grid;
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const n = buildProfile(grid, f, i, j);
-      const parcel = mixedLayerParcel(n);
-      const m = parcelMetrics(n, 0, parcel.t, parcel.td);
-      paintNorm(m.cape, 0, 5000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-    }
-  }
-}
-
-function packMucape(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny } = grid;
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const n = buildProfile(grid, f, i, j);
-      const parcel = mostUnstableParcel(n);
-      const m = parcelMetrics(n, parcel.start, parcel.t, parcel.td);
-      paintNorm(m.cape, 0, 5000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-    }
-  }
-}
-
 function packLiftedIndex(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny } = grid;
-  const k500 = pressureLevelK(f, 50000);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const n = buildProfile(grid, f, i, j);
-      const m = parcelMetrics(n, 0, profT[0], profTd[0]);
-      const env500 = profT[k500];
-      paintSigned(env500 - m.t500, 10, out, mapPix(i, j, nx, ny));
-    }
-  }
+  forEachLift(grid, f, "surface", (lift, i, j) => {
+    paintNorm(lift.index500, -10, 10, UNSTABLE_RAMP, out, mapPix(i, j, grid.nx, grid.ny));
+  });
 }
 
 function packShowalter(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
   const k850 = pressureLevelK(f, 85000);
-  const k500 = pressureLevelK(f, 50000);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const n = buildProfile(grid, f, i, j);
-      const m = parcelMetrics(n, k850, profT[k850], profTd[k850]);
-      paintSigned(profT[k500] - m.t500, 8, out, mapPix(i, j, nx, ny));
+      const k = Math.max(0, k850 - columnBaseK(nx, i, j));
+      const lift = liftParcel(profZ, profP, profT, profQv, n, k, profT[k], profQv[k]);
+      paintNorm(lift.index500, -8, 8, UNSTABLE_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -625,13 +475,12 @@ function packLapse700500(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 function packLapse03(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny, nz, dz } = grid;
-  const k3 = Math.min(nz - 1, Math.round(3000 / Math.max(dz, 1)));
-  const dzKm = ((k3) * dz) / 1000;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const t0 = tempAt(f, grid.idx(i, j, 0), 0);
-      const t3 = tempAt(f, grid.idx(i, j, k3), k3);
-      paintNorm((t0 - t3) / Math.max(dzKm, 0.1), 3, 10, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const k0 = columnBaseK(nx, i, j);
+      const k3 = Math.min(nz - 1, k0 + Math.max(1, Math.round(3000 / dz)));
+      const fall = tempAt(f, grid.idx(i, j, k0), k0) - tempAt(f, grid.idx(i, j, k3), k3);
+      paintNorm((fall * 1000) / (Math.max(1, k3 - k0) * dz), 3, 10, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -657,52 +506,32 @@ function packWbz(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   }
 }
 
+/**
+ * Warmth the ground needs for cumulus without any lifting: follow the vapour of
+ * the lowest 100 hPa up to where it saturates in the air as it is, then come down
+ * dry-adiabatically.
+ */
 function packConvTemp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const n = buildProfile(grid, f, i, j);
-      const m = parcelMetrics(n, 0, profT[0], profTd[0]);
-      let tConv = profT[0];
-      if (m.lfc > 0) {
-        let kLfc = 1;
-        while (kLfc < nz - 1 && profZ[kLfc] < m.lfc) kLfc++;
-        const pLfc = profP[kLfc];
-        tConv = profT[kLfc] * Math.pow(profP[0] / Math.max(pLfc, 1), RD / CP);
+      const { qv } = mixedParcel(profP, profT, profQv, n);
+      let t = profT[0];
+      let above = qsat(profT[0], profP[0]) - qv;
+      for (let k = 1; k < n && above > 0; k++) {
+        const next = qsat(profT[k], profP[k]) - qv;
+        if (next <= 0) {
+          const s = above / (above - next);
+          const T = profT[k - 1] + (profT[k] - profT[k - 1]) * s;
+          const p = profP[k - 1] + (profP[k] - profP[k - 1]) * s;
+          t = T * Math.pow(profP[0] / p, RD / CP);
+        }
+        above = next;
       }
-      paintNorm(tConv - 273.15, 5, 45, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(t - 273.15, 5, 45, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
-}
-
-/** Downdraft CAPE of the current scratch profile (J/kg, positive). */
-function profileDcape(n: number): number {
-  let start = 0;
-  let best = Infinity;
-  for (let k = 0; k < n && profZ[k] <= 3000; k++) {
-    const T = profT[k];
-    const td = Math.min(T, profTd[k]);
-    const qv = (0.622 * esatFast(td)) / Math.max(profP[k] - esatFast(td), 1);
-    const theta = T * Math.pow(P0 / Math.max(profP[k], 1), RD / CP);
-    const thetaE = theta * Math.exp((LV * qv) / (CP * Math.max(T, 1)));
-    if (thetaE < best) {
-      best = thetaE;
-      start = k;
-    }
-  }
-  let tp = profT[start];
-  let dcape = 0;
-  for (let k = start - 1; k >= 0; k--) {
-    const zUpper = profZ[k + 1];
-    const zMid = 0.5 * (profZ[k] + zUpper);
-    const dz = zUpper - zMid;
-    const pMid = 0.5 * (profP[k] + profP[k + 1]);
-    const tEnv = 0.5 * (profT[k] + profT[k + 1]);
-    tp += moistLapse(tp, pMid) * dz;
-    const b = G * ((tp - tEnv) / Math.max(tEnv, 1));
-    if (b < 0) dcape += -b * dz;
-  }
-  return dcape;
 }
 
 function packDcape(grid: Grid3D, f: SimFields, out: Uint8Array): void {
@@ -710,22 +539,17 @@ function packDcape(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const n = buildProfile(grid, f, i, j);
-      paintNorm(profileDcape(n), 0, 2000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const dcape = downdraftCape(profZ, profP, profT, profQv, n);
+      paintNorm(dcape, 0, 2000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packCapeShear(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
-  const k6 = Math.min(nz - 1, Math.max(0, Math.round(6000 / Math.max(dz, 1))));
-  const shear = Math.hypot(f.u0[k6] - f.u0[0], f.v0[k6] - f.v0[0]);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const n = buildProfile(grid, f, i, j);
-      const m = parcelMetrics(n, 0, profT[0], profTd[0]);
-      paintNorm(m.cape * shear, 0, 300000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-    }
-  }
+  forEachLift(grid, f, "surface", (lift, i, j) => {
+    const shear = columnShear(grid, f, i, j, columnBaseK(grid.nx, i, j), 6000);
+    paintNorm(lift.cape * shear, 0, 300000, SCALAR_RAMP, out, mapPix(i, j, grid.nx, grid.ny));
+  });
 }
 
 function packDewpointDepression(grid: Grid3D, f: SimFields, out: Uint8Array): void {
@@ -819,7 +643,7 @@ function packWetBulb(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
       const id = grid.idx(i, j, k);
       const tC = TFromTheta(f.theta[id], f.p0[k]) - 273.15;
-      paintNorm(wetBulbC(tC, rhAt(f, id, k)), -15, 40, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(wetBulbC(tC, rhAt(f, id, k)), -30, 45, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -855,7 +679,7 @@ function packIwp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      paintNorm(waterPath(grid, f, i, j, (id) => f.qi[id]), 0, 600, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(waterPath(grid, f, i, j, (id) => f.qi[id] + f.qs[id]), 0, 3000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -886,19 +710,21 @@ function packCloudDepth(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   }
 }
 
+/** Cloud above the level where rising air of the storm's surroundings stops being lighter. */
 function packOvershoot(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny } = grid;
+  const { nx, ny, nz, dz } = grid;
+  ensureProfile(nz);
+  for (let k = 0; k < nz; k++) {
+    profZ[k] = (k + 0.5) * dz;
+    profP[k] = f.p0[k];
+    profT[k] = TFromTheta(f.theta0[k], f.p0[k]);
+    profQv[k] = f.qv0[k];
+  }
+  const { el } = liftMostUnstable(nz);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const top = cloudTopIndex(f, grid, i, j);
-      if (top < 0) {
-        paintNorm(0, 0, 3000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-        continue;
-      }
-      const n = buildProfile(grid, f, i, j);
-      const m = parcelMetrics(n, 0, profT[0], profTd[0]);
-      const ctop = (top + 0.5) * grid.dz;
-      paintNorm(Math.max(0, ctop - m.el), 0, 3000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const top = (cloudTopIndex(f, grid, i, j) + 1) * dz;
+      paintNorm(el > 0 ? Math.max(0, top - el) : 0, 0, 3000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -909,7 +735,7 @@ function packCloudTopDivergence(grid: Grid3D, f: SimFields, out: Uint8Array): vo
     for (let i = 0; i < nx; i++) {
       const k = cloudTopIndex(f, grid, i, j);
       const div = k >= 0 ? divergenceAt(grid, f, i, j, k) : 0;
-      paintSigned(div, 20, out, mapPix(i, j, nx, ny));
+      paintSigned(div, 100, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -923,7 +749,7 @@ function packDowndraft(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         const w = grid.wCenter(f.w, i, j, k);
         if (w < min) min = w;
       }
-      paintNorm(-min, 0, 20, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(-min, 0, 30, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -934,110 +760,66 @@ function packOmega(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const w = grid.wCenter(f.w, i, j, k);
-      paintSigned(-f.rho0[k] * G * w, 5, out, mapPix(i, j, nx, ny));
+      paintSigned(-f.rho0[k] * G * w, 50, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
-function srhForLayer(
-  grid: Grid3D,
-  f: SimFields,
-  topM: number,
-): { srh: number; cu: number; cv: number } {
-  const { nz, dz } = grid;
-  const kTop = Math.min(nz - 1, Math.max(1, Math.round(topM / Math.max(dz, 1))));
-  const k6 = Math.min(nz - 1, Math.max(1, Math.round(6000 / Math.max(dz, 1))));
-  let sumU = 0;
-  let sumV = 0;
-  let count = 0;
-  for (let k = 0; k <= k6; k++) {
-    sumU += f.u0[k];
-    sumV += f.v0[k];
-    count++;
+function packShear08(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const shear = columnShear(grid, f, i, j, columnBaseK(nx, i, j), 8000);
+      paintNorm(shear, 0, 50, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+    }
   }
-  const meanU = sumU / Math.max(1, count);
-  const meanV = sumV / Math.max(1, count);
-  const shearU = f.u0[k6] - f.u0[0];
-  const shearV = f.v0[k6] - f.v0[0];
-  const mag = Math.hypot(shearU, shearV);
-  const cu = meanU + (mag > 1e-6 ? (7.5 * shearV) / mag : 0);
-  const cv = meanV - (mag > 1e-6 ? (7.5 * shearU) / mag : 0);
-  let srh = 0;
-  for (let k = 1; k <= kTop; k++) {
-    const u0 = f.u0[k - 1];
-    const v0 = f.v0[k - 1];
-    const u1 = f.u0[k];
-    const v1 = f.v0[k];
-    srh +=
-      0.5 * (u0 - cu + (u1 - cu)) * (v1 - v0) -
-      0.5 * (v0 - cv + (v1 - cv)) * (u1 - u0);
-  }
-  return { srh, cu, cv };
 }
 
 function packSrh(grid: Grid3D, f: SimFields, out: Uint8Array, topM: number): void {
   const { nx, ny } = grid;
-  const { srh } = srhForLayer(grid, f, topM);
+  const motion = stormMotion(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      paintSigned(srh, topM < 2000 ? 150 : 300, out, mapPix(i, j, nx, ny));
+      const srh = columnSrh(grid, f, i, j, columnBaseK(nx, i, j), topM, motion);
+      paintSigned(srh, topM < 2000 ? 300 : 600, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packStormRelativeWind(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
-  const { cu, cv } = srhForLayer(grid, f, 6000);
+  const motion = stormMotion(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const u = f.u0[0] - cu;
-      const v = f.v0[0] - cv;
-      paintNorm(Math.hypot(u, v), 0, 60, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const k = columnBaseK(nx, i, j);
+      const u = grid.uCenter(f.u, i, j, k) - motion.u;
+      const v = grid.vCenter(f.v, i, j, k) - motion.v;
+      paintNorm(Math.hypot(u, v), 0, 40, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packBrn(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
-  const k6 = Math.min(nz - 1, Math.max(0, Math.round(6000 / Math.max(dz, 1))));
-  const shear = Math.hypot(f.u0[k6] - f.u0[0], f.v0[k6] - f.v0[0]);
-  const shearEnergy = Math.max(1, 0.5 * shear * shear);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const n = buildProfile(grid, f, i, j);
-      const m = parcelMetrics(n, 0, profT[0], profTd[0]);
-      paintNorm(m.cape / shearEnergy, 0, 100, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-    }
-  }
+  forEachLift(grid, f, "mixed", (lift, i, j) => {
+    const shear = columnShear(grid, f, i, j, columnBaseK(grid.nx, i, j), 6000);
+    const brn = lift.cape / Math.max(1, 0.5 * shear * shear);
+    paintNorm(brn, 0, 100, SCALAR_RAMP, out, mapPix(i, j, grid.nx, grid.ny));
+  });
 }
 
-function packLowLevelJet(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+/** Strongest wind of a layer (heights above the ground) in every column. */
+function packLayerWind(grid: Grid3D, f: SimFields, out: Uint8Array, from: number, to: number, max: number): void {
   const { nx, ny, nz, dz } = grid;
-  const k3 = Math.min(nz - 1, Math.max(1, Math.round(3000 / Math.max(dz, 1))));
-  let max = 0;
-  for (let k = 0; k <= k3; k++) {
-    const spd = Math.hypot(f.u0[k], f.v0[k]);
-    if (spd > max) max = spd;
-  }
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      paintNorm(max, 0, 40, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-    }
-  }
-}
-
-function packUpperLevelJet(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
-  const k0 = Math.max(0, Math.round(8000 / Math.max(dz, 1)));
-  const k1 = Math.min(nz - 1, Math.max(k0 + 1, Math.round(12000 / Math.max(dz, 1))));
-  let max = 0;
-  for (let k = k0; k <= k1; k++) {
-    const spd = Math.hypot(f.u0[k], f.v0[k]);
-    if (spd > max) max = spd;
-  }
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      paintNorm(max, 0, 80, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const k0 = columnBaseK(nx, i, j);
+      const first = Math.min(nz - 1, k0 + Math.round(from / dz));
+      const last = Math.min(nz - 1, Math.max(first, k0 + Math.round(to / dz)));
+      let most = 0;
+      for (let k = first; k <= last; k++) {
+        most = Math.max(most, Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k)));
+      }
+      paintNorm(most, 0, max, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -1096,34 +878,25 @@ function packPrecipPhaseRate(
       const rate = Math.max(0, f.precipRate[s] || 0);
       const frac = liquidFraction(f, grid, i, j);
       const value = liquid ? rate * frac : rate * (1 - frac);
-      paintNorm(value, 0, 60, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(value, 0, 150, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
+/** Rain and snow falling below the cloud base where none of it reaches the ground. */
 function packVirga(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny } = grid;
+  const { nx, ny, nz, dz } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const s = i + j * nx;
-      const rate = Math.max(0, f.precipRate[s] || 0);
-      if (rate >= 0.05) {
-        paintNorm(0, 0, 1200, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-        continue;
+      let path = 0;
+      if (!((f.precipRate[i + j * nx] || 0) >= 0.05)) {
+        const base = cloudBaseIndex(f, grid, i, j);
+        for (let k = columnBaseK(nx, i, j); k < (base < 0 ? nz : base); k++) {
+          const id = grid.idx(i, j, k);
+          path += f.rho0[k] * (f.qr[id] + f.qs[id] + f.qg[id] + f.qh[id]) * dz * 1000;
+        }
       }
-      const path = waterPath(
-        grid,
-        f,
-        i,
-        j,
-        (id) =>
-          Math.max(0, f.qr[id]) +
-          Math.max(0, f.qi[id]) +
-          Math.max(0, f.qs[id]) +
-          Math.max(0, f.qg[id]) +
-          Math.max(0, f.qh[id]),
-      );
-      paintNorm(path, 0, 1200, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(path, 0, 2000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -1142,27 +915,18 @@ function packVilDensity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 function packHydrometeorClass(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny, nz } = grid;
+  const species = [f.qc, f.qr, f.qi, f.qs, f.qg, f.qh];
+  const mass = new Float64Array(species.length);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      let best = 0;
-      let code = 0;
+      mass.fill(0);
       for (let k = 0; k < nz; k++) {
         const id = grid.idx(i, j, k);
-        const values = [
-          Math.max(0, f.qc[id]),
-          Math.max(0, f.qr[id]),
-          Math.max(0, f.qi[id]),
-          Math.max(0, f.qs[id]),
-          Math.max(0, f.qg[id]),
-          Math.max(0, f.qh[id]),
-        ];
-        for (let n = 0; n < values.length; n++) {
-          if (values[n] > best) {
-            best = values[n];
-            code = n + 1;
-          }
-        }
+        species.forEach((q, n) => (mass[n] += f.rho0[k] * q[id] * grid.dz));
       }
+      let code = 0;
+      // Less than 5 g/m² in the whole column is clear air.
+      for (let n = 0; n < mass.length; n++) if (mass[n] > (code ? mass[code - 1] : 5e-3)) code = n + 1;
       lerpStops(code, HYDRO_STOPS, out, mapPix(i, j, nx, ny));
     }
   }
@@ -1284,7 +1048,7 @@ function packVortAdv(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const u = grid.uCenter(f.u, i, j, k);
       const v = grid.vCenter(f.v, i, j, k);
       const adv = -(u * dZdx + v * dZdy) * 1e9;
-      paintSigned(adv, 50, out, mapPix(i, j, nx, ny));
+      paintSigned(adv, 2000, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -1334,34 +1098,30 @@ function packSurfaceGradient(
   }
 }
 
-/** Environmental shear and the fixed levels the composites share. */
+/** Shear and helicity of one column. Helicity counts as positive when it turns the way supercells favour. */
 interface ShearEnv {
   srh01: number;
   srh03: number;
   shear06: number;
-  k700: number;
-  k500: number;
-  k3: number;
-  dzKm75: number;
-  dzKm03: number;
 }
 
-function shearEnv(grid: Grid3D, f: SimFields): ShearEnv {
-  const { nz, dz } = grid;
-  const k6 = Math.min(nz - 1, Math.max(0, Math.round(6000 / Math.max(dz, 1))));
-  const k3 = Math.min(nz - 1, Math.round(3000 / Math.max(dz, 1)));
-  const k700 = pressureLevelK(f, 70000);
-  const k500 = pressureLevelK(f, 50000);
+function shearEnv(grid: Grid3D, f: SimFields, i: number, j: number, motion: { u: number; v: number }): ShearEnv {
+  const k0 = columnBaseK(grid.nx, i, j);
+  const turn = favouredTurn();
   return {
-    srh01: srhForLayer(grid, f, 1000).srh,
-    srh03: srhForLayer(grid, f, 3000).srh,
-    shear06: Math.hypot(f.u0[k6] - f.u0[0], f.v0[k6] - f.v0[0]),
-    k700,
-    k500,
-    k3,
-    dzKm75: Math.max(0.1, ((k500 - k700) * dz) / 1000),
-    dzKm03: Math.max(0.1, (k3 * dz) / 1000),
+    srh01: turn * columnSrh(grid, f, i, j, k0, 1000, motion),
+    srh03: turn * columnSrh(grid, f, i, j, k0, 3000, motion),
+    shear06: columnShear(grid, f, i, j, k0, 6000),
   };
+}
+
+/** Temperature of the scratch profile where it passes a pressure, and the height there. */
+function profileAt(n: number, pPa: number): { t: number; z: number } {
+  let k = 1;
+  while (k < n - 1 && profP[k] > pPa) k++;
+  if (n < 2) return { t: profT[0], z: profZ[0] };
+  const s = clamp(Math.log(profP[k - 1] / pPa) / Math.log(profP[k - 1] / profP[k]), 0, 1);
+  return { t: profT[k - 1] + (profT[k] - profT[k - 1]) * s, z: profZ[k - 1] + (profZ[k] - profZ[k - 1]) * s };
 }
 
 /** 0–6 km shear factor for SCP: 0 below 10 m/s, shear/20, capped at 1.5. */
@@ -1374,11 +1134,6 @@ function scpShearTerm(shear: number): number {
 function stpShearTerm(shear: number): number {
   if (shear < 12.5) return 0;
   return Math.min(1.5, shear / 20);
-}
-
-function mixingRatioGkg(td: number, p: number): number {
-  const es = esatFast(td);
-  return Math.max(0, ((0.622 * es) / Math.max(p - es, 1)) * 1000);
 }
 
 /** Fixed-layer severe indices for the column currently in the scratch profile. */
@@ -1394,15 +1149,18 @@ export interface ColumnIndices {
 }
 
 function indicesFromProfile(n: number, env: ShearEnv): ColumnIndices {
-  const sb = parcelMetrics(n, 0, profT[0], profTd[0]);
-  const mlParcel = mixedLayerParcel(n);
-  const ml = parcelMetrics(n, 0, mlParcel.t, mlParcel.td);
-  const muParcel = mostUnstableParcel(n);
-  const mu = parcelMetrics(n, muParcel.start, muParcel.t, muParcel.td);
-  const lapse75 = (profT[env.k700] - profT[env.k500]) / env.dzKm75;
-  const lapse03 = (profT[0] - profT[env.k3]) / env.dzKm03;
-  const t500C = profT[env.k500] - 273.15;
-  const dcape = profileDcape(n);
+  const sb = liftSurface(n);
+  const ml = liftMixed(n);
+  const muLevel = mostUnstableLevel(profP, profT, profQv, n);
+  const mu = liftParcel(profZ, profP, profT, profQv, n, muLevel, profT[muLevel], profQv[muLevel]);
+  const at700 = profileAt(n, 70000);
+  const at500 = profileAt(n, 50000);
+  const lapse75 = ((at700.t - at500.t) * 1000) / Math.max(100, at500.z - at700.z);
+  let k3 = 1;
+  while (k3 < n - 1 && profZ[k3] - profZ[0] < 3000) k3++;
+  const lapse03 = ((profT[0] - profT[k3]) * 1000) / Math.max(100, profZ[k3] - profZ[0]);
+  const t500C = at500.t - 273.15;
+  const dcape = downdraftCape(profZ, profP, profT, profQv, n);
   const srh03 = Math.max(0, env.srh03);
   const srh01 = Math.max(0, env.srh01);
 
@@ -1417,7 +1175,7 @@ function indicesFromProfile(n: number, env: ShearEnv): ColumnIndices {
 
   let ship = 0;
   if (mu.cape >= 1300) {
-    const mr = Math.min(13.6, mixingRatioGkg(muParcel.td, profP[muParcel.start]));
+    const mr = Math.min(13.6, profQv[muLevel] * 1000);
     const lr = Math.max(5.8, lapse75);
     const t500 = Math.min(-5.5, t500C);
     const shr = clamp(env.shear06, 7, 27);
@@ -1442,7 +1200,7 @@ function indicesFromProfile(n: number, env: ShearEnv): ColumnIndices {
 
 /**
  * Fixed-layer SCP, STP, EHI, SHIP, and the microburst index for one column.
- * Shear and SRH are the domain hodograph, matching the map products.
+ * Shear and SRH are those of the column, matching the map products.
  */
 export function columnIndices(
   grid: Grid3D,
@@ -1451,15 +1209,15 @@ export function columnIndices(
   j: number,
 ): ColumnIndices {
   const n = buildProfile(grid, f, i, j);
-  return indicesFromProfile(n, shearEnv(grid, f));
+  return indicesFromProfile(n, shearEnv(grid, f, i, j, stormMotion(grid, f)));
 }
 
 type CompositeKey = "scp" | "stp" | "ehi" | "ship" | "mburst";
 
 const COMPOSITE_SCALE: Record<CompositeKey, number> = {
-  scp: 10,
-  stp: 5,
-  ehi: 5,
+  scp: 20,
+  stp: 10,
+  ehi: 10,
   ship: 5,
   mburst: 5,
 };
@@ -1471,12 +1229,12 @@ function packComposite(
   key: CompositeKey,
 ): void {
   const { nx, ny } = grid;
-  const env = shearEnv(grid, f);
+  const motion = stormMotion(grid, f);
   const max = COMPOSITE_SCALE[key];
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const n = buildProfile(grid, f, i, j);
-      const value = indicesFromProfile(n, env)[key];
+      const value = indicesFromProfile(n, shearEnv(grid, f, i, j, motion))[key];
       paintNorm(value, 0, max, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
     }
   }
@@ -1489,12 +1247,6 @@ export function packDerivedProduct(
   out: Uint8Array,
 ): void {
   switch (id) {
-    case "mlcape":
-      packMlcape(grid, f, out);
-      break;
-    case "mucape":
-      packMucape(grid, f, out);
-      break;
     case "li":
       packLiftedIndex(grid, f, out);
       break;
@@ -1581,17 +1333,7 @@ export function packDerivedProduct(
       packOmega(grid, f, out);
       break;
     case "shear08":
-      // Uses the same base-state shear definition as the other shear views.
-      {
-        const { nx, ny, nz, dz } = grid;
-        const k8 = Math.min(nz - 1, Math.max(0, Math.round(8000 / Math.max(dz, 1))));
-        const shear = Math.hypot(f.u0[k8] - f.u0[0], f.v0[k8] - f.v0[0]);
-        for (let j = 0; j < ny; j++) {
-          for (let i = 0; i < nx; i++) {
-            paintNorm(shear, 0, 80, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
-          }
-        }
-      }
+      packShear08(grid, f, out);
       break;
     case "srh01":
       packSrh(grid, f, out, 1000);
@@ -1606,10 +1348,10 @@ export function packDerivedProduct(
       packBrn(grid, f, out);
       break;
     case "llj":
-      packLowLevelJet(grid, f, out);
+      packLayerWind(grid, f, out, 0, 3000, 40);
       break;
     case "ulj":
-      packUpperLevelJet(grid, f, out);
+      packLayerWind(grid, f, out, 8000, 12000, 80);
       break;
     case "ucomp":
       packComponent(grid, f, out, "u");
