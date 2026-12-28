@@ -33,11 +33,11 @@ const all = fs
 /** These need a browser with a graphics card. */
 const onlyGpu = (name) => name.startsWith("smoke-webgpu");
 /** These run on either and check the solver that is there. */
-const BOTH = ["smoke-wrap-edges", "smoke-storm-exit"];
+const BOTH = ["smoke-wrap-edges", "smoke-storm-exit", "smoke-edge-storms"];
 /** Tests whose parts can run on their own, side by side. */
 const PARTS = { "smoke-wrap-edges": ["same", "cross", "ground", "tornado", "track", "fronts", "air", "follow"] };
 /** These take longest, so they start first and nothing waits for them at the end. */
-const LONG = ["smoke-storm-exit", "smoke-thermo", "smoke-wrap-edges", "smoke-storm-placement", "smoke-benchmark", "smoke-highs-lows"];
+const LONG = ["smoke-storm-exit", "smoke-edge-storms", "smoke-thermo", "smoke-wrap-edges", "smoke-storm-placement", "smoke-benchmark", "smoke-highs-lows"];
 
 if (flag("gpu", false)) {
   const names = all.filter((n) => (onlyGpu(n) || BOTH.includes(n)) && wanted(n));

@@ -8,6 +8,7 @@
  * one vec4 per level (p0, exner, rho0, unused).
  */
 
+import { calmEdgeWgsl } from "./edgeCalm";
 import { NU_CAP_FRAC, PR } from "./turbulence";
 
 export const packedParams = /* wgsl */ `
@@ -28,6 +29,8 @@ struct Params {
   snowAuto: f32, snowGate: f32, hail: f32, melting: f32,
   // 1 when opposite sides of the map are joined.
   wrap: f32,
+  // Width in cells of the calm strip along open edges, 0 without one.
+  calm: f32,
 };
 @group(0) @binding(0) var<uniform> par: Params;
 
@@ -617,6 +620,7 @@ ${packedParams}
 @group(1) @binding(5) var<storage, read> u0: array<f32>;
 @group(1) @binding(6) var<storage, read> v0: array<f32>;
 
+${calmEdgeWgsl}
 /** Share the layer under the lid takes out of level k in one step. */
 fn lidDamp(k: i32) -> f32 {
   let nz = i32(par.nz);
@@ -673,7 +677,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     ww = ww * (1.0 - damp);
     if (k > 0) { ww = ww * (1.0 - damp); }
   }
-  w[wid] = ww;
+  w[wid] = calmEdge(ww, dEdge);
 }
 `;
 

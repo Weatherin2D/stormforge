@@ -40,6 +40,7 @@ import {
 import { TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { advectColdWgsl, advectWarmWgsl } from "./scalarAdvectionWgsl";
 import { coldMicroWgsl } from "./coldMicroWgsl";
+import { calmCells } from "./edgeCalm";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
 import { UpstreamAir } from "./upstreamAir";
 import { freshAirTable, freshAirWgsl } from "./freshAir";
@@ -1216,6 +1217,7 @@ export class WebGPUBackend implements SimBackend {
     u[44] = tog.enableHailProcess ? adv.hailGrowth : 0;
     u[45] = tog.enableMelting ? adv.meltingRate : 0;
     u[46] = g.wrap ? 1 : 0;
+    u[47] = calmCells(g, this.hydrostatic === "on");
     this.dev().queue.writeBuffer(this.b!.uniforms, 0, u.buffer, u.byteOffset, u.byteLength);
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
