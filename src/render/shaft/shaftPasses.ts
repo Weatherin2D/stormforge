@@ -581,6 +581,8 @@ void main() {
     got = ws / 1.2083;
   }
   cur = mix(cur, mean, flatK * mix(0.9, 0.45, smoothstep(2.0, 12.0, n)));
+  // Neighbouring spots get their rays at different times, and moving waves would show that as dots.
+  if (uGrid > 1.5) cur = mix(cur, mean, waves);
   sig += flatK * 0.01;
   // Local range of the new frame; looser while the view is still, so the average can settle.
   float gam = mix(mix(1.1, 2.6, exp(-px * 1.5)), 0.8, flash);
@@ -594,8 +596,11 @@ void main() {
   // picture a little, so a round counts for more: the picture then looks back over the same time.
   float quick = uGrid > 1.5 ? 1.5 + 1.5 * smoothstep(0.02, 0.6, px) : 1.0;
   float a = max(got / (n + got), got * mix(mix(0.055, 0.035, flatK) * quick, 0.28, flash));
-  a = max(a, min(got * mix(0.30, 0.65, smoothstep(0.08, 0.01, depth)) * (uGrid > 1.5 ? 2.0 : 1.0), 1.0) * waves);
+  float follow = mix(0.30, 0.65, smoothstep(0.08, 0.01, depth));
+  if (uGrid < 1.5) a = max(a, follow * waves);
   a *= mix(1.0, mix(0.35, 1.0, exp(-dot(near, near) * 2.6)), smoothstep(1.0, 5.0, n));
+  // Then every spot of the water follows the waves at the same pace.
+  if (uGrid > 1.5) a = mix(a, max(follow * 0.6, 1.0 / (n + 1.0)), waves);
   o = vec4(mix(hc, cur, min(a, 1.0)), min(n + got, 31.0) / 32.0);
 }
 `;
