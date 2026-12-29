@@ -787,6 +787,12 @@ export class App {
 
   private sendWorldFrames(): void {
     this.model.onFrame = (frame) => this.live?.largeScale(frame);
+    if (this.live) {
+      this.live.onAreaRain = (rain) => {
+        const { frameEast = 0, frameNorth = 0 } = this.live?.state ?? {};
+        if (this.worldOn) this.model.stormRain(this.worldArea(frameEast, frameNorth), rain);
+      };
+    }
   }
 
   /** Let the run go on without the synoptic model. */

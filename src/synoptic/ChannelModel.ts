@@ -7,6 +7,10 @@
  * they grow out of the temperature contrast between low and high latitudes
  * (baroclinic instability), and the sea, the land and condensation feed them.
  *
+ * Air that becomes saturated makes cloud, which drifts with the wind, rains out
+ * and evaporates again in drier air. Where a storm simulation runs inside, its
+ * storms take the place of the guessed ones (`stormInside`).
+ *
  * Kept simple on purpose: flat ground, no day and night (the storm model does
  * that), radiation as a slow pull toward the climate of the season.
  *
@@ -34,6 +38,15 @@ const SHAPE_PULL = 3600;
 const TUNE_TIME = 8 * 3600;
 /** Latitude around which the contrast between tropics and pole is stretched, degrees. */
 const TURN_LAT = 42;
+/** Cloud rains out at most this fast (1/s), and little of it while it is thinner than this (kg/kg).
+ *  The thin sheets on top of the lowest air drizzle sooner. */
+const RAIN_OUT = 6e-4;
+const RAIN_FROM = 2.5e-4;
+const DRIZZLE_FROM = 1e-4;
+/** Share of the rain of thunderstorms that stays up as their anvils. */
+const ANVIL = 0.08;
+/** What a storm simulation reported last counts for this long, s. */
+const STORM_KEEPS = 3600;
 /** Strongest wind that shaping may leave, m/s. */
 const MOST_WIND = 105;
 
@@ -69,6 +82,11 @@ export interface ModelColumn {
   q: Float64Array;
   u: Float64Array;
   v: Float64Array;
+  /** Cloud water and ice, and falling rain and snow, kg/kg. */
+  cloud: Float64Array;
+  fall: Float64Array;
+  /** Cloud made here since the start, less what evaporated again, kg/kg. */
+  made: Float64Array;
   /** Wind that balances the pressure pattern. */
   ug: Float64Array;
   vg: Float64Array;
@@ -97,8 +115,21 @@ export interface ModelMaps {
   cape: Float32Array;
 }
 
+/** What the storm simulation inside has done lately: rain in mm/h on n × n fields of its area, south-west first. */
+export interface StormReport {
+  lon: number;
+  lat: number;
+  xExtent: number;
+  yExtent: number;
+  n: number;
+  rain: Float32Array;
+}
+
 export interface ModelSnapshot {
   mu: Float32Array;
+  cloud: Float32Array;
+  fall: Float32Array;
+  made: Float32Array;
   th: Float32Array;
   q: Float32Array;
   u: Float32Array;
@@ -182,6 +213,14 @@ export class ChannelModel {
   private q: Float32Array;
   private u: Float32Array;
   private v: Float32Array;
+  /** Cloud water and ice; falling rain and snow; cloud made here so far. All kg/kg. */
+  private cloud: Float32Array;
+  private fall: Float32Array;
+  private made: Float32Array;
+  /** Share of each cell that lies inside the storm simulation, and its rain there spread over the cell, mm/h. */
+  private stormShare: Float32Array;
+  private stormRain: Float32Array;
+  private stormUntil = -1;
   /** Rain since `rainFrom`, mm. */
   private rainSum: Float32Array;
   private rainRate: Float32Array;
@@ -250,6 +289,8 @@ export class ChannelModel {
     const f = (len: number) => new Float32Array(len);
     this.mu = f(n); this.dMu = f(n);
     this.th = f(n * NZ); this.q = f(n * NZ); this.dA = f(n * NZ);
+    this.cloud = f(n * NZ); this.fall = f(n * NZ); this.made = f(n * NZ);
+    this.stormShare = f(n); this.stormRain = f(n);
     this.u = f(n * NZ); this.dU = f(n * NZ);
     this.v = f(nv * NZ); this.dV = f(nv * NZ);
     this.gU = [f(n * NZ), f(n * NZ), f(n * NZ)];
@@ -683,8 +724,11 @@ export class ChannelModel {
     for (let k = 0; k < NZ; k++) for (let j = 0; j < ny; j++) this.windRow(j, k);
     this.carry(this.th, false);
     this.carry(q, true);
+    this.carry(this.cloud, true);
     for (let c = 0; c < n; c++) mu[c] += dt * dMu[c];
     for (let i = 0; i < q.length; i++) if (q[i] < 1e-9) q[i] = 0;
+    const { cloud } = this;
+    for (let i = 0; i < cloud.length; i++) if (cloud[i] < 1e-9) cloud[i] = 0;
     this.pressure();
     dU.fill(0);
     dV.fill(0);
@@ -745,9 +789,12 @@ export class ChannelModel {
     const nxv = nx * (ny + 1);
     const T = new Float64Array(NZ);
     const Q = new Float64Array(NZ);
+    const C = new Float64Array(NZ);
     const P = new Float64Array(NZ);
     const E = new Float64Array(NZ);
     const dm = new Float64Array(NZ);
+    const { cloud, fall, made } = this;
+    const storms = this.time < this.stormUntil;
     /** Drag at each column, used for the wind afterwards. */
     const drag = this.phi;
     const keep = Math.exp(-dt / (2 * 3600));
@@ -765,6 +812,7 @@ export class ChannelModel {
           E[k] = exner(P[k]);
           T[k] = th[c + k * n];
           Q[k] = q[c + k * n];
+          C[k] = cloud[c + k * n];
           dm[k] = (dSig[k] * m) / G;
         }
         // Heat and vapour from the ground.
@@ -796,19 +844,47 @@ export class ChannelModel {
             Q[k + 1] += rate * (mQ - Q[k + 1]);
           }
         }
-        let rain = this.convect(T, Q, P, E, dm, dt);
-        // Cloud and rain where the air is saturated.
-        for (let k = 0; k < NZ; k++) {
+        // Where a storm simulation runs, its own storms count and not the guessed ones.
+        const inside = storms ? this.stormShare[c] : 0;
+        let rain = inside < 1 ? this.convect(T, Q, P, E, dm, dt, 1 - inside) : 0;
+        if (rain > 0) {
+          const up = Math.max(1, this.lifted.top - 1);
+          C[up] += (ANVIL * rain) / dm[up];
+          rain -= ANVIL * rain;
+        }
+        // Cloud where the air is saturated. It rains out, and the rain dries up in the air below.
+        let sheet = 0;
+        for (let k = NZ - 1; k >= 0; k--) {
           const t = T[k] * E[k];
           const qs = qSat(t, P[k]);
           const limit = k < 2 ? 0.98 : 0.94;
-          if (Q[k] <= limit * qs) continue;
           const gain = (LV / CP) * ((qs * 4303) / ((t - 29.65) * (t - 29.65)));
-          const out = (Q[k] - limit * qs) / (1 + limit * gain);
-          Q[k] -= out;
-          T[k] += ((LV / CP) * out) / E[k];
-          rain += out * dm[k];
+          const over = (Q[k] - limit * qs) / (1 + limit * gain);
+          // Above the limit vapour turns to cloud, below it cloud turns to vapour.
+          const out = Math.max(over, -C[k]);
+          C[k] += out;
+          made[c + k * n] += out;
+          let heat = out;
+          if (C[k] > 0) {
+            const thick = C[k] / (k < 4 ? DRIZZLE_FROM : RAIN_FROM);
+            const drops = C[k] * (1 - Math.exp(-dt * RAIN_OUT * (1 - Math.exp(-thick * thick))));
+            C[k] -= drops;
+            sheet += drops * dm[k];
+          }
+          const dry = -over - (out < 0 ? -out : 0);
+          if (sheet > 0 && dry > 0) {
+            const lost = Math.min((sheet / dm[k]) * Math.min(1, (1.6 * dSig[k] * dry) / (0.2 * qs + 1e-9)), 0.5 * dry);
+            sheet -= lost * dm[k];
+            heat -= lost;
+          }
+          Q[k] -= heat;
+          T[k] += ((LV / CP) * heat) / E[k];
+          // Rain falls at about 5 m/s, snow at 1.
+          const speedDown = t > 273 ? 5 : 1.2;
+          fall[c + k * n] = (sheet * RD * t) / (dt * speedDown * P[k]);
         }
+        if (inside > 0) rain += this.stormHeat(T, Q, E, dm, Math.max(0, (this.stormRain[c] * dt) / 3600 - inside * sheet));
+        rain += sheet;
         rainSum[c] += rain;
         rainRate[c] = rainRate[c] * keep + ((rain * 3600) / dt) * (1 - keep);
         // Radiation: a slow pull toward the season's climate, slower near the ground where the surface rules.
@@ -821,6 +897,7 @@ export class ChannelModel {
             if (aim > Q[k] === damp > 1) Q[k] += wetter * (aim - Q[k]);
           }
           q[c + k * n] = Q[k];
+          cloud[c + k * n] = C[k];
         }
       }
     }
@@ -860,6 +937,59 @@ export class ChannelModel {
     }
   }
 
+  /**
+   * Heat and dry the air over a cell as the storms of the simulation inside did with `mm` of rain:
+   * the vapour comes from the lower half of the air, the heat goes to the middle and upper part.
+   */
+  private stormHeat(T: Float64Array, Q: Float64Array, E: Float64Array, dm: Float64Array, mm: number): number {
+    let have = 0;
+    let weight = 0;
+    for (let k = 0; k < 6; k++) have += Q[k] * dm[k];
+    const wet = Math.min(mm, 0.15 * have);
+    if (!(wet > 0)) return 0;
+    for (let k = 0; k < 6; k++) Q[k] *= 1 - wet / have;
+    const shape = (k: number) => Math.sin((Math.PI * (k - 1)) / 8);
+    for (let k = 2; k < 9; k++) weight += shape(k) * dm[k];
+    for (let k = 2; k < 9; k++) T[k] += ((LV / CP) * wet * shape(k)) / (weight * E[k]);
+    return wet;
+  }
+
+  /** The storm simulation inside tells what it has done. Without a report the model goes on alone. */
+  stormInside(r: StormReport | null): void {
+    this.stormShare.fill(0);
+    this.stormRain.fill(0);
+    this.stormUntil = r ? this.time + STORM_KEEPS : -1;
+    if (!r) return;
+    const { nx, ny, dx, dy } = this;
+    const perDeg = 111_195;
+    const piece = (r.xExtent * r.yExtent) / (r.n * r.n);
+    for (let b = 0; b < r.n; b++) {
+      const lat = r.lat + (((b + 0.5) / r.n - 0.5) * r.yExtent) / perDeg;
+      for (let a = 0; a < r.n; a++) {
+        const lon = r.lon + (((a + 0.5) / r.n - 0.5) * r.xExtent) / (perDeg * Math.cos((r.lat * Math.PI) / 180));
+        const at = this.locate(lon, lat);
+        const x = at.x - 0.5;
+        const y = at.y - 0.5;
+        const i = Math.floor(x);
+        const j = Math.floor(y);
+        for (let q = 0; q < 4; q++) {
+          const w = (q & 1 ? x - i : 1 - x + i) * (q & 2 ? y - j : 1 - y + j);
+          const jj = Math.min(ny - 1, Math.max(0, j + (q >> 1)));
+          const c = ((((i + (q & 1)) % nx) + nx) % nx) + jj * nx;
+          const share = (w * piece) / (dx[jj] * dy);
+          this.stormShare[c] += share;
+          this.stormRain[c] += share * r.rain[a + b * r.n];
+        }
+      }
+    }
+    for (let c = 0; c < nx * ny; c++) {
+      const s = this.stormShare[c];
+      if (s <= 1) continue;
+      this.stormRain[c] /= s;
+      this.stormShare[c] = 1;
+    }
+  }
+
   private tRef = new Float64Array(NZ);
   private qRef = new Float64Array(NZ);
 
@@ -869,12 +999,12 @@ export class ChannelModel {
    * behind (Betts and Miller 1986, as simplified by Frierson 2007).
    * T is potential temperature. Returns the rain, mm.
    */
-  private convect(T: Float64Array, Q: Float64Array, P: Float64Array, E: Float64Array, dm: Float64Array, dt: number): number {
+  private convect(T: Float64Array, Q: Float64Array, P: Float64Array, E: Float64Array, dm: Float64Array, dt: number, part: number): number {
     const { tRef, qRef } = this;
     const from = T[1] * (1 + 0.61 * Q[1]) > T[0] * (1 + 0.61 * Q[0]) + 1 ? 1 : 0;
     const cape = this.lift(T, Q, P, E, from);
     if (cape.j < 150 || cape.cin > 60) return 0;
-    const share = 1 - Math.exp((-dt * this.tuning.convection) / 100 / (3 * 3600));
+    const share = part * (1 - Math.exp((-dt * this.tuning.convection) / 100 / (3 * 3600)));
     let dq = 0;
     let dh = 0;
     let mass = 0;
@@ -955,15 +1085,16 @@ export class ChannelModel {
 
   /** A copy to come back to with `restore`. */
   snapshot(): ModelSnapshot {
-    const { mu, th, q, u, v, rainRate, time, uClim, steps, shapedAt } = this;
+    const { mu, th, q, u, v, cloud, fall, made, rainRate, time, uClim, steps, shapedAt } = this;
     return {
+      cloud: cloud.slice(), fall: fall.slice(), made: made.slice(),
       mu: mu.slice(), th: th.slice(), q: q.slice(), u: u.slice(), v: v.slice(), rainRate: rainRate.slice(), time,
       uClim: uClim.slice(), tuning: { ...this.tuning }, aim: { ...this.aim }, held: copyHeld(this.held), used: [...this.used], steps, shapedAt,
     };
   }
 
   restore(s: ModelSnapshot): void {
-    for (const key of ["mu", "th", "q", "u", "v", "rainRate"] as const) this[key].set(s[key]);
+    for (const key of ["mu", "th", "q", "u", "v", "cloud", "fall", "made", "rainRate"] as const) this[key].set(s[key]);
     this.uClim.set(s.uClim);
     this.time = s.time;
     this.steps = s.steps;
@@ -1345,6 +1476,7 @@ export class ChannelModel {
           if (j < ny) {
             this.th[c + k * n] = read(o.th, k * no, o.ny, xc, yc);
             this.q[c + k * n] = read(o.q, k * no, o.ny, xc, yc);
+            this.cloud[c + k * n] = read(o.cloud, k * no, o.ny, xc, yc);
             this.u[c + k * n] = read(o.u, k * no, o.ny, xf, yc);
           }
           this.v[c + k * nx * (ny + 1)] =
@@ -1393,6 +1525,7 @@ export class ChannelModel {
     const out: ModelColumn = {
       ps: PT + read(this.mu, 0, x - 0.5, y - 0.5),
       z: make(), p: make(), theta: make(), q: make(), u: make(), v: make(), ug: make(), vg: make(),
+      cloud: make(), fall: make(), made: make(),
     };
     for (let k = 0; k < NZ; k++) {
       const b = k * n;
@@ -1400,6 +1533,9 @@ export class ChannelModel {
       out.p[k] = PT + sig[k] * (out.ps - PT);
       out.theta[k] = read(this.th, b, x - 0.5, y - 0.5);
       out.q[k] = read(this.q, b, x - 0.5, y - 0.5);
+      out.cloud[k] = read(this.cloud, b, x - 0.5, y - 0.5);
+      out.fall[k] = read(this.fall, b, x - 0.5, y - 0.5);
+      out.made[k] = read(this.made, b, x - 0.5, y - 0.5);
       out.u[k] = read(this.u, b, x, y - 0.5);
       out.v[k] = read(this.v, k * nxv, x - 0.5, y);
       out.ug[k] = read(this.dV, k * nxv, x - 0.5, y) / f;
@@ -1433,7 +1569,10 @@ export class ChannelModel {
         T[k] = th[c + k * n];
         Q[k] = q[c + k * n];
         const rh = Q[k] / qSat(T[k] * E[k], P[k]);
-        if (k > 0 && k < NZ - 2) clear *= 1 - 0.8 * Math.min(1, Math.max(0, (rh - 0.76) / 0.2)) ** 2;
+        // Whole sheets of cloud, and broken cloud in air that is only close to making them.
+        const sheet = 1 - Math.exp((-this.cloud[c + k * n] * dSig[k] * mu[c]) / (G * 0.03));
+        const broken = k > 0 && k < NZ - 2 ? 0.45 * Math.min(1, Math.max(0, (rh - 0.76) / 0.2)) ** 2 : 0;
+        clear *= 1 - Math.max(sheet, broken);
       }
       m.cloud[c] = 1 - clear;
       m.mslp[c] = (PT + mu[c]) / 100;

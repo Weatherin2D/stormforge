@@ -6,7 +6,7 @@ import { Grid3D } from "../src/sim/Grid3D";
 import type { SimFields } from "../src/sim/InitFromSounding";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";
-import { addLargeScaleFrame, type LargeScaleFrame } from "../src/sim/largeScale";
+import { addLargeScaleFrame, FIELDS, type LargeScaleFrame } from "../src/sim/largeScale";
 import { defaultSounding } from "../src/sim/thermo";
 
 function fail(msg: string): never {
@@ -20,10 +20,10 @@ const END = 3600;
 /** The change ends a little before the run, since the solvers look at the model at moments of their own. */
 const CHANGED = 3000;
 
-/** After 50 minutes 4 K warmer in the west and 2 K in the east, 1 g/kg moister and with 8 m/s more west wind. */
-function frame(time: number): LargeScaleFrame {
+/** After 50 minutes 4 K warmer in the west and 2 K in the east, 1 g/kg moister and with 8 m/s more west wind. `wet`: with cloud and rain, too. */
+function frame(time: number, wet = false): LargeScaleFrame {
   const n = 5;
-  const data = new Float32Array(6 * g.nz * n * n);
+  const data = new Float32Array(FIELDS * g.nz * n * n);
   const w = Math.min(1, time / CHANGED);
   for (let k = 0; k < g.nz; k++) {
     for (let j = 0; j < n; j++) {
@@ -31,6 +31,9 @@ function frame(time: number): LargeScaleFrame {
         const at = (f: number) => (f * g.nz + k) * n * n + j * n + i;
         data[at(0)] = 300 + 4 * k + w * (4 - i / 2);
         data[at(1)] = 0.004 + w * 0.001;
+        if (wet && k > 3 && k < 10) data[at(6)] = 3e-4;
+        if (wet && k < 8) data[at(7)] = 1e-4;
+        data[at(8)] = wet && k > 3 && k < 10 ? w * 1e-3 : 0;
         data[at(2)] = data[at(4)] = 5 + 8 * w;
       }
     }
@@ -84,5 +87,32 @@ for (const k of [2, 10, 18]) {
   say(`level ${k}, vapour inside, g/kg`, 1000 * mean(cpu.fields.qv, k), 1000 * mean(gpu.fields.qv, k), 0.35);
   say(`level ${k}, west wind inside`, wind(cpu.fields, k), wind(gpu.fields, k), 1.2);
 }
+const column = (f: SimFields) => {
+  let sum = 0;
+  for (let i = 0; i < g.nx * g.ny * 12; i++) sum += f.qc[i] + f.qi[i];
+  return (1000 * sum) / (g.nx * g.ny);
+};
+const rain = (f: SimFields) => f.rainAccum.reduce((a, x) => a + x, 0) / f.rainAccum.length;
+
+// Clouds and rain that drift in, and cloud that forms inside. Ten minutes: later on, storms of their own go their own ways.
+const damp = sounding.map((l) => ({ ...l, Td: l.T - 0.5 }));
+const cloudy = { bubbleStrength: 0, largeScale: frame(0, true) };
+cpu.rebuild(g, damp, cloudy);
+addLargeScaleFrame(frame(CHANGED, true));
+for (let t = 0; t < 600; t += DT) cpu.step(DT);
+gpu.rebuild(g, damp, cloudy);
+await gpu.whenShadersReady();
+addLargeScaleFrame(frame(CHANGED, true));
+for (let t = 0; t < 600; t += DT) await gpu.step(DT);
+await gpu.syncFields();
+const rim = (f: SimFields, a: "qr") => {
+  let sum = 0;
+  for (let k = 0; k < 12; k++) for (let j = 1; j < g.ny - 1; j++) sum += f[a][g.idx(0, j, k)];
+  return (1000 * sum) / (g.ny - 2);
+};
+if (!(rim(gpu.fields, "qr") > 0.01 && column(gpu.fields) > 0.2)) fail("no cloud or rain came in on the graphics card");
+say("rain at the west edge, g/kg summed", rim(cpu.fields, "qr"), rim(gpu.fields, "qr"), 0.15 * rim(cpu.fields, "qr"));
+say("cloud over the area, g/kg summed", column(cpu.fields), column(gpu.fields), 0.35 * column(cpu.fields) + 0.05);
+say("rain, mm", rain(cpu.fields), rain(gpu.fields), 0.35 * rain(cpu.fields) + 0.02);
 if (bad.length) fail(bad.join("; "));
 console.log("OK");

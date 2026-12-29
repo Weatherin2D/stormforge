@@ -9,6 +9,7 @@ import { sampleSurfaceWinds, SurfaceWindSample } from "./surfaceWinds";
 import { DrawnFront, getActiveSynoptic } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
+import { AreaRainWatch } from "./areaRain";
 import { addLargeScaleFrame, startLargeScale, stopLargeScale, type LargeScaleFrame } from "./largeScale";
 import { overGround } from "./groundWinds";
 import type { OverlayField } from "../render/fields";
@@ -149,6 +150,9 @@ function asLive(s: LiveSolver): {
 
 const tornadoes = new TornadoSystem();
 const rainWrap = new RainWrap();
+/** Rain for the synoptic model around the run, while there is one. */
+const areaRain = new AreaRainWatch();
+let inWorld = false;
 /** The field copy and storm time the tornadoes were last checked against. */
 let watchedSync = -1;
 let watchedTime = -Infinity;
@@ -161,6 +165,7 @@ const lyingAround = new GroundHail();
 
 function clearStormWatch(): void {
   tornadoes.clear(solver?.time ?? 0);
+  areaRain.clear();
   rainWrap.clear();
   watchedSync = -1;
   watchedTime = -Infinity;
@@ -556,6 +561,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       const hydro = data.hydrostatic ?? "auto";
       solver = await buildSolver(grid, data.sounding, data.opts, hydro);
       clearStormWatch();
+      inWorld = !!data.opts.largeScale;
       solver.setRadiation(data.radiation);
       solver.clockPaused = data.clockPaused;
       solver.hydrostatic = hydro;
@@ -671,6 +677,7 @@ async function handleMessage(msg: unknown): Promise<void> {
   }
   if (data.type === "largeScale") {
     // The solver picks the change up in its next step.
+    inWorld = !!data.frame;
     if (!data.frame) stopLargeScale(solver.time);
     else if (data.start) startLargeScale(data.frame, false);
     else addLargeScaleFrame(data.frame);
@@ -779,7 +786,8 @@ async function handleMessage(msg: unknown): Promise<void> {
     // Tornadoes need a recent copy too, whatever is on screen.
     const forLightning = !!syncable.syncFields && !lightningPaused && data.wantVolume;
     // A map read from the CPU copy must show this moment, not the last refresh.
-    const now = needFields && (inspect || !!live.getNestInfo() || (!!data.map && cpuMaps));
+    const rainDue = inWorld && areaRain.due(solver.time);
+    const now = rainDue || needFields && (inspect || !!live.getNestInfo() || (!!data.map && cpuMaps));
     // Both reads travel together, so the picture waits for the graphics card once.
     await Promise.all([syncable.syncDisplay?.(), maybeSyncFields(now)]);
     if (forLightning && lastFieldSyncMs !== lightningSync) publishLightningMap();
@@ -790,6 +798,10 @@ async function handleMessage(msg: unknown): Promise<void> {
     const shownFields = live.displayFields;
     const mapped = live.viewGrid;
     const mappedFields = live.viewFields;
+    const fell = rainDue ? areaRain.look(mapped, mappedFields, solver.time) : null;
+    if (fell) {
+      (self as unknown as { postMessage(m: unknown, t: Transferable[]): void }).postMessage({ type: "areaRain", ...fell }, [fell.rain.buffer]);
+    }
     let volume: Uint8Array | null = null;
     let air: AirPack | null = null;
     if (data.wantVolume) {

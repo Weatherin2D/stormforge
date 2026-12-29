@@ -9,7 +9,7 @@ import { areaFrame, soundingAt } from "../src/synoptic/area";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { Grid3D } from "../src/sim/Grid3D";
 import { edgeAir } from "../src/sim/boundarySoundings";
-import { addLargeScaleFrame, startLargeScale, stopLargeScale } from "../src/sim/largeScale";
+import { addLargeScaleFrame, FIELDS, startLargeScale, stopLargeScale } from "../src/sim/largeScale";
 import { defaultSounding } from "../src/sim/thermo";
 
 let bad = 0;
@@ -122,7 +122,78 @@ startLargeScale(areaFrame(m, area, grid.nz, grid.dz, cpu.time), false);
 cpu.step(60);
 check(Math.abs(edgeAir("west", 0.5, 10).theta - quiet) < 0.1, "switching on in the middle of a run does not jump");
 
-// 6. Without the model nothing of it is left behind.
+// 6. Clouds and rain drift in through the edge the wind blows from, and front air warms one side first.
+{
+  const damp = defaultSounding(12000, 41).map((l) => ({ ...l, Td: l.T - 0.4, u: 15, v: 0 }));
+  const make = (time: number, wet: number, warm: number) => {
+    const n = 5;
+    const data = new Float32Array(FIELDS * grid.nz * n * n);
+    for (let k = 0; k < grid.nz; k++) {
+      for (let c = 0; c < n * n; c++) {
+        data[(6 * grid.nz + k) * n * n + c] = k > 2 && k < 9 ? wet * 4e-4 : 0;
+        data[(7 * grid.nz + k) * n * n + c] = k < 7 ? wet * 2e-4 : 0;
+        data[k * n * n + c] = warm * (1 - (c % n) / (n - 1));
+      }
+    }
+    return { time, n, nz: grid.nz, data };
+  };
+  const water = (i: number) => {
+    let sum = 0;
+    for (let k = 0; k < 10; k++) for (let j = 0; j < grid.ny; j++) sum += cpu.fields.qc[grid.idx(i, j, k)] + cpu.fields.qi[grid.idx(i, j, k)];
+    return (1000 * sum) / grid.ny;
+  };
+  const fell = () => cpu.fields.rainAccum.reduce((a, x) => a + x, 0) / cpu.fields.rainAccum.length;
+  const dry = () => {
+    cpu.rebuild(grid, damp, { bubbleStrength: 0, largeScale: make(0, 0, 0) });
+    for (let t = 0; t < 1500; t += 30) cpu.step(30);
+    return { west: water(1), rain: fell() };
+  };
+  const without = dry();
+  cpu.rebuild(grid, damp, { bubbleStrength: 0, largeScale: make(0, 0, 0) });
+  addLargeScaleFrame(make(60, 1, 0));
+  cpu.step(300);
+  for (let t = 0; t < 1200; t += 30) cpu.step(30);
+  check(water(1) > without.west + 0.5, `clouds drift in: ${without.west.toFixed(2)} without, ${water(1).toFixed(2)} g/kg with them`);
+  check(fell() > without.rain + 0.005, `and rain falls out of them: ${without.rain.toFixed(3)} and ${fell().toFixed(3)} mm`);
+  cpu.rebuild(grid, damp, { bubbleStrength: 0, largeScale: make(0, 1, 0) });
+  check(water(12) > 1, "a run that starts under clouds has them at once");
+  cpu.rebuild(grid, damp.map((l) => ({ ...l, Td: l.T - 25 })), { bubbleStrength: 0, largeScale: make(0, 1, 0) });
+  check(water(12) === 0 && edgeAir("west", 0.5, 5).qc === 0, "no cloud comes into a sounding far too dry for it");
+  cpu.rebuild(grid, damp, { bubbleStrength: 0, largeScale: make(0, 0, 0) });
+  const was = cpu.fields.theta.slice();
+  addLargeScaleFrame(make(300, 0, 3));
+  cpu.step(300);
+  cpu.followLargeScale();
+  const rose = (i: number) => cpu.fields.theta[grid.idx(i, 12, 12)] - was[grid.idx(i, 12, 12)];
+  check(rose(2) > rose(21) + 1.5, `a front warms the west first: ${rose(2).toFixed(1)} and ${rose(21).toFixed(1)} K`);
+}
+
+// 7. Storms act back: rain of the simulation inside heats the air aloft, dries the low air, and shows on the map.
+{
+  const place = { lon: -95, lat: 40, xExtent: 600e3, yExtent: 600e3 };
+  const n = 12;
+  const snap = m.snapshot();
+  const after = (rain: number | null) => {
+    m.restore(snap);
+    m.stormInside(rain === null ? null : { ...place, n, rain: new Float32Array(n * n).fill(rain) });
+    m.runTo(m.time + 3600);
+    m.prepareColumns();
+    const c = m.column(place.lon, place.lat);
+    const far = m.column(80, 45);
+    return { aloft: c.theta[6], vapour: c.q[1], far: far.theta[6], rain: m.maps().rain[Math.floor((place.lon + 180) / m.dLon) + m.nx * Math.floor((place.lat - m.lat0) / m.dLat)] };
+  };
+  const none = after(0);
+  const storm = after(3);
+  const alone = after(null);
+  check(storm.aloft - none.aloft > 0.2 && storm.aloft - none.aloft < 6, `storms warm the air aloft by ${(storm.aloft - none.aloft).toFixed(1)} K in an hour`);
+  check(storm.vapour < none.vapour, "and take vapour from below");
+  check(storm.rain > none.rain + 0.5, `their rain is on the map: ${storm.rain.toFixed(1)} mm/h`);
+  check(Math.abs(storm.far - none.far) < 0.05, "nothing changes at once on the other side of the Earth");
+  check(m.healthy() && Number.isFinite(alone.aloft), "and the model stays sound");
+  m.stormInside(null);
+}
+
+// 8. Without the model nothing of it is left behind.
 cpu.rebuild(grid, defaultSounding(12000, 41), { bubbleStrength: 0 });
 const plain = edgeAir("west", 0.5, 10);
 cpu.step(60);

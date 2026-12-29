@@ -211,7 +211,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /**
  * Cells where air enters take the upstream air of that edge, as
  * sampleBoundaryInflow() does on the CPU. edgeUV holds the edge winds, then
- * potential temperature, then vapour, each in the same order.
+ * potential temperature, vapour, cloud water, rain, cloud ice and snow, each in
+ * the same order.
  */
 export const inflowAirWgsl = (params: string) => /* wgsl */ `
 ${params}
@@ -219,6 +220,11 @@ ${params}
 @group(1) @binding(1) var<storage, read> v: array<f32>;
 @group(1) @binding(2) var<storage, read_write> warm: array<vec4<f32>>;
 @group(1) @binding(3) var<storage, read> edgeUV: array<f32>;
+@group(1) @binding(4) var<storage, read_write> cold: array<vec4<f32>>;
+
+fn waterAt(at: i32, faces: i32) -> vec4<f32> {
+  return vec4<f32>(edgeUV[3 * faces + at], edgeUV[4 * faces + at], edgeUV[5 * faces + at], edgeUV[6 * faces + at]);
+}
 
 @compute @workgroup_size(16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -258,6 +264,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let airX = vec2<f32>(edgeUV[faces + atX], edgeUV[2 * faces + atX]);
     let airY = vec2<f32>(edgeUV[faces + atY], edgeUV[2 * faces + atY]);
     let air = (airX * select(0.0, 1.0, inX) + airY * select(0.0, 1.0, inY)) / hits;
+    let water = (waterAt(atX, faces) * select(0.0, 1.0, inX) + waterAt(atY, faces) * select(0.0, 1.0, inY)) / hits;
     var gust = vec2<f32>(0.0);
     if (swing > 0.0 && k < top && !corner) {
       let base = row + nx * ny * k;
@@ -267,7 +274,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       let lim = vec2<f32>(swing, swing * 0.002);
       gust = clamp(warm[base + step * (1 + (a - 1 + n / 2) % (n - 2))].xy - mean, -lim, lim);
     }
-    warm[i + nx * (j + ny * k)] = vec4<f32>(air.x + gust.x, max(0.0, air.y + gust.y), 0.0, 0.0);
+    warm[i + nx * (j + ny * k)] = vec4<f32>(air.x + gust.x, max(0.0, air.y + gust.y), water.x, water.y);
+    cold[i + nx * (j + ny * k)] = vec4<f32>(water.z, water.w, 0.0, 0.0);
   }
 }
 `;
