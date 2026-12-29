@@ -1,6 +1,7 @@
 /** The synoptic model on screen: its switch, the weather map, and the place of the storm simulation. */
 import { clampLat, worldObstacle, wrapLon } from "./area";
 import { MONTHS } from "./earth";
+import { ShapePanel } from "./ShapePanel";
 import { newSeed, type SavedWorld, type SynopticModel } from "./SynopticModel";
 import { legendCss, toPixel, toPlace, valueAt, WORLD_LAYERS, WorldPainter, type WorldLayer, type WorldView } from "./worldMap";
 
@@ -30,12 +31,14 @@ export class SynopticPanel {
   private size = { x: 64, y: 64 };
   private seed = newSeed();
   private hours = 0;
+  private calm = false;
   private month = 11;
   private wrapped = false;
   private readonly model: SynopticModel;
   private readonly live: boolean;
   private layer: WorldLayer = "rain";
   private arrows = false;
+  private readonly shaping: ShapePanel;
   private readonly painter = new WorldPainter();
   private view: WorldView = { lon: 150, lat: -42, zoom: 0 };
   private readonly canvas: HTMLCanvasElement;
@@ -69,6 +72,7 @@ export class SynopticPanel {
           </div>
           <button type="button" data-w="arrows" aria-pressed="false" title="Wind near the ground, or high up on the Upper air layer">Wind</button>
         </div>
+        <div class="world__work">
         <div class="world__map">
           <canvas data-w="map" tabindex="0" aria-label="Weather map of the world. Drag to move, scroll to zoom${opts.live ? "" : ", click to choose the place of the simulation"}."></canvas>
           <div class="world__wait" data-w="wait" hidden>
@@ -80,10 +84,13 @@ export class SynopticPanel {
             <div class="world__ticks" data-w="ticks"></div>
           </div>
         </div>
+        <div data-w="shape"></div>
+        </div>
         <div class="world__bar">
           ${opts.live ? "" : `
           <button type="button" data-w="play" title="Let the weather run until it looks right">Run the weather</button>
           <button type="button" data-w="new" title="Start again with other highs and lows">New weather</button>
+          <button type="button" data-w="calm" title="An empty sky without highs and lows, to fill with your own">Empty sky</button>
           <button type="button" data-w="find" title="Move your area to where storms are most likely right now">Find storm weather</button>
           <div class="seg" role="group" aria-label="Hemisphere">
             <button type="button" data-half="north">North</button>
@@ -94,6 +101,8 @@ export class SynopticPanel {
         <dl class="world__here" data-w="here"></dl>
       </div>`;
     this.canvas = this.get("map") as HTMLCanvasElement;
+    this.shaping = new ShapePanel({ model: this.model, live: this.live, place: () => this.place, redraw: () => this.ask() });
+    this.get("shape").append(this.shaping.root);
     (this.get("on") as HTMLInputElement).addEventListener("change", (e) => {
       const on = (e.target as HTMLInputElement).checked;
       // In a running simulation the app switches, since the air has to follow.
@@ -102,12 +111,13 @@ export class SynopticPanel {
     });
     this.root.addEventListener("click", (e) => {
       const btn = (e.target as HTMLElement).closest("button") as HTMLButtonElement | null;
-      if (!btn) return;
+      if (!btn || this.shaping.root.contains(btn)) return;
       if (btn.dataset.layer) this.layer = btn.dataset.layer as WorldLayer;
       else if (btn.dataset.half) this.setHalf(btn.dataset.half === "south");
       else if (btn.dataset.w === "arrows") this.arrows = !this.arrows;
       else if (btn.dataset.w === "play") this.model.play(!this.model.playing);
-      else if (btn.dataset.w === "new") this.renew();
+      else if (btn.dataset.w === "new") this.renew(false);
+      else if (btn.dataset.w === "calm") this.renew(true);
       else if (btn.dataset.w === "find") this.findStorms();
       else if (btn.dataset.w === "centre") this.centre();
       this.refresh();
@@ -189,17 +199,21 @@ export class SynopticPanel {
   save(): SavedWorld {
     const hours = this.mine() && this.model.ready ? this.model.hours : this.hours;
     // Rounded down, so that the same step reaches it again.
-    return { on: this.on, seed: this.seed, hours: Math.floor(hours * 1e4) / 1e4, ...this.place };
+    return {
+      on: this.on, seed: this.seed, hours: Math.floor(hours * 1e4) / 1e4, ...this.place,
+      calm: this.calm, script: this.mine() ? this.model.savedScript() : [],
+    };
   }
 
   /** Show a saved world, or one that a run has started already. */
   restore(w: SavedWorld, month: number): void {
     this.seed = w.seed;
     this.hours = w.hours;
+    this.calm = w.calm === true;
     this.month = month;
     this.place = { lon: w.lon, lat: w.lat };
     this.centre();
-    if (w.on && !this.live) this.model.begin({ seed: w.seed, south: w.lat < 0, month, hours: w.hours });
+    if (w.on && !this.live) this.model.begin({ seed: w.seed, south: w.lat < 0, month, hours: w.hours, calm: this.calm, script: w.script ?? [] });
     this.setOn(w.on);
   }
 
@@ -221,14 +235,15 @@ export class SynopticPanel {
   }
 
   private mine(): boolean {
-    return this.model.has({ seed: this.seed, south: this.place.lat < 0, month: this.month });
+    return this.model.has({ seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm });
   }
 
   private start(): void {
-    if (!this.mine()) this.model.begin({ seed: this.seed, south: this.place.lat < 0, month: this.month, hours: this.hours });
+    if (!this.mine()) this.model.begin({ seed: this.seed, south: this.place.lat < 0, month: this.month, hours: this.hours, calm: this.calm, script: [] });
   }
 
-  private renew(): void {
+  private renew(calm: boolean): void {
+    this.calm = calm;
     this.seed = newSeed();
     this.hours = 0;
     this.start();
@@ -279,13 +294,21 @@ export class SynopticPanel {
   private bindMap(): void {
     const { canvas } = this;
     let held: { x: number; y: number; lon: number; lat: number; moved: boolean } | null = null;
+    const spot = (e: PointerEvent): [number, number, number, number] => {
+      const box = canvas.getBoundingClientRect();
+      return [e.clientX - box.left, e.clientY - box.top, box.width, box.height];
+    };
     canvas.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
+      if (!this.locked && this.shaping.down(...spot(e), this.view)) {
+        canvas.setPointerCapture(e.pointerId);
+        return;
+      }
       held = { x: e.clientX, y: e.clientY, lon: this.view.lon, lat: this.view.lat, moved: false };
       canvas.setPointerCapture(e.pointerId);
     });
     canvas.addEventListener("pointermove", (e) => {
-      if (!held) return;
+      if (!held) return this.shaping.move(...spot(e), this.view);
       const dx = e.clientX - held.x;
       const dy = e.clientY - held.y;
       if (!held.moved && Math.hypot(dx, dy) < 5) return;
@@ -294,8 +317,12 @@ export class SynopticPanel {
       this.view.lat = held.lat + dy / this.view.zoom;
       this.ask();
     });
-    canvas.addEventListener("pointercancel", () => (held = null));
+    canvas.addEventListener("pointercancel", () => {
+      this.shaping.up();
+      held = null;
+    });
     canvas.addEventListener("pointerup", (e) => {
+      if (this.shaping.up()) return;
       const click = held && !held.moved;
       held = null;
       if (!click || this.live) return;
@@ -317,6 +344,10 @@ export class SynopticPanel {
       this.ask();
     }, { passive: false });
     canvas.addEventListener("keydown", (e) => {
+      if (!this.locked && this.shaping.key(e)) {
+        e.preventDefault();
+        return;
+      }
       const step = e.shiftKey ? 5 : 1;
       const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[e.key];
       if (!move || this.live) return;
@@ -352,7 +383,7 @@ export class SynopticPanel {
       const info = WORLD_LAYERS.find((l) => l.id === this.layer)!;
       this.painter.draw(this.canvas, this.view, this.model.map, info, this.arrows, {
         ...this.place, xKm: this.size.x, yKm: this.size.y,
-      });
+      }, (ctx, w, h) => this.shaping.draw(ctx, w, h, this.view));
     });
   }
 
@@ -395,9 +426,12 @@ export class SynopticPanel {
       info.ticks.map((t) => `<span style="left:${(((t - lo) / (hi - lo)) * 100).toFixed(1)}%">${t < 1 && t > 0 ? "0" : t}</span>`).join("") +
       `<em>${info.unit}</em>`;
     this.describe();
+    this.shaping.refresh();
+    this.shaping.root.toggleAttribute("inert", this.locked);
+    this.canvas.style.cursor = this.shaping.active ? "copy" : "";
     this.ask();
     if (!this.on || !model.ready || model.playing || !this.mine()) return;
-    const airAt = `${this.seed} ${this.month} ${model.hours} ${this.place.lon} ${this.place.lat}`;
+    const airAt = `${this.seed} ${this.month} ${this.calm} ${model.hours} ${model.shaped} ${this.place.lon} ${this.place.lat}`;
     if (airAt === this.airAt) return;
     this.airAt = airAt;
     this.opts.onAir?.();

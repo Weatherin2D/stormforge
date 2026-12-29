@@ -30,6 +30,7 @@
     "smoke-density-current": "tsx scripts/smoke-density-current.ts",
     "smoke-synoptic-low": "tsx scripts/smoke-synoptic-low.ts",
     "smoke-synoptic-model": "tsx scripts/smoke-synoptic-model.ts",
+    "smoke-synoptic-shaping": "tsx scripts/smoke-synoptic-shaping.ts",
     "smoke-wind-direction": "tsx scripts/smoke-wind-direction.ts",
     "smoke-lightning": "tsx scripts/smoke-lightning.ts",
     "smoke-day-length": "tsx scripts/smoke-day-length.ts",

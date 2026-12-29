@@ -14,6 +14,7 @@
  */
 import { CP, G, LV, RD, exnerFromP, esatFast } from "../sim/thermo";
 import { landShare, landTempK, seaTempK } from "./earth";
+import { neutral, partsOf, TUNING, type Part, type Piece, type Shape, type Tuning } from "./shaping";
 
 const R_EARTH = 6.371e6;
 const OMEGA = 7.2921e-5;
@@ -26,6 +27,15 @@ export const NZ = EDGES.length - 1;
 const F_FLOOR = 4.5e-5;
 /** Steps of the flow between two updates of heating, rain and mixing. */
 const PHYS_EVERY = 3;
+/** Weather time between two rounds of what is made by hand, and in which a piece comes close to its strength, s. */
+const SHAPE_EVERY = 900;
+const SHAPE_PULL = 3600;
+/** While a storm runs, sliders for the whole map go from one end to the other in this time, s. */
+const TUNE_TIME = 8 * 3600;
+/** Latitude around which the contrast between tropics and pole is stretched, degrees. */
+const TURN_LAT = 42;
+/** Strongest wind that shaping may leave, m/s. */
+const MOST_WIND = 105;
 
 /** Lowest and highest latitude of the channel, degrees from the equator. */
 export const CHANNEL_LAT = [12, 72] as const;
@@ -37,6 +47,16 @@ export interface ChannelOptions {
   /** 1–12. */
   month: number;
   seed: number;
+  /** Start without highs and lows, for weather that is made by hand. */
+  calm?: boolean;
+}
+
+/** A hand-made piece that the model still builds up or keeps going. */
+interface Held {
+  piece: Piece;
+  born: number;
+  /** Strength of each part that the weather had there already. */
+  before: number[];
 }
 
 /** The air over one place. All arrays run upward, one value per layer. */
@@ -85,6 +105,13 @@ export interface ModelSnapshot {
   v: Float32Array;
   rainRate: Float32Array;
   time: number;
+  uClim: Float64Array;
+  tuning: Tuning;
+  aim: Tuning;
+  held: Held[];
+  used: number[];
+  steps: number;
+  shapedAt: number;
 }
 
 /** Exner function by pressure, read from a fine table: it is needed at every layer edge. */
@@ -119,6 +146,18 @@ for (let k = 0; k < NZ; k++) {
 function qSat(T: number, p: number): number {
   const e = Math.min(esatFast(T), 0.3 * p);
   return (0.622 * e) / (p - e);
+}
+
+const limit = (x: number) => Math.min(MOST_WIND, Math.max(-MOST_WIND, x));
+const step01 = (x: number) => 1 / (1 + Math.exp(-x));
+const copyHeld = (h: Held[]): Held[] =>
+  h.map((x) => ({ born: x.born, before: [...x.before], piece: { ...x.piece, v: { ...x.piece.v } } }));
+
+/** Height of each layer in the standard atmosphere, m. */
+const zStd = Array.from(sig, (s) => 44331 * (1 - ((PT + s * (101325 - PT)) / 101325) ** 0.19026));
+/** A profile at the layers of the model, with nothing left in the topmost. */
+function levels(f: Part["heat"]): number[] {
+  return zStd.map((z, k) => (k === NZ - 1 ? 0 : f(z)));
 }
 
 export class ChannelModel {
@@ -186,6 +225,15 @@ export class ChannelModel {
   private thClim: Float64Array;
   private uClim: Float64Array;
   private steps = 0;
+  /** Ground and climate without any tuning. */
+  private tsBase: Float32Array;
+  private thBase: Float64Array;
+  private tuning = neutral();
+  private aim = neutral();
+  private held: Held[] = [];
+  /** Pieces that are part of the weather already. */
+  private used = new Set<number>();
+  private shapedAt = 0;
 
   constructor(o: ChannelOptions) {
     const { nx, ny } = o;
@@ -240,7 +288,9 @@ export class ChannelModel {
 
     this.land = landShare(nx, ny, this.lat0, this.dLat);
     this.setGround();
-    this.setAir();
+    this.tsBase = this.ts.slice();
+    this.setAir(o.calm === true);
+    this.thBase = this.thClim.slice();
   }
 
   /** Sea and land temperature. Land close to the sea is milder than land far inland. */
@@ -270,7 +320,7 @@ export class ChannelModel {
   }
 
   /** Air at rest with its climate, wind in balance, and a first set of weak highs and lows. */
-  private setAir(): void {
+  private setAir(calm: boolean): void {
     const { nx, ny } = this;
     const n = nx * ny;
     const rnd = randomFrom(this.seed);
@@ -301,6 +351,7 @@ export class ChannelModel {
     for (let k = 0; k < NZ; k++) for (let j = 0; j < ny; j++) this.uClim[j + k * ny] = this.u[nx * (j + ny * k)];
 
     // Highs and lows of a developed sky, with cold and warm air beside them.
+    if (calm) return;
     const waves = Math.round(26 * (0.8 + 0.4 * rnd()));
     for (let w = 0; w < waves; w++) {
       const lon = rnd() * 360;
@@ -329,12 +380,14 @@ export class ChannelModel {
 
   /** Set the wind that balances the present pressure and temperature. */
   private balance(): void {
+    this.prepareColumns();
+    this.balancedWind(this.u, this.v);
+  }
+
+  /** The wind that balances the pressure force in dU and dV. */
+  private balancedWind(u: Float32Array, v: Float32Array): void {
     const { nx, ny } = this;
     const n = nx * ny;
-    this.pressure();
-    this.dU.fill(0);
-    this.dV.fill(0);
-    this.pressureForce();
     for (let k = 0; k < NZ; k++) {
       for (let j = 0; j < ny; j++) {
         const fc = this.floorF(this.fC[j]);
@@ -348,17 +401,17 @@ export class ChannelModel {
           const lo = Math.max(1, j) * nx + vb;
           const hi = Math.min(ny - 1, j + 1) * nx + vb;
           const fy = 0.25 * (this.dV[lo + e] + this.dV[lo + w] + this.dV[hi + e] + this.dV[hi + w]);
-          this.u[id] = fy / fc;
+          u[id] = fy / fc;
           if (j === 0) {
-            this.v[i + vb] = 0;
+            v[i + vb] = 0;
             continue;
           }
           const r1 = this.xp1[i];
           const fx = 0.25 * (this.dU[id] + this.dU[id - nx] + this.dU[r1 + nx * j + n * k] + this.dU[r1 + nx * (j - 1) + n * k]);
-          this.v[i + nx * j + vb] = -fx / ff;
+          v[i + nx * j + vb] = -fx / ff;
         }
       }
-      for (let i = 0; i < nx; i++) this.v[i + nx * ny + k * nx * (ny + 1)] = 0;
+      for (let i = 0; i < nx; i++) v[i + nx * ny + k * nx * (ny + 1)] = 0;
     }
   }
 
@@ -640,9 +693,14 @@ export class ChannelModel {
     const [a, b, c] = this.known === 3 ? [23 / 12, -16 / 12, 5 / 12] : this.known === 2 ? [1.5, -0.5, 0] : [1, 0, 0];
     this.push(u, dU, this.gU, a, b, c);
     this.push(v, dV, this.gV, a, b, c);
+    // Weather made by hand can ask for more wind than the step allows. Weather of its own never does.
+    if (this.used.size) for (const w of [u, v]) for (let i = 0; i < w.length; i++) if (w[i] > MOST_WIND || w[i] < -MOST_WIND) w[i] = limit(w[i]);
     this.calmDivergence();
     this.time += dt;
-    if (++this.steps % PHYS_EVERY === 0) this.physics(dt * PHYS_EVERY);
+    if (++this.steps % PHYS_EVERY === 0) {
+      this.physics(dt * PHYS_EVERY);
+      if (this.time - this.shapedAt >= SHAPE_EVERY) this.keepShape();
+    }
   }
 
   private push(w: Float32Array, force: Float32Array, g: Float32Array[], a: number, b: number, c: number): void {
@@ -693,6 +751,11 @@ export class ChannelModel {
     /** Drag at each column, used for the wind afterwards. */
     const drag = this.phi;
     const keep = Math.exp(-dt / (2 * 3600));
+    const { tuning } = this;
+    const damp = tuning.moist / 100;
+    const rough = tuning.friction / 100;
+    /** Pull of the humidity toward a drier or moister climate. */
+    const wetter = (Math.abs(damp - 1) * dt) / (2 * 86400);
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const c = i + j * nx;
@@ -716,8 +779,8 @@ export class ChannelModel {
         const f = ex / (1 + ex);
         T[0] += f * (thG - T[0]);
         const qG = qSat(ts[c], ps);
-        if (qG * 0.98 > Q[0]) Q[0] += wet[c] * f * (0.98 * qG - Q[0]);
-        drag[c] = 1 / (1 + (rho * (speed + 1) * (0.0013 + 0.0032 * land[c]) * dt) / dm[0]);
+        if (qG * 0.98 > Q[0]) Q[0] += Math.min(1, wet[c] * damp) * f * (0.98 * qG - Q[0]);
+        drag[c] = 1 / (1 + (rough * rho * (speed + 1) * (0.0013 + 0.0032 * land[c]) * dt) / dm[0]);
         // Turbulence near the ground, and overturning wherever warm air lies under cold.
         for (let pass = 0; pass < 2; pass++) {
           for (let k = 0; k < NZ - 1; k++) {
@@ -752,6 +815,11 @@ export class ChannelModel {
         for (let k = 0; k < NZ; k++) {
           const tau = (sig[k] > 0.75 ? 25 : 16) * 86400;
           th[c + k * n] = T[k] + (dt / tau) * (this.thClim[j + k * ny] - T[k]);
+          if (wetter > 0) {
+            const rh = Math.min(0.92, 0.78 * damp * Math.max(0.08, (sig[k] - 0.15) / 0.85));
+            const aim = rh * qSat(T[k] * E[k], P[k]);
+            if (aim > Q[k] === damp > 1) Q[k] += wetter * (aim - Q[k]);
+          }
           q[c + k * n] = Q[k];
         }
       }
@@ -806,7 +874,7 @@ export class ChannelModel {
     const from = T[1] * (1 + 0.61 * Q[1]) > T[0] * (1 + 0.61 * Q[0]) + 1 ? 1 : 0;
     const cape = this.lift(T, Q, P, E, from);
     if (cape.j < 150 || cape.cin > 60) return 0;
-    const share = 1 - Math.exp(-dt / (3 * 3600));
+    const share = 1 - Math.exp((-dt * this.tuning.convection) / 100 / (3 * 3600));
     let dq = 0;
     let dh = 0;
     let mass = 0;
@@ -887,14 +955,358 @@ export class ChannelModel {
 
   /** A copy to come back to with `restore`. */
   snapshot(): ModelSnapshot {
-    const { mu, th, q, u, v, rainRate, time } = this;
-    return { mu: mu.slice(), th: th.slice(), q: q.slice(), u: u.slice(), v: v.slice(), rainRate: rainRate.slice(), time };
+    const { mu, th, q, u, v, rainRate, time, uClim, steps, shapedAt } = this;
+    return {
+      mu: mu.slice(), th: th.slice(), q: q.slice(), u: u.slice(), v: v.slice(), rainRate: rainRate.slice(), time,
+      uClim: uClim.slice(), tuning: { ...this.tuning }, aim: { ...this.aim }, held: copyHeld(this.held), used: [...this.used], steps, shapedAt,
+    };
   }
 
   restore(s: ModelSnapshot): void {
     for (const key of ["mu", "th", "q", "u", "v", "rainRate"] as const) this[key].set(s[key]);
+    this.uClim.set(s.uClim);
     this.time = s.time;
+    this.steps = s.steps;
+    this.shapedAt = s.shapedAt;
+    this.held = copyHeld(s.held);
+    this.used = new Set(s.used);
+    this.aim = { ...s.aim };
+    this.setClimate(s.tuning);
     this.known = 0;
+    // Zero times a number that has run away is not zero.
+    for (const g of [...this.gU, ...this.gV]) g.fill(0);
+  }
+
+  /** Hand-made pieces the model is still working on, where they are now. */
+  working(): Piece[] {
+    return copyHeld(this.held).map((h) => h.piece);
+  }
+
+  /** Where the sliders of the whole map are, or are going. */
+  aims(): Tuning {
+    return { ...this.aim };
+  }
+
+  busyShaping(): boolean {
+    return this.held.length > 0;
+  }
+
+  /**
+   * Weather made by hand. `pieces` is the whole list: new ones are added, known ones that
+   * are still kept going take their new values, and those left out are let go.
+   * `gently`: a storm is running inside, so nothing may jump.
+   */
+  shape(to: Shape, gently: boolean): void {
+    this.aim = { ...to.tuning };
+    if (!gently) this.tuneTo(this.aim);
+    const known = new Map(this.held.map((h) => [h.piece.id, h]));
+    this.held = [];
+    for (const given of to.pieces) {
+      const piece: Piece = { ...given, v: { ...given.v } };
+      const old = known.get(piece.id);
+      if (old) {
+        this.held.push({ ...old, piece });
+        continue;
+      }
+      if (this.used.has(piece.id)) continue;
+      this.used.add(piece.id);
+      const grow = gently ? Math.max(0.5, piece.v.grow) : piece.v.grow;
+      piece.v.grow = grow;
+      const before = this.strengths(piece);
+      if (grow === 0) this.imprint(piece, partsOf(piece).parts.map(() => 1));
+      if (grow > 0 || piece.v.keep > 0) this.held.push({ piece, born: this.time, before });
+    }
+    this.known = 0;
+  }
+
+  /** Once in a while: the sliders of the whole map, and the pieces that are kept going. */
+  private keepShape(): void {
+    const dt = this.time - this.shapedAt;
+    this.shapedAt = this.time;
+    const { tuning, aim } = this;
+    if (TUNING.some((t) => tuning[t.key] !== aim[t.key])) {
+      const next = { ...tuning };
+      for (const { key, min, max } of TUNING) {
+        const most = ((max - min) * dt) / TUNE_TIME;
+        next[key] += Math.min(most, Math.max(-most, aim[key] - tuning[key]));
+      }
+      this.tuneTo(next);
+    }
+    if (this.tuning.storminess !== 100) this.stir(dt);
+    for (const h of this.held) {
+      const { piece } = h;
+      const age = (this.time - h.born) / 3600;
+      const full = piece.v.grow > 0 ? Math.min(1, age / piece.v.grow) : 1;
+      if (piece.moves) this.drift(piece, dt);
+      const now = this.strengths(piece);
+      const scales = now.map((x, i) => Math.min(1, Math.max(0, full + h.before[i] - x)) * Math.min(1, dt / SHAPE_PULL));
+      if (scales.some((x) => x > 0.002)) this.imprint(piece, scales);
+    }
+    this.held = this.held.filter((h) => this.time - h.born < (h.piece.v.grow + h.piece.v.keep) * 3600);
+  }
+
+  /** Move a piece with the wind of the middle air around it. */
+  private drift(p: Piece, dt: number): void {
+    const { nx } = this;
+    const n = nx * this.ny;
+    let u = 0;
+    let v = 0;
+    let weight = 0;
+    this.around(p, (c, x, y, r) => {
+      const w = Math.exp(-(x * x + y * y) / (r * r));
+      for (const k of [2, 4, 6]) {
+        u += w * this.u[c + k * n];
+        v += w * this.v[c + k * nx * (this.ny + 1)];
+        weight += w;
+      }
+    });
+    if (!weight) return;
+    const perDeg = 111_195;
+    p.lon = ((((p.lon + ((u / weight) * dt) / (perDeg * Math.cos((p.lat * Math.PI) / 180)) + 180) % 360) + 360) % 360) - 180;
+    const lat = Math.min(CHANNEL_LAT[1] - 4, Math.max(CHANNEL_LAT[0] + 3, Math.abs(p.lat + ((v / weight) * dt) / perDeg)));
+    p.lat = this.south ? -lat : lat;
+  }
+
+  /** Visit the cells a piece touches, with their place seen from it: x along its direction, y to the left, m. */
+  private around(p: Piece, visit: (c: number, x: number, y: number, radius: number) => void): void {
+    const { nx, ny, dx } = this;
+    const { radius } = partsOf(p);
+    const far = 2.4 * radius;
+    const a = ((90 - p.dir) * Math.PI) / 180;
+    const cos = Math.cos(a);
+    const sin = Math.sin(a);
+    for (let j = 0; j < ny; j++) {
+      const north = ((this.lat0 + (j + 0.5) * this.dLat - p.lat) * this.dy) / this.dLat;
+      if (Math.abs(north) > far) continue;
+      for (let i = 0; i < nx; i++) {
+        const deg = ((((-180 + (i + 0.5) * this.dLon - p.lon + 180) % 360) + 360) % 360) - 180;
+        const east = (deg / this.dLon) * dx[j];
+        if (Math.abs(east) > far) continue;
+        visit(i + j * nx, east * cos + north * sin, north * cos - east * sin, radius);
+      }
+    }
+  }
+
+  /** How strongly the weather shows each part of a piece now: 1 is as much as the piece asks for. */
+  private strengths(p: Piece): number[] {
+    const n = this.nx * this.ny;
+    const { parts } = partsOf(p);
+    this.pressure();
+    return parts.map((part) => {
+      const heat = levels(part.heat);
+      const humid = levels(part.humid);
+      const size = heat.reduce((sum, x, k) => sum + x * x * dSig[k], 0);
+      const wet = humid.reduce((sum, x, k) => sum + x * x * dSig[k], 0);
+      let count = 0;
+      let g1 = 0;
+      let g2 = 0;
+      let f1 = 0;
+      let gf = 0;
+      this.around(p, (c, x, y) => {
+        const g = part.at(x, y);
+        let f = 0;
+        // Pressure tells most. Without it the heat does, and then the vapour.
+        if (part.pa) f = this.mu[c] / part.pa;
+        else if (size > 0) {
+          for (let k = 0; k < NZ; k++) if (heat[k]) f += (dSig[k] * heat[k] * this.th[c + k * n] * this.pi[c + k * n]) / size;
+        } else if (wet > 0) {
+          for (let k = 0; k < NZ; k++) {
+            if (!humid[k]) continue;
+            const id = c + k * n;
+            f += (dSig[k] * humid[k] * this.q[id]) / qSat(this.th[id] * this.pi[id], PT + sig[k] * this.mu[c]) / wet;
+          }
+        }
+        count++;
+        g1 += g;
+        g2 += g * g;
+        f1 += f;
+        gf += g * f;
+      });
+      const spread = g2 - (g1 * g1) / Math.max(1, count);
+      return spread > 1e-6 ? (gf - (g1 * f1) / count) / spread : 0;
+    });
+  }
+
+  /** Change the air with `change`, keep its relative humidity, and give the wind what balances the change. */
+  private alter(change: () => void, bend?: (c: number, speed: number, f: number) => number): Float32Array {
+    const { nx, ny } = this;
+    const n = nx * ny;
+    const nxv = nx * (ny + 1);
+    this.prepareColumns();
+    const wasU = this.dU.slice();
+    const wasV = this.dV.slice();
+    let before = 0;
+    let after = 0;
+    let area = 0;
+    for (let c = 0; c < n; c++) before += this.mu[c] * this.cosC[(c / nx) | 0];
+    change();
+    // Air taken from one place goes to all others, so the mass stays.
+    for (let c = 0; c < n; c++) {
+      after += this.mu[c] * this.cosC[(c / nx) | 0];
+      area += this.cosC[(c / nx) | 0];
+    }
+    const back = (before - after) / area;
+    for (let c = 0; c < n; c++) this.mu[c] = Math.min(108000, Math.max(84000, this.mu[c] + back));
+    for (let i = 0; i < this.q.length; i++) if (!(this.q[i] > 0)) this.q[i] = 0;
+    this.prepareColumns();
+    for (let i = 0; i < wasU.length; i++) this.dU[i] -= wasU[i];
+    for (let i = 0; i < wasV.length; i++) this.dV[i] -= wasV[i];
+    const du = new Float32Array(this.u.length);
+    const dv = new Float32Array(this.v.length);
+    this.balancedWind(du, dv);
+    for (let k = 0; k < NZ; k++) {
+      for (let c = 0; c < n; c++) {
+        const a = c + k * n;
+        const b = c + k * nxv;
+        let share = 1;
+        const speed = Math.hypot(du[a], dv[b]);
+        if (bend && speed > 1) share = bend(c, speed, Math.abs(this.floorF(this.fC[(c / nx) | 0])));
+        this.u[a] = limit(this.u[a] + du[a] * share);
+        if (c >= nx) this.v[b] = limit(this.v[b] + dv[b] * share);
+      }
+    }
+    this.known = 0;
+    return du;
+  }
+
+  /** Warm one bit of air. Its relative humidity stays, and then changes by `humid`. */
+  private warm(c: number, k: number, kelvin: number, humid: number): void {
+    const id = c + k * this.nx * this.ny;
+    const p = PT + sig[k] * this.mu[c];
+    const e = exner(p);
+    const t = this.th[id] * e;
+    const old = qSat(t, p);
+    // Nothing warmer than the hottest desert air, nor colder than the air over Antarctica.
+    kelvin = Math.min(Math.max(0, 318 * Math.pow(p / 1e5, 0.19) - t), Math.max(Math.min(0, 185 - t), kelvin));
+    const now = qSat(t + kelvin, p);
+    this.th[id] += kelvin / e;
+    const rh = this.q[id] / old;
+    this.q[id] = Math.min(Math.max(0.026, this.q[id]), now * Math.max(0.01, Math.min(Math.max(rh, 0.93), rh + humid)));
+  }
+
+  /** Put a piece into the weather, each part times its scale. */
+  private imprint(p: Piece, scales: number[]): void {
+    const { parts, spin } = partsOf(p);
+    const profile = parts.map((x) => ({ heat: levels(x.heat), humid: levels(x.humid) }));
+    const reach = new Map<number, number>();
+    this.alter(
+      () => {
+        this.around(p, (c, x, y) => {
+          if (spin) reach.set(c, Math.hypot(x, y));
+          // Nothing piles up against the walls of the model.
+          const row = (c / this.nx) | 0;
+          const free = Math.min(1, ((Math.min(row, this.ny - 1 - row) + 0.5) * this.dLat) / 8);
+          let pa = 0;
+          for (let m = 0; m < parts.length; m++) pa += free * scales[m] * parts[m].pa * parts[m].at(x, y);
+          this.mu[c] += pa;
+          for (let k = 0; k < NZ; k++) {
+            let kelvin = 0;
+            let humid = 0;
+            for (let m = 0; m < parts.length; m++) {
+              if (!scales[m]) continue;
+              const g = free * scales[m] * parts[m].at(x, y);
+              kelvin += g * profile[m].heat[k];
+              humid += g * profile[m].humid[k];
+            }
+            if (Math.abs(kelvin) > 1e-4 || Math.abs(humid) > 1e-5) this.warm(c, k, kelvin, humid);
+          }
+        });
+      },
+      // Air in a tight curve needs less wind around a low, and more around a high.
+      spin
+        ? (c, speed, f) => {
+            const r = Math.max(60e3, reach.get(c) ?? Infinity);
+            const x = (4 * spin * speed) / (f * r);
+            return Math.min(1.6, 2 / (1 + Math.sqrt(Math.max(0.05, 1 + x))));
+          }
+        : undefined,
+    );
+  }
+
+  /** Climate of the ground and of the air for these sliders. */
+  private setClimate(t: Tuning): void {
+    const { nx, ny } = this;
+    this.tuning = { ...t };
+    const pole = this.south ? -1 : 1;
+    const row = (a: Float64Array, k: number, y: number) => {
+      const yy = Math.min(ny - 1, Math.max(0, y));
+      const j = Math.min(ny - 2, Math.floor(yy));
+      return a[j + k * ny] + (a[j + 1 + k * ny] - a[j + k * ny]) * (yy - j);
+    };
+    const means = new Float64Array(ny);
+    for (let c = 0; c < nx * ny; c++) means[(c / nx) | 0] += this.tsBase[c] / nx;
+    const turn = (pole * TURN_LAT - this.lat0) / this.dLat - 0.5;
+    const shift = (pole * t.track) / this.dLat;
+    const tuned = (a: Float64Array, k: number, j: number) => row(a, k, turn) + (t.contrast / 100) * (row(a, k, j - shift) - row(a, k, turn));
+    for (let k = 0; k < NZ; k++) {
+      const p = PT + sig[k] * (101300 - PT);
+      const aloft = step01((62000 - p) / 12000);
+      for (let j = 0; j < ny; j++) this.thClim[j + k * ny] = tuned(this.thBase, k, j) + (t.temp + t.upper * aloft) / exner(p);
+    }
+    for (let c = 0; c < nx * ny; c++) {
+      const j = (c / nx) | 0;
+      this.ts[c] = this.tsBase[c] + tuned(means, 0, j) - means[j] + t.temp + t.land * this.land[c] + t.sea * (1 - this.land[c]);
+    }
+  }
+
+  /** Bring climate and air from the sliders as they were to these. */
+  private tuneTo(t: Tuning): void {
+    const { nx, ny } = this;
+    const n = nx * ny;
+    const old = this.tuning;
+    if (TUNING.every(({ key }) => old[key] === t[key])) return;
+    const was = this.thClim.slice();
+    this.setClimate(t);
+    const humid = (0.5 * (t.moist - old.moist)) / 100;
+    const du = this.alter(() => {
+      for (let k = 0; k < NZ; k++) {
+        const ex = exner(PT + sig[k] * (101300 - PT));
+        for (let c = 0; c < n; c++) {
+          const j = (c / nx) | 0;
+          const kelvin = (this.thClim[j + k * ny] - was[j + k * ny]) * ex;
+          const rh = humid * Math.max(0.08, (sig[k] - 0.15) / 0.85);
+          if (kelvin || rh) this.warm(c, k, kelvin, rh);
+        }
+      }
+    });
+    for (let i = 0; i < du.length; i++) this.uClim[((i / nx) | 0) % ny + ((i / n) | 0) * ny] += du[i] / nx;
+    if (t.storminess !== old.storminess) this.scaleWaves(Math.min(6, Math.max(15, t.storminess) / Math.max(15, old.storminess)));
+  }
+
+  /** Let highs and lows fade, or grow while they are not extreme yet. */
+  private stir(dt: number): void {
+    const more = this.tuning.storminess / 100 - 1;
+    if (more > 0) {
+      let sum = 0;
+      let mean = 0;
+      for (const m of this.mu) mean += m / this.mu.length;
+      for (const m of this.mu) sum += (m - mean) ** 2 / this.mu.length;
+      if (sum > 1500 ** 2) return;
+    }
+    this.scaleWaves(1 + (more * dt) / ((more < 0 ? 2 : 6) * 86400));
+  }
+
+  /** Everything that differs from the mean of its circle of latitude, times `s`. */
+  private scaleWaves(s: number): void {
+    const { nx, ny } = this;
+    for (const a of [this.mu, this.th, this.q, this.u, this.v]) {
+      for (let r = 0; r < a.length; r += nx) {
+        let mean = 0;
+        for (let i = r; i < r + nx; i++) mean += a[i] / nx;
+        for (let i = r; i < r + nx; i++) a[i] = mean + (a[i] - mean) * s;
+      }
+    }
+    for (let c = 0; c < nx * ny; c++) this.mu[c] = Math.min(108000, Math.max(84000, this.mu[c]));
+    for (let i = 0; i < this.u.length; i++) this.u[i] = limit(this.u[i]);
+    for (let i = 0; i < this.v.length; i++) this.v[i] = limit(this.v[i]);
+    for (let i = 0; i < this.q.length; i++) if (this.q[i] < 0) this.q[i] = 0;
+    this.known = 0;
+  }
+
+  /** Let go of everything that is still being worked on. */
+  letGo(): void {
+    this.held = [];
+    this.aim = { ...this.tuning };
   }
 
   /** Continue the weather of a coarser model on this grid. */

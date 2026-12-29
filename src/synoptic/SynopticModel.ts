@@ -2,6 +2,7 @@
 import type { LargeScaleFrame } from "../sim/largeScale";
 import type { SoundingLevel } from "../sim/thermo";
 import { clampLat, wrapLon, type Area } from "./area";
+import { isNeutral, neutral, readEvents, type Piece, type ShapeEvent, type Tuning } from "./shaping";
 import type { FromModel, MapState, ToModel, WorldSetup } from "./synoptic.worker";
 
 export type { MapState, WorldSetup };
@@ -16,6 +17,10 @@ export interface SavedWorld {
   lat: number;
   /** The run starts with the air of the model at that place, not with the sounding that was drawn. */
   air?: boolean;
+  /** Started under a sky without highs and lows. */
+  calm?: boolean;
+  /** What was made by hand, in order. */
+  script?: ShapeEvent[];
 }
 
 /** A saved world with every number in its bounds, or nothing. */
@@ -32,8 +37,12 @@ export function readWorld(x: unknown): SavedWorld | null {
     lon: wrapLon(num(w.lon, -360, 360, 150)),
     lat: clampLat(lat, lat < 0),
     air: w.air === true,
+    calm: w.calm === true,
+    script: readEvents(w.script),
   };
 }
+
+const copyPieces = (p: Piece[]): Piece[] => p.map((x) => ({ ...x, v: { ...x.v } }));
 
 export function newSeed(): number {
   return 1 + Math.floor(Math.random() * 1e6);
@@ -51,6 +60,19 @@ export class SynopticModel {
   playing = false;
   following = false;
   map: MapState | null = null;
+  /** Weather made by hand: sliders for the whole map, and the pieces that can still be changed. */
+  tuning: Tuning = neutral();
+  pieces: Piece[] = [];
+  /** What is part of the weather already, for saves. */
+  script: ShapeEvent[] = [];
+  /** The script when the running simulation began. */
+  startScript: ShapeEvent[] = [];
+  /** Time has not moved on since the last change. */
+  draft = false;
+  /** The last change was more than the model can carry. */
+  tooMuch = false;
+  /** Goes up with every change that has arrived in the weather. */
+  shaped = 0;
   /** Next frame for the storm simulation. */
   onFrame: ((frame: LargeScaleFrame) => void) | null = null;
 
@@ -60,6 +82,11 @@ export class SynopticModel {
   private answers = new Map<number, { done: (m: FromModel) => void; no: (e: Error) => void }>();
   private listeners = new Set<() => void>();
   private watchers = new Set<object>();
+  private rev = 0;
+  /** A change is being worked in; what comes meanwhile waits here. */
+  private shaping = false;
+  private shapeWaits = false;
+  private past: { tuning: Tuning; pieces: Piece[] }[] = [];
   private reached: { time: number; done: () => void } | null = null;
 
   /** Called after every change; returns the way to stop. */
@@ -69,15 +96,24 @@ export class SynopticModel {
   }
 
   /** Whether this weather, at whatever hour, is the one that is there. */
-  has(setup: Omit<WorldSetup, "hours">): boolean {
+  has(setup: Pick<WorldSetup, "seed" | "south" | "month" | "calm">): boolean {
     const s = this.setup;
-    return !!s && !this.failed && s.seed === setup.seed && s.south === setup.south && s.month === setup.month;
+    return !!s && !this.failed && s.seed === setup.seed && s.south === setup.south && s.month === setup.month && s.calm === setup.calm;
   }
 
   /** Make this weather, unless it is the one that is there. */
   begin(setup: WorldSetup): void {
+    const s = this.setup;
     const now = this.ready ? this.hours : this.setup?.hours ?? 0;
-    if (this.has(setup) && !this.following && Math.abs(now - setup.hours) < 0.001) return;
+    const same = JSON.stringify(this.savedScript()) === JSON.stringify(setup.script);
+    if (this.has(setup) && !this.following && same && Math.abs(now - setup.hours) < 0.001) return;
+    // Other half of the Earth, or a saved script: what is on the map now does not belong there.
+    if (setup.script.length || (s && s.south !== setup.south)) this.pieces = [];
+    if (setup.script.length) this.tuning = neutral();
+    this.script = setup.script;
+    this.rev = 0;
+    this.draft = this.tooMuch = this.shaping = this.shapeWaits = false;
+    this.past = [];
     this.setup = { ...setup };
     this.ready = this.failed = this.following = this.playing = false;
     this.progress = this.hours = 0;
@@ -100,6 +136,47 @@ export class SynopticModel {
         done(this.ready && id === this.id);
       });
     });
+  }
+
+  /** Remember how things are, so that the change that follows can be undone. */
+  mark(): void {
+    this.past.push({ tuning: { ...this.tuning }, pieces: copyPieces(this.pieces) });
+    if (this.past.length > 60) this.past.shift();
+  }
+
+  canUndo(): boolean {
+    return this.past.length > 0;
+  }
+
+  undo(): void {
+    const was = this.past.pop();
+    if (!was) return;
+    this.tuning = was.tuning;
+    this.pieces = was.pieces;
+    this.shape();
+  }
+
+  /** Bring `tuning` and `pieces` into the weather. Quick changes in a row share one round trip. */
+  shape(): void {
+    this.tooMuch = false;
+    if (!this.ready) return this.tell();
+    if (this.shaping) this.shapeWaits = true;
+    else this.sendShape();
+    this.tell();
+  }
+
+  private sendShape(): void {
+    this.shaping = true;
+    this.shapeWaits = false;
+    this.send({ type: "shape", rev: ++this.rev, shape: { tuning: { ...this.tuning }, pieces: copyPieces(this.pieces) } });
+  }
+
+  /** The script with the changes that time has not passed over yet. */
+  savedScript(): ShapeEvent[] {
+    const open = this.draft || (!this.ready && !this.script.length && (this.pieces.length > 0 || !isNeutral(this.tuning)));
+    if (!open) return this.script;
+    const hour = this.ready ? this.hours : this.setup?.hours ?? 0;
+    return [...this.script, { hour, gently: false, tuning: { ...this.tuning }, pieces: copyPieces(this.pieces) }];
   }
 
   play(on: boolean): void {
@@ -126,10 +203,14 @@ export class SynopticModel {
    * to where the last run began.
    */
   async follow(area: Area, nz: number, dz: number, time: number, again = false): Promise<LargeScaleFrame> {
+    if (this.shapeWaits) this.sendShape();
     const m = await this.ask((ask) => ({ type: "follow", ask, area, nz, dz, time, again }));
     this.playing = false;
     this.following = true;
-    if (!again) this.startHours = this.hours;
+    if (!again) {
+      this.startHours = this.hours;
+      this.startScript = this.script.slice();
+    }
     this.tell();
     if (m.type !== "first") throw new Error("No answer from the synoptic model.");
     return m.frame;
@@ -200,6 +281,27 @@ export class SynopticModel {
         this.progress = m.progress;
         this.hours = m.hours;
         if (m.failed) return this.fail();
+        // Things made while the first weather was still growing.
+        if (m.ready && !this.rev && !this.script.length && (this.pieces.length || !isNeutral(this.tuning))) this.sendShape();
+      }
+      this.tell();
+    } else if (m.type === "shape") {
+      if (m.id !== this.id) return;
+      if (m.rev !== this.rev) return;
+      this.script = m.script;
+      this.shaping = false;
+      if (this.shapeWaits) {
+        this.sendShape();
+        return;
+      }
+      if (this.draft && !m.draft) this.past = [];
+      if (m.draft !== this.draft || m.draft || m.tooMuch) this.shaped++;
+      this.draft = m.draft;
+      if (m.tooMuch) this.tooMuch = true;
+      // What time has passed over is weather now. Only what is kept going is still on the list.
+      if (!m.draft && (this.rev || this.script.length)) {
+        this.pieces = m.pieces;
+        this.tuning = m.tuning;
       }
       this.tell();
     } else if (m.type === "frame") {

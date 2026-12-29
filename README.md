@@ -99,6 +99,7 @@ The **Synoptic model** switch (a tab in setup, a panel in the running simulation
 
 - Click the map to place the area. The run starts with the air there as its sounding, unless you draw your own.
 - While the storm runs, the model runs on with it in a worker. Every 15 minutes of storm time it sends the air around the area. `src/sim/largeScale.ts` passes on what has changed since the start: to the air blowing in at each edge, to the balanced wind, and, on areas up to about 300 km, to the air inside as well.
+- **Make your own weather** beside the map: draw lows, highs, tropical cyclones, fronts, dry lines, jets, upper troughs and ridges, and patches of other air; pull sliders for the whole map (temperature, precipitation, variability, storm track and more); or start from a ready-made pattern or an empty sky. `src/synoptic/shaping.ts` holds every piece and slider; `ChannelModel.shape` puts them into the air together with the wind that balances them. Until the weather runs on, every change can be undone. In a running storm changes build up slowly. Saves replay them.
 - The storm does not act back on the model. Drawn fronts, highs and lows are left out while it is on.
 - Areas over 2,000 km and wrapped edges run without it.
 

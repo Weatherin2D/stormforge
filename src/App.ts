@@ -827,7 +827,7 @@ export class App {
     values: SetupValues, world: SavedWorld, loaded: boolean,
   ): Promise<{ frame: LargeScaleFrame; sounding: SoundingLevel[] | null } | null | "stop"> {
     const { model } = this;
-    if (loaded) model.begin({ seed: world.seed, south: world.lat < 0, month: values.month, hours: world.hours });
+    if (loaded) model.begin({ seed: world.seed, south: world.lat < 0, month: values.month, hours: world.hours, calm: world.calm === true, script: world.script ?? [] });
     const ask = this.worldAsk;
     let answer: "go" | "without" | "stop" = "go";
     if (!model.ready && !model.failed) {
@@ -2326,7 +2326,7 @@ export class App {
     this.worldPanel.restore(
       {
         seed: this.model.setup?.seed ?? readWorld(this.pendingSetup?.world)?.seed ?? 1,
-        hours: 0, ...this.worldPlace, on: this.worldOn,
+        hours: 0, ...this.worldPlace, on: this.worldOn, calm: this.model.setup?.calm,
       },
       this.solver!.radiation.month,
     );
@@ -2493,6 +2493,8 @@ export class App {
         hours: Math.floor(this.model.startHours * 1e4) / 1e4,
         ...this.worldPlace,
         air: false,
+        calm: this.model.setup?.calm === true,
+        script: this.model.startScript,
       },
       followStorm: this.followStorm,
       // Radiation fields at save time (lat, month, startHour captured from solver)

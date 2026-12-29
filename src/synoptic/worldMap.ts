@@ -173,7 +173,7 @@ export class WorldPainter {
     return land.share[Math.min(land.nx - 1, Math.floor((lon + 180) * 2)) + Math.floor((lat + 90) * 2) * land.nx] > 0.5;
   }
 
-  draw(canvas: HTMLCanvasElement, v: WorldView, s: MapState | null, layer: LayerInfo, arrows: boolean, place: WorldPlace | null): void {
+  draw(canvas: HTMLCanvasElement, v: WorldView, s: MapState | null, layer: LayerInfo, arrows: boolean, place: WorldPlace | null, over?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void): void {
     const ratio = window.devicePixelRatio || 1;
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
@@ -195,6 +195,7 @@ export class WorldPainter {
       if (arrows || layer.id === "jet") this.arrows(ctx, w, h, v, s, layer.id === "jet" || layer.id === "upper");
       if (layer.id !== "upper" && layer.id !== "jet") this.marks(ctx, w, h, v, s);
     }
+    over?.(ctx, w, h);
     if (place) this.place(ctx, w, h, v, place);
   }
 

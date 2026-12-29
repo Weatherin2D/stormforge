@@ -86,8 +86,12 @@
   background: var(--map-ground);
 }
 
+/* The map stays in sight while the tools below it are used. */
 .sim-drawer .world__map {
-  height: clamp(240px, 46vh, 460px);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: clamp(220px, 40vh, 460px);
 }
 
 .world__map canvas {
@@ -210,5 +214,117 @@
 @media (max-width: 800px) {
   .world-drawer {
     width: 100%;
+  }
+}
+
+/* Map and tools for making weather, side by side where there is room. */
+.world__work {
+  display: grid;
+  gap: 14px;
+}
+
+#sf-sec-world .world__work {
+  grid-template-columns: minmax(0, 1fr) 320px;
+  align-items: start;
+}
+
+#sf-sec-world .shape {
+  max-height: clamp(260px, calc(100vh - 330px), 720px);
+  overflow-y: auto;
+  padding-right: 10px;
+}
+
+.shape,
+.shape [data-pane]:not([hidden]),
+.shape__sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.shape__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shape__head h3 {
+  margin-right: auto;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.shape .seg button {
+  flex: 1;
+}
+
+.shape h4 {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.shape__group > div,
+.shape__list > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.shape__group button,
+.shape__list button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.shape i {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.shape button.active {
+  background: var(--pick);
+  color: var(--pick-ink);
+}
+
+.shape__list:empty {
+  display: none;
+}
+
+.shape__own {
+  color: var(--accent);
+}
+
+.shape__two {
+  display: flex;
+  gap: 8px;
+}
+
+.shape__patterns button {
+  display: grid;
+  gap: 2px;
+  justify-items: start;
+  height: auto;
+  padding: 10px 12px;
+  text-align: left;
+  white-space: normal;
+}
+
+.shape__patterns span {
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+@media (max-width: 1250px) {
+  #sf-sec-world .world__work {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #sf-sec-world .shape {
+    max-height: none;
   }
 }
