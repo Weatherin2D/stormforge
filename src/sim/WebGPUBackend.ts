@@ -27,6 +27,7 @@ import {
   ensureBalancedWind,
   shiftBalancedWind,
 } from "./InitFromSounding";
+import { applyStir, type StirAction } from "./stir";
 import { SoundingLevel } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
 import {
@@ -2337,6 +2338,17 @@ export class WebGPUBackend implements SimBackend {
       this.gpuStepped = false;
       this.packDirty = true;
     }
+  }
+
+  /** A hand-made disturbance (stir.ts). Call prepareCpuEdit() first. */
+  stir(action: StirAction): boolean {
+    const changed = applyStir(this.grid, this.fields, action);
+    if (changed && this.b) {
+      this.uploadFields(this.fields, this.grid, this.b);
+      this.gpuStepped = false;
+      this.packDirty = true;
+    }
+    return changed;
   }
 
   packVolumeRGBA(out: Uint8Array): void {

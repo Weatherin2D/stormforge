@@ -1,3 +1,4 @@
+import type { StirAction } from "./stir";
 /**
  * Phase 4 hybrid: GPU parent dynamics (pack-resident) + CPU one-way nest.
  * Nest blend / follow / auto-spawn stay on the CPU FluidSolver host; the
@@ -251,6 +252,11 @@ export class HybridNestBackend implements SimBackend {
   respawnBubble(opts?: Partial<InitOptions>): void {
     this.gpu.respawnBubble(opts);
     this.host.respawnBubble(opts);
+  }
+
+  stir(action: StirAction): boolean {
+    const whole = this.gpu.stir(action);
+    return this.host.stir(action) || whole;
   }
 
   packVolumeRGBA(out: Uint8Array): void {

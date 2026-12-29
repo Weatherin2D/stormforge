@@ -21,6 +21,7 @@ import type { RadiationOptions, SolarStatus } from "./SurfaceRadiation";
 import type { MapProductId } from "./mapProducts";
 import type { LightningStrike } from "./FluidSolver";
 import type { SynopticSetup } from "./synoptic";
+import type { StirAction } from "./stir";
 import type { TornadoState } from "./tornado";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
 
@@ -146,6 +147,8 @@ export interface SimBackend {
    */
   step(dt: number, submitted?: () => void): void;
   respawnBubble(opts?: Partial<InitOptions>): void;
+  /** Change the air at a place (stir.ts). False when there was nothing there to work on. */
+  stir?(action: StirAction): boolean;
   packVolumeRGBA(out: Uint8Array): void;
   /** Where the air came from and how near it is to forming cloud, for the 3D view. */
   packAir?(): AirPack | null;
