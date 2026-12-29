@@ -12,10 +12,11 @@
 import {
   SoundingLevel,
   TFromTheta,
-  eFromDewpointC,
+  humidityLimit,
   interpolateProfile,
   mixingRatio,
   qsat,
+  soundingVapour,
   thetaFromT,
 } from "./thermo";
 import {
@@ -79,9 +80,8 @@ export function profileFromSounding(
   for (let k = 0; k < nz; k++) {
     const z = (k + 0.5) * dz;
     const lvl = interpolateProfile(sounding, z);
-    const e = eFromDewpointC(lvl.Td - 273.15);
     profile.theta[k] = thetaFromT(lvl.T, lvl.p);
-    profile.qv[k] = Math.min(mixingRatio(e, lvl.p), qsat(lvl.T, lvl.p) * 0.98);
+    profile.qv[k] = soundingVapour(lvl);
     profile.u[k] = lvl.u;
     profile.v[k] = lvl.v;
     profile.p[k] = lvl.p;
@@ -166,6 +166,8 @@ class ActiveBoundaries {
     south: [],
     north: [],
   };
+  /** Highest relative humidity (0..1 and above) let in at each level. */
+  humidity: Float64Array = new Float64Array(0);
   profiles: Record<DomainEdge, EdgeProfile> = {
     west: emptyProfile(0),
     east: emptyProfile(0),
@@ -207,12 +209,33 @@ export function setActiveBoundarySoundings(
     next.levels[edge] = cloneLevels(levels);
     next.profiles[edge] = profileFromSounding(levels, nz, dz);
   }
+  next.humidity = new Float64Array(nz);
+  for (const edge of DOMAIN_EDGES) {
+    const { theta, qv, p } = next.profiles[edge];
+    for (let k = 0; k < nz; k++) next.humidity[k] = Math.max(next.humidity[k], humidityLimit(theta[k], qv[k], p[k]));
+  }
   active = next;
   if (upstream) for (const edge of changed) upstream.restart(edge);
 }
 
 export function edgeProfile(edge: DomainEdge): EdgeProfile {
   return active.profiles[edge];
+}
+
+/** Highest relative humidity (0..1 and above) that air blowing in at level k may have. */
+export function inflowHumidity(k: number): number {
+  return active.humidity[k] ?? 0.98;
+}
+
+/**
+ * Relative humidity above which vapour is cut off. It only guards against runaway
+ * values, so it lies above the moistest air that the soundings put into the run.
+ */
+export function vapourCeiling(f: { theta0: Float32Array; qv0: Float32Array; p0: Float32Array }): number {
+  let most = 1;
+  for (let k = 0; k < f.qv0.length; k++) most = Math.max(most, humidityLimit(f.theta0[k], f.qv0[k], f.p0[k]));
+  for (const h of active.humidity) most = Math.max(most, h);
+  return 1.05 * most;
 }
 
 export function setBoundaryEvolution(edge: DomainEdge, change: EdgeEvolution | null): void {
@@ -261,14 +284,15 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
   const i = Math.min(EDGE_COLUMNS - 2, Math.floor(x));
   const w = x - i;
   for (let k = 0; k < nz; k++) {
+    const pressure = p.p[k] > 0 ? p.p[k] : 100000;
+    const most = humidityLimit(p.theta[k], p.qv[k], pressure);
     let theta = p.theta[k];
     let qv = p.qv[k];
     let u = p.u[k];
     let v = p.v[k];
     if (follows) {
       theta += syn.dTheta[k];
-      const pressure = p.p[k] > 0 ? p.p[k] : 100000;
-      const cap = qsat(TFromTheta(theta, pressure), pressure) * 0.98;
+      const cap = qsat(TFromTheta(theta, pressure), pressure) * most;
       qv = Math.min(cap, Math.max(0, qv * syn.qScale[k]));
       u += syn.du[k];
       v += syn.dv[k];
@@ -283,8 +307,7 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
     if (outer) {
       const m = largeScaleAir(place.xn, place.yn, k);
       theta += m.theta;
-      const pressure = p.p[k] > 0 ? p.p[k] : 100000;
-      qv = Math.min(qsat(TFromTheta(theta, pressure), pressure) * 0.98, Math.max(0, qv + m.qv));
+      qv = Math.min(qsat(TFromTheta(theta, pressure), pressure) * most, Math.max(0, qv + m.qv));
       u += m.u;
       v += m.v;
     }

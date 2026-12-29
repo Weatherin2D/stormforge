@@ -1,7 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { marineFractionAt, seaTempAt } from "./surface";
-import { thetaFromT, TFromTheta, belowSaturation, exnerFromP, qsat } from "./thermo";
+import { thetaFromT, TFromTheta, belowSaturation, exnerFromP, humidityLimit, qsat } from "./thermo";
 
 /**
  * Drawn fronts and pressure centers laid over the 1D sounding.
@@ -1622,6 +1622,7 @@ export function fillSynopticEnvironment(
     const q0 = qv0[k];
     const p = p0[k];
     const exner = exnerFromP(p);
+    const most = humidityLimit(th0, q0, p);
     const row = k * nxy;
     for (let ij = 0; ij < nxy; ij++) {
       let d = dTheta[ij] + (warm1400[ij] * z1400 + warm450[ij] * z450);
@@ -1637,7 +1638,7 @@ export function fillSynopticEnvironment(
       // Most air is far from saturated, and there the exact limit is not needed.
       qvEnv[row + ij] = belowSaturation(qv, T, p, 0.98)
         ? Math.max(0, qv)
-        : Math.min(Math.max(0, qv), qsat(T, p) * 0.98);
+        : Math.min(Math.max(0, qv), qsat(T, p) * most);
     }
   }
 }
@@ -1669,6 +1670,7 @@ export function applySynopticFeatures(
   const yDen = Math.max(1, ny - 1);
   const nxny = nx * ny;
   const column = patternColumn(nz);
+  const most = Array.from({ length: nz }, (_, k) => humidityLimit(fields.theta0[k], fields.qv0[k], fields.p0[k]));
   // Pattern wind over every cell; the faces take the mean of their two cells.
   const du = new Float64Array(grid.n);
   const dv = new Float64Array(grid.n);
@@ -1681,7 +1683,7 @@ export function applySynopticFeatures(
         fields.theta[id] = th;
         const p = fields.p0[k];
         const qv = fields.qv0[k] * column.qScale[k];
-        const cap = qsat(TFromTheta(th, p), p) * 0.98;
+        const cap = qsat(TFromTheta(th, p), p) * most[k];
         fields.qv[id] = Math.min(Math.max(0, qv), cap);
         du[id] = column.du[k];
         dv[id] = column.dv[k];

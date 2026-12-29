@@ -59,7 +59,9 @@ import type { TornadoState } from "./tornado";
 import { driveLength, prepareVortices, vortexForceWgsl } from "./vortexForce";
 import {
   defaultBoundarySoundings,
+  inflowHumidity,
   setActiveBoundarySoundings,
+  vapourCeiling,
   edgeAir,
   setBoundaryFrameShift,
   type DomainEdge,
@@ -1061,6 +1063,7 @@ export class WebGPUBackend implements SimBackend {
 
   private uploadColThermo(fields: SimFields, g: Grid3D, b: NonNullable<typeof this.b>): void {
     const packed = new Float32Array(g.nz * 8);
+    const ceiling = vapourCeiling(fields);
     for (let k = 0; k < g.nz; k++) {
       packed[k * 4] = fields.p0[k];
       packed[k * 4 + 1] = exnerFromP(fields.p0[k]);
@@ -1070,6 +1073,7 @@ export class WebGPUBackend implements SimBackend {
       packed[o] = fields.qv0[k];
       packed[o + 1] = fields.u0[k];
       packed[o + 2] = fields.v0[k];
+      packed[o + 3] = ceiling;
     }
     this.writeBuffer(b.colThermo, packed);
   }
@@ -1088,7 +1092,7 @@ export class WebGPUBackend implements SimBackend {
       const s = edgeAir(edge, along, k);
       data[at] = edge === "west" || edge === "east" ? s.u : s.v;
       data[faces + at] = s.theta;
-      const cap = qsat(TFromTheta(s.theta, this.fields.p0[k]), this.fields.p0[k]) * 0.98;
+      const cap = qsat(TFromTheta(s.theta, this.fields.p0[k]), this.fields.p0[k]) * inflowHumidity(k);
       data[2 * faces + at] = Math.min(cap, s.qv);
     };
     for (let k = 0; k < g.nz; k++) {
@@ -1458,7 +1462,9 @@ export class WebGPUBackend implements SimBackend {
       setup.west,
       this.upstream,
     );
-    if (this.b) this.uploadEdgeWinds(this.b);
+    if (!this.b) return;
+    this.uploadColThermo(this.fields, this.grid, this.b);
+    this.uploadEdgeWinds(this.b);
   }
 
   /** Read GPU state into the CPU mirror before a CPU-side field edit. */

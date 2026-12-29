@@ -5,10 +5,10 @@ import type { BoundarySoundingSetup } from "./boundarySoundings";
 import type { LargeScaleFrame } from "./largeScale";
 import {
   SoundingLevel,
-  eFromDewpointC,
   interpolateProfile,
   mixingRatio,
   qsat,
+  soundingVapour,
   thetaFromT,
   TFromTheta,
 } from "./thermo";
@@ -259,9 +259,7 @@ export function initFromSounding(
   for (let k = 0; k < nz; k++) {
     const z = (k + 0.5) * grid.dz;
     const lvl = interpolateProfile(sounding, z);
-    const tdC = lvl.Td - 273.15;
-    const e = eFromDewpointC(tdC);
-    const qv = Math.min(mixingRatio(e, lvl.p), qsat(lvl.T, lvl.p) * 0.98);
+    const qv = soundingVapour(lvl);
     const th = thetaFromT(lvl.T, lvl.p);
     fields.theta0[k] = th;
     fields.qv0[k] = qv;

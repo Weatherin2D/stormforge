@@ -3,7 +3,7 @@
  * index and downdraft CAPE. Buoyancy uses virtual temperature, so moist air
  * counts as the lighter air it is (Doswell & Rasmussen 1994).
  */
-import { CP, G, LV, P0, RD, RV, dewpointFromE, esatFast } from "./thermo";
+import { CP, G, LV, P0, RD, RV, condensedTemp, dewpointFromE, esatFast } from "./thermo";
 
 export interface Lift {
   cape: number;
@@ -82,8 +82,9 @@ export function liftParcel(
   const lcl = z[start] + 125 * Math.max(0, t0 - td);
   out.lcl = lcl - ground;
 
-  let tp = t0;
-  let bPrev = G * (virtual(tp, qv0) / virtual(T[start], qv[start]) - 1);
+  // Vapour beyond saturation condenses before the parcel leaves, and warms it.
+  let tp = lcl > z[start] ? t0 : condensedTemp(t0, qv0, p[start]);
+  let bPrev = G * (virtual(tp, lcl > z[start] ? qv0 : Math.min(qv0, saturation(tp, p[start]))) / virtual(T[start], qv[start]) - 1);
   let cin = 0;
   let run = 0;
   let runBase = 0;

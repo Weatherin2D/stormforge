@@ -128,7 +128,7 @@ export function sampleColumn(
     levels[o] = (k + 0.5) * grid.dz;
     levels[o + 1] = p / 100;
     levels[o + 2] = T - 273.15;
-    levels[o + 3] = Math.min(T - 273.15, dewpointC(qv, p));
+    levels[o + 3] = dewpointC(qv, p);
     levels[o + 4] = u;
     levels[o + 5] = v;
     if (blocked) continue;

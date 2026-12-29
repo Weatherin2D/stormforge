@@ -17,6 +17,7 @@ import { domainMotionFromProfile } from "./sounding";
 import {
   defaultBoundarySoundings,
   setActiveBoundarySoundings,
+  vapourCeiling,
   setBoundaryFrameShift,
   type BoundarySoundingSetup,
 } from "./boundarySoundings";
@@ -1805,6 +1806,7 @@ export class FluidSolver implements SimBackend {
     const { nx, ny, nz, dz } = g;
     const floorFrac = Math.max(0.05, Math.min(0.6, getAdvanced().qvFloorFrac));
     const kFloorMax = Math.min(nz - 1, Math.ceil(3500 / Math.max(dz, 1)));
+    const ceiling = vapourCeiling(f);
     for (let k = 0; k < nz; k++) {
       const qFloor =
         k <= kFloorMax ? Math.max(1e-6, f.qv0[k] * floorFrac) : 0;
@@ -1816,7 +1818,7 @@ export class FluidSolver implements SimBackend {
         const T = f.theta[id] * exner;
         if (!belowSaturation(f.qv[id], T, p, 1)) {
           const qsLoc = Math.max(1e-6, qsat(T, p));
-          if (f.qv[id] > qsLoc * 1.05) f.qv[id] = qsLoc * 1.05;
+          if (f.qv[id] > qsLoc * ceiling) f.qv[id] = qsLoc * ceiling;
         }
         if (qFloor > 0 && f.qv[id] < qFloor) {
           const hydro =

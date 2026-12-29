@@ -214,7 +214,7 @@ export class SoundingCreator {
         <button type="button" id="sc-help-toggle" class="sc-help-toggle" aria-expanded="false">Help</button>
       </div>
       <p class="sc-hint sc-hint-short">Drag T / Td and hodograph tips. Heights are AGL.</p>
-      <p class="sc-hint sc-hint-long hidden">Drag red (T) and green (Td) dots · drag hodograph tips · double-click Skew-T to add a level · edit the table. Heights are AGL. Height colours: 0-1 km red, 1-3 green, 3-6 yellow, 6-9 cyan, 9-12 violet. RM/LM are Bunkers storm motions; MW is 0-6 km mean wind.</p>
+      <p class="sc-hint sc-hint-long hidden">Drag red (T) and green (Td) dots · drag hodograph tips · double-click Skew-T to add a level · edit the table. Td may be higher than T: the surplus vapour turns into cloud and warms the air. Heights are AGL. Height colours: 0-1 km red, 1-3 green, 3-6 yellow, 6-9 cyan, 9-12 violet. RM/LM are Bunkers storm motions; MW is 0-6 km mean wind.</p>
       <div class="sc-main">
         <div class="sc-card sc-skewt-wrap">
           <canvas id="sc-st"></canvas>

@@ -94,6 +94,43 @@ export function belowSaturation(qv: number, T: number, p: number, share: number)
   return p - e > 1 && qv * (p - e) < 0.621999 * share * e;
 }
 
+/**
+ * Relative humidity that fronts, highs and lows may bring air to. They stop just
+ * short of cloud, unless the sounding itself holds more vapour than that.
+ */
+const PATTERN_HUMIDITY = 0.98;
+
+/** Largest share of the air pressure that vapour can have, for dewpoints far beyond any real air. */
+const MAX_VAPOUR_SHARE = 0.12;
+
+/**
+ * Vapour (kg/kg) of a sounding level. A dewpoint above the temperature is kept as
+ * it is: air with more vapour than it can hold, which the saturation adjustment
+ * then turns into cloud and heat.
+ */
+export function soundingVapour(lvl: SoundingLevel): number {
+  const qv = mixingRatio(Math.min(eFromDewpointC(lvl.Td - 273.15), MAX_VAPOUR_SHARE * lvl.p), lvl.p);
+  return lvl.Td > lvl.T ? qv : Math.min(qv, qsat(lvl.T, lvl.p) * PATTERN_HUMIDITY);
+}
+
+/** Relative humidity (0..1 and above) up to which a pattern on top of this base air may go. */
+export function humidityLimit(theta: number, qv: number, p: number): number {
+  const T = TFromTheta(theta, p);
+  if (belowSaturation(qv, T, p, 1)) return PATTERN_HUMIDITY;
+  const rh = qv / qsat(T, p);
+  return rh > 1 ? rh : PATTERN_HUMIDITY;
+}
+
+/** Temperature (K) of air once vapour beyond saturation has condensed. Unsaturated air keeps its own. */
+export function condensedTemp(T: number, qv: number, p: number): number {
+  let t = T;
+  for (let n = 0; n < 12; n++) {
+    const qs = qsat(t, p);
+    t += (T - t + (LV / CP) * (qv - qs)) / (1 + (LV * LV * qs) / (CP * RV * t * t));
+  }
+  return Math.max(T, t);
+}
+
 /** Dewpoint (°C) from vapor pressure (Pa). */
 export function dewpointFromE(e: number): number {
   const ln = Math.log(Math.max(e, 1) / 611.2);
