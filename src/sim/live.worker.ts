@@ -5,6 +5,7 @@ import { SoundingLevel } from "./thermo";
 import { BUBBLE_RADIUS_FRAC, InitOptions, type MapSpot } from "./InitFromSounding";
 import { RadiationOptions } from "./SurfaceRadiation";
 import { MapProductId } from "./mapProducts";
+import { mapBytes } from "./satelliteScene";
 import { sampleSurfaceWinds, SurfaceWindSample } from "./surfaceWinds";
 import { DrawnFront, getActiveSynoptic } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
@@ -814,7 +815,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     }
     let map: Uint8Array | null = null;
     if (data.map) {
-      map = new Uint8Array(mapped.nx * mapped.ny * 4);
+      map = new Uint8Array(mapBytes(data.map, mapped.nx, mapped.ny));
       let packed = false;
       if (data.map === "refl" && syncable.packGpuMap && mapped === solver.grid) {
         packed = await syncable.packGpuMap("refl", map);

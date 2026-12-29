@@ -169,6 +169,16 @@ export function bindSurfaceDraw(
   drawVeg = cover?.veg ?? null;
 }
 
+/** Heights (m), soil moisture and plants the surface was built with, null where nothing is painted. */
+export function drawnGround(cells: number): {
+  height: Float32Array | null;
+  soil: Float32Array | null;
+  veg: Float32Array | null;
+} {
+  const fit = (a: Float32Array | null) => (a && a.length === cells ? a : null);
+  return { height: fit(drawH), soil: fit(drawSoil), veg: fit(drawVeg) };
+}
+
 /**
  * True when painted terrain / water / soil needs the CPU FluidSolver.
  * Nest alone does not force CPU — hybrid GPU parent + CPU nest handles that.

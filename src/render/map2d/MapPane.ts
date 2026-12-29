@@ -4,6 +4,7 @@ import {
   legendTickHtml,
   type MapProductId,
 } from "../../sim/mapProducts";
+import { isSatellite, mapBytes } from "../../sim/satelliteScene";
 import type { SurfaceWindSample } from "../../sim/surfaceWinds";
 import type { DrawnFront } from "../../sim/synoptic";
 import { contourLevels, traceContour } from "./contours";
@@ -31,11 +32,14 @@ import {
 } from "./overlays";
 import { drawBubble } from "../spotMap";
 import { Palette, formatValue } from "./palette";
+import { SatelliteImage } from "./satellite";
 import { RadarScan, isRadarProduct, needsEcho, type ScanVortex } from "./radarScan";
 
 export type MapStyle = "smooth" | "cells";
 /** Radar products can also be drawn as the gates a radar would record. */
 export type RadarStyle = MapStyle | "gates";
+/** Satellite products can also be drawn as the photograph a satellite would take. */
+export type SatelliteStyle = MapStyle | "photo";
 
 export interface Cell {
   i: number;
@@ -55,6 +59,7 @@ export interface MapShared {
   centerY: number;
   style: MapStyle;
   radarStyle: RadarStyle;
+  satelliteStyle: SatelliteStyle;
   display: MapDisplay;
   grid: boolean;
   winds: boolean;
@@ -127,6 +132,10 @@ export class MapPane {
   private time = 0;
   private scan: RadarScan | null = null;
   private stale = false;
+  private photo: SatelliteImage | null = null;
+  /** Newest satellite scene, and whether `photo` still has to take it in. */
+  private scene: Uint8Array | null = null;
+  private sceneNew = false;
   private vortices: ScanVortex[] = [];
   private winds: SurfaceWindSample[] = [];
   private fronts: DrawnFront[] = [];
@@ -186,6 +195,7 @@ export class MapPane {
     this.liveRgba = null;
     this.liveEcho = null;
     this.echo = null;
+    this.scene = null;
     this.lines = [];
     this.history.clear();
   }
@@ -199,7 +209,7 @@ export class MapPane {
     fronts: DrawnFront[],
     record: boolean,
   ): void {
-    if (rgba.length !== this.shared.nx * this.shared.ny * 4) return;
+    if (rgba.length !== mapBytes(this.product, this.shared.nx, this.shared.ny)) return;
     this.filled = true;
     this.liveRgba = rgba;
     this.liveTime = time;
@@ -232,8 +242,25 @@ export class MapPane {
     return this.shared.radarStyle === "gates" && isRadarProduct(this.product);
   }
 
+  /** The satellite photograph, or null when this map is drawn another way. */
+  private photograph(): SatelliteImage | null {
+    if (!this.scene || this.shared.satelliteStyle !== "photo" || !isSatellite(this.product)) return null;
+    if (this.photo?.lost) this.photo = null;
+    if (!this.photo) {
+      this.photo = SatelliteImage.create();
+      this.sceneNew = true;
+    }
+    if (this.photo && this.sceneNew) {
+      const s = this.shared;
+      this.photo.load(this.scene, this.field, s.nx, s.ny, s.extentX, s.extentY, paletteFor(this.product).lut);
+      this.sceneNew = false;
+    }
+    return this.photo;
+  }
+
   private style(): MapStyle {
     const s = this.shared;
+    if (isSatellite(this.product)) return s.satelliteStyle === "cells" ? "cells" : "smooth";
     if (!isRadarProduct(this.product)) return s.style;
     return s.radarStyle === "cells" ? "cells" : "smooth";
   }
@@ -271,7 +298,10 @@ export class MapPane {
 
   private load(rgba: Uint8Array, echo: Uint8Array | null, time: number, vortices: ScanVortex[] = []): void {
     const n = this.shared.nx * this.shared.ny;
-    if (rgba.length !== n * 4) return;
+    const full = mapBytes(this.product, this.shared.nx, this.shared.ny);
+    if (rgba.length !== full) return;
+    this.scene = full > n * 4 ? rgba : null;
+    this.sceneNew = true;
     if (this.field.length !== n) this.field = new Float32Array(n);
     paletteFor(this.product).decode(rgba, this.field);
     this.echo = null;
@@ -357,25 +387,42 @@ export class MapPane {
     return this.scan;
   }
 
-  /** Gates are painted straight at screen resolution, so they stay sharp at any zoom. */
-  private drawGates(ctx: CanvasRenderingContext2D, box: MapBox): void {
-    const scan = this.sweep();
+  /** The part of the map that is on screen, in canvas pixels. */
+  private onScreen(box: MapBox) {
     const d = this.dpr;
     const x = Math.max(0, Math.floor(box.x * d));
     const y = Math.max(0, Math.floor(box.y * d));
-    const w = Math.min(this.base.width, Math.ceil((box.x + box.w) * d)) - x;
-    const h = Math.min(this.base.height, Math.ceil((box.y + box.h) * d)) - y;
-    if (w < 1 || h < 1) return;
-    scan.paint(this.image.getContext("2d")!, {
+    return {
       x,
       y,
-      w,
-      h,
+      w: Math.min(this.base.width, Math.ceil((box.x + box.w) * d)) - x,
+      h: Math.min(this.base.height, Math.ceil((box.y + box.h) * d)) - y,
       mapX: box.x * d,
       mapY: box.y * d,
       mapW: box.w * d,
       mapH: box.h * d,
-    });
+    };
+  }
+
+  private drawPhoto(ctx: CanvasRenderingContext2D, box: MapBox, photo: SatelliteImage): void {
+    const d = this.dpr;
+    const part = this.onScreen(box);
+    const { x, y, w, h } = part;
+    if (w < 1 || h < 1) return;
+    const look = this.product === "ir" ? "infrared" : this.shared.display.trueColour ? "colour" : "grey";
+    const canvas = photo.draw(look, part);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(canvas, 0, canvas.height - h, w, h, x / d, y / d, w / d, h / d);
+  }
+
+  /** Gates are painted straight at screen resolution, so they stay sharp at any zoom. */
+  private drawGates(ctx: CanvasRenderingContext2D, box: MapBox): void {
+    const scan = this.sweep();
+    const d = this.dpr;
+    const part = this.onScreen(box);
+    const { x, y, w, h } = part;
+    if (w < 1 || h < 1) return;
+    scan.paint(this.image.getContext("2d")!, part);
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(this.image, x / d, y / d, w / d, h / d);
   }
@@ -431,6 +478,7 @@ export class MapPane {
     ctx.fillStyle = "#0b1016";
     ctx.fillRect(box.x, box.y, box.w, box.h);
     this.emptyEl.textContent = this.filled ? "" : "Waiting for the first map…";
+    const photo = this.filled ? this.photograph() : null;
     // Without its echoes a velocity map would fill clear air.
     if (this.filled && this.gated()) {
       if (this.echo || !needsEcho(this.product)) {
@@ -441,6 +489,8 @@ export class MapPane {
         this.drawGates(ctx, box);
         ctx.restore();
       }
+    } else if (this.filled && photo) {
+      this.drawPhoto(ctx, box, photo);
     } else if (this.filled) {
       ctx.imageSmoothingEnabled = this.style() === "smooth" && !paletteFor(this.product).discrete;
       ctx.drawImage(this.image, box.x, box.y, box.w, box.h);
@@ -512,6 +562,11 @@ export class MapPane {
       drawCross(ctx, box.x + s.pointer.x * box.w, box.y + s.pointer.y * box.h);
     }
     this.markLegend(cell);
+  }
+
+  dispose(): void {
+    this.photo?.dispose();
+    this.photo = null;
   }
 
   /** Base and overlay together, for the saved picture. */
