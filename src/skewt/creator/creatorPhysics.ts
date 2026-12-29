@@ -1,3 +1,4 @@
+import { condensedTemp } from "../../sim/thermo";
 import { KT } from "./soundingBridge";
 import type {
   CreatorLevel,
@@ -93,7 +94,7 @@ const mf = (T: number, p: number): [number, number] => {
 
 export const thE = (l: CreatorLevel): number => {
   const T = l.T + K;
-  const Td = l.Td + K;
+  const Td = Math.min(l.Td, l.T) + K;
   const w = wm(l.p, l.Td);
   const Tl = 1 / (1 / (Td - 56) + Math.log(T / Td) / 800) + 56;
   return (
@@ -109,6 +110,10 @@ export function lift(
   T0: number,
   Td0: number,
 ): LiftResult {
+  if (Td0 > T0) {
+    // Vapour beyond saturation condenses first and warms the parcel.
+    T0 = Td0 = condensedTemp(T0 + K, wm(p0, Td0) / 1e3, p0 * 100) - K;
+  }
   const w0 = wm(p0, Td0) / 1e3;
   const Tk = T0 + K;
   const Td = Td0 + K;

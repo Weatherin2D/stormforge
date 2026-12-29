@@ -712,7 +712,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let thermo = colThermo[k];
   let T = ww.x * thermo.y;
   let qs = max(1e-6, mixr(esat(T), thermo.x));
-  if (ww.y > qs * 1.05) { ww.y = qs * 1.05; }
+  let ceiling = colThermo[k + nz].w;
+  if (ww.y > qs * ceiling) { ww.y = qs * ceiling; }
   let hydro = ww.z + ww.w + cld.x + cld.y + cld.z + cld.w;
   let qFloor = select(0.0, max(1e-6, colThermo[k + nz].x * par.qvFloor), k <= i32(par.kFloor));
   if (qFloor > 0.0 && hydro < 5e-4 && ww.y < qFloor) { ww.y = qFloor; }

@@ -80,7 +80,7 @@ export function virtualTemp(T: number, qv: number): number {
 /** Bolin's equivalent potential temperature (K). */
 export function thetaE(T: number, Td: number, p: number): number {
   const theta = thetaFromT(T, p);
-  const tl = Math.max(200, T - 55 * (T - Td));
+  const tl = Math.max(200, T - 55 * Math.max(0, T - Td));
   const w = mixingRatio(eFromDewpointC(Td - 273.15), p);
   return theta * Math.exp((LV / CP) * w / tl);
 }
@@ -294,7 +294,7 @@ export function analyzeSounding(
 
   const eSfc = eFromDewpointC(tdSfcC);
   const esSfc = esat(sfc ? sfc.T : 273.15);
-  const rhSfc = esSfc > 0 ? Math.max(0, Math.min(100, (100 * eSfc) / esSfc)) : 0;
+  const rhSfc = esSfc > 0 ? Math.max(0, (100 * eSfc) / esSfc) : 0;
   const wSfc = sfc ? mixingRatio(eSfc, sfc.p) : 0;
   const qvSfc = wSfc / (1 + wSfc);
 

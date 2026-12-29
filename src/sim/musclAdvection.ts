@@ -4,9 +4,9 @@
 
 import { Grid3D, joinFaces } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
-import { TFromTheta, qsat } from "./thermo";
+import { TFromTheta, humidityLimit, qsat } from "./thermo";
 import { sampleSynoptic } from "./synoptic";
-import { sampleBoundaryInflow } from "./boundarySoundings";
+import { inflowHumidity, sampleBoundaryInflow } from "./boundarySoundings";
 import { musclFace, sampleWind } from "./advection";
 
 /** Displacement of a row of faces over one step, in cells. */
@@ -474,6 +474,7 @@ export function musclAdvectScalars(
   if (!g.wrap) {
     // Edge inflow: replace with the sounding feeding that edge.
     for (let k = 0; k < nz; k++) {
+      const most = useEdgeSoundings ? inflowHumidity(k) : humidityLimit(f.theta0[k], f.qv0[k], f.p0[k]);
       for (let j = 0; j < ny; j++) {
         const inner = j > 0 && j < ny - 1;
         for (let i = 0; i < nx; i += inner && nx > 1 && i === 0 ? nx - 1 : 1) {
@@ -496,7 +497,7 @@ export function musclAdvectScalars(
             ? { dTheta: 0, qScale: 1 }
             : sampleSynoptic(i / Math.max(1, nx - 1), j / Math.max(1, ny - 1), (k + 0.5) * dz);
           const th = (inflow ? inflow.theta : f.theta0[k]) + syn.dTheta;
-          const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * (inflow && inflow.qc + inflow.qi > 0 ? 1 : 0.98);
+          const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * Math.max(most, inflow && inflow.qc + inflow.qi > 0 ? 1 : 0);
           outs[0][id] = th;
           outs[1][id] = Math.min(cap, Math.max(0, (inflow ? inflow.qv : f.qv0[k]) * syn.qScale));
           for (let s = 2; s < outs.length; s++) outs[s][id] = 0;

@@ -171,7 +171,7 @@ function toLevel(s: ColumnProbe, k: number): CreatorLevel {
     z: lv[o],
     p: lv[o + 1],
     T,
-    Td: Math.min(T, lv[o + 3]),
+    Td: lv[o + 3],
     d: wind.dir,
     s: wind.spd * KT,
     u: u * KT,

@@ -17,7 +17,7 @@ import {
 import {
   interpolateProfile,
   mixingRatio,
-  eFromDewpointC,
+  soundingVapour,
   thetaFromT,
   SoundingLevel,
 } from "./thermo";
@@ -135,7 +135,7 @@ function fillProfiles(grid: Grid3D, sounding: SoundingLevel[], fields: SimFields
     const z = (k + 0.5) * dz;
     const lvl = interpolateProfile(sounding, z);
     fields.theta0[k] = thetaFromT(lvl.T, lvl.p);
-    fields.qv0[k] = mixingRatio(eFromDewpointC(lvl.Td - 273.15), lvl.p);
+    fields.qv0[k] = soundingVapour(lvl);
     fields.p0[k] = lvl.p;
     fields.u0[k] = lvl.u;
     fields.v0[k] = lvl.v;

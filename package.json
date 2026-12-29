@@ -19,6 +19,8 @@
     "smoke-all": "node scripts/smoke-all.mjs",
     "smoke": "tsx scripts/smoke-solver.ts",
     "smoke-thermo": "tsx scripts/smoke-thermo.ts",
+    "smoke-supersaturation": "tsx scripts/smoke-supersaturation.ts",
+    "smoke-webgpu-supersaturation": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-supersaturation",
     "smoke-webgpu": "electron scripts/electron-gpu-smoke.cjs",
     "smoke-webgpu-node": "tsx scripts/smoke-webgpu.ts",
     "smoke-benchmark": "tsx scripts/smoke-benchmark.ts",

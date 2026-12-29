@@ -2,7 +2,7 @@ import { Grid3D } from "./Grid3D";
 import {
   ensureBalancedWind,  type SimFields,
 } from "./InitFromSounding";
-import { TFromTheta, qsat } from "./thermo";
+import { TFromTheta, humidityLimit, qsat } from "./thermo";
 import {
   BackgroundWeights,
   FRONT_KINDS,
@@ -453,6 +453,7 @@ export function applySynopticPattern(
   const dNew = { v: 0 };
   const qOld = { v: 1 };
   const qNew = { v: 1 };
+  const most = Array.from({ length: nz }, (_, k) => humidityLimit(f.theta0[k], f.qv0[k], f.p0[k]));
 
   for (let j = 0; j < ny; j++) {
     const yn = j / yDen;
@@ -474,7 +475,7 @@ export function applySynopticPattern(
         const ratio = qOld.v > 1e-6 ? qNew.v / qOld.v : 1;
         const p = f.p0[k];
         const th = f.theta[id];
-        const cap = qsat(TFromTheta(th, p), p) * 0.98;
+        const cap = qsat(TFromTheta(th, p), p) * most[k];
         f.qv[id] = Math.min(cap, Math.max(0, f.qv[id] * ratio));
         // Wind difference from the painted circulation (geostrophic-ish
         // around highs/lows plus front-parallel flow).
