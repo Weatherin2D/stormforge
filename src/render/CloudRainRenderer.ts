@@ -2276,6 +2276,7 @@ export class CloudRainRenderer {
       rainSize: this.precip.rainSize,
       streak: this.precip.streak,
       opacity: opacity * this.precip.opacity,
+      ext: M.ext * thick,
       woodAt: wood ? (dx, dz) => wood.woodAt(cam.x + dx, cam.z + dz) : null,
       onHail: doHail,
     });
