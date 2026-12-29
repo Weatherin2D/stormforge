@@ -19,6 +19,8 @@ import { SoundingCreator } from "../skewt/creator";
 import { SynopticEditor } from "./SynopticEditor";
 import { TerrainEditor } from "./TerrainEditor";
 import { SynopticSetup } from "../sim/synoptic";
+import { readWorld, type SavedWorld, type SynopticModel } from "../synoptic/SynopticModel";
+import { SynopticPanel } from "../synoptic/SynopticPanel";
 import type { NestRect } from "../sim/surface";
 import {
   defaultBoundarySoundings,
@@ -99,12 +101,14 @@ export interface SetupValues {
   sounding: SoundingLevel[];
   /** Edges the live sounding editor will update. All edges start on `sounding`. */
   edgeTargets?: DomainEdge[];
-  /** Framework flag: later, edges can feed from the synoptic model. */
+  /** Edges follow the drawn fronts, highs and lows. */
   synopticModelFeed?: boolean;
   /** Per-edge inflow soundings. Absent on older saves. */
   boundaries?: BoundarySoundingSetup;
   /** Fronts, highs, and lows drawn on the setup map. */
   synoptic: SynopticSetup;
+  /** The synoptic model around the run. Absent on older saves. */
+  world?: SavedWorld;
   /** Preset domain scale label (sandbox / mesoscale / continental / custom). */
   scale?: SimScale;
   /** Physical extent X (km) — source of truth for horizontal scale. */
@@ -151,8 +155,12 @@ export class SetupScreen {
   private soundingFeed: ReturnType<typeof bindSoundingFeed> | null = null;
   private fronts: SynopticEditor;
   private terrain: TerrainEditor;
+  private world: SynopticPanel;
+  /** The sounding is being set by the app, not drawn by the user. */
+  private settingLevels = false;
+  private airAsk = 0;
 
-  constructor(onStart: (values: SetupValues) => void) {
+  constructor(onStart: (values: SetupValues) => void, private readonly model: SynopticModel) {
     this.onStart = onStart;
     this.root = document.createElement("div");
     this.root.id = "setup-screen";
@@ -167,6 +175,7 @@ export class SetupScreen {
         <nav class="seg setup-tabs" role="tablist" aria-label="Setup sections">
           <button type="button" role="tab" id="sf-tab-sounding" data-tab="sf-sec-sounding" aria-controls="sf-sec-sounding">Sounding</button>
           <button type="button" role="tab" id="sf-tab-fronts" data-tab="sf-sec-fronts" aria-controls="sf-sec-fronts">Fronts</button>
+          <button type="button" role="tab" id="sf-tab-world" data-tab="sf-sec-world" aria-controls="sf-sec-world">Synoptic model</button>
           <button type="button" role="tab" id="sf-tab-land" data-tab="sf-sec-land" aria-controls="sf-sec-land">Land and water</button>
         </nav>
         <div class="setup-bar__actions">
@@ -313,10 +322,19 @@ export class SetupScreen {
 
         <main class="setup-work">
           <section id="sf-sec-sounding" role="tabpanel" aria-labelledby="sf-tab-sounding">
+            <p class="hint" id="sf-air-hint" hidden></p>
             <div id="sf-creator-host"></div>
             ${soundingFeedMarkup("sf")}
           </section>
-          <section id="sf-sec-fronts" class="fronts-embedded-host" role="tabpanel" aria-labelledby="sf-tab-fronts"></section>
+          <section id="sf-sec-fronts" class="fronts-embedded-host" role="tabpanel" aria-labelledby="sf-tab-fronts">
+            <p class="hint" id="sf-fronts-hint" hidden>The synoptic model is on, so the run leaves out what is drawn here.</p>
+          </section>
+          <section id="sf-sec-world" role="tabpanel" aria-labelledby="sf-tab-world">
+            <label class="check-inline" id="sf-air-row" hidden title="Drawing on the sounding turns this off">
+              <input id="sf-world-air" type="checkbox" checked />
+              Start with the air at my area as the sounding
+            </label>
+          </section>
           <section id="sf-sec-land" class="terrain-host" role="tabpanel" aria-labelledby="sf-tab-land"></section>
         </main>
       </div>
@@ -327,6 +345,18 @@ export class SetupScreen {
     this.terrain = new TerrainEditor();
     this.root.querySelector("#sf-sec-fronts")!.append(this.fronts.root);
     this.root.querySelector("#sf-sec-land")!.append(this.terrain.root);
+    this.world = new SynopticPanel({
+      model,
+      live: false,
+      onToggle: () => this.updateWarn(),
+      onPlace: ({ lat }) => this.writeLatitude(Math.round(lat)),
+      onAir: () => void this.loadAir(),
+    });
+    this.root.querySelector("#sf-sec-world")!.prepend(this.world.root);
+    this.checkbox("#sf-world-air").addEventListener("change", () => {
+      this.updateWarn();
+      void this.loadAir();
+    });
     this.root.querySelector(".setup-tabs")!.addEventListener("click", (e) => {
       const btn = (e.target as HTMLElement).closest("button[data-tab]") as HTMLButtonElement | null;
       if (btn?.dataset.tab) this.showTab(btn.dataset.tab);
@@ -353,12 +383,15 @@ export class SetupScreen {
     this.sounding = this.creator.getLevels();
     this.creator.onChange = (levels) => {
       this.sounding = levels;
+      if (this.settingLevels || !this.world.on || !this.checkbox("#sf-world-air").checked) return;
+      this.checkbox("#sf-world-air").checked = false;
+      this.updateWarn();
     };
     this.root.querySelector("#sf-creator-host")!.appendChild(this.creator.root);
     this.soundingFeed = bindSoundingFeed(this.root, "sf", (state) => {
       this.soundingFeed?.setStatus(
         state.synopticModel
-          ? "After start, edges feed soundings from the synoptic model. This profile is the background."
+          ? "After start, the edges follow the drawn fronts, highs and lows. This profile is the background."
           : "The run starts with this sounding on every edge. Edge choices apply after start.",
       );
     });
@@ -389,7 +422,8 @@ export class SetupScreen {
         if (id === "sf-ztop") {
           const v = (this.root.querySelector("#sf-ztop") as HTMLInputElement).value;
           (this.root.querySelector("#sf-ztop-val") as HTMLElement).textContent = v;
-          this.creator.setZTop(Number(v));
+          this.setSounding(() => this.creator.setZTop(Number(v)));
+          void this.loadAir();
           this.terrain.setTerrainCeiling(Number(v));
         }
         if (id === "sf-bubble") {
@@ -400,9 +434,10 @@ export class SetupScreen {
             v.toFixed(1);
         }
         if (id === "sf-lat") {
-          const v = (this.root.querySelector("#sf-lat") as HTMLInputElement).value;
-          (this.root.querySelector("#sf-lat-val") as HTMLElement).textContent = v;
-          this.creator.setHemisphere(Number(v) < 0 ? "S" : "N");
+          const v = Number((this.root.querySelector("#sf-lat") as HTMLInputElement).value);
+          this.world.setLatitude(v);
+          // The model has no weather close to the equator or the pole.
+          this.writeLatitude(this.world.on ? Math.round(this.world.place.lat) : v);
         }
         if (id === "sf-month") {
           const v = Number(
@@ -510,6 +545,7 @@ export class SetupScreen {
           return;
         }
       }
+      this.world.flush();
       this.onStart(values);
     });
 
@@ -568,6 +604,7 @@ export class SetupScreen {
     for (const panel of this.root.querySelectorAll<HTMLElement>(".setup-work > section")) {
       panel.classList.toggle("hidden", panel.id !== id);
     }
+    this.world.show(id === "sf-sec-world");
     // Canvases measure themselves, so they can only be drawn once shown.
     requestAnimationFrame(() => {
       this.creator?.resize();
@@ -578,6 +615,7 @@ export class SetupScreen {
 
   show(): void {
     this.root.classList.add("active");
+    this.world.show(!this.root.querySelector("#sf-sec-world")!.classList.contains("hidden"));
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         this.creator.resize();
@@ -589,6 +627,7 @@ export class SetupScreen {
 
   hide(): void {
     this.root.classList.remove("active");
+    this.world.show(false);
   }
 
   readValues(): SetupValues {
@@ -672,6 +711,7 @@ export class SetupScreen {
         synopticModel: feed.synopticModel,
       },
       synoptic: this.readSynoptic(),
+      world: { ...this.world.save(), air: this.checkbox("#sf-world-air").checked },
       scale,
       extentXKm,
       extentYKm,
@@ -683,6 +723,34 @@ export class SetupScreen {
       followStorm: this.checkbox("#sf-follow-storm").checked && !this.terrain.isPainted(),
       ...this.terrain.exportSurface(),
     };
+  }
+
+  private writeLatitude(lat: number): void {
+    (this.root.querySelector("#sf-lat") as HTMLInputElement).value = String(lat);
+    (this.root.querySelector("#sf-lat-val") as HTMLElement).textContent = String(lat);
+    this.setSounding(() => this.creator.setHemisphere(lat < 0 ? "S" : "N"));
+  }
+
+  private setSounding(change: () => void): void {
+    this.settingLevels = true;
+    change();
+    this.settingLevels = false;
+  }
+
+  /** Show the air of the synoptic model at the chosen place in the sounding editor. */
+  private async loadAir(): Promise<void> {
+    if (!this.world.drives || !this.model.ready || !this.checkbox("#sf-world-air").checked) return;
+    const ask = ++this.airAsk;
+    const { lon, lat } = this.world.place;
+    const zTop = Number((this.root.querySelector("#sf-ztop") as HTMLInputElement).value);
+    try {
+      const levels = await this.model.sounding(lon, lat, zTop);
+      if (ask !== this.airAsk || !levels.length || !this.checkbox("#sf-world-air").checked) return;
+      this.setSounding(() => this.creator.setLevels(levels));
+      this.sounding = this.creator.getLevels();
+    } catch {
+      // Other weather was asked for meanwhile; it brings its own air.
+    }
   }
 
   private checkbox(id: string): HTMLInputElement {
@@ -779,9 +847,18 @@ export class SetupScreen {
     (this.root.querySelector("#sf-day") as HTMLInputElement).value = String(day);
     (this.root.querySelector("#sf-day-val") as HTMLElement).textContent = String(DAY_LENGTHS[day]);
 
-    this.creator.setZTop(v.zTop);
-    this.creator.setLevels(v.sounding);
-    this.creator.setHemisphere(v.latitudeDeg < 0 ? "S" : "N");
+    this.setSounding(() => {
+      this.creator.setZTop(v.zTop);
+      this.creator.setLevels(v.sounding);
+      this.creator.setHemisphere(v.latitudeDeg < 0 ? "S" : "N");
+    });
+    const world = readWorld(v.world);
+    this.checkbox("#sf-world-air").checked = world ? world.air === true : true;
+    if (world) this.world.restore(world, v.month);
+    else {
+      this.world.setOn(false);
+      this.world.setLatitude(v.latitudeDeg);
+    }
     this.sounding = this.creator.getLevels();
     const edges = (v.edgeTargets ?? []).filter((edge) => isDomainEdge(edge));
     this.soundingFeed?.setState({
@@ -990,6 +1067,15 @@ export class SetupScreen {
 
     const wrapHint = this.root.querySelector("#sf-wrap-hint") as HTMLElement | null;
     if (wrapHint) wrapHint.hidden = !v.wrapEdges;
+    this.world.setRun({ month: v.month, xKm: v.extentXKm ?? 64, yKm: v.extentYKm ?? 64, wrapped: v.wrapEdges === true });
+    const { drives } = this.world;
+    (this.root.querySelector("#sf-fronts-hint") as HTMLElement).hidden = !drives;
+    (this.root.querySelector("#sf-air-row") as HTMLElement).hidden = !this.world.on;
+    const air = this.root.querySelector("#sf-air-hint") as HTMLElement;
+    air.hidden = !drives;
+    air.textContent = this.checkbox("#sf-world-air").checked
+      ? "This is the air of the synoptic model at your area. Draw on it to start with your own sounding instead."
+      : "The run starts with your own sounding, inside the weather of the synoptic model.";
     const painted = this.terrain.isPainted();
     (this.root.querySelector("#sf-land-hint") as HTMLElement).hidden = !painted;
     this.checkbox("#sf-follow-storm").disabled = painted;

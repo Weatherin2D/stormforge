@@ -26,12 +26,13 @@ import {
   samplePatternColumn,
   type PatternColumn,
 } from "./synoptic";
+import { hasLargeScale, largeScaleAir, largeScaleVersion } from "./largeScale";
 
 export const DOMAIN_EDGES = ["west", "east", "south", "north"] as const;
 export type DomainEdge = (typeof DOMAIN_EDGES)[number];
 
 export interface BoundarySoundingSetup {
-  /** When true, inflow should come from the synoptic model. */
+  /** When true, inflow follows the drawn fronts, highs and lows. */
   synopticModel: boolean;
   west: SoundingLevel[];
   east: SoundingLevel[];
@@ -125,7 +126,7 @@ function edgeCoord(edge: DomainEdge, along: number): { xn: number; yn: number } 
   return { xn: a, yn: 1 };
 }
 
-/** True when lateral inflow is taken from the synoptic model. */
+/** True when lateral inflow follows the drawn fronts, highs and lows. */
 export function boundaryUsesSynopticModel(): boolean {
   return active.synopticModel;
 }
@@ -154,6 +155,7 @@ class ActiveBoundaries {
   table: Partial<Record<DomainEdge, Float32Array>> = {};
   tableFor: unknown = null;
   tableStep = -1;
+  tableModel = -1;
   nz = 0;
   dz = 1;
   frameU = 0;
@@ -250,10 +252,11 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
     patternScratch.column = patternColumn(nz);
   }
   const syn = patternScratch.column;
+  const place = edgeCoord(edge, along);
   if (follows) {
-    const { xn, yn } = edgeCoord(edge, along);
-    samplePatternColumn(getActiveSynoptic(), xn, yn, nz, dz, syn);
+    samplePatternColumn(getActiveSynoptic(), place.xn, place.yn, nz, dz, syn);
   }
+  const outer = hasLargeScale(nz);
   const x = along * (EDGE_COLUMNS - 1);
   const i = Math.min(EDGE_COLUMNS - 2, Math.floor(x));
   const w = x - i;
@@ -277,6 +280,14 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
       u += e.u[o] * (1 - w) + e.u[o + 1] * w;
       v += e.v[o] * (1 - w) + e.v[o + 1] * w;
     }
+    if (outer) {
+      const m = largeScaleAir(place.xn, place.yn, k);
+      theta += m.theta;
+      const pressure = p.p[k] > 0 ? p.p[k] : 100000;
+      qv = Math.min(qsat(TFromTheta(theta, pressure), pressure) * 0.98, Math.max(0, qv + m.qv));
+      u += m.u;
+      v += m.v;
+    }
     const at = 4 * (n + (TABLE + 1) * k);
     t[at] = theta;
     t[at + 1] = qv;
@@ -289,7 +300,12 @@ function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
   const kk = Math.max(0, Math.min(active.nz - 1, k | 0));
   if (!active.profiles[edge].theta.length) return { theta: 300, qv: 0.01, u: 0, v: 0 };
   const pattern = getActiveSynoptic();
-  if (active.tableFor !== pattern || active.tableStep !== patternStep()) {
+  if (
+    active.tableFor !== pattern ||
+    active.tableStep !== patternStep() ||
+    active.tableModel !== largeScaleVersion()
+  ) {
+    active.tableModel = largeScaleVersion();
     active.table = {};
     active.tableStep = patternStep();
     active.tableFor = pattern;

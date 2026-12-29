@@ -16,7 +16,7 @@ const EDGE_LABEL: Record<DomainEdge, string> = {
   north: "North",
 };
 
-/** Edge-target and synoptic-model controls for a sounding panel. */
+/** Edge-target and drawn-front controls for a sounding panel. */
 export function soundingFeedMarkup(prefix: string): string {
   const chips = DOMAIN_EDGES.map(
     (edge) =>
@@ -30,7 +30,7 @@ export function soundingFeedMarkup(prefix: string): string {
       </div>
       <label class="check-inline">
         <input id="${prefix}-synoptic-model" type="checkbox" />
-        Feed edges from the synoptic model
+        Feed edges from the drawn fronts
       </label>
       <p class="hint sounding-feed-status" id="${prefix}-feed-status">
         Applying writes this sounding into the selected edges only. The run keeps going.

@@ -9,6 +9,7 @@ import { sampleSurfaceWinds, SurfaceWindSample } from "./surfaceWinds";
 import { DrawnFront, getActiveSynoptic } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
+import { addLargeScaleFrame, startLargeScale, stopLargeScale, type LargeScaleFrame } from "./largeScale";
 import { overGround } from "./groundWinds";
 import type { OverlayField } from "../render/fields";
 import {
@@ -516,6 +517,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     | { type: "synoptic"; setup: SynopticSetup }
     | { type: "boundaries"; setup: BoundarySoundingSetup }
     | { type: "followStorm"; on: boolean }
+    | { type: "largeScale"; frame: LargeScaleFrame | null; start: boolean }
     | StepMsg
     | ViewMsg
     | FlashMsg
@@ -642,6 +644,13 @@ async function handleMessage(msg: unknown): Promise<void> {
   if (data.type === "followStorm") {
     if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.setFollowStorm(!!data.on);
+    return;
+  }
+  if (data.type === "largeScale") {
+    // The solver picks the change up in its next step.
+    if (!data.frame) stopLargeScale(solver.time);
+    else if (data.start) startLargeScale(data.frame, false);
+    else addLargeScaleFrame(data.frame);
     return;
   }
   if (data.type === "batchCancel") {

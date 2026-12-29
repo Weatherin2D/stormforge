@@ -79,6 +79,7 @@ import { calmCells, calmEdges } from "./edgeCalm";
 import { inflowThermals, openEdges } from "./openEdges";
 import { restoreProfile } from "./profileRestore";
 import { UpstreamAir } from "./upstreamAir";
+import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale } from "./largeScale";
 import { exchangeAir, freshAirTable } from "./freshAir";
 import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
@@ -257,6 +258,7 @@ export class FluidSolver implements SimBackend {
   /** Accumulated simulated time since the last slow-physics pass (s). */
   /** Air that will blow in through each edge. */
   private upstream: UpstreamAir | null = null;
+  private readonly largeScale = new LargeScaleFollower();
   private thermalTick = 0;
   private slowClock = 0;
   /** Slow physics cadence (surface / PBL / longwave / cumulus), seconds. */
@@ -393,6 +395,7 @@ export class FluidSolver implements SimBackend {
     this.allocWork();
     this.prepareSurface(opts.surface, sounding);
     initFromSounding(grid, sounding, this.fields, bubbleWaitsForLand(opts) ? { ...opts, bubbleStrength: 0 } : opts);
+    this.meetLargeScale(opts);
     this.installBoundarySoundings(sounding, opts);
     this.finishSurface(opts.surface, sounding, opts);
     this.refreshLandMask();
@@ -417,6 +420,7 @@ export class FluidSolver implements SimBackend {
       this.fields,
       bubbleWaitsForLand(opts) ? { ...this.lastBubbleOpts, bubbleStrength: 0 } : this.lastBubbleOpts,
     );
+    this.meetLargeScale(opts);
     this.installBoundarySoundings(sounding, this.lastBubbleOpts);
     this.finishSurface(this.lastBubbleOpts.surface, sounding, this.lastBubbleOpts);
     this.refreshLandMask();
@@ -428,6 +432,20 @@ export class FluidSolver implements SimBackend {
     this.chargeCol.fill(0);
     this.refreshExner();
     if (this.followStorm) this.enterFrame();
+  }
+
+  /** Start with the synoptic model, or without it. */
+  private meetLargeScale(opts: InitOptions): void {
+    if (this.nestChild) return;
+    if (opts.largeScale && !this.grid.wrap) startLargeScale(opts.largeScale, true);
+    else clearLargeScale();
+    this.largeScale.begin(this.grid, this.fields);
+  }
+
+  /** Let the synoptic model move the surrounding air on. `inside`: and the air on the map with it. */
+  followLargeScale(inside = true): void {
+    updateLargeScale(this.time);
+    if (this.largeScale.follow(this.grid, this.fields) && inside) this.largeScale.warmInside(this.grid, this.fields);
   }
 
   setFollowStorm(on: boolean): void {
@@ -825,6 +843,7 @@ export class FluidSolver implements SimBackend {
         if (!this.nestChild && tog.enableSynoptic) {
           advanceSynoptic(slowDt, this.grid.xExtent, this.grid.yExtent);
         }
+        if (!this.nestChild) this.followLargeScale();
         if (tog.enableCharge) this.updateCharge(slowDt);
       }
 
@@ -985,6 +1004,7 @@ export class FluidSolver implements SimBackend {
       this.grid,
       this.fields,
       !this.nestChild && (tog.enableSynoptic || tog.enableFronts),
+      this.nestChild,
     );
     // Front geometry remains part of the balanced thermodynamic/synoptic
     // environment. It no longer creates a prescribed vertical velocity:
