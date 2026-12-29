@@ -1,7 +1,7 @@
 /** The tornadoes the 3D view draws: eased between updates, with their wind and roar. */
 import { Vector4 } from "three";
-import { vortexWind, type TornadoState, type TornadoTrack } from "../../sim/tornado";
-import { PATH_SLOTS, TORNADO_SLOTS } from "../shaft/tornadoShader";
+import { vortexWind, type TornadoState } from "../../sim/tornado";
+import { TORNADO_SLOTS } from "../shaft/tornadoShader";
 
 /** How far the funnel reaches into the cloud, m: the ragged underside never leaves a gap. */
 const INTO_CLOUD = 200;
@@ -53,33 +53,6 @@ export class TornadoView {
   readonly c = slots();
   readonly turn = new Float32Array(TORNADO_SLOTS);
   count = 0;
-  /** Damage on the ground for the shader, newest paths first: x, z, half width (m until scaled), strength. */
-  readonly path = Array.from({ length: PATH_SLOTS }, () => new Vector4());
-  pathCount = 0;
-
-  /**
-   * Paths on the ground, metres from the 3D area's south-west corner once `east` and `north`
-   * are taken off. The newest get the points; a long path is thinned out.
-   */
-  setPaths(tracks: TornadoTrack[], east: number, north: number, spanX: number, spanZ: number, unit: number): void {
-    let n = 0;
-    for (const track of [...tracks].reverse()) {
-      const pts = track.points;
-      if (pts.length < 2 || n > PATH_SLOTS - 4) continue;
-      const room = Math.min(PATH_SLOTS - n, n === 0 ? 24 : 12, pts.length);
-      for (let k = 0; k < room; k++) {
-        const p = pts[Math.round((k * (pts.length - 1)) / (room - 1))];
-        const half = Math.max(12, p.width / 2) / unit;
-        this.path[n++].set(
-          (p.x - east - spanX / 2) / unit,
-          (spanZ / 2 - (p.y - north)) / unit,
-          k === 0 ? -half : half,
-          clamp01((p.wind - 20) / 35),
-        );
-      }
-    }
-    this.pathCount = n;
-  }
 
   /** Latest positions. `west` and `south` are the map corner of the 3D area, m. */
   set(list: TornadoState[], west: number, south: number, spanX: number, spanZ: number): void {
@@ -120,7 +93,6 @@ export class TornadoView {
   clear(): void {
     this.shown = [];
     this.count = 0;
-    this.pathCount = 0;
   }
 
   /** Ease toward the latest state and fill the shader values. `roofAt` finds the drawn cloud near a world point. */

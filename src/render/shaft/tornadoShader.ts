@@ -14,15 +14,18 @@ export const TORNADO_SLOTS = 3;
 /** Points of the damage paths the ground shader gets. */
 export const PATH_SLOTS = 40;
 
-/** For the ground: what a tornado has done to it. */
+/** For the ground and the grass on it: the wind of the tornadoes that went over. */
 export const DAMAGE_PATH_GLSL = /* glsl */ `
-/** Damage paths: x, z, half width (storm units), strength 0..1. Half width below 0 starts a new path. */
+/** Damage paths: x, z, core radius (storm units), wind (m/s). Radius below 0 starts a new path, wind below 0 turned clockwise. */
 uniform vec4 uPath[${PATH_SLOTS}];
+/** Distance along the path, storm units. */
+uniform float uPathS[${PATH_SLOTS}];
 uniform int uPathN;
 
-/** How torn up the ground is at a point (storm units), 0..1. */
-float damageAt(vec2 p) {
-  float best = 0.0;
+/** Strongest tornado wind a point (storm units) has had, m/s; then its place along and across the path, in core radii, and that radius. */
+vec4 damageAt(vec2 p) {
+  vec4 best = vec4(0.0, 0.0, 0.0, 1.0);
+  float top = 0.0;
   for (int i = 1; i < ${PATH_SLOTS}; i++) {
     if (i >= uPathN) break;
     vec4 b = uPath[i];
@@ -30,9 +33,17 @@ float damageAt(vec2 p) {
     vec4 a = uPath[i - 1];
     vec2 ab = b.xy - a.xy;
     float h = clamp(dot(p - a.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
-    float wide = max(mix(abs(a.z), b.z, h), 0.004);
-    float d = length(p - a.xy - ab * h) / wide;
-    if (d < 1.3) best = max(best, (1.0 - smoothstep(0.35, 1.3, d)) * mix(a.w, b.w, h));
+    float core = max(mix(abs(a.z), b.z, h), 0.004);
+    vec2 off = p - a.xy - ab * h;
+    float d = length(off) / core;
+    if (d > 6.0) continue;
+    float w = abs(mix(a.w, b.w, h));
+    w *= d < 1.0 ? 1.0 : 2.0 * d / (1.0 + d * d);
+    // Inside the core all have the same wind, and the nearest stretch counts.
+    float rank = w * (1.0 - 0.05 * min(d, 1.0));
+    if (rank <= top) continue;
+    top = rank;
+    best = vec4(w, mix(uPathS[i - 1], uPathS[i], h) / core, d * sign(ab.x * off.y - ab.y * off.x) * sign(b.w), core);
   }
   return best;
 }

@@ -972,12 +972,39 @@ void main() {
     }
     if (uPathN > 1) {
       // Crops flattened and soil laid bare, in streaks and patches, worst along the middle.
-      float hurt = damageAt(gpl.xz) * (1.0 - water);
-      if (hurt > 0.01) {
+      vec4 blow = damageAt(gpl.xz);
+      blow.x *= 1.0 - water;
+      if (blow.x > 26.0) {
+        float fine = 1.0 - smoothstep(0.1, 0.7, foot0 / sqrt(max(face, 0.004)));
         float patchy = 0.6 * nz(vec3(gp.xz * 0.018, 71.0)) + 0.4 * nz(vec3(gp.xz * 0.11, 72.0));
+        // Grass and crops pressed flat show their pale side.
+        float flat_ = smoothstep(27.0, 42.0, blow.x) * (0.5 + 0.7 * patchy);
+        float lum = dot(alb, vec3(0.3, 0.55, 0.15));
+        alb = mix(alb, lum * vec3(1.45, 1.28, 0.86), 0.55 * min(flat_, 1.0));
+        float hurt = smoothstep(33.0, 74.0, blow.x);
         float bare = smoothstep(0.15, 0.6, hurt * (0.55 + 0.9 * patchy));
         float grit = 0.85 + 0.3 * nz(vec3(gp.xz * 1.7, 73.0));
-        alb = mix(alb, vec3(0.135, 0.098, 0.066) * grit, 0.85 * bare);
+        // From EF3 on the topsoil itself goes, down to dark wet clods; EF5 leaves nothing.
+        float scour = smoothstep(58.0, 88.0, blow.x + 16.0 * (patchy - 0.5));
+        vec3 soil = mix(vec3(0.150, 0.110, 0.074), vec3(0.088, 0.060, 0.041), scour) * grit;
+        // Suction spots inside the core circle round it while it moves on, and draw loop after loop.
+        float edge = abs(blow.z);
+        if (edge < 1.0 && blow.x > 44.0) {
+          float loops = blow.y + 0.9 * sqrt(1.0 - edge * edge) + 0.30 * patchy + 0.10 * blow.z;
+          float px = foot0 / sqrt(max(face, 0.004)) / (blow.w * U);
+          float arc = 0.5 + 0.5 * sin(loops * 17.0);
+          soil *= 1.0 + (0.8 * arc * arc - 0.36) * (0.4 + 1.2 * patchy) * smoothstep(44.0, 62.0, blow.x) * (1.0 - smoothstep(0.08, 0.24, px));
+          bare = min(1.0, bare * (0.8 + 0.4 * arc));
+        }
+        alb = mix(alb, soil, max(0.88 * bare, 0.96 * scour));
+        // Splinters, straw and leaves lie all over.
+        if (fine > 0.0) {
+          vec2 g = gp.xz;
+          float bits = smoothstep(0.84, 0.90, nz(vec3(g.x * 2.0 + g.y * 1.1, g.y * 17.0 - g.x * 9.0, 74.0)))
+            + smoothstep(0.84, 0.90, nz(vec3(g.x * 15.0 - g.y * 4.0, g.y * 2.1 + g.x * 0.6, 75.0)))
+            + smoothstep(0.88, 0.93, nz(vec3(g.x * 11.0 + g.y * 12.0, (g.x - g.y) * 1.6, 76.0)));
+          alb = mix(alb, vec3(0.27, 0.215, 0.14) * (0.5 + 0.9 * patchy) * grit, 0.7 * min(bits, 1.0) * fine * smoothstep(33.0, 50.0, blow.x) * (1.0 - 0.6 * scour));
+        }
       }
     }
     vec3 guv = (gp - uBoxMin) / span;
