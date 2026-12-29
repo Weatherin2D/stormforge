@@ -1,5 +1,6 @@
 /** Shaders of the trees, grass and flowers. They stand in the same light and fog as the ground under them. */
 import { DAYLIGHT_GLSL, NOISE_GLSL } from "../shaft/shaftShader";
+import { DAMAGE_PATH_GLSL } from "../shaft/tornadoShader";
 import { LAND_GLSL, GROWTH_GLSL } from "./landShader";
 
 const plantHead = /* glsl */ `
@@ -85,17 +86,34 @@ export const treeVertex = /* glsl */ `${plantHead}
 /** x: 1 for the close-up shape, 0 for the far one; y: distance where they change places, m; z: distance of the last trees, m; w: how much wider to draw them, for the ones left out. */
 uniform vec4 uTree;
 in vec3 tint;
-in vec2 flex;
+/** z: the part of the tree, see plantShapes.ts. */
+in vec3 flex;
 /** Where it stands (y over the lowest ground) and how tall it is, m. */
 in vec4 iAt;
 /** Turn, tint, sway phase. */
 in vec4 iLook;
+/**
+ * Damage. x: way it fell (radians from east toward south); y: 0 standing, 1 uprooted, 2 + height of the break when
+ * snapped, 4 + the same when the top is gone; z: share of its leaves gone, plus 2 for every eighth of its bark; w: when it fell.
+ */
+in vec4 iHarm;
 out vec3 vNormal;
 out vec2 vUv;
 out vec3 vTint;
 out vec3 vLocal;
 /** From the viewer. */
 out vec3 vRay;
+/** x: bare wood, 0 to 1, or -1 for soil; y: leaves gone from a far tree, 0 to 1. */
+out vec2 vTorn;
+
+/** Turns q over toward the horizontal direction d. */
+vec3 tip(vec3 q, vec2 d, float angle) {
+  float a = dot(q.xz, d);
+  float c = cos(angle);
+  float s = sin(angle);
+  return vec3(q.xz + d * (a * c + q.y * s - a), q.y * c - a * s).xzy;
+}
+
 void main() {
   vec3 root = vec3(iAt.x, uBoxMin.y + iAt.y, iAt.z);
   vec3 rel = root - uCam;
@@ -106,7 +124,22 @@ void main() {
   vUv = uv;
   vLocal = position + iLook.y * 7.0;
   vRay = rel;
-  if (size < 0.01) {
+  bool close = uTree.x > 0.5;
+  float bark = floor(iHarm.z * 0.5) / 8.0;
+  float loss = iHarm.z - 16.0 * bark;
+  float part = flex.z;
+  bool fell = iHarm.y > 0.5;
+  bool rooted = iHarm.y > 1.5 || !fell;
+  bool stub = iHarm.y > 3.5;
+  float breakAt = rooted && fell ? iHarm.y - (stub ? 4.0 : 2.0) : 9.0;
+  bool gone = false;
+  if (part > 5.5) gone = loss < 0.4 && !fell;
+  else if (part > 4.5) gone = rooted;
+  else if (part > 0.0) gone = close ? part <= loss * 1.02 : loss > 0.9;
+  else if (part < -1.0) gone = loss < 0.12 || -part - 1.0 < 0.6 * smoothstep(0.75, 1.0, loss);
+  else if (part < 0.0) gone = -part < 0.8 * smoothstep(0.7, 1.0, loss) || bark > 0.7;
+  vTorn = vec2(0.0, part > 0.0 && part < 4.5 ? loss : 0.0);
+  if (size < 0.01 || gone) {
     gl_Position = vec4(0.0, 0.0, -10.0, 1.0);
     vNormal = vec3(0.0, 1.0, 0.0);
     vTint = vSunL = vAmbL = vec3(0.0);
@@ -118,12 +151,26 @@ void main() {
   mat3 turn = mat3(c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c);
   float H = iAt.w;
   float wide = mix(0.85, 1.2, fract(iLook.y * 7.3)) * uTree.w;
-  vec3 p = turn * (position * vec3(wide, 1.0, wide)) * H * size;
+  vec3 shape = position;
+  if (stub && shape.y > breakAt) {
+    // A splintered end.
+    shape.y = breakAt + 0.07 * pow(fract(shape.x * 431.0 + shape.z * 713.0 + iLook.y * 9.0), 2.0);
+    // With the top blown away, all that grew on it goes into the end of the trunk.
+    shape.xz *= part == 0.0 || part > 5.5 ? 0.8 : 0.0;
+  }
+  // Only stumps of the branches are left on a bare trunk.
+  if (part < -1.0) shape.xz *= 1.0 - 0.6 * bark;
+  if (!close && part > 0.0 && part < 4.5) shape.xz *= 1.0 - 0.5 * loss;
+  // What still stands after such a wind stands askew.
+  if (loss > 0.5 && part < 4.5) shape.xz += (vec2(fract(iLook.y * 31.7), fract(iLook.y * 57.3)) - 0.5) * (loss - 0.5) * 0.45 * shape.y;
+  vec3 p = turn * (shape * vec3(wide, 1.0, wide)) * H * size;
   vNormal = turn * normal;
   // The whole tree leans and swings with the gusts, leaves and twigs shiver on top of that.
   float U = gustAt(root.xz);
   vec2 dir = uWind.xy / max(length(uWind.xy), 0.1);
-  float y = position.y;
+  float y = shape.y;
+  // Bare trees catch less wind, broken ones none.
+  U *= fell ? 0.0 : 1.0 - 0.6 * loss;
   float lean = min(0.00055 * U * U, 0.26);
   float swing = sin(uTime * 6.2 / (1.6 + 0.09 * H) + iLook.z) * min(0.0016 * U, 0.03);
   p.xz += dir * (lean + swing) * y * y * H * size;
@@ -133,10 +180,35 @@ void main() {
     vec3 q = position * 31.0 + iLook.z;
     p += vec3(sin(uTime * 7.3 + q.x + q.y), 0.7 * sin(uTime * 9.1 + q.z), sin(uTime * 8.2 + q.z + q.x)) * k * 0.0045;
   }
+  if (fell && !stub && (!rooted || shape.y > breakAt)) {
+    // It goes over slowly at first, then crashes down.
+    float t = clamp((uTime - iHarm.w) / (1.1 + 0.07 * H), 0.0, 1.0);
+    float pivot = rooted ? breakAt : 0.0;
+    // A broken top hangs over until its tip is on the ground.
+    float angle = rooted ? 1.5708 + 0.95 * asin(min(pivot / (1.0 - pivot), 1.0)) : 1.45;
+    vec2 d = vec2(cos(iHarm.x), sin(iHarm.x));
+    vec3 foot = vec3(0.0, pivot * H * size, 0.0);
+    p = foot + tip(p - foot, d, angle * t * t);
+    vNormal = tip(vNormal, d, angle * t * t);
+    // Light finds its way between the leaves of a crown that lies open to the sky.
+    if (part > 0.0 && part < 4.5) vNormal = normalize(vNormal + vec3(0.0, 1.1 * t, 0.0));
+    // It comes to rest on the ground, whichever way that slopes; the crown is pressed flat under it.
+    float land = uLandK.y > 1.0 ? landAt(root.xz + p.xz).r - iAt.y : 0.0;
+    p.y += land * t * clamp(length(p.xz) / (0.2 * H), 0.0, 1.0);
+    if (part < 4.5) p.y = max(p.y, land + (0.05 + 0.25 * fract(shape.x * 37.0 + shape.z * 91.0)) * min(size, 1.0));
+  }
   vTint = tint * mix(vec3(0.72, 0.80, 0.76), vec3(1.30, 1.16, 1.02), iLook.y) * flex.y;
   // Leaves go dull and yellow where it is dry.
   float dry = 1.0 - smoothstep(0.12, 0.4, landBAt(root.xz).g);
   if (flex.x > 0.0) vTint = mix(vTint, vTint * vec3(1.35, 1.10, 0.85), dry);
+  if (flex.x <= 0.0 && part < 5.5 || part > 5.5) {
+    // Pale wood where the bark is off, and where the trunk broke.
+    float raw = fell && rooted ? 1.0 - smoothstep(0.02, 0.07, abs(shape.y - breakAt)) : 0.0;
+    vTorn.x = max(bark, raw);
+    vTint = mix(vTint, vec3(0.27, 0.205, 0.135) * (0.7 + 0.6 * iLook.y), vTorn.x * 0.9);
+  }
+  // Soil between the roots.
+  if (part > 4.5 && part < 5.5) vTorn.x = -1.0;
   // Snow on the branches above the freezing level.
   float snow = smoothstep(uFreeze + 0.15, uFreeze + 0.75, iAt.y / max(uUnit, 1.0)) * smoothstep(250.0, 700.0, iAt.y);
   vec4 cv = texture(uCover, clamp((root.xz - uBoxMin.xz) / (uBoxMax.xz - uBoxMin.xz), 0.004, 0.996));
@@ -148,7 +220,7 @@ void main() {
 `;
 
 /** Grass and flowers: tufts on a grid that follows the viewer; what grows in each square is worked out from the land map. */
-export const tuftVertex = /* glsl */ `${plantHead}
+export const tuftVertex = /* glsl */ `${plantHead}${DAMAGE_PATH_GLSL}
 /** x: side of a square, m; y: squares across; z: distance of the first, w: of the last tufts, m. */
 uniform vec4 uTuft;
 uniform vec3 uFwd;
@@ -207,6 +279,14 @@ void main() {
   tall *= (0.4 + 0.6 * edge) * (1.0 - smoothstep(0.05, 0.6, cv.g * 0.1 / max(tall, 0.1)));
   // From above the tufts would show as crosses; the ground has their colour.
   tall *= 1.0 - smoothstep(13.0, 24.0, uCam.y - uBoxMin.y - h);
+  // Tornadoes press the grass flat, and tear it out where they are strong.
+  float torn = 0.0;
+  if (uPathN > 1) {
+    vec4 blow = damageAt(xz / max(uUnit, 1.0));
+    torn = smoothstep(27.0, 46.0, blow.x);
+    if (fract(r.w * 37.3) < 1.15 * smoothstep(38.0, 66.0, blow.x)) { none(); return; }
+    tall *= 1.0 - 0.55 * torn;
+  }
   if (tall < 0.05) { none(); return; }
 
   // Flowers in drifts, each drift mostly one kind.
@@ -225,6 +305,7 @@ void main() {
   float U = gustAt(xz);
   vec2 dir = uWind.xy / max(length(uWind.xy), 0.1);
   float th = min(0.085 * U, 1.25) + 0.10 * min(U * 0.2, 1.0) * sin(uTime * (4.0 + 0.25 * U) + r.w * 9.0 + xz.x * 1.7);
+  th = mix(th, 1.45, torn);
   float t = th * y;
   vec3 p = vec3(side.x, 0.0, side.y);
   p.xz += dir * tall * y * sin(t) * 0.95;
@@ -283,6 +364,7 @@ export const treeFragment = /* glsl */ `${plantFragHead}
 uniform vec4 uTree;
 in vec3 vLocal;
 in vec3 vRay;
+in vec2 vTorn;
 void main() {
   vec4 t = texture(uLeaf, vUv);
   float a = uTree.x > 0.5 ? cut(t.a, 0.42) : 1.0;
@@ -296,13 +378,19 @@ void main() {
     // Furrows of the bark, with patches of moss and lichen.
     float k = texture(uGrain, vec2((vLocal.x + vLocal.z) * 9.0, vLocal.y * 1.1)).g;
     float q = texture(uGrain, vec2(vLocal.x - vLocal.z, vLocal.y) * 2.3).b;
-    alb *= (0.35 + 1.15 * k * k + 0.25 * k) * mix(vec3(1.0), vec3(0.85, 1.05, 0.75), smoothstep(0.6, 0.9, q));
+    vec3 furrows = (0.35 + 1.15 * k * k + 0.25 * k) * mix(vec3(1.0), vec3(0.85, 1.05, 0.75), smoothstep(0.6, 0.9, q));
+    // Bare wood: long grain, grey and brown where scraps of bark and mud stick to it.
+    float grain = texture(uGrain, vec2((vLocal.x - vLocal.z) * 14.0, vLocal.y * 0.35)).a;
+    float scrap = smoothstep(0.55, 0.8, 0.6 * q + 0.4 * k);
+    if (vTorn.x < 0.0) alb *= 0.45 + 1.1 * texture(uGrain, vLocal.xz * 7.0 + vLocal.y * 5.0).a;
+    else alb *= mix(furrows, vec3(0.62 + 0.6 * grain) * mix(vec3(1.0), vec3(0.36, 0.33, 0.30), scrap), vTorn.x);
   }
   if (uTree.x < 0.5) {
     vec2 q = vLocal.xz * 2.7 + vLocal.y * vec2(1.7, -2.2);
     float k = 0.5 * texture(uGrain, q).a + 0.5 * texture(uGrain, q.yx * 2.7).g;
     // Tufts of leaves break up the outline.
     if (abs(dot(n, normalize(vRay))) < 0.75 * (k - 0.25)) discard;
+    if (k < vTorn.y * 0.95) discard;
     k = smoothstep(0.2, 0.8, k);
     alb *= 0.28 + 1.25 * k;
   }

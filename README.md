@@ -83,6 +83,11 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
 
 6. **Tools** (T) — change the running weather by hand: warm bubble, cold blast, moisture, dry air, wind, spin, cloud seeding, clearing, lightning and tornado. Pick one, then click the 3D view, the small map or a 2D map.
+7. **Damage** (Layers, under Ground) — off to start with. While it is on, storms harm the land; turning it off makes everything whole again.
+   - Gusts strip, uproot and snap trees by the tree wind speeds of the enhanced Fujita scale, each tree a little firmer or weaker than the next. Large hail shreds leaves.
+   - Tornadoes flatten grass and crops, tear off bark, leave only stubs, and from EF3 on scour the soil itself, with the looping marks of suction vortices. Trees fall the way the wind blew there.
+   - Plain farmland gets woods, windbreaks and lone trees while it is on. Single trees are drawn up to 1.3 km away and while you are lower than 1.1 km.
+   - `src/sim/damage.ts` holds the rules, `src/render/land/treeHarms.ts` the state of every tree near the viewer, and `damageAt` in `src/render/shaft/tornadoShader.ts` the ground.
 
 ## Dynamics
 

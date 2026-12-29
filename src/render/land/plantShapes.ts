@@ -2,10 +2,22 @@
 import * as THREE from "three";
 import { latticeHash } from "../../sim/landShapes";
 import { grainAt } from "./grain";
-import type { LandMap } from "./LandMap";
+import type { TreeSort } from "../../sim/damage";
 
 export const TREE_KINDS = ["conifer", "broadleaf", "jungle", "palm", "acacia", "shrub"] as const;
-export type TreeKind = (typeof TREE_KINDS)[number];
+export type TreeKind = TreeSort;
+
+/** What growBlock asks of the land: LandMap, or Farmland where none is painted. */
+export interface Growth {
+  /** Size of the smallest detail in its heights, m. */
+  readonly texel: number;
+  inside(x: number, z: number): boolean;
+  shoreAt(x: number, z: number): number;
+  warmthAt(x: number, z: number): number;
+  greenAt(x: number, z: number): number;
+  woodAt(x: number, z: number): number;
+  heightAt(x: number, z: number): number;
+}
 
 /** Smallest and tallest of each kind, m. */
 const HEIGHTS: Record<TreeKind, [number, number]> = {
@@ -38,7 +50,7 @@ const PER_SIDE = 17;
 /** Trees of one block, 8 numbers each: x, y (over the lowest ground), z, height, turn, tint, sway phase, 0. In random order. */
 export type BlockTrees = Partial<Record<TreeKind, Float32Array>>;
 
-export function growBlock(land: LandMap, bx: number, bz: number): BlockTrees {
+export function growBlock(land: Growth, bx: number, bz: number): BlockTrees {
   const lists: Partial<Record<TreeKind, number[]>> = {};
   const step = BLOCK / PER_SIDE;
   for (let q = 0; q < PER_SIDE * PER_SIDE; q++) {
@@ -81,12 +93,21 @@ export const GRASS_CELLS = CELL;
 
 type V3 = [number, number, number];
 
+/**
+ * What a corner belongs to, for the damage in treeVertex. 0: trunk; 0 to 1: a leaf card or lump, by when it is torn off;
+ * -1 to 0: a branch, by when it breaks; -2 to -1: a bare twig, seen once the leaves are gone; PLATE: the roots of a fallen
+ * tree; POLE: the trunk of a far conifer, seen once its branches are gone.
+ */
+const PLATE = 5;
+const POLE = 6;
+
 class Shape {
   private readonly pos: number[] = [];
   private readonly nor: number[] = [];
   private readonly uv: number[] = [];
   private readonly col: number[] = [];
-  /** x: how much it flutters; y: light that reaches it inside the crown. */
+  part = 0;
+  /** x: how much it flutters; y: light that reaches it inside the crown; z: the part it belongs to. */
   private readonly flex: number[] = [];
   private readonly index: number[] = [];
 
@@ -96,7 +117,7 @@ class Shape {
     this.nor.push(n[0] / l, n[1] / l, n[2] / l);
     this.uv.push(((cell % 4) + 0.02 + 0.96 * u) / 4, (1 - Math.floor(cell / 4) + 0.02 + 0.96 * v) / 2);
     this.col.push(...c);
-    this.flex.push(flutter, open);
+    this.flex.push(flutter, open, this.part);
     return this.pos.length / 3 - 1;
   }
 
@@ -131,6 +152,31 @@ class Shape {
       const q = first + k * 2;
       this.index.push(q, q + 1, q + 2, q + 1, q + 3, q + 2);
     }
+  }
+
+  /** A trunk in short pieces, so that it can break anywhere. */
+  trunk(a: V3, b: V3, ra: number, rb: number, c: V3, sides: number, pieces: number): void {
+    const at = (t: number): V3 => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    this.part = 0;
+    for (let k = 0; k < pieces; k++) {
+      const t0 = k / pieces;
+      const t1 = (k + 1) / pieces;
+      this.limb(at(t0), at(t1), ra + (rb - ra) * t0, ra + (rb - ra) * t1, c, sides);
+    }
+  }
+
+  /** Roots and the soil they hold: under the ground until the tree falls. */
+  roots(r: number, detail = 0): void {
+    this.part = PLATE;
+    this.lump([0, -0.008, 0], [r, r * 0.17, r], [0.075, 0.052, 0.036], 11, detail);
+    for (let k = 0; k < 9 * detail; k++) {
+      const a = k * 2.39996;
+      const l = r * (1.15 + 0.5 * latticeHash(k, 3, 91));
+      const c = Math.cos(a);
+      const d = Math.sin(a);
+      this.limb([c * r * 0.5, -0.008, d * r * 0.5], [c * l, -0.004 - 0.03 * latticeHash(k, 5, 91), d * l], 0.0045, 0.001, [0.10, 0.074, 0.05], 3);
+    }
+    this.part = 0;
   }
 
   /** A solid lump of leaves for trees far away. */
@@ -174,7 +220,7 @@ class Shape {
     add("normal", this.nor, 3);
     add("uv", this.uv, 2);
     add("tint", this.col, 3);
-    add("flex", this.flex, 2);
+    add("flex", this.flex, 3);
     g.setIndex(this.index);
     return g;
   }
@@ -208,11 +254,26 @@ export function nearShape(kind: TreeKind): THREE.InstancedBufferGeometry {
       const sl = Math.hypot(...side) || 1;
       side = [(side[0] / sl) * w, (side[1] / sl) * w, (side[2] / sl) * w];
       const v = 0.75 + 0.5 * r(i, 6);
+      s.part = 0.02 + 0.96 * r(i, 7);
       s.card([p[0] - t[0] / 2, p[1] - t[1] / 2, p[2] - t[2] / 2], t, side, [n[0], n[1] + 0.35, n[2]], cell, [c[0] * v, c[1] * v, c[2] * v], 0.42 + 0.58 * Math.min(1, deep * (0.62 + 0.42 * up)));
     }
   };
+  /** A bare branch from the trunk, hidden among the leaves until they are gone. */
+  const twig = (i: number, a: V3, b: V3, thick: number, c: V3, branch = 1) => {
+    // Never outlasts the branch it grows on.
+    s.part = -1.02 - 0.75 * branch * r(i, 8);
+    s.limb(a, b, thick, thick * 0.25, c, 3);
+    s.part = 0;
+  };
+  if (kind !== "shrub") s.roots(kind === "palm" ? 0.04 : kind === "conifer" ? 0.075 : 0.095, 1);
   if (kind === "conifer") {
-    s.limb([0, 0, 0], [0, 0.96, 0], 0.012, 0.002, BARK);
+    s.trunk([0, 0, 0], [0, 0.96, 0], 0.012, 0.002, BARK, 5, 10);
+    for (let k = 0; k < 22; k++) {
+      const y = 0.14 + (0.74 * k) / 22;
+      const a = k * 2.39996;
+      const l = (0.13 * (1 - y) + 0.02) * (0.5 + 0.8 * r(k, 9));
+      twig(k, [0, y, 0], [Math.cos(a) * l, y - l * 0.2, Math.sin(a) * l], 0.0028, BARK);
+    }
     for (let t = 0; t < 17; t++) {
       const y = 0.1 + (0.88 * t) / 17;
       const rad = 0.2 * Math.pow(1 - y, 0.85) + 0.018;
@@ -223,13 +284,14 @@ export function nearShape(kind: TreeKind): THREE.InstancedBufferGeometry {
         const d = Math.sin(a);
         const l = rad * (0.85 + 0.35 * r(t * 9 + k, 2));
         const v = 0.8 + 0.4 * r(t * 9 + k, 3);
+        s.part = 0.02 + 0.96 * r(t * 9 + k, 4);
         s.card([c * 0.004, y + l * 0.18, d * 0.004], [c * l, -l * 0.42, d * l], [-d * l * 0.42, 0, c * l * 0.42], [c, 0.75, d], CELL.needles, [0.026 * v, 0.047 * v, 0.024 * v], 0.55 + 0.45 * y);
       }
     }
   } else if (kind === "palm") {
     const top: V3 = [0.09, 0.86, 0.02];
-    s.limb([0, 0, 0], [0.025, 0.45, 0.005], 0.013, 0.01, PALE);
-    s.limb([0.025, 0.45, 0.005], top, 0.01, 0.009, PALE);
+    s.trunk([0, 0, 0], [0.025, 0.45, 0.005], 0.013, 0.01, PALE, 5, 6);
+    s.trunk([0.025, 0.45, 0.005], top, 0.01, 0.009, PALE, 5, 3);
     for (let k = 0; k < 15; k++) {
       const a = k * 2.39996;
       const c = Math.cos(a);
@@ -239,15 +301,22 @@ export function nearShape(kind: TreeKind): THREE.InstancedBufferGeometry {
       const mid: V3 = [c * l, l * lift, d * l];
       const w: V3 = [-d * 0.055, 0, c * 0.055];
       const col: V3 = [0.052, 0.08, 0.024];
+      s.part = 0.02 + 0.96 * r(k, 4);
       s.card(top, [mid[0] * 1.9, mid[1] * 1.5 - l * 0.55, mid[2] * 1.9], w, [c * 0.4, 1, d * 0.4], CELL.frond, col, 0.85);
       s.card([top[0], top[1] + 0.004, top[2]], [mid[0] * 1.2, mid[1] * 1.4, mid[2] * 1.2], w, [c * 0.4, 1, d * 0.4], CELL.frond, col, 1);
     }
   } else if (kind === "acacia") {
     const fork: V3 = [0.03, 0.36, 0];
-    s.limb([0, 0, 0], fork, 0.022, 0.016, BARK);
+    s.trunk([0, 0, 0], fork, 0.022, 0.016, BARK, 5, 5);
     for (let k = 0; k < 5; k++) {
       const a = k * 1.26 + r(k, 1);
-      s.limb(fork, [fork[0] + Math.cos(a) * 0.3, 0.8, Math.sin(a) * 0.3], 0.011, 0.004, BARK, 4);
+      const tip: V3 = [fork[0] + Math.cos(a) * 0.3, 0.8, Math.sin(a) * 0.3];
+      s.part = -0.02 - 0.96 * r(k, 2);
+      s.limb(fork, tip, 0.011, 0.004, BARK, 4);
+      for (let q = 0; q < 3; q++) {
+        const b = a + (q - 1) * 0.8;
+        twig(k * 3 + q, tip, [tip[0] + Math.cos(b) * 0.16, 0.86 + 0.03 * q, tip[2] + Math.sin(b) * 0.16], 0.004, BARK, r(k, 2));
+      }
     }
     crown(84, [0.03, 0.84, 0], [0.5, 0.11, 0.5], 0.085, CELL.fine, [0.07, 0.084, 0.03], 0.75);
   } else if (kind === "shrub") {
@@ -256,10 +325,17 @@ export function nearShape(kind: TreeKind): THREE.InstancedBufferGeometry {
     const tall = kind === "jungle";
     const base = tall ? 0.62 : 0.34;
     const bark = tall ? PALE : BARK;
-    s.limb([0, 0, 0], [0.01, base, 0], tall ? 0.014 : 0.017, 0.01, bark, 7);
+    s.trunk([0, 0, 0], [0.01, base, 0], tall ? 0.014 : 0.017, 0.01, bark, 7, tall ? 8 : 5);
     for (let k = 0; k < 4; k++) {
       const a = k * 1.57 + r(k, 1);
-      s.limb([0.01, base, 0], [Math.cos(a) * 0.17, base + 0.22, Math.sin(a) * 0.17], 0.0075, 0.003, bark, 4);
+      const tip: V3 = [Math.cos(a) * 0.17, base + 0.22, Math.sin(a) * 0.17];
+      s.part = -0.02 - 0.96 * r(k, 2);
+      s.limb([0.01, base, 0], tip, 0.0075, 0.003, bark, 4);
+      for (let q = 0; q < 4; q++) {
+        const b = a + (q - 1.5) * 0.75;
+        const l = 0.1 + 0.08 * r(k * 4 + q, 3);
+        twig(k * 4 + q, tip, [tip[0] + Math.cos(b) * l, tip[1] + 0.03 + 0.05 * q, tip[2] + Math.sin(b) * l], 0.0034, bark, r(k, 2));
+      }
     }
     const c: V3 = tall ? [0.03, 0.062, 0.017] : [0.046, 0.074, 0.024];
     if (tall) {
@@ -276,26 +352,37 @@ export function nearShape(kind: TreeKind): THREE.InstancedBufferGeometry {
 /** The same tree from far away: a few solid lumps. */
 export function farShape(kind: TreeKind): THREE.InstancedBufferGeometry {
   const s = new Shape();
+  /** Leaves from here on. */
+  const leaves = () => (s.part = 0.5);
   if (kind === "conifer") {
     const c: V3 = [0.022, 0.04, 0.021];
+    s.part = POLE;
+    s.limb([0, 0, 0], [0, 0.12, 0], 0.014, 0.012, BARK, 3);
+    s.limb([0, 0.12, 0], [0, 0.95, 0], 0.012, 0.003, BARK, 3);
+    leaves();
     s.cone(0.1, 0.55, 0.17, c, 6, 0);
     s.cone(0.36, 0.8, 0.12, c, 6, 0.5);
     s.cone(0.62, 1, 0.07, c, 5, 0.2);
   } else if (kind === "palm") {
     s.limb([0, 0, 0], [0.09, 0.86, 0.02], 0.016, 0.011, PALE, 3);
+    leaves();
     s.lump([0.09, 0.86, 0.02], [0.24, 0.1, 0.24], [0.05, 0.076, 0.024], 1);
   } else if (kind === "acacia") {
     s.limb([0, 0, 0], [0.03, 0.78, 0], 0.026, 0.02, BARK, 3);
+    leaves();
     s.lump([-0.12, 0.84, 0.05], [0.36, 0.1, 0.36], [0.062, 0.076, 0.028], 2);
     s.lump([0.2, 0.87, -0.08], [0.32, 0.09, 0.32], [0.066, 0.08, 0.029], 3);
   } else if (kind === "shrub") {
+    leaves();
     s.lump([0, 0.42, 0], [0.62, 0.5, 0.62], [0.066, 0.075, 0.034], 4);
   } else if (kind === "jungle") {
     s.limb([0, 0, 0], [0, 0.75, 0], 0.02, 0.016, PALE, 3);
+    leaves();
     s.lump([-0.05, 0.82, 0.02], [0.28, 0.17, 0.28], [0.026, 0.055, 0.015], 5);
     s.lump([0.14, 0.72, 0.06], [0.2, 0.13, 0.2], [0.023, 0.049, 0.014], 6);
   } else {
     s.limb([0, 0, 0], [0, 0.4, 0], 0.024, 0.02, BARK, 3);
+    leaves();
     s.lump([0, 0.68, 0], [0.32, 0.31, 0.32], [0.041, 0.066, 0.022], 7);
     s.lump([-0.14, 0.52, 0.12], [0.21, 0.18, 0.21], [0.036, 0.058, 0.02], 8);
   }

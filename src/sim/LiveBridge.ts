@@ -15,6 +15,7 @@ import { getAdvanced, getToggles } from "./AdvancedSettings";
 import type { RainPatches } from "./rainWrap";
 import type { TornadoReport } from "./tornado";
 import type { PrecipLoad } from "./precipLoad";
+import type { StormMarks } from "./damage";
 import type { AirPack } from "./SimBackend";
 import type { StirAction, StirKind } from "./stir";
 
@@ -56,6 +57,8 @@ export interface LiveState {
   hail: { nx: number; ny: number; mm: Float32Array } | null;
   /** How hard it rains, hails and snows in every column, with no ceiling. */
   load: PrecipLoad | null;
+  /** The strongest gusts and largest hail so far in the 3D area, when asked for and changed. */
+  marks: StormMarks | null;
   /**
    * Ground cover, nx·ny RGBA.
    * R rain wetness, G snow depth, B largest lying hailstone, A share of the ground under hail.
@@ -364,6 +367,8 @@ export class LiveBridge {
     probe?: ProbeRequest | null;
     section?: SectionRequest | null;
     mapDomain?: "parent" | "nest";
+    /** Gusts and hail so far, for the damage: "new" only when there is more, "all" in any case. */
+    marks?: "new" | "all" | null;
   }): boolean {
     if (this.busy || !this.ready) return false;
     this.busy = true;

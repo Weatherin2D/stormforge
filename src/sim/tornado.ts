@@ -116,10 +116,15 @@ export function vortexWind(
   };
 }
 
-/** How many core radii out the wind of vortexWind still does damage. */
-function swathFactor(wind: number): number {
-  const q = Math.max(1, wind / DAMAGING_WIND);
+/** How many core radii out the wind of vortexWind is still at least `least`. */
+export function swathFactor(wind: number, least = DAMAGING_WIND): number {
+  const q = Math.max(1, wind / least);
   return q + Math.sqrt(q * q - 1);
+}
+
+/** Core radius of a tornado with this wind and width of damage, m. */
+export function coreOf(wind: number, width: number): number {
+  return width / 2 / swathFactor(wind);
 }
 
 /** Coarsest grid whose storms still show a low-level mesocyclone, m. */
