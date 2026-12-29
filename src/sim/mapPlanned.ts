@@ -8,7 +8,8 @@ import { graupelFallSpeed, hailFallSpeed, snowFallSpeed } from "./coldMicrophysi
 import type { Grid3D } from "./Grid3D";
 import { columnShear, stormMotion } from "./hodograph";
 import type { SimFields } from "./InitFromSounding";
-import { DERIVED_LEGENDS, columnEnergy, forEachLift } from "./mapDerived";
+import { columnEnergy, forEachLift } from "./mapDerived";
+import { CLEAR, RAMPS, type RampId, type RampStop as Stop } from "./mapRamps";
 import { rainFallSpeed } from "./Microphysics";
 import { cellDbz, radarHail } from "./reflectivity";
 import { columnBaseK, waterShare } from "./surface";
@@ -62,28 +63,6 @@ export type PlannedProductId =
   | "et"
   | "masserr";
 
-type Stop = [number, number, number, number];
-const BG: Stop = [0, 10, 16, 28];
-const SCALAR: Stop[] = [
-  [0, 10, 16, 28],
-  [0.12, 67, 96, 117],
-  [0.28, 167, 200, 206],
-  [0.42, 232, 209, 134],
-  [0.55, 226, 123, 18],
-  [0.7, 220, 65, 16],
-  [0.85, 148, 15, 73],
-  [1, 195, 121, 210],
-];
-const DIVERGING: Stop[] = [
-  [0, 43, 108, 179],
-  [0.25, 128, 165, 210],
-  [0.5, 238, 238, 238],
-  [0.75, 226, 123, 18],
-  [1, 220, 65, 16],
-];
-
-export const PLANNED_LEGENDS = DERIVED_LEGENDS;
-
 function mapPix(i: number, j: number, nx: number, ny: number): number {
   return (i + (ny - 1 - j) * nx) * 4;
 }
@@ -109,9 +88,9 @@ function paintNorm(
   o: number,
 ): void {
   if (!(value > min) && value !== min) {
-    out[o] = BG[1];
-    out[o + 1] = BG[2];
-    out[o + 2] = BG[3];
+    out[o] = CLEAR[0];
+    out[o + 1] = CLEAR[1];
+    out[o + 2] = CLEAR[2];
     out[o + 3] = 255;
     return;
   }
@@ -126,7 +105,7 @@ function paintDiv(
   o: number,
 ): void {
   const t = 0.5 + 0.5 * Math.max(-1, Math.min(1, value / Math.max(1e-6, span)));
-  lerpStops(t, DIVERGING, out, o);
+  lerpStops(t, RAMPS.diverging, out, o);
 }
 
 /** Pack charge column diagnostics. mode: abs / pos / neg. */
@@ -139,7 +118,8 @@ export function packChargeProduct(
 ): void {
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
-  const max = PLANNED_PRODUCT_META.charge.max;
+  const { max } = PLANNED_PRODUCT_META.charge;
+  const ramp = RAMPS[PLANNED_PRODUCT_META[mode === "abs" ? "charge" : mode === "pos" ? "chargepos" : "chargeneg"].legend];
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const ij = i + j * nx;
@@ -150,7 +130,7 @@ export function packChargeProduct(
         const sign = mode === "pos" ? 1 : -1;
         for (let k = 0; k < nz; k++) v = Math.max(v, sign * charge[ij + k * nxny]);
       }
-      paintNorm(v, 0, max, SCALAR, out, mapPix(i, j, nx, ny));
+      paintNorm(v, 0, max, ramp, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -180,7 +160,7 @@ export function packPlannedProduct(
     for (let i = 0; i < nx; i++) {
       const o = mapPix(i, j, nx, ny);
       if (legend === "diverging") paintDiv(value[i + j * nx], max, out, o);
-      else paintNorm(value[i + j * nx], min, max, SCALAR, out, o);
+      else paintNorm(value[i + j * nx], min, max, RAMPS[legend], out, o);
     }
   }
 }
@@ -688,48 +668,49 @@ interface PlannedMeta {
   values: number[];
   /** Words in place of the numbers. */
   labels?: string[];
-  legend?: "diverging";
+  /** Family of colours, `scalar` unless given. */
+  legend?: RampId;
 }
 
 const PLANNED: Record<PlannedProductId, PlannedMeta> = {
-  theta: { title: "Potential temperature", units: "K", values: [280, 290, 300, 310, 320, 330] },
-  tv: { title: "Virtual temperature", units: "°C", values: [-20, 0, 20, 45] },
-  density: { title: "Air density", units: "kg/m³", values: [0.8, 0.9, 1, 1.1, 1.2, 1.3] },
+  theta: { title: "Potential temperature", units: "K", values: [280, 290, 300, 310, 320, 330], legend: "spectral" },
+  tv: { title: "Virtual temperature", units: "°C", values: [-30, -15, 0, 15, 30, 45], legend: "temp" },
+  density: { title: "Air density", units: "kg/m³", values: [0.8, 0.9, 1, 1.1, 1.2, 1.3], legend: "spectral" },
   n2: { title: "Stability near the ground (N²)", units: "10⁻⁴ s⁻²", values: [-5, 0, 5], legend: "diverging" },
   staticstab: { title: "Stability of the lowest 3 km (N²)", units: "10⁻⁴ s⁻²", values: [-3, 0, 3], legend: "diverging" },
   tempadv: { title: "Temperature advection", units: "K/h", values: [-30, -15, 0, 15, 30], legend: "diverging" },
   absvort: { title: "Absolute vorticity", units: "10⁻⁵ s⁻¹", values: [-500, -250, 0, 250, 500], legend: "diverging" },
-  bunkers: { title: "Supercell motion (Bunkers)", units: "m/s", values: [0, 10, 20, 30, 40] },
-  charge: { title: "Storm charge", units: "nC/m³", values: [0, 10, 20, 30, 40] },
-  chargepos: { title: "Positive charge", units: "nC/m³", values: [0, 10, 20, 30, 40] },
-  chargeneg: { title: "Negative charge", units: "nC/m³", values: [0, 10, 20, 30, 40] },
+  bunkers: { title: "Supercell motion (Bunkers)", units: "m/s", values: [0, 10, 20, 30, 40], legend: "wind" },
+  charge: { title: "Storm charge", units: "nC/m³", values: [0, 10, 20, 30, 40], legend: "electric" },
+  chargepos: { title: "Positive charge", units: "nC/m³", values: [0, 10, 20, 30, 40], legend: "positive" },
+  chargeneg: { title: "Negative charge", units: "nC/m³", values: [0, 10, 20, 30, 40], legend: "cool" },
   hailconc: { title: "Hail in the air (column maximum)", units: "g/m³", values: [0, 2, 4, 6, 8, 10] },
-  anvil: { title: "Anvil ice above 7 km", units: "g/m²", values: [0, 1000, 2000, 3000] },
-  optdepth: { title: "Cloud optical depth", units: "—", values: [0, 100, 200, 300, 400] },
-  solarinc: { title: "Sunlight at the ground", units: "W/m²", values: [0, 250, 500, 750, 1100] },
-  olr: { title: "Outgoing longwave radiation", units: "W/m²", values: [80, 140, 200, 260, 320] },
-  gustpot: { title: "Gust potential (lowest 1 km)", units: "m/s", values: [0, 10, 20, 30, 40, 50] },
-  stormmot: { title: "Expected storm speed", units: "m/s", values: [0, 10, 20, 30, 40] },
-  lpi: { title: "Lightning potential index", units: "J/kg", values: [0, 50, 100, 200, 300] },
+  anvil: { title: "Anvil ice above 7 km", units: "g/m²", values: [0, 1000, 2000, 3000], legend: "ice" },
+  optdepth: { title: "Cloud optical depth", units: "—", values: [0, 100, 200, 300, 400], legend: "cloud" },
+  solarinc: { title: "Sunlight at the ground", units: "W/m²", values: [0, 250, 500, 750, 1100], legend: "sun" },
+  olr: { title: "Outgoing longwave radiation", units: "W/m²", values: [80, 140, 200, 260, 320], legend: "longwave" },
+  gustpot: { title: "Gust potential (lowest 1 km)", units: "m/s", values: [0, 10, 20, 30, 40, 50], legend: "wind" },
+  stormmot: { title: "Expected storm speed", units: "m/s", values: [0, 10, 20, 30, 40], legend: "wind" },
+  lpi: { title: "Lightning potential index", units: "J/kg", values: [0, 50, 100, 200, 300], legend: "electric" },
   cfl: { title: "Share of the time-step limit", units: "%", values: [0, 25, 50, 75, 100] },
   horyort: { title: "Horizontal vorticity (lowest 500 m)", units: "10⁻³ s⁻¹", values: [0, 10, 20, 30, 40] },
   dryline: { title: "Dryline (moisture gradient)", units: "g/kg per km", values: [0, 1, 2, 3, 4] },
   gustfront: { title: "Gust front", units: "K/km", values: [0, 1, 2, 3, 4, 5] },
   cipot: { title: "Chance of new storms", units: "0–10", values: [0, 2, 4, 6, 8, 10] },
-  precipeff: { title: "Precipitation efficiency", units: "%", values: [0, 25, 50, 75, 100] },
-  fallspd: { title: "Fall speed at the ground", units: "m/s", values: [0, 5, 10, 15, 20] },
-  thundel: { title: "Wait from lightning to thunder", units: "s", values: [0, 15, 30, 45, 60] },
+  precipeff: { title: "Precipitation efficiency", units: "%", values: [0, 25, 50, 75, 100], legend: "rain" },
+  fallspd: { title: "Fall speed at the ground", units: "m/s", values: [0, 5, 10, 15, 20], legend: "rain" },
+  thundel: { title: "Wait from lightning to thunder", units: "s", values: [0, 15, 30, 45, 60], legend: "electric" },
   energybal: { title: "Sensible heat flux", units: "W/m²", values: [-400, -200, 0, 200, 400], legend: "diverging" },
-  efield: { title: "Charging zone (ice and graupel together)", units: "g/m³", values: [0, 1, 2, 3, 4] },
-  seabreeze: { title: "Sea breeze (onshore wind)", units: "m/s", values: [0, 3, 6, 9, 12] },
-  outflow: { title: "Outflow speed of the cold pool", units: "m/s", values: [0, 10, 20, 30, 40] },
+  efield: { title: "Charging zone (ice and graupel together)", units: "g/m³", values: [0, 1, 2, 3, 4], legend: "electric" },
+  seabreeze: { title: "Sea breeze (onshore wind)", units: "m/s", values: [0, 3, 6, 9, 12], legend: "wind" },
+  outflow: { title: "Outflow speed of the cold pool", units: "m/s", values: [0, 10, 20, 30, 40], legend: "wind" },
   boundary: { title: "Boundary strength", units: "K/km", values: [0, 1, 2, 3, 4, 5] },
-  hailrate: { title: "Hail falling at the ground", units: "mm/h", values: [0, 25, 50, 75, 100] },
-  evapcool: { title: "Cooling where rain falls", units: "K", values: [0, 2, 4, 6, 8, 10] },
-  runoff: { title: "Runoff", units: "mm", values: [0, 10, 20, 30, 50] },
-  dropSize: { title: "Typical raindrop size", units: "mm", values: [0, 1, 2, 3, 4] },
+  hailrate: { title: "Hail falling at the ground", units: "mm/h", values: [0, 25, 50, 75, 100], legend: "rain" },
+  evapcool: { title: "Cooling where rain falls", units: "K", values: [0, 2, 4, 6, 8, 10], legend: "cool" },
+  runoff: { title: "Runoff", units: "mm", values: [0, 10, 20, 30, 50], legend: "rain" },
+  dropSize: { title: "Typical raindrop size", units: "mm", values: [0, 1, 2, 3, 4], legend: "rain" },
   derecho: { title: "Derecho composite", units: "—", values: [0, 1, 2, 4, 6, 10] },
-  bowecho: { title: "Wind inside the rain (bow echo)", units: "m/s", values: [0, 10, 20, 30, 40, 50] },
+  bowecho: { title: "Wind inside the rain (bow echo)", units: "m/s", values: [0, 10, 20, 30, 40, 50], legend: "wind" },
   stormmode: { title: "Storm type", units: "", values: [0, 1, 2, 3], labels: ["none", "shower", "thunderstorm", "supercell"] },
   frontogen: { title: "Frontogenesis", units: "K/km per h", values: [-30, -15, 0, 15, 30], legend: "diverging" },
   pv: { title: "500 hPa potential vorticity", units: "PVU", values: [-10, -5, 0, 5, 10], legend: "diverging" },
@@ -747,7 +728,7 @@ export const PLANNED_PRODUCT_META = Object.fromEntries(
       title: m.title,
       units: m.units,
       values: m.values,
-      ticks: m.labels ?? m.values.map(m.legend ? signed : String),
+      ticks: m.labels ?? m.values.map(m.legend === "diverging" ? signed : String),
       min: m.values[0],
       max: m.values[m.values.length - 1],
       legend: m.legend ?? "scalar",
@@ -755,5 +736,5 @@ export const PLANNED_PRODUCT_META = Object.fromEntries(
   ]),
 ) as Record<
   PlannedProductId,
-  { title: string; units: string; values: number[]; ticks: string[]; min: number; max: number; legend: "scalar" | "diverging" }
+  { title: string; units: string; values: number[]; ticks: string[]; min: number; max: number; legend: RampId }
 >;

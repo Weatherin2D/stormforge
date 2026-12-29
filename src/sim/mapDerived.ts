@@ -11,6 +11,8 @@ import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { columnShear, columnSrh, favouredTurn, stormMotion } from "./hodograph";
 import { downdraftCape, liftParcel, mixedParcel, mostUnstableLevel, type Lift } from "./parcel";
+import { CLEAR, RAMPS, type RampStop } from "./mapRamps";
+import { betweenLevels, mixLevels } from "./pressureLevels";
 import { columnVil, echoTopHeight, radarHail } from "./reflectivity";
 import { columnBaseK } from "./surface";
 import {
@@ -92,46 +94,10 @@ export type DerivedProductId =
   | "tgrad"
   | "tdgrad";
 
-type Stop = [number, number, number, number];
-
-/** Same dark map-panel background used by the main product packer. */
-const BG: Stop = [0, 10, 16, 28];
-
-/** Pivotal Weather–style normalized ramps, position 0..1. */
-const SCALAR_RAMP: Stop[] = [
-  [0, 10, 16, 28],
-  [0.12, 67, 96, 117],
-  [0.28, 167, 200, 206],
-  [0.42, 232, 209, 134],
-  [0.55, 226, 123, 18],
-  [0.7, 220, 65, 16],
-  [0.85, 148, 15, 73],
-  [1, 195, 121, 210],
-];
-
-const DIVERGING_RAMP: Stop[] = [
-  [0, 43, 108, 179],
-  [0.25, 128, 165, 210],
-  [0.5, 238, 238, 238],
-  [0.75, 226, 123, 18],
-  [1, 220, 65, 16],
-];
-
-const UNSTABLE_RAMP: Stop[] = DIVERGING_RAMP.map(([t, ...c]) => [1 - t, ...c] as Stop).reverse();
-
-const COLD_RAMP: Stop[] = [
-  [0, 233, 245, 245],
-  [0.15, 128, 165, 210],
-  [0.3, 44, 64, 150],
-  [0.45, 118, 43, 165],
-  [0.6, 250, 48, 36],
-  [0.75, 255, 176, 25],
-  [0.9, 239, 203, 1],
-  [1, 167, 190, 188],
-];
+type Stop = RampStop;
 
 const HYDRO_STOPS: Stop[] = [
-  [0, 20, 26, 36],
+  [0, ...CLEAR],
   [1, 67, 96, 117],
   [2, 106, 162, 106],
   [3, 167, 200, 206],
@@ -140,20 +106,9 @@ const HYDRO_STOPS: Stop[] = [
   [6, 195, 121, 210],
 ];
 
-/** CSS gradients used by the legend bar.  The ramps above match them. */
-export const DERIVED_LEGENDS = {
-  scalar:
-    "linear-gradient(90deg,#0a101c 0%,#436075 12%,#a7c8ce 28%,#e8d186 42%,#e27b12 55%,#dc4110 70%,#940f49 85%,#c379d2 100%)",
-  diverging:
-    "linear-gradient(90deg,#2b6cb3 0%,#80a5d2 25%,#eeeeee 50%,#e27b12 75%,#dc4110 100%)",
-  /** Diverging with the warm colours at the low end, for indices that are unstable below zero. */
-  unstable:
-    "linear-gradient(90deg,#dc4110 0%,#e27b12 25%,#eeeeee 50%,#80a5d2 75%,#2b6cb3 100%)",
-  cold:
-    "linear-gradient(90deg,#e9f5f5 0%,#80a5d2 15%,#2c4096 30%,#762ba5 45%,#fa3024 60%,#ffb019 75%,#efcb01 90%,#a7bebc 100%)",
-  hydro:
-    "linear-gradient(90deg,#141a24 0%,#436075 16.7%,#6aa26a 33.3%,#a7c8ce 50%,#e9f5f5 66.7%,#e27b12 83.3%,#c379d2 100%)",
-};
+/** Legend of the hydrometeor classes. */
+export const HYDRO_LEGEND =
+  "linear-gradient(90deg,#0a101c 0%,#436075 16.7%,#6aa26a 33.3%,#a7c8ce 50%,#e9f5f5 66.7%,#e27b12 83.3%,#c379d2 100%)";
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -200,7 +155,7 @@ function paintSigned(
   out: Uint8Array,
   o: number,
 ): void {
-  paintNorm(value, -maxAbs, maxAbs, DIVERGING_RAMP, out, o);
+  paintNorm(value, -maxAbs, maxAbs, RAMPS.diverging, out, o);
 }
 
 function paintCold(
@@ -208,13 +163,13 @@ function paintCold(
   out: Uint8Array,
   o: number,
 ): void {
-  paintNorm(tempC, -80, 20, COLD_RAMP, out, o);
+  paintNorm(tempC, -80, 20, RAMPS.cold, out, o);
 }
 
 function paintBackground(out: Uint8Array, o: number): void {
-  out[o] = BG[1];
-  out[o + 1] = BG[2];
-  out[o + 2] = BG[3];
+  out[o] = CLEAR[0];
+  out[o + 1] = CLEAR[1];
+  out[o + 2] = CLEAR[2];
   out[o + 3] = 255;
 }
 
@@ -405,7 +360,7 @@ function waterPath(
 
 function packLiftedIndex(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   forEachLift(grid, f, "surface", (lift, i, j) => {
-    paintNorm(lift.index500, -10, 10, UNSTABLE_RAMP, out, mapPix(i, j, grid.nx, grid.ny));
+    paintNorm(lift.index500, -10, 10, RAMPS.unstable, out, mapPix(i, j, grid.nx, grid.ny));
   });
 }
 
@@ -417,58 +372,53 @@ function packShowalter(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const n = buildProfile(grid, f, i, j);
       const k = Math.max(0, k850 - columnBaseK(nx, i, j));
       const lift = liftParcel(profZ, profP, profT, profQv, n, k, profT[k], profQv[k]);
-      paintNorm(lift.index500, -8, 8, UNSTABLE_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(lift.index500, -8, 8, RAMPS.unstable, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
+/** Temperature and dewpoint (°C) of a column at a pressure. */
+function airAt(grid: Grid3D, f: SimFields, i: number, j: number, pPa: number): { t: number; td: number } {
+  const at = betweenLevels(f, pPa);
+  return {
+    t: mixLevels(at, (k) => tempAt(f, grid.idx(i, j, k), k)) - 273.15,
+    td: mixLevels(at, (k) => dewpointAt(f, grid.idx(i, j, k), k)) - 273.15,
+  };
+}
+
 function packKIndex(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
-  const k850 = pressureLevelK(f, 85000);
-  const k700 = pressureLevelK(f, 70000);
-  const k500 = pressureLevelK(f, 50000);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const id850 = grid.idx(i, j, k850);
-      const id700 = grid.idx(i, j, k700);
-      const id500 = grid.idx(i, j, k500);
-      const t850 = tempAt(f, id850, k850) - 273.15;
-      const t700 = tempAt(f, id700, k700) - 273.15;
-      const t500 = tempAt(f, id500, k500) - 273.15;
-      const td850 = dewpointAt(f, id850, k850) - 273.15;
-      const td700 = dewpointAt(f, id700, k700) - 273.15;
-      const ki = t850 - t500 + td850 - (t700 - td700);
-      paintNorm(ki, 0, 50, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const low = airAt(grid, f, i, j, 85000);
+      const mid = airAt(grid, f, i, j, 70000);
+      const high = airAt(grid, f, i, j, 50000);
+      const ki = low.t - high.t + low.td - (mid.t - mid.td);
+      paintNorm(ki, 0, 50, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packTotalTotals(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
-  const k850 = pressureLevelK(f, 85000);
-  const k500 = pressureLevelK(f, 50000);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const id850 = grid.idx(i, j, k850);
-      const id500 = grid.idx(i, j, k500);
-      const t850 = tempAt(f, id850, k850) - 273.15;
-      const td850 = dewpointAt(f, id850, k850) - 273.15;
-      const t500 = tempAt(f, id500, k500) - 273.15;
-      paintNorm(t850 + td850 - 2 * t500, 40, 70, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const low = airAt(grid, f, i, j, 85000);
+      const high = airAt(grid, f, i, j, 50000);
+      paintNorm(low.t + low.td - 2 * high.t, 40, 70, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packLapse700500(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
-  const k700 = pressureLevelK(f, 70000);
-  const k500 = pressureLevelK(f, 50000);
-  const dz = ((k500 - k700) * grid.dz) / 1000;
+  const low = betweenLevels(f, 70000);
+  const high = betweenLevels(f, 50000);
+  const km = ((high.k + high.up - low.k - low.up) * grid.dz) / 1000;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const t700 = tempAt(f, grid.idx(i, j, k700), k700);
-      const t500 = tempAt(f, grid.idx(i, j, k500), k500);
-      paintNorm((t700 - t500) / Math.max(dz, 0.1), 3, 10, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      const fall = airAt(grid, f, i, j, 70000).t - airAt(grid, f, i, j, 50000).t;
+      paintNorm(fall / Math.max(km, 0.1), 3, 10, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -480,7 +430,7 @@ function packLapse03(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const k0 = columnBaseK(nx, i, j);
       const k3 = Math.min(nz - 1, k0 + Math.max(1, Math.round(3000 / dz)));
       const fall = tempAt(f, grid.idx(i, j, k0), k0) - tempAt(f, grid.idx(i, j, k3), k3);
-      paintNorm((fall * 1000) / (Math.max(1, k3 - k0) * dz), 3, 10, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm((fall * 1000) / (Math.max(1, k3 - k0) * dz), 3, 10, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -501,7 +451,7 @@ function packWbz(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         }
         prev = tw;
       }
-      paintNorm(height, 0, 5000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(height, 0, 5000, RAMPS.height, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -529,7 +479,7 @@ function packConvTemp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         }
         above = next;
       }
-      paintNorm(t - 273.15, 5, 45, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(t - 273.15, -30, 45, RAMPS.temp, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -540,7 +490,7 @@ function packDcape(grid: Grid3D, f: SimFields, out: Uint8Array): void {
     for (let i = 0; i < nx; i++) {
       const n = buildProfile(grid, f, i, j);
       const dcape = downdraftCape(profZ, profP, profT, profQv, n);
-      paintNorm(dcape, 0, 2000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(dcape, 0, 2000, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -548,7 +498,7 @@ function packDcape(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 function packCapeShear(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   forEachLift(grid, f, "surface", (lift, i, j) => {
     const shear = columnShear(grid, f, i, j, columnBaseK(grid.nx, i, j), 6000);
-    paintNorm(lift.cape * shear, 0, 300000, SCALAR_RAMP, out, mapPix(i, j, grid.nx, grid.ny));
+    paintNorm(lift.cape * shear, 0, 300000, RAMPS.scalar, out, mapPix(i, j, grid.nx, grid.ny));
   });
 }
 
@@ -560,7 +510,7 @@ function packDewpointDepression(grid: Grid3D, f: SimFields, out: Uint8Array): vo
       const id = grid.idx(i, j, k);
       const t = TFromTheta(f.theta[id], f.p0[k]);
       const td = dewpointAt(f, id, k);
-      paintNorm(t - td, 0, 30, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(t - td, 0, 30, RAMPS.dry, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -571,7 +521,7 @@ function packSpecificHumidity(grid: Grid3D, f: SimFields, out: Uint8Array): void
     for (let i = 0; i < nx; i++) {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
       const qv = Math.max(0, f.qv[grid.idx(i, j, k)]);
-      paintNorm((qv / (1 + qv)) * 1000, 0, 25, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm((qv / (1 + qv)) * 1000, 0, 25, RAMPS.moist, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -581,7 +531,7 @@ function packMixingRatio(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      paintNorm(Math.max(0, f.qv[grid.idx(i, j, k)]) * 1000, 0, 25, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(Math.max(0, f.qv[grid.idx(i, j, k)]) * 1000, 0, 25, RAMPS.moist, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -593,7 +543,7 @@ function packMoistureFlux(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
       const qv = Math.max(0, f.qv[grid.idx(i, j, k)]);
       const spd = Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k));
-      paintNorm(qv * spd * 1000, 0, 400, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(qv * spd * 1000, 0, 400, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -613,7 +563,7 @@ function packDryIntrusion(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         count++;
       }
       const dryness = 100 - (count > 0 ? rh / count : 100);
-      paintNorm(dryness, 0, 100, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(dryness, 0, 100, RAMPS.intrusion, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -631,7 +581,7 @@ function packBlHumidity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         sum += rhAt(f, grid.idx(i, j, k), k);
         n++;
       }
-      paintNorm(n > 0 ? sum / n : 0, 0, 100, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(n > 0 ? sum / n : 0, 0, 100, RAMPS.humid, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -643,7 +593,7 @@ function packWetBulb(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const k = Math.min(nz - 1, columnBaseK(nx, i, j));
       const id = grid.idx(i, j, k);
       const tC = TFromTheta(f.theta[id], f.p0[k]) - 273.15;
-      paintNorm(wetBulbC(tC, rhAt(f, id, k)), -30, 45, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(wetBulbC(tC, rhAt(f, id, k)), -30, 45, RAMPS.temp, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -656,7 +606,7 @@ function packEvapPotential(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const id = grid.idx(i, j, k);
       const T = TFromTheta(f.theta[id], f.p0[k]);
       const deficit = Math.max(0, qsat(T, f.p0[k]) - Math.max(0, f.qv[id]));
-      paintNorm(deficit * 1000, 0, 20, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(deficit * 1000, 0, 20, RAMPS.dry, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -670,7 +620,7 @@ function packCloudIce(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         const qi = Math.max(0, f.qi[grid.idx(i, j, k)]);
         if (qi > max) max = qi;
       }
-      paintNorm(max * 1000, 0, 3, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(max * 1000, 0, 3, RAMPS.ice, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -679,7 +629,7 @@ function packIwp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      paintNorm(waterPath(grid, f, i, j, (id) => f.qi[id] + f.qs[id]), 0, 3000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(waterPath(grid, f, i, j, (id) => f.qi[id] + f.qs[id]), 0, 3000, RAMPS.ice, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -705,7 +655,7 @@ function packCloudDepth(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const top = cloudTopIndex(f, grid, i, j);
       const base = cloudBaseIndex(f, grid, i, j);
       const depth = top >= 0 && base >= 0 ? (top - base) * grid.dz : 0;
-      paintNorm(depth, 0, 15000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(depth, 0, 15000, RAMPS.height, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -724,7 +674,7 @@ function packOvershoot(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const top = (cloudTopIndex(f, grid, i, j) + 1) * dz;
-      paintNorm(el > 0 ? Math.max(0, top - el) : 0, 0, 3000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(el > 0 ? Math.max(0, top - el) : 0, 0, 3000, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -749,7 +699,7 @@ function packDowndraft(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         const w = grid.wCenter(f.w, i, j, k);
         if (w < min) min = w;
       }
-      paintNorm(-min, 0, 30, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(-min, 0, 30, RAMPS.wind, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -770,7 +720,7 @@ function packShear08(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const shear = columnShear(grid, f, i, j, columnBaseK(nx, i, j), 8000);
-      paintNorm(shear, 0, 50, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(shear, 0, 50, RAMPS.wind, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -794,7 +744,7 @@ function packStormRelativeWind(grid: Grid3D, f: SimFields, out: Uint8Array): voi
       const k = columnBaseK(nx, i, j);
       const u = grid.uCenter(f.u, i, j, k) - motion.u;
       const v = grid.vCenter(f.v, i, j, k) - motion.v;
-      paintNorm(Math.hypot(u, v), 0, 40, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(Math.hypot(u, v), 0, 40, RAMPS.wind, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -803,7 +753,7 @@ function packBrn(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   forEachLift(grid, f, "mixed", (lift, i, j) => {
     const shear = columnShear(grid, f, i, j, columnBaseK(grid.nx, i, j), 6000);
     const brn = lift.cape / Math.max(1, 0.5 * shear * shear);
-    paintNorm(brn, 0, 100, SCALAR_RAMP, out, mapPix(i, j, grid.nx, grid.ny));
+    paintNorm(brn, 0, 100, RAMPS.scalar, out, mapPix(i, j, grid.nx, grid.ny));
   });
 }
 
@@ -819,7 +769,7 @@ function packLayerWind(grid: Grid3D, f: SimFields, out: Uint8Array, from: number
       for (let k = first; k <= last; k++) {
         most = Math.max(most, Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k)));
       }
-      paintNorm(most, 0, max, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(most, 0, max, RAMPS.wind, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -878,7 +828,7 @@ function packPrecipPhaseRate(
       const rate = Math.max(0, f.precipRate[s] || 0);
       const frac = liquidFraction(f, grid, i, j);
       const value = liquid ? rate * frac : rate * (1 - frac);
-      paintNorm(value, 0, 150, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(value, 0, 150, liquid ? RAMPS.rain : RAMPS.ice, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -896,7 +846,7 @@ function packVirga(grid: Grid3D, f: SimFields, out: Uint8Array): void {
           path += f.rho0[k] * (f.qr[id] + f.qs[id] + f.qg[id] + f.qh[id]) * dz * 1000;
         }
       }
-      paintNorm(path, 0, 2000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(path, 0, 2000, RAMPS.rain, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -908,7 +858,7 @@ function packVilDensity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
     for (let i = 0; i < nx; i++) {
       const c = i + j * nx;
       const topKm = Math.max(1, echoTopHeight(grid, f, c, hail[c]) / 1000);
-      paintNorm(columnVil(grid, f, c, hail[c]) / topKm, 0, 5, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(columnVil(grid, f, c, hail[c]) / topKm, 0, 5, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -949,7 +899,13 @@ function heightAtPressure(
 ): number {
   const { nz, dz } = grid;
   const k0 = columnBaseK(grid.nx, i, j);
-  if (f.p0[k0] <= targetPa) return (k0 + 0.5) * dz;
+  if (f.p0[k0] <= targetPa) {
+    // The level is below the ground: go down through air of the usual lapse rate,
+    // as weather services do, so hills leave no step in the chart.
+    const t0 = tempAt(f, grid.idx(i, j, k0), k0) * (1 + 0.608 * Math.max(0, f.qv[grid.idx(i, j, k0)]));
+    const down = ((RD * t0) / G) * Math.log(targetPa / f.p0[k0]);
+    return (k0 + 0.5) * dz - down * (1 + (0.00325 * down) / t0);
+  }
   let z = (k0 + 0.5) * dz;
   let reached = false;
   for (let k = k0; k < nz - 1; k++) {
@@ -981,7 +937,7 @@ function packZ500(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      paintNorm(heightAtPressure(grid, f, i, j, 50000), 4800, 6000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(heightAtPressure(grid, f, i, j, 50000), 4800, 6000, RAMPS.spectral, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -992,7 +948,7 @@ function packThickness(grid: Grid3D, f: SimFields, out: Uint8Array): void {
     for (let i = 0; i < nx; i++) {
       const z500 = heightAtPressure(grid, f, i, j, 50000);
       const z1000 = heightAtPressure(grid, f, i, j, 100000);
-      paintNorm(z500 - z1000, 4800, 6000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(z500 - z1000, 4800, 6000, RAMPS.spectral, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -1014,7 +970,7 @@ function packTropopause(grid: Grid3D, f: SimFields, out: Uint8Array): void {
           break;
         }
       }
-      paintNorm(height, 5000, 16000, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(height, 5000, 16000, RAMPS.spectral, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -1061,7 +1017,7 @@ function packColdPool(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const id = grid.idx(i, j, k);
       const exner = Math.pow(f.p0[k] / P0, RD / CP);
       const deficit = (f.theta0[k] - f.theta[id]) * exner;
-      paintNorm(Math.max(0, deficit), 0, 10, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(Math.max(0, deficit), 0, 10, RAMPS.cool, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -1093,7 +1049,7 @@ function packSurfaceGradient(
       const dvDy =
         (value(i, jp) - value(i, jm)) /
         Math.max(1e-3, ((jp - jm) * dy) / 1000);
-      paintNorm(Math.hypot(dvDx, dvDy), 0, max, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(Math.hypot(dvDx, dvDy), 0, max, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -1235,7 +1191,7 @@ function packComposite(
     for (let i = 0; i < nx; i++) {
       const n = buildProfile(grid, f, i, j);
       const value = indicesFromProfile(n, shearEnv(grid, f, i, j, motion))[key];
-      paintNorm(value, 0, max, SCALAR_RAMP, out, mapPix(i, j, nx, ny));
+      paintNorm(value, 0, max, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }

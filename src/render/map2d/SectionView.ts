@@ -3,6 +3,7 @@ import type { MapProductMeta } from "../../sim/mapProducts";
 import { MAP_PRODUCTS } from "../../sim/mapProducts";
 import type { SectionImage, SectionVariable } from "../../sim/inspect";
 import { niceStep } from "./contours";
+import { bandLevels, makeFill } from "./bands";
 import { paintSmooth } from "./fieldImage";
 import { MAP_FONT } from "./overlays";
 import { NO_DATA, Palette } from "./palette";
@@ -115,7 +116,10 @@ export class SectionView {
     this.picture.height = nz * f;
     const ctx = this.picture.getContext("2d")!;
     const out = ctx.createImageData(width * f, nz * f);
-    paintSmooth(this.field, width, nz, palette, f, out.data);
+    // Radar echoes flow; the air is filled in steps like the charts.
+    const { min, max } = palette.meta.scale!;
+    const fill = makeFill(palette, image.variable === "refl" ? [] : bandLevels(palette, min, max));
+    paintSmooth(this.field, width, nz, fill.rgba, f, out.data);
     ctx.putImageData(out, 0, 0);
     ctx.fillStyle = `rgb(${GROUND.join(",")})`;
     for (const i of ground) {

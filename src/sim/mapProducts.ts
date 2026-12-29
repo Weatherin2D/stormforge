@@ -7,7 +7,7 @@ import { brightnessTemperature, cloudAlbedo, cloudDepth } from "./cloudOptics";
 import { columnShear } from "./hodograph";
 import { thetaE } from "./parcel";
 import {
-  DERIVED_LEGENDS,
+  HYDRO_LEGEND,
   cloudBaseIndex,
   cloudTopIndex,
   forEachLift,
@@ -17,10 +17,11 @@ import {
 import {
   isPlannedProduct,
   packPlannedProduct,
-  PLANNED_LEGENDS,
   PLANNED_PRODUCT_META,
   type PlannedProductId,
 } from "./mapPlanned";
+import { CLEAR, RAMPS, rampCss, type RampId } from "./mapRamps";
+import { betweenLevels, mixLevels } from "./pressureLevels";
 import { surfacePressureBiasHpa } from "./synoptic";
 import { isSatellite, mapBytes, packScene, type SkyState } from "./satelliteScene";
 import {
@@ -203,7 +204,12 @@ export interface MapProductMeta {
 type RgbaStop = [number, number, number, number];
 
 /** Map panel background. No-echo and low CAPE use this so they stay solid. */
-const MAP_BG: RgbaStop = [0, 10, 16, 28];
+const MAP_BG: RgbaStop = [0, ...CLEAR];
+
+/** A family of colours stretched over a range that starts at zero. */
+function rampTo(id: RampId, max: number): RgbaStop[] {
+  return RAMPS[id].map(([t, r, g, b]) => [t * max, r, g, b]);
+}
 
 function hex2(n: number): string {
   return Math.max(0, Math.min(255, n | 0)).toString(16).padStart(2, "0");
@@ -391,25 +397,14 @@ const PWAT_STOPS: RgbaStop[] = [
 ];
 
 /** Pivotal Weather bulk shear / wind speed, 0–40 m/s (~0–80 kt). */
-const SHEAR_STOPS: RgbaStop[] = [
-  [0, 177, 223, 252],
-  [5, 146, 210, 251],
-  [10, 126, 171, 237],
-  [15, 143, 108, 210],
-  [20, 221, 132, 211],
-  [24, 188, 69, 178],
-  [28, 183, 3, 39],
-  [32, 220, 40, 60],
-  [36, 246, 176, 92],
-  [40, 250, 240, 100],
-];
+const SHEAR_STOPS = rampTo("wind", 40);
 
 /** The same colours for the faster winds of the middle and upper air, 0–80 m/s. */
-const JET_STOPS: RgbaStop[] = SHEAR_STOPS.map(([v, r, g, b]) => [2 * v, r, g, b]);
+const JET_STOPS = rampTo("wind", 80);
 
 /** Column-max updraft — Pivotal shear-family ramp, 0–60 m/s. */
 const WMAX_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [3, 126, 171, 237],
   [8, 143, 108, 210],
   [15, 221, 132, 211],
@@ -419,33 +414,14 @@ const WMAX_STOPS: RgbaStop[] = [
 ];
 
 /** Cloud-top / echo-top height — Pivotal CAPE-family, 0–15 km. */
-const TOP_STOPS: RgbaStop[] = [
-  [0, 150, 150, 150],
-  [2000, 67, 96, 117],
-  [4000, 167, 200, 206],
-  [6000, 232, 209, 134],
-  [8000, 226, 123, 18],
-  [10000, 220, 65, 16],
-  [12000, 148, 15, 73],
-  [15000, 195, 121, 210],
-  [18000, 233, 245, 245],
-];
+const TOP_STOPS = rampTo("height", 18000);
 
 /** Pivotal Weather cloud cover, 0–100 %. */
-const CFR_STOPS: RgbaStop[] = [
-  [0, 243, 243, 241],
-  [20, 219, 218, 214],
-  [35, 183, 182, 181],
-  [50, 142, 141, 146],
-  [65, 89, 97, 111],
-  [80, 43, 66, 93],
-  [90, 14, 73, 131],
-  [100, 49, 140, 206],
-];
+const CFR_STOPS = rampTo("cloud", 100);
 
 /** Cloud liquid water — Pivotal precip-family. */
 const CLWC_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [0.3, 106, 162, 106],
   [0.8, 232, 209, 134],
   [1.5, 226, 123, 18],
@@ -456,7 +432,7 @@ const CLWC_STOPS: RgbaStop[] = [
 
 /** Liquid water path — Pivotal precip-family. */
 const LWP_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [100, 106, 162, 106],
   [500, 232, 209, 134],
   [1200, 226, 123, 18],
@@ -467,7 +443,7 @@ const LWP_STOPS: RgbaStop[] = [
 
 /** Pivotal-style VIL (kg/m²). */
 const VIL_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [5, 106, 162, 106],
   [10, 232, 209, 134],
   [20, 226, 123, 18],
@@ -479,7 +455,7 @@ const VIL_STOPS: RgbaStop[] = [
 
 /** Pivotal Weather QPF / precip rate family. */
 const PRECIP_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [0.5, 165, 212, 165],
   [3, 106, 162, 106],
   [10, 232, 209, 134],
@@ -491,7 +467,7 @@ const PRECIP_STOPS: RgbaStop[] = [
 
 /** Storm-total accumulation — Pivotal QPF family. */
 const ACCUM_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [2, 165, 212, 165],
   [8, 106, 162, 106],
   [20, 232, 209, 134],
@@ -502,7 +478,7 @@ const ACCUM_STOPS: RgbaStop[] = [
 
 /** Snow depth — pale blue into white, centimetres of fresh snow. */
 const SNOW_DEPTH_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [1, 70, 96, 128],
   [4, 132, 164, 190],
   [10, 186, 208, 222],
@@ -512,7 +488,7 @@ const SNOW_DEPTH_STOPS: RgbaStop[] = [
 
 /** Hail on the ground — cool gray into bright white, mm liquid equivalent. */
 const HAIL_ACCUM_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [0.5, 88, 104, 132],
   [2, 150, 162, 178],
   [6, 196, 198, 204],
@@ -522,7 +498,7 @@ const HAIL_ACCUM_STOPS: RgbaStop[] = [
 
 /** Graupel mixing ratio — Pivotal precip-family. */
 const GRAUPEL_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [0.2, 106, 162, 106],
   [1, 232, 209, 134],
   [2.5, 226, 123, 18],
@@ -532,18 +508,11 @@ const GRAUPEL_STOPS: RgbaStop[] = [
 ];
 
 /** Snow + cloud ice — cool Pivotal moisture ramp. */
-const SNOW_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
-  [0.2, 167, 200, 206],
-  [0.8, 128, 165, 210],
-  [1.8, 96, 94, 148],
-  [3.2, 195, 121, 210],
-  [6, 233, 245, 245],
-];
+const SNOW_STOPS = rampTo("ice", 6);
 
 /** Hail diameter — Pivotal severe ramp. */
 const HAIL_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [5, 167, 200, 206],
   [12, 232, 209, 134],
   [25, 226, 123, 18],
@@ -567,7 +536,7 @@ const MSLP_STOPS: RgbaStop[] = [
 
 /** Updraft helicity — Pivotal CAPE-family, 0–600 m²/s². */
 const UH_STOPS: RgbaStop[] = [
-  [0, 22, 32, 48],
+  MAP_BG,
   [50, 67, 96, 117],
   [150, 167, 200, 206],
   [250, 232, 209, 134],
@@ -590,26 +559,13 @@ const WDIR_STOPS: RgbaStop[] = [
   [360, 220, 65, 16],
 ];
 
-/** Same ramp as `divergingToRgba`, so the legend shows the colours on the map. */
-function divergingLegend(limit: number): string {
-  return legendFromStops(
-    [
-      [-limit, 32, 64, 255],
-      [0, 240, 240, 240],
-      [limit, 255, 32, 32],
-    ],
-    -limit,
-    limit,
-  );
-}
-
 /**
  * Legends for the surface and terrain maps. These repeat the ramps in
  * `surface.ts`; scripts/smoke-map-legends.ts fails if the two drift apart.
  */
 const SURFACE_LEGENDS = {
   elev: legendFromStops([[0, 48, 92, 48], [800, 140, 150, 90], [1800, 170, 140, 90], [3000, 210, 200, 190], [4500, 245, 245, 245]], 0, 4500),
-  slope: legendFromStops([[0, 24, 32, 28], [5, 90, 140, 70], [15, 220, 170, 60], [30, 180, 50, 40]], 0, 30),
+  slope: legendFromStops([MAP_BG, [5, 90, 140, 70], [15, 220, 170, 60], [30, 180, 50, 40]], 0, 30),
   aspect: legendFromStops([[0, 220, 65, 16], [90, 232, 209, 134], [180, 67, 96, 117], [270, 143, 108, 210], [360, 220, 65, 16]], 0, 360),
   orog: legendFromStops([[-5, 43, 108, 179], [0, 238, 238, 238], [5, 220, 65, 16]], -5, 5),
   sst: legendFromStops([[-5, 43, 108, 179], [5, 167, 200, 206], [15, 232, 209, 134], [25, 226, 123, 18], [35, 180, 40, 30]], -5, 35),
@@ -716,7 +672,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "psfc",
     title: "Surface pressure anomaly",
     units: "hPa",
-    legendCss: divergingLegend(12),
+    legendCss: rampCss("diverging"),
     ticks: ["−12", "0", "+12"],
     scale: { min: -12, max: 12, values: [-12, 0, 12] },
   },
@@ -863,7 +819,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "w3k",
     title: "3 km vertical velocity",
     units: "m/s",
-    legendCss: divergingLegend(30),
+    legendCss: rampCss("diverging"),
     ticks: ["−30", "−15", "0", "+15", "+30"],
     scale: { min: -30, max: 30, values: [-30, -15, 0, 15, 30] },
   },
@@ -879,7 +835,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "conv",
     title: "Surface wind convergence",
     units: "10⁻⁴ s⁻¹",
-    legendCss: divergingLegend(50),
+    legendCss: rampCss("diverging"),
     ticks: ["−50", "0", "+50"],
     scale: { min: -50, max: 50, values: [-50, 0, 50] },
   },
@@ -887,7 +843,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "vort",
     title: "Surface relative vorticity",
     units: "10⁻⁴ s⁻¹",
-    legendCss: divergingLegend(50),
+    legendCss: rampCss("diverging"),
     ticks: ["−50", "0", "+50"],
     scale: { min: -50, max: 50, values: [-50, 0, 50] },
   },
@@ -895,7 +851,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "mconv",
     title: "Surface moisture convergence",
     units: "10⁻⁶ kg kg⁻¹ s⁻¹",
-    legendCss: divergingLegend(80),
+    legendCss: rampCss("diverging"),
     ticks: ["−80", "0", "+80"],
     scale: { min: -80, max: 80, values: [-80, 0, 80] },
   },
@@ -903,7 +859,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "rotlow",
     title: "0–1 km rotation",
     units: "10⁻³ s⁻¹",
-    legendCss: divergingLegend(6),
+    legendCss: rampCss("diverging"),
     ticks: ["−6", "0", "+6"],
     scale: { min: -6, max: 6, values: [-6, 0, 6] },
   },
@@ -1047,7 +1003,7 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     id: "div",
     title: "Surface wind divergence",
     units: "10⁻⁴ s⁻¹",
-    legendCss: divergingLegend(50),
+    legendCss: rampCss("diverging"),
     ticks: ["−50", "0", "+50"],
     scale: { min: -50, max: 50, values: [-50, 0, 50] },
   },
@@ -1088,8 +1044,9 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
     title: "Precipitation type at the surface",
     units: "—",
     legendCss:
-      "linear-gradient(90deg,#141820 0%,#3c78e0 26%,#b07ad8 52%,#38b060 78%,#dcf0ff 100%)",
-    ticks: ["none", "snow", "mixed", "rain"],
+      "linear-gradient(90deg,#0a101c 0%,#3c78e0 26%,#b07ad8 52%,#38b060 78%,#dcf0ff 100%)",
+    ticks: ["none", "snow", "mixed", "rain", "hail"],
+    scale: { min: 0, max: 100, values: [0, 26, 52, 78, 100] },
   },
   graupel: {
     id: "graupel",
@@ -1126,21 +1083,21 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
   // ── Derived instability and parcel diagnostics ────────────────────────────
   mlcape: pm("mlcape", "Mixed-layer CAPE (lowest 100 hPa)", "J/kg", legendFromStops(CAPE_LEGEND, 0, 5000), 0, 5000, [0, 1000, 2500, 5000], ["0", "1000", "2500", "5000"]),
   mucape: pm("mucape", "Most-unstable CAPE", "J/kg", legendFromStops(CAPE_LEGEND, 0, 5000), 0, 5000, [0, 1000, 2500, 5000], ["0", "1000", "2500", "5000"]),
-  li: pm("li", "Lifted index (500 hPa)", "K", DERIVED_LEGENDS.unstable, -10, 10, [-10, 0, 10], ["-10", "0", "+10"]),
-  showalter: pm("showalter", "Showalter index", "K", DERIVED_LEGENDS.unstable, -8, 8, [-8, 0, 8], ["-8", "0", "+8"]),
-  kindex: pm("kindex", "K index", "K", DERIVED_LEGENDS.scalar, 0, 50, [0, 15, 30, 50], ["0", "15", "30", "50"]),
-  totaltotals: pm("totaltotals", "Total totals index", "K", DERIVED_LEGENDS.scalar, 40, 70, [40, 50, 60, 70], ["40", "50", "60", "70"]),
-  lapse700500: pm("lapse700500", "700–500 hPa lapse rate", "K/km", DERIVED_LEGENDS.scalar, 3, 10, [3, 5, 7, 10], ["3", "5", "7", "10"]),
-  lapse03: pm("lapse03", "0–3 km lapse rate", "K/km", DERIVED_LEGENDS.scalar, 3, 10, [3, 5, 7, 10], ["3", "5", "7", "10"]),
-  wbz: pm("wbz", "Wet-bulb-zero height", "m", DERIVED_LEGENDS.scalar, 0, 5000, [0, 1000, 2000, 3000, 5000], ["0", "1k", "2k", "3k", "5k"]),
-  convtemp: pm("convtemp", "Convective temperature", "°C", DERIVED_LEGENDS.scalar, 5, 45, [5, 15, 25, 35, 45], ["5", "15", "25", "35", "45"]),
-  dcape: pm("dcape", "Downdraft CAPE (DCAPE)", "J/kg", DERIVED_LEGENDS.scalar, 0, 2000, [0, 500, 1000, 2000], ["0", "500", "1000", "2000"]),
-  capeshear: pm("capeshear", "CAPE × 0–6 km shear", "J·m/(kg·s)", DERIVED_LEGENDS.scalar, 0, 300000, [0, 75000, 150000, 300000], ["0", "75k", "150k", "300k"]),
-  scp: pm("scp", "Supercell composite parameter", "—", DERIVED_LEGENDS.scalar, 0, 20, [0, 1, 5, 10, 20], ["0", "1", "5", "10", "20"]),
-  stp: pm("stp", "Significant tornado parameter", "—", DERIVED_LEGENDS.scalar, 0, 10, [0, 1, 3, 6, 10], ["0", "1", "3", "6", "10"]),
-  ehi: pm("ehi", "Energy–helicity index", "—", DERIVED_LEGENDS.scalar, 0, 10, [0, 1, 3, 6, 10], ["0", "1", "3", "6", "10"]),
-  ship: pm("ship", "Significant hail parameter", "—", DERIVED_LEGENDS.scalar, 0, 5, [0, 0.5, 1, 5], ["0", "0.5", "1", "5"]),
-  mburst: pm("mburst", "Microburst index", "—", DERIVED_LEGENDS.scalar, 0, 5, [0, 1, 2, 5], ["0", "1", "2", "5"]),
+  li: pm("li", "Lifted index (500 hPa)", "K", rampCss("unstable"), -10, 10, [-10, 0, 10], ["-10", "0", "+10"]),
+  showalter: pm("showalter", "Showalter index", "K", rampCss("unstable"), -8, 8, [-8, 0, 8], ["-8", "0", "+8"]),
+  kindex: pm("kindex", "K index", "K", rampCss("scalar"), 0, 50, [0, 15, 30, 50], ["0", "15", "30", "50"]),
+  totaltotals: pm("totaltotals", "Total totals index", "K", rampCss("scalar"), 40, 70, [40, 50, 60, 70], ["40", "50", "60", "70"]),
+  lapse700500: pm("lapse700500", "700–500 hPa lapse rate", "K/km", rampCss("scalar"), 3, 10, [3, 5, 7, 10], ["3", "5", "7", "10"]),
+  lapse03: pm("lapse03", "0–3 km lapse rate", "K/km", rampCss("scalar"), 3, 10, [3, 5, 7, 10], ["3", "5", "7", "10"]),
+  wbz: pm("wbz", "Wet-bulb-zero height", "m", rampCss("height"), 0, 5000, [0, 1000, 2000, 3000, 5000], ["0", "1k", "2k", "3k", "5k"]),
+  convtemp: pm("convtemp", "Convective temperature", "°C", rampCss("temp"), -30, 45, [-30, -15, 0, 15, 30, 45], ["-30", "-15", "0", "15", "30", "45"]),
+  dcape: pm("dcape", "Downdraft CAPE (DCAPE)", "J/kg", rampCss("scalar"), 0, 2000, [0, 500, 1000, 2000], ["0", "500", "1000", "2000"]),
+  capeshear: pm("capeshear", "CAPE × 0–6 km shear", "J·m/(kg·s)", rampCss("scalar"), 0, 300000, [0, 75000, 150000, 300000], ["0", "75k", "150k", "300k"]),
+  scp: pm("scp", "Supercell composite parameter", "—", rampCss("scalar"), 0, 20, [0, 1, 5, 10, 20], ["0", "1", "5", "10", "20"]),
+  stp: pm("stp", "Significant tornado parameter", "—", rampCss("scalar"), 0, 10, [0, 1, 3, 6, 10], ["0", "1", "3", "6", "10"]),
+  ehi: pm("ehi", "Energy–helicity index", "—", rampCss("scalar"), 0, 10, [0, 1, 3, 6, 10], ["0", "1", "3", "6", "10"]),
+  ship: pm("ship", "Significant hail parameter", "—", rampCss("scalar"), 0, 5, [0, 0.5, 1, 5], ["0", "0.5", "1", "5"]),
+  mburst: pm("mburst", "Microburst index", "—", rampCss("scalar"), 0, 5, [0, 1, 2, 5], ["0", "1", "2", "5"]),
   elev: pm("elev", "Terrain elevation", "m", SURFACE_LEGENDS.elev, 0, 4500, [0, 800, 1800, 3000, 4500], ["0", "800", "1800", "3000", "4500"]),
   slope: pm("slope", "Terrain slope", "°", SURFACE_LEGENDS.slope, 0, 30, [0, 5, 15, 30], ["0", "5", "15", "30"]),
   aspect: pm("aspect", "Terrain aspect", "°", SURFACE_LEGENDS.aspect, 0, 360, [0, 90, 180, 270, 360], ["0", "90", "180", "270", "360"]),
@@ -1153,63 +1110,59 @@ export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
   albedo: pm("albedo", "Surface albedo", "—", SURFACE_LEGENDS.albedo, 0, 0.35, [0, 0.15, 0.35], ["0", "0.15", "0.35"]),
   rough: pm("rough", "Surface roughness", "m", SURFACE_LEGENDS.rough, 0, 1, [0, 0.2, 1], ["0", "0.2", "1"]),
   // ── Derived moisture and surface thermodynamics ───────────────────────────
-  dptdep: pm("dptdep", "Surface dew-point depression", "K", DERIVED_LEGENDS.scalar, 0, 30, [0, 10, 20, 30], ["0", "10", "20", "30"]),
-  qsfc: pm("qsfc", "Surface specific humidity", "g/kg", DERIVED_LEGENDS.scalar, 0, 25, [0, 5, 10, 15, 25], ["0", "5", "10", "15", "25"]),
-  mixratio: pm("mixratio", "Surface water-vapour mixing ratio", "g/kg", DERIVED_LEGENDS.scalar, 0, 25, [0, 5, 10, 15, 25], ["0", "5", "10", "15", "25"]),
-  mflux: pm("mflux", "Surface moisture flux", "g kg⁻¹ m s⁻¹", DERIVED_LEGENDS.scalar, 0, 400, [0, 100, 200, 300, 400], ["0", "100", "200", "300", "400"]),
-  dryint: pm("dryint", "Mid-level dry-air intrusion", "%", DERIVED_LEGENDS.scalar, 0, 100, [0, 25, 50, 75, 100], ["0", "25", "50", "75", "100"]),
-  blrh: pm("blrh", "Boundary-layer relative humidity", "%", DERIVED_LEGENDS.scalar, 0, 100, [0, 25, 50, 75, 100], ["0", "25", "50", "75", "100"]),
-  wetbulb: pm("wetbulb", "Surface wet-bulb temperature", "°C", DERIVED_LEGENDS.scalar, -30, 45, [-30, -15, 0, 15, 30, 45], ["-30", "-15", "0", "15", "30", "45"]),
-  evappot: pm("evappot", "Surface evaporation potential", "g/kg", DERIVED_LEGENDS.scalar, 0, 20, [0, 5, 10, 20], ["0", "5", "10", "20"]),
+  dptdep: pm("dptdep", "Surface dew-point depression", "K", rampCss("dry"), 0, 30, [0, 10, 20, 30], ["0", "10", "20", "30"]),
+  qsfc: pm("qsfc", "Surface specific humidity", "g/kg", rampCss("moist"), 0, 25, [0, 5, 10, 15, 25], ["0", "5", "10", "15", "25"]),
+  mixratio: pm("mixratio", "Surface water-vapour mixing ratio", "g/kg", rampCss("moist"), 0, 25, [0, 5, 10, 15, 25], ["0", "5", "10", "15", "25"]),
+  mflux: pm("mflux", "Surface moisture flux", "g kg⁻¹ m s⁻¹", rampCss("scalar"), 0, 400, [0, 100, 200, 300, 400], ["0", "100", "200", "300", "400"]),
+  dryint: pm("dryint", "Mid-level dry-air intrusion", "%", rampCss("intrusion"), 0, 100, [0, 25, 50, 75, 100], ["0", "25", "50", "75", "100"]),
+  blrh: pm("blrh", "Boundary-layer relative humidity", "%", rampCss("humid"), 0, 100, [0, 25, 50, 75, 100], ["0", "25", "50", "75", "100"]),
+  wetbulb: pm("wetbulb", "Surface wet-bulb temperature", "°C", rampCss("temp"), -30, 45, [-30, -15, 0, 15, 30, 45], ["-30", "-15", "0", "15", "30", "45"]),
+  evappot: pm("evappot", "Surface evaporation potential", "g/kg", rampCss("dry"), 0, 20, [0, 5, 10, 20], ["0", "5", "10", "20"]),
   // ── Derived cloud structure ───────────────────────────────────────────────
-  cice: pm("cice", "Column-max cloud ice", "g/kg", DERIVED_LEGENDS.scalar, 0, 3, [0, 0.5, 1, 2, 3], ["0", "0.5", "1", "2", "3"]),
-  iwp: pm("iwp", "Ice water path", "g/m²", DERIVED_LEGENDS.scalar, 0, 3000, [0, 500, 1000, 2000, 3000], ["0", "500", "1000", "2000", "3000"]),
-  cttemp: pm("cttemp", "Cloud-top temperature", "°C", DERIVED_LEGENDS.cold, -80, 20, [-80, -60, -40, -20, 0, 20], ["-80", "-60", "-40", "-20", "0", "20"]),
-  cdepth: pm("cdepth", "Cloud depth", "m", DERIVED_LEGENDS.scalar, 0, 15000, [0, 3000, 6000, 9000, 15000], ["0", "3k", "6k", "9k", "15k"]),
-  overshoot: pm("overshoot", "Overshooting-top depth", "m", DERIVED_LEGENDS.scalar, 0, 3000, [0, 500, 1000, 2000, 3000], ["0", "500", "1k", "2k", "3k"]),
-  ctdiv: pm("ctdiv", "Cloud-top divergence", "10⁻⁴ s⁻¹", DERIVED_LEGENDS.diverging, -100, 100, [-100, 0, 100], ["-100", "0", "+100"]),
-  downdraft: pm("downdraft", "Column-max downdraft", "m/s", DERIVED_LEGENDS.scalar, 0, 30, [0, 10, 20, 30], ["0", "10", "20", "30"]),
+  cice: pm("cice", "Column-max cloud ice", "g/kg", rampCss("ice"), 0, 3, [0, 0.5, 1, 2, 3], ["0", "0.5", "1", "2", "3"]),
+  iwp: pm("iwp", "Ice water path", "g/m²", rampCss("ice"), 0, 3000, [0, 500, 1000, 2000, 3000], ["0", "500", "1000", "2000", "3000"]),
+  cttemp: pm("cttemp", "Cloud-top temperature", "°C", rampCss("cold"), -80, 20, [-80, -60, -40, -20, 0, 20], ["-80", "-60", "-40", "-20", "0", "20"]),
+  cdepth: pm("cdepth", "Cloud depth", "m", rampCss("height"), 0, 15000, [0, 3000, 6000, 9000, 15000], ["0", "3k", "6k", "9k", "15k"]),
+  overshoot: pm("overshoot", "Overshooting-top depth", "m", rampCss("scalar"), 0, 3000, [0, 500, 1000, 2000, 3000], ["0", "500", "1k", "2k", "3k"]),
+  ctdiv: pm("ctdiv", "Cloud-top divergence", "10⁻⁴ s⁻¹", rampCss("diverging"), -100, 100, [-100, 0, 100], ["-100", "0", "+100"]),
+  downdraft: pm("downdraft", "Column-max downdraft", "m/s", rampCss("wind"), 0, 30, [0, 10, 20, 30], ["0", "10", "20", "30"]),
   // ── Derived wind and dynamics ─────────────────────────────────────────────
   w925: pm("w925", "925 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
   w700: pm("w700", "700 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
   w500: pm("w500", "500 hPa wind speed", "m/s", legendFromStops(JET_STOPS, 0, 80), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80+"]),
   w300: pm("w300", "300 hPa wind speed", "m/s", legendFromStops(JET_STOPS, 0, 80), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80+"]),
   w200: pm("w200", "200 hPa wind speed", "m/s", legendFromStops(JET_STOPS, 0, 80), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80+"]),
-  omega: pm("omega", "700 hPa pressure vertical velocity", "Pa/s", DERIVED_LEGENDS.diverging, -50, 50, [-50, 0, 50], ["-50", "0", "+50"]),
-  shear08: pm("shear08", "0–8 km bulk shear", "m/s", DERIVED_LEGENDS.scalar, 0, 50, [0, 10, 20, 35, 50], ["0", "10", "20", "35", "50"]),
-  srh01: pm("srh01", "0–1 km storm-relative helicity", "m²/s²", DERIVED_LEGENDS.diverging, -300, 300, [-300, -150, 0, 150, 300], ["-300", "-150", "0", "+150", "+300"]),
-  srh03: pm("srh03", "0–3 km storm-relative helicity", "m²/s²", DERIVED_LEGENDS.diverging, -600, 600, [-600, -300, 0, 300, 600], ["-600", "-300", "0", "+300", "+600"]),
-  srw: pm("srw", "Surface storm-relative wind speed", "m/s", DERIVED_LEGENDS.scalar, 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40"]),
-  brn: pm("brn", "Bulk Richardson number", "–", DERIVED_LEGENDS.scalar, 0, 100, [0, 10, 25, 50, 100], ["0", "10", "25", "50", "100"]),
-  llj: pm("llj", "Low-level jet (0–3 km max wind)", "m/s", DERIVED_LEGENDS.scalar, 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40"]),
-  ulj: pm("ulj", "Upper-level jet (8–12 km max wind)", "m/s", DERIVED_LEGENDS.scalar, 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80"]),
-  ucomp: pm("ucomp", "Surface u-component wind", "m/s", DERIVED_LEGENDS.diverging, -30, 30, [-30, 0, 30], ["-30", "0", "+30"]),
-  vcomp: pm("vcomp", "Surface v-component wind", "m/s", DERIVED_LEGENDS.diverging, -30, 30, [-30, 0, 30], ["-30", "0", "+30"]),
+  omega: pm("omega", "700 hPa pressure vertical velocity", "Pa/s", rampCss("diverging"), -50, 50, [-50, 0, 50], ["-50", "0", "+50"]),
+  shear08: pm("shear08", "0–8 km bulk shear", "m/s", rampCss("wind"), 0, 50, [0, 10, 20, 35, 50], ["0", "10", "20", "35", "50"]),
+  srh01: pm("srh01", "0–1 km storm-relative helicity", "m²/s²", rampCss("diverging"), -300, 300, [-300, -150, 0, 150, 300], ["-300", "-150", "0", "+150", "+300"]),
+  srh03: pm("srh03", "0–3 km storm-relative helicity", "m²/s²", rampCss("diverging"), -600, 600, [-600, -300, 0, 300, 600], ["-600", "-300", "0", "+300", "+600"]),
+  srw: pm("srw", "Surface storm-relative wind speed", "m/s", rampCss("wind"), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40"]),
+  brn: pm("brn", "Bulk Richardson number", "–", rampCss("scalar"), 0, 100, [0, 10, 25, 50, 100], ["0", "10", "25", "50", "100"]),
+  llj: pm("llj", "Low-level jet (0–3 km max wind)", "m/s", rampCss("wind"), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40"]),
+  ulj: pm("ulj", "Upper-level jet (8–12 km max wind)", "m/s", rampCss("wind"), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80"]),
+  ucomp: pm("ucomp", "Surface u-component wind", "m/s", rampCss("diverging"), -30, 30, [-30, 0, 30], ["-30", "0", "+30"]),
+  vcomp: pm("vcomp", "Surface v-component wind", "m/s", rampCss("diverging"), -30, 30, [-30, 0, 30], ["-30", "0", "+30"]),
   // ── Derived precipitation and synoptic fields ─────────────────────────────
-  virga: pm("virga", "Virga water path", "g/m²", DERIVED_LEGENDS.scalar, 0, 2000, [0, 500, 1000, 2000], ["0", "500", "1000", "2000"]),
-  vildensity: pm("vildensity", "VIL density", "g/m³", DERIVED_LEGENDS.scalar, 0, 5, [0, 1, 2, 3, 5], ["0", "1", "2", "3", "5"]),
-  hydrometeor: pm("hydrometeor", "Dominant hydrometeor class", "–", DERIVED_LEGENDS.hydro, 0, 6, [0, 1, 2, 3, 4, 5, 6], ["none", "cloud", "rain", "ice", "snow", "graupel", "hail"]),
-  rainrate: pm("rainrate", "Liquid rainfall rate", "mm/h", DERIVED_LEGENDS.scalar, 0, 150, [0, 10, 25, 50, 100, 150], ["0", "10", "25", "50", "100", "150"]),
-  snowrate: pm("snowrate", "Frozen precipitation rate", "mm/h", DERIVED_LEGENDS.scalar, 0, 150, [0, 10, 25, 50, 100, 150], ["0", "10", "25", "50", "100", "150"]),
-  z500: pm("z500", "500 hPa geopotential height", "m", DERIVED_LEGENDS.scalar, 4800, 6000, [4800, 5200, 5500, 5800, 6000], ["4800", "5200", "5500", "5800", "6000"]),
-  thickness: pm("thickness", "1000–500 hPa thickness", "m", DERIVED_LEGENDS.scalar, 4800, 6000, [4800, 5200, 5500, 5800, 6000], ["4800", "5200", "5500", "5800", "6000"]),
-  tropopause: pm("tropopause", "Tropopause height", "m", DERIVED_LEGENDS.scalar, 5000, 16000, [5000, 8000, 11000, 14000, 16000], ["5k", "8k", "11k", "14k", "16k"]),
-  vortadv: pm("vortadv", "500 hPa vorticity advection", "10⁻⁹ s⁻²", DERIVED_LEGENDS.diverging, -2000, 2000, [-2000, 0, 2000], ["-2000", "0", "+2000"]),
-  coldpool: pm("coldpool", "Surface cold-pool temperature deficit", "K", DERIVED_LEGENDS.scalar, 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
-  pgrad: pm("pgrad", "Surface pressure gradient", "hPa/km", DERIVED_LEGENDS.scalar, 0, 5, [0, 1, 2, 3, 5], ["0", "1", "2", "3", "5"]),
-  tgrad: pm("tgrad", "Surface temperature gradient", "K/km", DERIVED_LEGENDS.scalar, 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
-  tdgrad: pm("tdgrad", "Surface dew-point gradient", "K/km", DERIVED_LEGENDS.scalar, 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
+  virga: pm("virga", "Virga water path", "g/m²", rampCss("rain"), 0, 2000, [0, 500, 1000, 2000], ["0", "500", "1000", "2000"]),
+  vildensity: pm("vildensity", "VIL density", "g/m³", rampCss("scalar"), 0, 5, [0, 1, 2, 3, 5], ["0", "1", "2", "3", "5"]),
+  hydrometeor: pm("hydrometeor", "Dominant hydrometeor class", "–", HYDRO_LEGEND, 0, 6, [0, 1, 2, 3, 4, 5, 6], ["none", "cloud", "rain", "ice", "snow", "graupel", "hail"]),
+  rainrate: pm("rainrate", "Liquid rainfall rate", "mm/h", rampCss("rain"), 0, 150, [0, 10, 25, 50, 100, 150], ["0", "10", "25", "50", "100", "150"]),
+  snowrate: pm("snowrate", "Frozen precipitation rate", "mm/h", rampCss("ice"), 0, 150, [0, 10, 25, 50, 100, 150], ["0", "10", "25", "50", "100", "150"]),
+  z500: pm("z500", "500 hPa geopotential height", "m", rampCss("spectral"), 4800, 6000, [4800, 5200, 5500, 5800, 6000], ["4800", "5200", "5500", "5800", "6000"]),
+  thickness: pm("thickness", "1000–500 hPa thickness", "m", rampCss("spectral"), 4800, 6000, [4800, 5200, 5500, 5800, 6000], ["4800", "5200", "5500", "5800", "6000"]),
+  tropopause: pm("tropopause", "Tropopause height", "m", rampCss("spectral"), 5000, 16000, [5000, 8000, 11000, 14000, 16000], ["5k", "8k", "11k", "14k", "16k"]),
+  vortadv: pm("vortadv", "500 hPa vorticity advection", "10⁻⁹ s⁻²", rampCss("diverging"), -2000, 2000, [-2000, 0, 2000], ["-2000", "0", "+2000"]),
+  coldpool: pm("coldpool", "Surface cold-pool temperature deficit", "K", rampCss("cool"), 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
+  pgrad: pm("pgrad", "Surface pressure gradient", "hPa/km", rampCss("scalar"), 0, 5, [0, 1, 2, 3, 5], ["0", "1", "2", "3", "5"]),
+  tgrad: pm("tgrad", "Surface temperature gradient", "K/km", rampCss("scalar"), 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
+  tdgrad: pm("tdgrad", "Surface dew-point gradient", "K/km", rampCss("scalar"), 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
   // ── Newly promoted planned views ──────────────────────────────────────────
   ...Object.fromEntries(
     (Object.keys(PLANNED_PRODUCT_META) as PlannedProductId[]).map((id) => {
       const m = PLANNED_PRODUCT_META[id];
-      const legend =
-        m.legend === "diverging"
-          ? PLANNED_LEGENDS.diverging
-          : PLANNED_LEGENDS.scalar;
       return [
         id,
-        pm(id, m.title, m.units, legend, m.min, m.max, m.values, m.ticks),
+        pm(id, m.title, m.units, rampCss(m.legend), m.min, m.max, m.values, m.ticks),
       ];
     }),
   ) as Record<PlannedProductId, MapProductMeta>,
@@ -1861,20 +1814,7 @@ function divergingToRgba(
   o: number,
 ): void {
   const t = (v - vMin) / Math.max(1e-6, vMax - vMin);
-  const x = Math.min(1, Math.max(0, t));
-  // blue → white → red
-  if (x < 0.5) {
-    const u = x * 2;
-    out[o] = (32 + (240 - 32) * u) | 0;
-    out[o + 1] = (64 + (240 - 64) * u) | 0;
-    out[o + 2] = (255 - (255 - 240) * u) | 0;
-  } else {
-    const u = (x - 0.5) * 2;
-    out[o] = (240 + (255 - 240) * u) | 0;
-    out[o + 1] = (240 - (240 - 32) * u) | 0;
-    out[o + 2] = (240 - (240 - 32) * u) | 0;
-  }
-  out[o + 3] = 255;
+  lerpStops(clamp(t, 0, 1), RAMPS.diverging, out, o, 255);
 }
 
 function lerpStops(
@@ -1907,20 +1847,6 @@ const CLOUD_THRESHOLD = 1e-4;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
-}
-
-/** Index of the model level whose base pressure is closest to `pPa`. */
-function pressureLevelK(f: SimFields, pPa: number): number {
-  let best = 0;
-  let bestD = Infinity;
-  for (let k = 0; k < f.p0.length; k++) {
-    const d = Math.abs(f.p0[k] - pPa);
-    if (d < bestD) {
-      bestD = d;
-      best = k;
-    }
-  }
-  return best;
 }
 
 /** Surface temperature / dewpoint (°C) from the lowest model level. */
@@ -1997,70 +1923,55 @@ function packPwat(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   }
 }
 
-function packTempAt(
+/**
+ * One value per column at a pressure, between the two model levels around it.
+ * Columns whose ground stands higher than that stay empty.
+ */
+function eachAtPressure(
   grid: Grid3D,
   f: SimFields,
   out: Uint8Array,
   pPa: number,
+  value: (i: number, j: number, k: number) => number,
+  paint: (value: number, o: number) => void,
 ): void {
   const { nx, ny } = grid;
-  const k = pressureLevelK(f, pPa);
+  const at = betweenLevels(f, pPa);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const id = grid.idx(i, j, k);
-      tempToRgba(
-        TFromTheta(f.theta[id], f.p0[k]) - 273.15,
-        out,
-        mapPix(i, j, nx, ny),
-      );
+      const o = mapPix(i, j, nx, ny);
+      const lowest = columnBaseK(nx, i, j);
+      if (lowest > at.k + Math.round(at.up)) lerpStops(0, [MAP_BG], out, o, 255);
+      else paint(mixLevels(at, (k) => value(i, j, Math.max(k, lowest))), o);
     }
   }
 }
 
-function packDewAt(
-  grid: Grid3D,
-  f: SimFields,
-  out: Uint8Array,
-  pPa: number,
-): void {
-  const { nx, ny } = grid;
-  const k = pressureLevelK(f, pPa);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const id = grid.idx(i, j, k);
-      dewToRgba(
-        surfaceTdC(f, id, f.p0[k]),
-        out,
-        mapPix(i, j, nx, ny),
-      );
-    }
-  }
+function packTempAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): void {
+  eachAtPressure(
+    grid, f, out, pPa,
+    (i, j, k) => TFromTheta(f.theta[grid.idx(i, j, k)], f.p0[k]) - 273.15,
+    (t, o) => tempToRgba(t, out, o),
+  );
 }
 
-function packWindAt(
-  grid: Grid3D,
-  f: SimFields,
-  out: Uint8Array,
-  pPa: number,
-): void {
-  const { nx, ny } = grid;
+function packDewAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): void {
+  eachAtPressure(
+    grid, f, out, pPa,
+    (i, j, k) => surfaceTdC(f, grid.idx(i, j, k), f.p0[k]),
+    (td, o) => dewToRgba(td, out, o),
+  );
+}
+
+function packWindAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): void {
   const aloft = pPa <= 50000;
-  const k = pressureLevelK(f, pPa);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const spd = Math.hypot(
-        grid.uCenter(f.u, i, j, k),
-        grid.vCenter(f.v, i, j, k),
-      );
-      lerpStops(
-        clamp(spd, 0, aloft ? 80 : 40),
-        aloft ? JET_STOPS : SHEAR_STOPS,
-        out,
-        mapPix(i, j, nx, ny),
-        255,
-      );
-    }
-  }
+  const top = aloft ? 80 : 40;
+  const stops = aloft ? JET_STOPS : SHEAR_STOPS;
+  eachAtPressure(
+    grid, f, out, pPa,
+    (i, j, k) => Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k)),
+    (spd, o) => lerpStops(clamp(spd, 0, top), stops, out, o, 255),
+  );
 }
 
 /** Meteorological direction the surface wind blows FROM. Calm is dark. */
@@ -2374,7 +2285,7 @@ function packVil(grid: Grid3D, f: SimFields, out: Uint8Array): void {
  * `MAP_PRODUCTS.preciptype` (0 none, 26 snow, 52 mixed, 78 rain, 100 hail).
  */
 const PRECIP_TYPE_STOPS: RgbaStop[] = [
-  [0, 20, 24, 32],
+  MAP_BG,
   [26, 60, 120, 224],
   [52, 176, 122, 216],
   [78, 56, 176, 96],

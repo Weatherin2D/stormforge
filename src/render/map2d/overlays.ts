@@ -216,6 +216,26 @@ export function drawContours(
   ctx.restore();
 }
 
+/** Highs and lows with their value, as on a surface chart. */
+export function drawCentres(
+  ctx: CanvasRenderingContext2D,
+  box: MapBox,
+  marks: { x: number; y: number; high: boolean; label: string }[],
+): void {
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const m of marks) {
+    const x = box.x + m.x * box.w;
+    const y = box.y + m.y * box.h;
+    ctx.font = `700 22px ${MAP_FONT}`;
+    haloText(ctx, m.high ? "H" : "L", x, y - 5, m.high ? "#8ec5ff" : "#ff9a8a");
+    ctx.font = `600 11px ${MAP_FONT}`;
+    haloText(ctx, m.label, x, y + 12);
+  }
+  ctx.restore();
+}
+
 /** Shoreline of painted lakes and sea. */
 export function drawCoast(
   ctx: CanvasRenderingContext2D,
@@ -253,7 +273,7 @@ export function drawFronts(
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   for (const front of fronts) {
-    const pts = front.points.map((p) => toPx(p.x, 1 - p.y));
+    const pts = curve(front.points.map((p) => toPx(p.x, 1 - p.y)));
     const color = FRONT_COLORS[front.kind] ?? INK;
     const line = () => {
       ctx.beginPath();
@@ -271,6 +291,25 @@ export function drawFronts(
     if (front.kind !== "outflow") drawFrontSymbols(ctx, pts, front, color);
   }
   ctx.restore();
+}
+
+/** A smooth line through the drawn points, as fronts are analysed. */
+function curve(pts: [number, number][]): [number, number][] {
+  if (pts.length < 3) return pts;
+  const out: [number, number][] = [];
+  const at = (i: number) => pts[Math.min(pts.length - 1, Math.max(0, i))];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const [a, b, c, d] = [at(i - 1), at(i), at(i + 1), at(i + 2)];
+    const parts = Math.min(24, Math.max(1, Math.ceil(Math.hypot(c[0] - b[0], c[1] - b[1]) / 8)));
+    for (let n = 0; n < parts; n++) {
+      const t = n / parts;
+      const mix = (k: 0 | 1) =>
+        0.5 * (2 * b[k] + (c[k] - a[k]) * t + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t * t + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * t ** 3);
+      out.push([mix(0), mix(1)]);
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
 }
 
 function drawFrontSymbols(

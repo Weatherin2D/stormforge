@@ -2154,9 +2154,7 @@ export class App {
       this.renderer.resize();
     }
     this.syncLand(nest);
-    const water = values.water ?? null;
-    const side = water ? Math.round(Math.sqrt(water.length)) : 0;
-    this.radar2d?.setWater(water, side, side);
+    this.radar2d?.setLand(this.surfaceOf(values));
     this.radar2d?.setDomains(
       {
         nx: parent.nx,
@@ -3057,7 +3055,7 @@ export class App {
     }
     // The maps keep their radar and its replay up to date while they are closed.
     const bucket = this.outputBucket(st.time);
-    if (st.map && st.mapId) this.radar2d?.acceptMap(st.mapId, st.map, bucket, st.time, st.solarHour);
+    if (st.map && st.mapId) this.radar2d?.acceptMap(st.mapId, st.map, bucket, st.time, st.solarHour, st.mapWinds);
     if (st.radar) {
       this.radar2d?.acceptMap(st.radar.id, st.radar.rgba, bucket, st.time, st.solarHour);
       // One a second, or fewer on large grids: never more than 2% of the worker's time.
@@ -3370,6 +3368,7 @@ export class App {
           radar: closedRadar === map ? null : closedRadar,
           winds: packWinds,
           windStride: this.showRadar2d ? this.radar2d?.windStride() : undefined,
+          mapWinds: this.showRadar2d && this.showSurfaceWinds,
           wantSwath: packOverlay && this.showSwath,
           wantColdPool: packOverlay && this.showColdPool,
           fieldMode:
@@ -3491,6 +3490,7 @@ export class App {
           map,
           winds,
           windStride,
+          mapWinds: this.showSurfaceWinds,
           probe,
           section,
           mapDomain: this.radar2d.mapDomain(),

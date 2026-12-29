@@ -22,6 +22,19 @@ export function contourLevels(meta: MapProductMeta, lo: number, hi: number): num
   return out;
 }
 
+/** Every second, fifth or tenth level, so that at most `most` are left. */
+export function thinLevels(levels: number[], most: number): number[] {
+  if (levels.length <= most || levels.length < 2) return levels;
+  let step = Infinity;
+  for (let i = 1; i < levels.length; i++) step = Math.min(step, levels[i] - levels[i - 1]);
+  for (const every of [2, 5, 10, 20, 50]) {
+    // Counted from zero, so the lines carry round numbers.
+    const left = levels.filter((v) => Math.abs(v / (step * every) - Math.round(v / (step * every))) < 1e-3);
+    if (left.length <= most) return left;
+  }
+  return levels.filter((_, i) => i % Math.ceil(levels.length / most) === 0);
+}
+
 export function niceStep(raw: number): number {
   const exp = 10 ** Math.floor(Math.log10(Math.max(1e-9, raw)));
   for (const m of [1, 2, 5, 10]) if (m * exp >= raw * 0.99) return m * exp;

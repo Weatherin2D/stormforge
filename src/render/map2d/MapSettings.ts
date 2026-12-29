@@ -10,6 +10,8 @@ export interface MapDisplay {
   rangeRings: boolean;
   /** Visible satellite in natural colours instead of grey. */
   trueColour: boolean;
+  /** Hills, woods and water of the area under the maps. */
+  ground: boolean;
 }
 
 export const DEFAULT_DISPLAY: MapDisplay = {
@@ -18,6 +20,7 @@ export const DEFAULT_DISPLAY: MapDisplay = {
   clutter: true,
   rangeRings: false,
   trueColour: true,
+  ground: true,
 };
 
 /** Barb spacings on offer, in cells. */
@@ -34,6 +37,7 @@ export function readDisplay(saved: unknown): MapDisplay {
   if (typeof s.clutter === "boolean") out.clutter = s.clutter;
   if (typeof s.rangeRings === "boolean") out.rangeRings = s.rangeRings;
   if (typeof s.trueColour === "boolean") out.trueColour = s.trueColour;
+  if (typeof s.ground === "boolean") out.ground = s.ground;
   return out;
 }
 
@@ -50,6 +54,8 @@ export class MapSettings {
     this.root.className = "map-settings hidden";
     this.root.innerHTML = `
       <h3>Map settings</h3>
+      <h4>Ground</h4>
+      <label class="check-inline"><input type="checkbox" id="map2d-ground" />Hills, woods and water under the maps</label>
       <h4>Wind barbs</h4>
       <label class="slide">
         <span class="slide__name">Mesh spacing</span><span class="slide__val" data-val="mesh"></span>
@@ -75,7 +81,9 @@ export class MapSettings {
     const clutter = q<HTMLInputElement>("#map2d-clutter");
     const rings = q<HTMLInputElement>("#map2d-rings");
     const colour = q<HTMLInputElement>("#map2d-true-colour");
+    const ground = q<HTMLInputElement>("#map2d-ground");
     const pull = () => {
+      ground.checked = display.ground;
       this.mesh.value = String(Math.max(0, MESH.indexOf(display.barbCells)));
       this.size.value = String(display.barbSize);
       clutter.checked = display.clutter;
@@ -89,6 +97,7 @@ export class MapSettings {
       display.clutter = clutter.checked;
       display.rangeRings = rings.checked;
       display.trueColour = colour.checked;
+      display.ground = ground.checked;
       this.onChange?.();
       this.label();
     });

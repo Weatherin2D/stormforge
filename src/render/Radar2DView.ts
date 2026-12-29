@@ -14,7 +14,9 @@ import { formatSolarClock } from "../sim/SurfaceRadiation";
 import { isSatellite, mapBytes } from "../sim/satelliteScene";
 import type { MapSpot } from "../sim/InitFromSounding";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
+import type { SurfaceSpec } from "../sim/surface";
 import type { DrawnFront } from "../sim/synoptic";
+import { landSheet } from "./map2d/chart";
 import { traceContour } from "./map2d/contours";
 import { MapPane, paletteFor, type Cell, type MapShared, type MapStyle, type RadarStyle, type SatelliteStyle } from "./map2d/MapPane";
 import { MapSettings, readDisplay, type MapDisplay } from "./map2d/MapSettings";
@@ -38,7 +40,8 @@ interface GridInfo {
 interface Prefs {
   panes: PaneCount;
   products: MapProductId[];
-  style: MapStyle;
+  /** How maps other than radar and satellite are filled. */
+  fill: MapStyle;
   radarStyle: RadarStyle;
   satelliteStyle: SatelliteStyle;
   display: MapDisplay;
@@ -114,7 +117,7 @@ export class Radar2DView {
       zoom: 1,
       centerX: 0.5,
       centerY: 0.5,
-      style: this.prefs.style,
+      style: this.prefs.fill,
       radarStyle: this.prefs.radarStyle,
       satelliteStyle: this.prefs.satelliteStyle,
       display: this.prefs.display,
@@ -134,6 +137,7 @@ export class Radar2DView {
       bubbleRadius: 0,
       bubbles: [],
       coast: [],
+      land: null,
       nestBox: null,
       inNest: false,
       hidden: true,
@@ -165,12 +169,13 @@ export class Radar2DView {
         <div class="seg" role="group" aria-label="Map style">
           <button type="button" data-style="gates" title="Range gates and beams, as a radar records them">Gates</button>
           <button type="button" data-style="photo" title="As a satellite would see it, with sunlight, shadows and fine cloud detail">Photo</button>
+          <button type="button" data-style="chart" title="Filled in steps of round values, as on weather charts">Chart</button>
           <button type="button" data-style="smooth" title="Smooth between cells. Cell centres keep their exact value">Smooth</button>
           <button type="button" data-style="cells" title="Show each simulation cell">Cells</button>
         </div>
         <div class="map2d__layers" role="group" aria-label="Map layers">
           <button type="button" data-layer="contours">Contours</button>
-          <button type="button" data-layer="winds" title="Surface wind barbs in knots">Wind</button>
+          <button type="button" data-layer="winds" title="Wind barbs in knots: at the ground, or at the height the map shows">Wind</button>
           <button type="button" data-layer="showFronts">Fronts</button>
           <button type="button" data-layer="showLightning">Lightning</button>
           <button type="button" data-layer="showTornadoes" title="Tornadoes and their paths, coloured by EF class">Tornadoes</button>
@@ -181,7 +186,7 @@ export class Radar2DView {
           <button type="button" data-domain="nest">Nest</button>
         </div>
         <span class="map2d__cursor" id="map2d-cursor"></span>
-        <button type="button" id="map2d-settings-btn" aria-expanded="false" title="Wind barb mesh and radar imagery">Map settings</button>
+        <button type="button" id="map2d-settings-btn" aria-expanded="false" title="Ground, wind barb mesh, and radar and satellite imagery">Map settings</button>
         <button type="button" id="map2d-about-btn" aria-expanded="false" title="What this view shows and how it is worked out">About</button>
         <button type="button" id="map2d-save" title="Save the open maps as a PNG">Save image</button>
       </div>
@@ -484,6 +489,7 @@ export class Radar2DView {
       next = id;
     };
     for (const p of this.visiblePanes()) {
+      if (p.lacksWinds()) p.bucket = -1;
       if (radarOnly && !isRadarProduct(p.product)) continue;
       // Echoes first: a velocity map shows nothing without them.
       if (p.wantsEcho()) offer("refl", p.echoBucket);
@@ -492,7 +498,7 @@ export class Radar2DView {
     return next;
   }
 
-  acceptMap(id: MapProductId, rgba: Uint8Array, bucket: number, time: number, hour: number): void {
+  acceptMap(id: MapProductId, rgba: Uint8Array, bucket: number, time: number, hour: number, levelWinds: SurfaceWindSample[] | null = null): void {
     if (rgba.length !== mapBytes(id, this.shared.nx, this.shared.ny)) return;
     this.time = time;
     this.hour = hour;
@@ -503,7 +509,7 @@ export class Radar2DView {
       }
       if (p.product !== id || p.bucket === bucket) continue;
       p.bucket = bucket;
-      p.accept(rgba, time, hour, this.winds, this.fronts, !this.recordedOnly);
+      p.accept(rgba, time, hour, this.winds, this.fronts, !this.recordedOnly, levelWinds);
     }
     if (this.shared.hidden) return;
     this.syncTimeline();
@@ -654,6 +660,7 @@ export class Radar2DView {
     const s = this.shared;
     set("[data-style]", (d) => d.style === (radar ? s.radarStyle : satellite ? s.satelliteStyle : s.style));
     this.root.querySelector("[data-style='photo']")!.classList.toggle("hidden", !satellite);
+    this.root.querySelector("[data-style='chart']")!.classList.toggle("hidden", radar || satellite);
     this.root.querySelector("[data-style='gates']")!.classList.toggle("hidden", !radar);
     set("[data-layer]", (d) => this.shared[d.layer as Layer]);
     set("[data-domain]", (d) => d.domain === this.domain);
@@ -789,15 +796,19 @@ export class Radar2DView {
     this.schedule();
   }
 
-  /** Painted water, north-up from row 0 at the south, for the shoreline. */
-  setWater(water: ArrayLike<number> | null, nx: number, ny: number): void {
-    this.shared.coast = [];
-    if (water && water.length === nx * ny) {
-      const flipped = new Float32Array(nx * ny);
-      for (let j = 0; j < ny; j++) {
-        for (let i = 0; i < nx; i++) flipped[i + (ny - 1 - j) * nx] = water[i + j * nx];
+  /** The painted land of the whole area, row 0 at the south: hills, woods and water under the maps. */
+  setLand(land: Pick<SurfaceSpec, "terrain" | "water" | "veg"> | null): void {
+    const s = this.shared;
+    s.coast = [];
+    s.land = landSheet(land?.terrain, land?.water, land?.veg);
+    const water = land?.water;
+    const side = water ? Math.round(Math.sqrt(water.length)) : 0;
+    if (water && side * side === water.length) {
+      const flipped = new Float32Array(water.length);
+      for (let j = 0; j < side; j++) {
+        for (let i = 0; i < side; i++) flipped[i + (side - 1 - j) * side] = water[i + j * side];
       }
-      this.shared.coast = traceContour(flipped, nx, ny, 0.5);
+      s.coast = traceContour(flipped, side, side, 0.5);
     }
     this.redraw();
   }
@@ -1113,7 +1124,7 @@ export class Radar2DView {
     const prefs: Prefs = {
       panes: this.count,
       products: this.panes.map((p) => p.product),
-      style: s.style,
+      fill: s.style,
       radarStyle: s.radarStyle,
       satelliteStyle: s.satelliteStyle,
       display: s.display,
@@ -1164,7 +1175,7 @@ function loadPrefs(): Prefs {
   const prefs: Prefs = {
     panes: 1,
     products: [...DEFAULT_PRODUCTS],
-    style: "smooth",
+    fill: "chart",
     radarStyle: "gates",
     satelliteStyle: "photo",
     display: readDisplay(null),
@@ -1178,7 +1189,7 @@ function loadPrefs(): Prefs {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "null") as Partial<Prefs> | null;
     if (saved) {
       if (saved.panes === 2 || saved.panes === 4) prefs.panes = saved.panes;
-      if (saved.style === "cells") prefs.style = "cells";
+      if (saved.fill === "smooth" || saved.fill === "cells") prefs.fill = saved.fill;
       if (saved.radarStyle === "smooth" || saved.radarStyle === "cells") {
         prefs.radarStyle = saved.radarStyle;
       }

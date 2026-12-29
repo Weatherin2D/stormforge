@@ -658,7 +658,7 @@ const ELEV_STOPS: Stop[] = [
   [4500, 245, 245, 245],
 ];
 const SLOPE_STOPS: Stop[] = [
-  [0, 24, 32, 28],
+  [0, 10, 16, 28],
   [5, 90, 140, 70],
   [15, 220, 170, 60],
   [30, 180, 50, 40],
@@ -726,6 +726,14 @@ function paint(stops: Stop[], value: number, out: Uint8Array, o: number): void {
   out[o] = Math.round(a[1] + (b[1] - a[1]) * f);
   out[o + 1] = Math.round(a[2] + (b[2] - a[2]) * f);
   out[o + 2] = Math.round(a[3] + (b[3] - a[3]) * f);
+  out[o + 3] = 255;
+}
+
+/** No data here: the chart shows the ground. */
+function blank(out: Uint8Array, o: number): void {
+  out[o] = 10;
+  out[o + 1] = 16;
+  out[o + 2] = 28;
   out[o + 3] = 255;
 }
 
@@ -802,7 +810,8 @@ export function packSurfaceProduct(
       const soilV = soil && knd < 0.5 ? soil[s] : 0;
       const vegV = veg && knd < 0.5 ? veg[s] : 0;
       if (id === "elev") {
-        paint(ELEV_STOPS, h, out, o);
+        if (wet > 0.5 && h < 1) blank(out, o);
+        else paint(ELEV_STOPS, h, out, o);
       } else if (id === "slope" || id === "aspect" || id === "orog") {
         const dhdx = height
           ? (height[Math.min(nx - 1, i + 1) + nx * j] - height[Math.max(0, i - 1) + nx * j]) / (2 * dx)
@@ -816,7 +825,9 @@ export function packSurfaceProduct(
         } else if (id === "aspect") {
           let deg = (Math.atan2(-dhdx, -dhdy) * 180) / Math.PI;
           if (deg < 0) deg += 360;
-          paint(ASPECT_STOPS, height ? deg : 0, out, o);
+          // Level ground faces nowhere.
+          if (Math.hypot(dhdx, dhdy) > 0.004) paint(ASPECT_STOPS, deg, out, o);
+          else blank(out, o);
         } else {
           const k = columnBaseK(nx, i, j);
           const u = grid.uCenter(fields.u, i, j, k);
@@ -824,21 +835,19 @@ export function packSurfaceProduct(
           paint(W_STOPS, u * dhdx + v * dhdy, out, o);
         }
       } else if (id === "sst") {
-        const k = columnBaseK(nx, i, j);
-        const shown =
-          wet > 0.5
-            ? waterTempAt(s, wet)
-            : TFromTheta(fields.theta[grid.idx(i, j, k)], fields.p0[k]) - 273.15;
-        paint(TEMP_STOPS, shown, out, o);
+        if (wet > 0.5) paint(TEMP_STOPS, waterTempAt(s, wet), out, o);
+        else blank(out, o);
       } else if (id === "coast") {
-        const contrast = wet > 0.5 ? waterTempAt(s, wet) - landMean : 0;
-        paint(CONTRAST_STOPS, contrast, out, o);
+        if (wet > 0.5) paint(CONTRAST_STOPS, waterTempAt(s, wet) - landMean, out, o);
+        else blank(out, o);
       } else if (id === "wkind") {
         paint(KIND_STOPS, knd, out, o);
       } else if (id === "soilm") {
-        paint(MOIST_STOPS, soilV, out, o);
+        if (wet > 0.5) blank(out, o);
+        else paint(MOIST_STOPS, soilV, out, o);
       } else if (id === "vegc") {
-        paint(VEG_STOPS, vegV, out, o);
+        if (wet > 0.5) blank(out, o);
+        else paint(VEG_STOPS, vegV, out, o);
       } else if (id === "albedo") {
         paint(ALBEDO_STOPS, coverAlbedo(knd, soilV, vegV), out, o);
       } else {
