@@ -53,6 +53,22 @@ export function hailCover(mass: number, mm: number): number {
   return 1 - Math.exp((-1.5 * mass) / (RHO_H * mm * 1e-3));
 }
 
+/** What lies on the ground, on a map that has travelled `di`, `dj` cells over it. */
+export function shiftMap(a: Float32Array, nx: number, ny: number, di: number, dj: number, wrap: boolean): Float32Array<ArrayBuffer> {
+  const out = new Float32Array(a.length);
+  for (let j = 0; j < ny; j++) {
+    let sj = j + dj;
+    if (wrap) sj = ((sj % ny) + ny) % ny;
+    if (sj < 0 || sj >= ny) continue;
+    for (let i = 0; i < nx; i++) {
+      let si = i + di;
+      if (wrap) si = ((si % nx) + nx) % nx;
+      if (si >= 0 && si < nx) out[i + j * nx] = a[si + sj * nx];
+    }
+  }
+  return out;
+}
+
 /**
  * The hail lying on the ground: how much, and how big the stones are.
  *
@@ -177,21 +193,7 @@ export class GroundHail {
     this.offI = ci - this.cornerI;
     this.offJ = cj - this.cornerJ;
     if (!di && !dj) return;
-    const { nx, ny } = this;
-    const move = (a: Float32Array) => {
-      const out = new Float32Array(a.length);
-      for (let j = 0; j < ny; j++) {
-        let sj = j + dj;
-        if (grid.wrap) sj = ((sj % ny) + ny) % ny;
-        if (sj < 0 || sj >= ny) continue;
-        for (let i = 0; i < nx; i++) {
-          let si = i + di;
-          if (grid.wrap) si = ((si % nx) + nx) % nx;
-          if (si >= 0 && si < nx) out[i + j * nx] = a[si + sj * nx];
-        }
-      }
-      return out;
-    };
+    const move = (a: Float32Array) => shiftMap(a, this.nx, this.ny, di, dj, grid.wrap);
     this.mass = move(this.mass);
     this.typical = move(this.typical);
     this.largest = move(this.largest);

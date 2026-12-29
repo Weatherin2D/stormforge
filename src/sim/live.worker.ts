@@ -39,6 +39,7 @@ import { setAdvanced, setToggles } from "./AdvancedSettings";
 import { GroundHail } from "./groundHail";
 import { largestHail } from "./hailSize";
 import { precipLoad, type PrecipLoad } from "./precipLoad";
+import { StormMemory, type StormMarks } from "./damage";
 import { RainWrap } from "./rainWrap";
 import type { StirAction } from "./stir";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
@@ -78,6 +79,8 @@ interface ViewMsg {
   probe?: ProbeRequest | null;
   section?: SectionRequest | null;
   mapDomain?: "parent" | "nest";
+  /** The strongest gusts and hail so far: "new" when there is more, "all" in any case. */
+  marks?: "new" | "all" | null;
 }
 
 function surfaceDth(s: SimBackend): number {
@@ -163,6 +166,8 @@ let load: PrecipLoad | null = null;
 /** Hail on the ground of the 3D area, and of the whole map when that is another grid. */
 const lying = new GroundHail();
 const lyingAround = new GroundHail();
+/** The strongest gust and largest hail of every place in the 3D area, for the damage there. */
+const memory = new StormMemory();
 
 function clearStormWatch(): void {
   tornadoes.clear(solver?.time ?? 0);
@@ -175,6 +180,7 @@ function clearStormWatch(): void {
   load = null;
   lying.clear();
   lyingAround.clear();
+  memory.clear();
 }
 
 function shownFrame(s: LiveSolver): MapFrame {
@@ -226,6 +232,10 @@ function watchStorms(): void {
     frame.east + frame.groundEast, frame.north + frame.groundNorth, live.displayOpenK,
   );
   fields.hailLying = lying.mass;
+  memory.observe(
+    grid, fields, solver.time, lying.largest,
+    frame.east + frame.groundEast, frame.north + frame.groundNorth, frame.move, live.displayOpenK,
+  );
   const around = live.viewFields;
   if (around === fields) return;
   const wide = live.viewGrid;
@@ -251,6 +261,7 @@ function publish(extra: {
   ground?: Uint8Array | null;
   probe?: ColumnProbe | null;
   section?: SectionImage | null;
+  marks?: StormMarks | null;
   refreshStats?: boolean;
 }): void {
   if (!solver) return;
@@ -273,6 +284,7 @@ function publish(extra: {
   if (extra.ground) transfers.push(extra.ground.buffer);
   if (extra.probe) transfers.push(extra.probe.levels.buffer);
   if (extra.section) transfers.push(extra.section.rgba.buffer);
+  if (extra.marks) transfers.push(extra.marks.u.buffer, extra.marks.v.buffer, extra.marks.hail.buffer);
   const fo = solver.frameOffset();
   tornadoes.advance(solver.time);
   const twisters = tornadoes.report();
@@ -307,6 +319,7 @@ function publish(extra: {
     rainWrap: wrapped,
     hail: extra.volume ? hail : null,
     load: extra.volume ? load : null,
+    marks: extra.marks ?? null,
     ground: extra.ground ?? null,
     hailEast: lying.nx ? lying.offI / lying.nx : 0,
     hailNorth: lying.ny ? lying.offJ / lying.ny : 0,
@@ -889,6 +902,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       ground,
       probe,
       section,
+      marks: data.marks ? memory.take(data.marks === "all") : null,
       refreshStats: !!data.wantVolume,
     });
   } catch (err) {

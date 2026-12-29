@@ -7,8 +7,9 @@
 import * as THREE from "three";
 import { shaftVertexShader } from "../shaft/shaftShader";
 import type { PlantMask } from "../fx/plantMask";
-import type { LandMap } from "./LandMap";
-import { BLOCK, TREE_KINDS, farShape, growBlock, leafTexture, nearShape, tuftShape, type BlockTrees, type TreeKind } from "./plantShapes";
+import { type PathLine, type StormMarks } from "../../sim/damage";
+import { TreeHarms, type BlockHarm } from "./treeHarms";
+import { BLOCK, TREE_KINDS, farShape, growBlock, leafTexture, nearShape, tuftShape, type BlockTrees, type Growth, type TreeKind } from "./plantShapes";
 import { hillFragment, hillVertex, layFragment, treeFragment, treeVertex, tuftFragment, tuftVertex } from "./plantShader";
 
 /** Trees change to their simple shape this far away, m. */
@@ -34,6 +35,7 @@ interface Block {
   trees: BlockTrees;
   far: Partial<Record<TreeKind, THREE.Mesh>>;
   near: Partial<Record<TreeKind, THREE.Mesh>>;
+  harm: BlockHarm;
 }
 
 export interface PlantView {
@@ -53,7 +55,8 @@ export interface PlantView {
 
 export class Plants {
   visible = true;
-  private land: LandMap | null = null;
+  private land: Growth | null = null;
+  private readonly harms = new TreeHarms();
   private readonly blocks = new Map<string, Block>();
   private readonly scene = new THREE.Scene();
   private readonly layScene = new THREE.Scene();
@@ -87,7 +90,27 @@ export class Plants {
     mask.uPd.value = depth;
   }
 
-  setLand(land: LandMap | null): void {
+  /** What storms have done, or null while they do no damage: then every tree stands whole. */
+  setDamage(storm: { lines: PathLine[]; marks: StormMarks | null; spanX: number; spanZ: number } | null): void {
+    this.harms.set(storm);
+  }
+
+  /** How many trees lie or stand broken near the viewer, for tests. */
+  damaged(): { down: number; stripped: number } {
+    let down = 0;
+    let stripped = 0;
+    for (const b of this.blocks.values()) {
+      for (const h of Object.values(b.harm.trees)) {
+        for (let q = 0; q < h.now.length; q += 4) {
+          if (h.now[q + 1] > 0) down++;
+          if (h.now[q + 2] > 0.3) stripped++;
+        }
+      }
+    }
+    return { down, stripped };
+  }
+
+  setLand(land: Growth | null): void {
     for (const b of this.blocks.values()) this.drop(b);
     this.blocks.clear();
     this.land = land;
@@ -154,7 +177,7 @@ export class Plants {
     // One sample tree of each sort, so every shader is built now and not when it is first needed.
     const sample = growSample();
     const probes = [this.nearMat, ...this.farMats].map((m) => {
-      const mesh = new THREE.Mesh(withTrees(this.shapes!.far.conifer, sample, 1), m);
+      const mesh = new THREE.Mesh(withTrees(this.shapes!.far.conifer, sample, new THREE.InstancedBufferAttribute(new Float32Array(4), 4), 1), m);
       this.scene.add(mesh);
       return mesh;
     });
@@ -209,9 +232,10 @@ export class Plants {
           high = Math.max(high, t[q + 1] + t[q + 3]);
         }
       }
-      const b: Block = { x: px, z: pz, low: low + floor, high: high + floor, trees, far: {}, near: {} };
+      const harm = this.harms.make(px + BLOCK / 2, pz + BLOCK / 2, trees);
+      const b: Block = { x: px, z: pz, low: low + floor, high: high + floor, trees, far: {}, near: {}, harm };
       for (const k of Object.keys(trees) as TreeKind[]) {
-        const mesh = new THREE.Mesh(withTrees(this.shapes!.far[k], trees[k]!, Infinity), this.farMats[0]);
+        const mesh = new THREE.Mesh(withTrees(this.shapes!.far[k], trees[k]!, harm.trees[k]!.attribute, Infinity), this.farMats[0]);
         mesh.frustumCulled = false;
         this.scene.add(mesh);
         b.far[k] = mesh;
@@ -229,6 +253,7 @@ export class Plants {
     if (!this.ready || !this.shapes) return;
     const p = v.camera.position;
     this.grow(p.x, p.z, v.floor);
+    this.harms.update([...this.blocks.values()].map((b) => b.harm), this.shared.uTime.value as number);
 
     // The viewer is the origin, so places far from the middle of the map keep their precision.
     const cam = this.cam;
@@ -273,7 +298,7 @@ export class Plants {
         let near = b.near[k];
         const wanted = seen && nearest < NEAR;
         if (wanted && !near) {
-          near = new THREE.Mesh(withTrees(this.shapes.near[k], b.trees[k]!, Infinity, far.geometry), this.nearMat);
+          near = new THREE.Mesh(withTrees(this.shapes.near[k], b.trees[k]!, b.harm.trees[k]!.attribute, Infinity, far.geometry), this.nearMat);
           near.frustumCulled = false;
           this.scene.add(near);
           b.near[k] = near;
@@ -317,10 +342,11 @@ export class Plants {
 }
 
 /** A shape with its list of trees. The shape itself is shared; `like` shares the list of another one too. */
-function withTrees(shape: THREE.InstancedBufferGeometry, trees: Float32Array, count: number, like?: THREE.BufferGeometry): THREE.InstancedBufferGeometry {
+function withTrees(shape: THREE.InstancedBufferGeometry, trees: Float32Array, harm: THREE.InstancedBufferAttribute, count: number, like?: THREE.BufferGeometry): THREE.InstancedBufferGeometry {
   const g = new THREE.InstancedBufferGeometry();
   for (const [name, a] of Object.entries(shape.attributes)) g.setAttribute(name, a);
   g.setIndex(shape.index);
+  g.setAttribute("iHarm", harm);
   if (like) {
     g.setAttribute("iAt", like.getAttribute("iAt"));
     g.setAttribute("iLook", like.getAttribute("iLook"));
