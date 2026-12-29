@@ -956,9 +956,9 @@ export const VIEW_CATALOG: CatalogView[] = [
   V(S6B, "clouds", "vis-sat", "Visible satellite imagery", "visual", "column", "column", "albedo", {
     productId: "vis",
     core: true,
-    definition: "Grey-shade visible image derived from simulated cloud and rain water.",
-    formula: "τ = Σ ρ·dz·(150·qc + 40·qi + 10·qs + 3·(qr+qg+qh)), q in g/g and ρ·dz in kg/m²; albedo = τ / (13 + τ), with sunlit and shaded cloud tops",
-    assumptions: "Two-stream albedo with typical droplet and crystal sizes. The light always comes from the south-west; no night, surface albedo, or satellite geometry.",
+    definition: "What a visible-light satellite would photograph: cloud, shadows, land and sea under the sun of this place and hour.",
+    formula: "τ = Σ ρ·dz·(150·qc + 40·qi + 10·qs + 3·(qr+qg+qh)), q in g/g and ρ·dz in kg/m²; albedo = τ / (13 + τ), over the albedo of the ground. The number under the cursor is this albedo.",
+    assumptions: "Seen from straight above. Puffs and fibres smaller than a simulation cell are drawn in for looks, as are fields and woods on the ground. After dusk the light is that of a high moon. Map settings switch between true colour and one grey band.",
     aliases: "visible satellite vis imagery",
   }),
   V(S6B, "clouds", "ir-sat", "Infrared satellite imagery", "visual", "column", "column", "°C", {
@@ -966,7 +966,7 @@ export const VIEW_CATALOG: CatalogView[] = [
     core: true,
     definition: "Cloud-top-weighted infrared brightness temperature from the simulated column.",
     formula: "Tb = Σ T·(1 − e^(−τk))·e^(−τ above), τ = 0.13·liquid + 0.03·ice + 0.006·snow + 0.002·rain, graupel and hail in g/m²",
-    assumptions: "The 11 µm window: thick cloud shows its top, thin cloud lets the ground through. Water vapour and ozone are left out.",
+    assumptions: "The 11 µm window: thick cloud shows its top, thin cloud lets the ground through. Water vapour and ozone are left out. In the Photo style, cloud tops get detail finer than a cell, for looks.",
     aliases: "infrared satellite ir brightness temperature",
   }),
 

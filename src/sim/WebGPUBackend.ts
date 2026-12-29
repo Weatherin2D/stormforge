@@ -37,6 +37,7 @@ import {
   SolarStatus,
   buildLandMask,
   advanceSolarHour,
+  sunDirection,
 } from "./SurfaceRadiation";
 import { radarHail } from "./reflectivity";
 import { TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
@@ -2484,7 +2485,12 @@ export class WebGPUBackend implements SimBackend {
       });
       return;
     }
-    packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out);
+    const { latitudeDeg, month, solarHour } = this.radiation;
+    packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
+      time: this.time,
+      sun: sunDirection(latitudeDeg, month, solarHour),
+      frame: this.frameOffset(),
+    });
   }
 
   private flashField(): Float32Array {
