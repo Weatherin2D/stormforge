@@ -68,8 +68,10 @@ interface ViewMsg {
   type: "view";
   wantVolume: boolean;
   map: MapProductId | null;
-  /** Radar for the maps while they are closed, sent only if it needs no extra read. */
-  radar?: MapProductId | null;
+  /** A picture for the closed maps, sent only if it needs no extra read. */
+  closedMap?: MapProductId | null;
+  /** Send the wind at the height of that picture too, on this spacing. */
+  closedWindStride?: number;
   winds: boolean;
   /** Cells between wind samples. Left out for the 3D arrows. */
   windStride?: number;
@@ -253,7 +255,7 @@ function publish(extra: {
   air?: AirPack | null;
   map: Uint8Array | null;
   mapId: MapProductId | null;
-  radar?: { id: MapProductId; rgba: Uint8Array; ms: number } | null;
+  closedMap?: { id: MapProductId; rgba: Uint8Array; winds: SurfaceWindSample[] | null; ms: number } | null;
   winds: SurfaceWindSample[] | null;
   mapWinds?: SurfaceWindSample[] | null;
   strikes: LightningStrike[];
@@ -280,7 +282,7 @@ function publish(extra: {
   if (extra.volume) transfers.push(extra.volume.buffer);
   if (extra.air) transfers.push(extra.air.air.buffer, extra.air.edge.buffer);
   if (extra.map) transfers.push(extra.map.buffer);
-  if (extra.radar) transfers.push(extra.radar.rgba.buffer);
+  if (extra.closedMap) transfers.push(extra.closedMap.rgba.buffer);
   if (extra.swath) transfers.push(extra.swath.buffer);
   if (extra.coldPool) transfers.push(extra.coldPool.buffer);
   if (extra.field) transfers.push(extra.field.buffer);
@@ -311,7 +313,7 @@ function publish(extra: {
     air: extra.air ?? null,
     map: extra.map,
     mapId: extra.mapId,
-    radar: extra.radar ?? null,
+    closedMap: extra.closedMap ?? null,
     winds: extra.winds,
     mapWinds: extra.mapWinds ?? null,
     fronts: frontPositions(),
@@ -845,12 +847,16 @@ async function handleMessage(msg: unknown): Promise<void> {
       : null;
     // The fields are copied twice a second anyway. The closed maps wait for such a copy, so they
     // cost no trip to the graphics card and still show one exact moment.
-    let radar: { id: MapProductId; rgba: Uint8Array; ms: number } | null = null;
-    if (data.radar && (!syncable.syncFields || fieldSyncTime === solver.time)) {
+    let closedMap: { id: MapProductId; rgba: Uint8Array; winds: SurfaceWindSample[] | null; ms: number } | null = null;
+    if (data.closedMap && (!syncable.syncFields || fieldSyncTime === solver.time)) {
       const began = performance.now();
-      const rgba = new Uint8Array(mapped.nx * mapped.ny * 4);
-      solver.packMapProduct(data.radar, rgba);
-      radar = { id: data.radar, rgba, ms: performance.now() - began };
+      const rgba = new Uint8Array(mapBytes(data.closedMap, mapped.nx, mapped.ny));
+      solver.packMapProduct(data.closedMap, rgba);
+      const aloft = data.closedWindStride ? windLevelOf(data.closedMap) : null;
+      const barbs = aloft
+        ? sampleLevelWinds(mapped, overGround(mappedFields, solver.frameVelocity()), aloft, data.closedWindStride!)
+        : null;
+      closedMap = { id: data.closedMap, rgba, winds: barbs, ms: performance.now() - began };
     }
     const fieldsFresh = !syncable.syncFields || performance.now() - lastFieldSyncMs < 500;
     const winds =
@@ -900,7 +906,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       air,
       map,
       mapId: data.map,
-      radar,
+      closedMap,
       winds,
       mapWinds,
       strikes: [],

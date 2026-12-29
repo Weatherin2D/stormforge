@@ -476,10 +476,10 @@ export class Radar2DView {
 
   /**
    * Next product to ask the simulation for, one per message. Open maps take
-   * turns, so four maps cost no more per message than one. `radarOnly` leaves out
-   * the others, for the radar that keeps turning while the maps are closed.
+   * turns, so four maps cost no more per message than one. They go on taking turns
+   * while the maps are closed.
    */
-  nextMap(bucket: number, radarOnly = false): MapProductId | null {
+  nextMap(bucket: number): MapProductId | null {
     // The stalest map first, so a slow machine still fills all four in turn.
     let next: MapProductId | null = null;
     let oldest = Infinity;
@@ -490,7 +490,6 @@ export class Radar2DView {
     };
     for (const p of this.visiblePanes()) {
       if (p.lacksWinds()) p.bucket = -1;
-      if (radarOnly && !isRadarProduct(p.product)) continue;
       // Echoes first: a velocity map shows nothing without them.
       if (p.wantsEcho()) offer("refl", p.echoBucket);
       offer(p.product, p.bucket);

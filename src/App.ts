@@ -171,8 +171,8 @@ export class App {
   /** Last sim-time bucket written into the live 2D map / radar plane. */
   private mapBucket = -1;
   private mapPackedProduct: MapProductId | null = null;
-  /** When the closed maps want their next radar picture. */
-  private closedRadarDue = 0;
+  /** When the closed maps want their next picture. */
+  private closedMapDue = 0;
   private sessionMode: SessionMode = "live";
   private frameStore: FrameStore | null = null;
   private playbackIndex = 0;
@@ -3053,13 +3053,14 @@ export class App {
           : null,
       );
     }
-    // The maps keep their radar and its replay up to date while they are closed.
+    // The maps keep their pictures and replays up to date while they are closed.
     const bucket = this.outputBucket(st.time);
     if (st.map && st.mapId) this.radar2d?.acceptMap(st.mapId, st.map, bucket, st.time, st.solarHour, st.mapWinds);
-    if (st.radar) {
-      this.radar2d?.acceptMap(st.radar.id, st.radar.rgba, bucket, st.time, st.solarHour);
+    if (st.closedMap) {
+      const { id, rgba, winds } = st.closedMap;
+      this.radar2d?.acceptMap(id, rgba, bucket, st.time, st.solarHour, winds);
       // One a second, or fewer on large grids: never more than 2% of the worker's time.
-      this.closedRadarDue = performance.now() + Math.max(1000, st.radar.ms * 50);
+      this.closedMapDue = performance.now() + Math.max(1000, st.closedMap.ms * 50);
     }
     if (st.map && st.mapId === "refl" && this.showRadar3d) {
       const bytes = st.map;
@@ -3295,10 +3296,10 @@ export class App {
         : !this.showRadar2d && this.showRadar3d && this.mapRefreshDue("refl")
           ? "refl"
           : null;
-    // Closed maps get their radar along with a view that is sent anyway.
-    const closedRadar =
-      !this.showRadar2d && this.radar2d && now >= this.closedRadarDue
-        ? this.radar2d.nextMap(this.outputBucket(live.state?.time ?? this.solver.time), true)
+    // Closed maps get their pictures along with a view that is sent anyway.
+    const closedMap =
+      !this.showRadar2d && this.radar2d && now >= this.closedMapDue
+        ? this.radar2d.nextMap(this.outputBucket(live.state?.time ?? this.solver.time))
         : null;
     const windsMs = cells > 180_000 ? 200 : 80;
     const windsDue =
@@ -3365,7 +3366,8 @@ export class App {
         live.view({
           wantVolume: wantVolume || pictureFirst,
           map,
-          radar: closedRadar === map ? null : closedRadar,
+          closedMap: closedMap === map ? null : closedMap,
+          closedWindStride: closedMap && this.showSurfaceWinds ? this.radar2d?.windStride() : undefined,
           winds: packWinds,
           windStride: this.showRadar2d ? this.radar2d?.windStride() : undefined,
           mapWinds: this.showRadar2d && this.showSurfaceWinds,

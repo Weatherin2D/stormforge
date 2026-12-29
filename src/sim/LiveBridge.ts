@@ -37,8 +37,8 @@ export interface LiveState {
   air: AirPack | null;
   map: Uint8Array | null;
   mapId: MapProductId | null;
-  /** Radar for the maps while they are closed, when it was asked for and at hand, and what it took. */
-  radar: { id: MapProductId; rgba: Uint8Array; ms: number } | null;
+  /** A picture for the closed maps, when it was asked for and at hand, and what it took. */
+  closedMap: { id: MapProductId; rgba: Uint8Array; winds: SurfaceWindSample[] | null; ms: number } | null;
   winds: SurfaceWindSample[] | null;
   /** Wind at the height of `map`, for maps of the air aloft. */
   mapWinds: SurfaceWindSample[] | null;
@@ -359,8 +359,10 @@ export class LiveBridge {
   view(payload: {
     wantVolume: boolean;
     map: MapProductId | null;
-    /** Radar for the closed maps. Left out of the answer when it would cost an extra read. */
-    radar?: MapProductId | null;
+    /** A picture for the closed maps. Left out of the answer when it would cost an extra read. */
+    closedMap?: MapProductId | null;
+    /** Send the wind at the height of that picture too, on this spacing. */
+    closedWindStride?: number;
     winds: boolean;
     windStride?: number;
     /** Send the wind at the height of the map along with it. */
