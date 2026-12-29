@@ -312,6 +312,12 @@ uniform vec3 uBC[4];
 uniform vec3 uFB[4];
 /** 6 light samples × 4 slots (xyz + weight). */
 uniform vec4 uLP[24];
+/**
+ * Light of all the flashes without a slot of their own, on a 16 x 16 grid over the map, two places to a
+ * vector: how much light, and light x height (storm units). So the march costs the same however many there are.
+ */
+uniform vec4 uGlow[128];
+uniform float uGlowOn;
 
 /** Fixed loop lengths, as uniforms so the loops are not unrolled. */
 uniform int uN2;
@@ -838,13 +844,30 @@ vec3 turquoise(vec3 c, float k) {
   return mix(c, dot(c, vec3(0.3, 0.55, 0.15)) * vec3(0.68, 1.12, 0.98), k);
 }
 
+vec2 glowCell(int i, int j) {
+  int n = j * 16 + i;
+  vec4 v = uGlow[n >> 1];
+  return (n & 1) == 0 ? v.xy : v.zw;
+}
+
 vec3 flashLightAt(vec3 p) {
   vec3 fl = vec3(0.0);
   float U = max(uUnit, 1.0);
+  if (uGlowOn > 0.0) {
+    vec2 q = clamp((p.xz - uBoxMin.xz) / (uBoxMax.xz - uBoxMin.xz) * 16.0 - 0.5, 0.0, 14.999);
+    ivec2 i = ivec2(q);
+    vec2 f = q - vec2(i);
+    vec2 g = mix(mix(glowCell(i.x, i.y), glowCell(i.x + 1, i.y), f.x), mix(glowCell(i.x, i.y + 1), glowCell(i.x + 1, i.y + 1), f.x), f.y);
+    if (g.x > 0.002) {
+      float dh = (p.y - uBoxMin.y) / U - g.y / g.x;
+      fl += vec3(0.84, 0.90, 1.08) * g.x * uLtn / (1.0 + dh * dh * 0.9);
+    }
+  }
   for (int s = 0; s < uN4; s++) {
     float FI = uFI[s] * uLtn;
     if (FI < 0.01) continue;
-    vec3 spec = mix(uBC[s], vec3(max(max(uBC[s].r, uBC[s].g), uBC[s].b)), 0.3);
+    // Cloud lit from inside is white to blue-white whatever colour the channel has.
+    vec3 spec = vec3(max(max(uBC[s].r, uBC[s].g), uBC[s].b));
     for (int k = 0; k < uN6; k++) {
       vec4 lp = uLP[s * 6 + k];
       float dd = length(p - lp.xyz) / U;

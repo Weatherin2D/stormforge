@@ -357,12 +357,12 @@ export function genBoltTree(
   };
 }
 
-/** Amber → yellow → white → blue-white → pale violet by channel strength. */
+/** Warm white → white → blue-white → pale violet by channel strength. */
 export function strikeColor(s: number): [number, number, number] {
   const keys: [number, [number, number, number]][] = [
-    [0, [1, 0.76, 0.52]],
-    [0.2, [1, 0.87, 0.66]],
-    [0.42, [1, 0.97, 0.92]],
+    [0, [1, 0.94, 0.9]],
+    [0.2, [1, 0.96, 0.94]],
+    [0.42, [0.99, 0.98, 0.98]],
     [0.68, [0.84, 0.91, 1]],
     [1, [0.77, 0.72, 1]],
   ];
@@ -382,7 +382,7 @@ export function strikeColor(s: number): [number, number, number] {
   return keys[4][1];
 }
 
-/** Rayleigh-style far-strike reddening (per km, RGB). */
-export const BETA_KM: [number, number, number] = [0.0029, 0.0067, 0.0166];
+/** How much clear air takes from a far flash (per km, RGB). Barely more blue than red: it dims, it hardly tints. */
+export const BETA_KM: [number, number, number] = [0.003, 0.0035, 0.0045];
 
 export const BOLT_SLOTS = 4;

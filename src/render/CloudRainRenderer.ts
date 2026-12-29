@@ -51,7 +51,7 @@ import {
   strikeColor,
   type BoltTree,
 } from "./shaft/boltTree";
-import { BoltMesh, detailBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
+import { BoltMesh, detailBolt, quickBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
 
 const FLASH_SLOTS = BOLT_SLOTS;
 /** Furthest the crossfade may run past the latest pack (1 = the pack itself). */
@@ -153,9 +153,44 @@ interface LiveBolt {
   tree: BoltTree;
   /** The finely crooked channels drawn on screen, made when the bolt first shows. */
   detail?: BoltDetail;
+  /** Its channel drawn simply, once it has been shown without a flash slot of its own. */
+  lite?: BoltDetail;
+  /** 1 for an ordinary flash, more for one above full strength: no upper limit. */
+  power: number;
+  /** Share of its light that comes through to the eye, worked out when it is first drawn without a slot. */
+  through?: number;
   /** Its own colour, picked once from its strength and the weather it strikes through. */
   tint?: [number, number, number];
 }
+
+/** What it takes to fire one flash. */
+interface FlashHit {
+  i: number;
+  j: number;
+  kind: LightningKind;
+  inside?: boolean;
+  polarity?: 1 | -1;
+  x: number;
+  y: number;
+  z: number;
+  endX?: number;
+  endY?: number;
+  endZ?: number;
+  /** 0..1: how powerful the flash is (colour, thickness, brightness); above 1 it is brighter and thicker still. Chosen at random when left out. */
+  strength?: number;
+  /** A crawler that runs on across the storm: how many stretches in all. */
+  chain?: number;
+  /** A later stretch of a chain: already in its place, in the anvil when `high`. */
+  seated?: boolean;
+  high?: boolean;
+  /** Seconds until the whole chain has run, when it flashes once more. */
+  hold?: number;
+}
+
+/** The glow of flashes without a slot lies on a grid of this many cells a side (the shader reads the same). */
+const GLOW_N = 16;
+/** Up to this much light in one place the glow adds up in full; past it, ever more slowly. */
+const GLOW_KNEE = 3;
 
 /** A flash inside the cloud is mostly seen as the cloud itself lighting up. */
 function cloudGlow(b: LiveBolt): number {
@@ -184,7 +219,7 @@ export class CloudRainRenderer {
   private volumeDataPrev: Uint8Array | null = null;
   private volumeClear = false;
   /** Cloud base and top per column of the pack on screen; worked out when lightning first needs it. */
-  private columns: { base: Float32Array; top: Float32Array; nx: number; nz: number } | null = null;
+  private columns: { base: Float32Array; top: Float32Array; nx: number; nz: number; floors: Map<number, number> } | null = null;
   private stormTex: THREE.DataTexture | null = null;
   private highWindSet = false;
   /**
@@ -288,6 +323,21 @@ export class CloudRainRenderer {
   private boltBrightScale = 1;
   private boltLifeScale = 1;
   private liveBolts: LiveBolt[] = [];
+  /** Stretches of crawler chains still to set off, with the seconds until each does. */
+  private chainDue: { left: number; hit: FlashHit }[] = [];
+  /** Cloud light of the flashes without a slot: two values (light, light x height) per grid cell. */
+  private readonly glow = new Float32Array(GLOW_N * GLOW_N * 2);
+  /** The brightest flash without a slot, and the brightest as felt where the viewer stands. */
+  private crowdFI = 0;
+  private crowdNear = 0;
+  private gridDx = 1000;
+  private gridDy = 1000;
+  /** New channels that may still be drawn in full detail, and when that count was last filled. */
+  private fineLeft = 0;
+  private fineAt = 0;
+  /** The crowd's light before it spreads, per grid cell, and how one cell's light spreads to the cells around. */
+  private readonly glowFrom = new Float32Array(GLOW_N * GLOW_N * 2);
+  private glowStamp: { key: string; rx: number; rz: number; weight: Float32Array } | null = null;
   /** The bolt in each shader slot. */
   private readonly slotBolts: (LiveBolt | null)[] = Array.from({ length: FLASH_SLOTS }, () => null);
   private readonly flashFI = new Float32Array(FLASH_SLOTS);
@@ -590,6 +640,8 @@ export class CloudRainRenderer {
         uBC: { value: this.flashBC },
         uFB: { value: this.flashFB },
         uLP: { value: this.flashLP },
+        uGlow: { value: this.glow },
+        uGlowOn: { value: 0 },
         uN2: { value: 2 },
         uN3: { value: 3 },
         uN4: { value: 4 },
@@ -1267,6 +1319,7 @@ export class CloudRainRenderer {
     if (t && t.enableLightning === false) {
       this.lightningOn = false;
       this.liveBolts.length = 0;
+      this.chainDue.length = 0;
     } else if (t && t.enableLightning === true) {
       this.lightningOn = true;
     }
@@ -1368,6 +1421,8 @@ export class CloudRainRenderer {
     this.unit = height / 14;
     this.presentMat.uniforms.uFreeze.value = this.freezeUnits();
     this.boltWidthScale = boltResolutionScale(grid.dx, grid.dy);
+    this.gridDx = grid.dx;
+    this.gridDy = grid.dy;
     this.boltUnit = this.unit * this.boltWidthScale;
     this.lw.setDomain(sx, sz, height);
     this.lw.landHeight = this.landHeight;
@@ -1419,6 +1474,7 @@ export class CloudRainRenderer {
     this.volumeMix = 1;
     this.warnedEmpty = false;
     this.liveBolts.length = 0;
+    this.chainDue.length = 0;
     this.uploadFlashes();
     this.spawnPlayer();
     this.syncLookUniforms();
@@ -1966,6 +2022,7 @@ export class CloudRainRenderer {
     if (marchMs !== null) this.chooseGrid(marchMs);
     let flash = 0;
     if (this.lightningOn) for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i]);
+    if (this.lightningOn) flash = Math.max(flash, this.crowdFI);
     this.bloom.accumulate(this.renderer, {
       basis: this.basis,
       cam: this.camUnits.copy(this.camera.position).divideScalar(Math.max(this.unit, 1)),
@@ -1974,7 +2031,7 @@ export class CloudRainRenderer {
       flash,
       on: this.temporal,
     });
-    if (flash > 0.01) {
+    if (flash > 0.01 || this.bolts.crowd.count > 0) {
       this.bolts.draw(this.renderer, this.boltShows, {
         pos: this.camera.position,
         basis: this.basis,
@@ -1986,6 +2043,7 @@ export class CloudRainRenderer {
     this.bloom.present(this.renderer, this.bloomAmt, this.bolts.active ? this.bolts.target.texture : null);
     let near = 0;
     if (this.lightningOn) for (let i = 0; i < FLASH_SLOTS; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
+    if (this.lightningOn) near = Math.max(near, this.crowdNear);
     this.plants?.render(this.renderer, {
       camera: this.camera,
       fwd: this.camFwd,
@@ -2256,6 +2314,7 @@ export class CloudRainRenderer {
     let flash = 0;
     if (this.lightningOn) {
       for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i] / (1 + (this.flashFar[i] / 8000) ** 2));
+      flash = Math.max(flash, this.crowdNear);
     }
     flash = Math.min(1, flash);
     const near = flash * 0.42;
@@ -2394,6 +2453,7 @@ export class CloudRainRenderer {
 
   clearLightning(): void {
     this.liveBolts.length = 0;
+    this.chainDue.length = 0;
     this.uploadFlashes();
   }
 
@@ -2401,27 +2461,23 @@ export class CloudRainRenderer {
     if (dt > 0) {
       for (const bolt of this.liveBolts) bolt.age += dt;
       this.liveBolts = this.liveBolts.filter((bolt) => bolt.age < bolt.life);
+      if (this.chainDue.length) {
+        const due: FlashHit[] = [];
+        this.chainDue = this.chainDue.filter((c) => {
+          c.left -= dt;
+          if (c.left > 0) return true;
+          due.push(c.hit);
+          return false;
+        });
+        for (const hit of due) this.addLightning(hit);
+      }
     }
   }
 
-  addLightning(hit: {
-    i: number;
-    j: number;
-    kind: LightningKind;
-    inside?: boolean;
-    polarity?: 1 | -1;
-    x: number;
-    y: number;
-    z: number;
-    endX?: number;
-    endY?: number;
-    endZ?: number;
-    /** 0..1: how powerful the flash is (colour, thickness, brightness). Chosen at random when left out. */
-    strength?: number;
-  }): boolean {
+  addLightning(hit: FlashHit): boolean {
     if (!this.lightningOn) return false;
 
-    const seat = this.seatInCloud(hit);
+    const seat = hit.seated ? hit : this.seatInCloud(hit);
     if (!seat) return false;
     hit = seat;
     const kind = hit.kind;
@@ -2458,12 +2514,20 @@ export class CloudRainRenderer {
       rng,
       extent,
     );
+    // A crawler that runs on sets off its further stretches; all of it flashes once more when it is complete.
+    const hold = kind === "spider" && !hit.seated && (hit.chain ?? 1) > 1 ? this.chainOn(hit, seat.high === true, hit.chain!) : hit.hold ?? 0;
+    if (hold > 0) {
+      const at = c.leader + hold * 1000;
+      c.strokes.push({ at, peak: 0.75, cc: 0, ccLength: 0, path: 0 });
+      c.end = Math.max(c.end, at + 200);
+    }
+    const power = Math.max(1, hit.strength ?? 1);
     if (kind === "bead") c.end += 180 + rng() * 160;
     if (kind === "sprite") c.end += 220 + rng() * 280;
     const life = Math.max(0.25, (c.end / 1000) * this.boltLifeScale);
     const bright =
       hit.strength != null
-        ? (0.55 + 0.95 * Math.min(1, Math.max(0, hit.strength))) * this.boltBrightScale
+        ? (0.55 + 0.95 * Math.min(1, Math.max(0, hit.strength))) * this.boltBrightScale * power
         : (kind === "poscg" || kind === "anvil"
         ? 1.2 + Math.random() * 0.4
         : kind === "spider" || kind === "ca" || kind === "ribbon"
@@ -2477,6 +2541,7 @@ export class CloudRainRenderer {
     const high = seat.high === true && kind === "spider";
     this.liveBolts.push({
       high,
+      power,
       inside: hit.inside,
       i: hit.i,
       j: hit.j,
@@ -2502,12 +2567,98 @@ export class CloudRainRenderer {
         this.boltUnit,
         isCg ? strikeY : this.groundY,
         rng(),
-        this.boltWidthScale * this.boltThick,
+        this.boltWidthScale * this.boltThick * Math.sqrt(power),
       ),
     });
     if (high) this.hugAnvil(this.liveBolts[this.liveBolts.length - 1].tree, hit.y, endY, hit.x, hit.z, endX, endZ);
     this.fireThunder(this.liveBolts[this.liveBolts.length - 1]);
     return true;
+  }
+
+  /**
+   * Plans the further stretches of a crawler chain, from the end of the first one on across the storm,
+   * now and then splitting in two, and returns the seconds until the last of them sets off.
+   */
+  private chainOn(first: FlashHit, high: boolean, links: number): number {
+    const ex = first.endX ?? first.x;
+    const ez = first.endZ ?? first.z;
+    const tips = [{ x: ex, z: ez, heading: Math.atan2(ez - first.z, ex - first.x), at: 0 }];
+    // Quicker from stretch to stretch the longer the chain, so that a very long one still runs in a few seconds.
+    const step = 0.04 + 0.16 * Math.min(1, 14 / links);
+    const plan: { x: number; z: number; ex: number; ez: number; at: number }[] = [];
+    let total = 0;
+    for (let n = 1; n < links && tips.length; n++) {
+      const fork = Math.random() < 0.22;
+      const from = fork ? Math.floor(Math.random() * tips.length) : tips.length - 1;
+      const tip = tips[from];
+      const heading = fork ? tip.heading + (Math.random() < 0.5 ? -1 : 1) * (0.8 + 0.8 * Math.random()) : tip.heading;
+      const hop = this.crawlHop(tip.x, tip.z, heading, high);
+      if (!hop) {
+        tips.splice(from, 1);
+        continue;
+      }
+      const at = tip.at + step * (0.7 + 0.6 * Math.random());
+      plan.push({ x: tip.x, z: tip.z, ex: hop.x, ez: hop.z, at });
+      if (!fork) tips.splice(from, 1);
+      tips.push({ x: hop.x, z: hop.z, heading: hop.heading, at });
+      total = Math.max(total, at);
+    }
+    for (const link of plan) {
+      this.chainDue.push({
+        left: link.at,
+        hit: {
+          i: first.i + Math.round((link.x - first.x) / this.gridDx),
+          j: first.j - Math.round((link.z - first.z) / this.gridDy),
+          kind: "spider",
+          polarity: 1,
+          x: link.x,
+          y: this.crawlY(link.x, link.z, high),
+          z: link.z,
+          endX: link.ex,
+          endY: this.crawlY(link.ex, link.ez, high),
+          endZ: link.ez,
+          strength: first.strength,
+          seated: true,
+          high,
+          hold: total - link.at,
+        },
+      });
+    }
+    return total;
+  }
+
+  /** Whether a crawler can run at x, z: under a storm anvil when `high`, else under any cloud. */
+  private crawlFits(x: number, z: number, high: boolean): boolean {
+    if (high) return this.anvilUnder(x, z) >= 0 && this.anvilRoom(x, z) >= CRAWL_EDGE;
+    const m = this.cloudColumns();
+    if (!m) return false;
+    const i = Math.floor((x / this.spanX + 0.5) * m.nx);
+    const l = Math.floor((z / this.spanZ + 0.5) * m.nz);
+    return i >= 0 && l >= 0 && i < m.nx && l < m.nz && m.base[l * m.nx + i] >= 0;
+  }
+
+  private crawlY(x: number, z: number, high: boolean): number {
+    if (high) return this.groundY + Math.max(0, this.anvilUnder(x, z)) - CRAWL_DROP;
+    const m = this.cloudColumns();
+    if (!m) return this.groundY + 1000;
+    const i = Math.max(0, Math.min(m.nx - 1, Math.floor((x / this.spanX + 0.5) * m.nx)));
+    const l = Math.max(0, Math.min(m.nz - 1, Math.floor((z / this.spanZ + 0.5) * m.nz)));
+    return this.groundY + Math.max(0, m.base[l * m.nx + i]) + 60;
+  }
+
+  /** The next stretch of a chain: onward if the cloud allows, turning more the longer it finds no way. */
+  private crawlHop(x: number, z: number, heading: number, high: boolean): { x: number; z: number; heading: number } | null {
+    for (let t = 0; t < 14; t++) {
+      const h = heading + (Math.random() - 0.5) * (0.9 + 0.4 * t);
+      const far = 3500 + 6000 * Math.random();
+      const ex = x + Math.cos(h) * far;
+      const ez = z + Math.sin(h) * far;
+      if (!this.crawlFits(ex, ez, high)) continue;
+      let ok = 0;
+      for (let k = 1; k <= 6; k++) if (this.crawlFits(x + ((ex - x) * k) / 6, z + ((ez - z) * k) / 6, high)) ok++;
+      if (ok >= 5) return { x: ex, z: ez, heading: h };
+    }
+    return null;
   }
 
   /** Lowest and highest thick cloud of every column in the pack on screen, metres over the ground. */
@@ -2542,7 +2693,7 @@ export class CloudRainRenderer {
         }
       }
     }
-    this.columns = { base, top, nx, nz };
+    this.columns = { base, top, nx, nz, floors: new Map() };
     return this.columns;
   }
 
@@ -2810,24 +2961,41 @@ export class CloudRainRenderer {
     // Ground strikes leave from the storm's low base, not from under its spreading anvil.
     let ceiling = Infinity;
     if (low) {
-      let floor = Infinity;
-      for (let c = 0; c < base.length; c++) if (base[c] >= 0 && top[c] - base[c] >= deep) floor = Math.min(floor, base[c]);
+      let floor = m.floors.get(deep);
+      if (floor === undefined) {
+        floor = Infinity;
+        for (let c = 0; c < base.length; c++) if (base[c] >= 0 && top[c] - base[c] >= deep) floor = Math.min(floor, base[c]);
+        m.floors.set(deep, floor);
+      }
       ceiling = floor + 1500;
     }
     let best = Infinity;
     let bi = -1;
     let bl = -1;
-    for (let l = 0; l < nz; l++) {
-      for (let i = 0; i < nx; i++) {
-        if (!ok(i, l) || !ok(i - 1, l) || !ok(i + 1, l) || !ok(i, l - 1) || !ok(i, l + 1)) continue;
-        const dx = ((i + 0.5) / nx - 0.5) * this.spanX - x;
-        const dz = ((l + 0.5) / nz - 0.5) * this.spanZ - z;
-        const d = dx * dx + dz * dz;
-        if (d < best) {
-          best = d;
-          bi = i;
-          bl = l;
-        }
+    const look = (i: number, l: number): void => {
+      if (!ok(i, l) || !ok(i - 1, l) || !ok(i + 1, l) || !ok(i, l - 1) || !ok(i, l + 1)) return;
+      const dx = ((i + 0.5) / nx - 0.5) * this.spanX - x;
+      const dz = ((l + 0.5) / nz - 0.5) * this.spanZ - z;
+      const d = dx * dx + dz * dz;
+      if (d < best) {
+        best = d;
+        bi = i;
+        bl = l;
+      }
+    };
+    // Ring by ring outwards, until no further ring can hold anything nearer.
+    const ci = Math.max(0, Math.min(nx - 1, Math.floor((x / this.spanX + 0.5) * nx)));
+    const cl = Math.max(0, Math.min(nz - 1, Math.floor((z / this.spanZ + 0.5) * nz)));
+    const near = Math.min(this.spanX / nx, this.spanZ / nz);
+    for (let r = 0; r < Math.max(nx, nz); r++) {
+      if (bi >= 0 && r > 1 && ((r - 1) * near) ** 2 > best) break;
+      for (let i = ci - r; i <= ci + r; i++) {
+        look(i, cl - r);
+        if (r > 0) look(i, cl + r);
+      }
+      for (let l = cl - r + 1; l < cl + r; l++) {
+        look(ci - r, l);
+        look(ci + r, l);
       }
     }
     if (bi < 0) return null;
@@ -2875,7 +3043,7 @@ export class CloudRainRenderer {
    * cloud that is actually drawn: a few hundred metres above the base, where the cloud hides it and
    * the channel comes out of the underside. Null when there is no such cloud: then nothing strikes.
    */
-  private seatInCloud(hit: Parameters<CloudRainRenderer["addLightning"]>[0]): (typeof hit & { high?: boolean }) | null {
+  private seatInCloud(hit: FlashHit): FlashHit | null {
     // Ribbon lightning is a ground strike whenever the solver ends it at the ground.
     const toGround = hit.kind === "ribbon" && (hit.endY ?? hit.y) - this.groundY < 600;
     if (hit.kind === "spider" || hit.kind === "anvil") {
@@ -3036,9 +3204,9 @@ export class CloudRainRenderer {
    * A test flash of one kind at the storm: at the near edge of the heaviest rain (where the channel
    * is in the clear), or a few km ahead when it is dry. False when there is no storm cloud to strike from. Strength 0..1, or left out for a random one.
    */
-  strikeNow(kind: LightningKind | "random", strength?: number, near?: { xn: number; yn: number }): boolean {
+  strikeNow(kind: LightningKind | "random" | "chain", strength?: number, near?: { xn: number; yn: number }): boolean {
     const kinds: LightningKind[] = ["negcg", "poscg", "ic", "ca", "spider", "anvil", "ribbon", "bead", "sprite"];
-    const k = kind === "random" ? kinds[Math.floor(Math.random() * kinds.length)] : kind;
+    const k = kind === "random" ? kinds[Math.floor(Math.random() * kinds.length)] : kind === "chain" ? "spider" : kind;
     const core = near ? null : this.lw.findCore();
     const cam = this.camera.position;
     this.camera.updateMatrixWorld(true);
@@ -3077,7 +3245,7 @@ export class CloudRainRenderer {
     const a = at(cx, cz);
     const ang = Math.random() * Math.PI * 2;
     const run = (d: number) => at(a.x + Math.cos(ang) * d, a.z + Math.sin(ang) * d);
-    let hit: Parameters<CloudRainRenderer["addLightning"]>[0];
+    let hit: FlashHit;
     if (k === "negcg" || k === "poscg" || k === "bead" || k === "ribbon") {
       const e = run(500 + Math.random() * 900);
       hit = { i: 0, j: 0, kind: k, x: a.x, y: base + Math.random() * 500, z: a.z, endX: e.x, endZ: e.z, endY: this.groundY };
@@ -3098,6 +3266,7 @@ export class CloudRainRenderer {
       hit = { i: 0, j: 0, kind: k, x: a.x, y: y0, z: a.z, endX: e.x, endY: Math.min(top, y0 + 500 + Math.random() * 2500), endZ: e.z };
     }
     hit.strength = strength;
+    if (kind === "chain") hit.chain = 8 + Math.floor(Math.random() * 9);
     return this.addLightning(hit);
   }
 
@@ -3114,19 +3283,19 @@ export class CloudRainRenderer {
   }
 
   /**
-   * Colour of a channel. Strong strokes burn hotter: blue-white to violet. Weak ones are cooler: pale
-   * gold. Heavy rain and hail around the strike add the pink-lilac of glowing hydrogen from the water.
+   * Colour of a channel. Strong strokes burn hotter: blue-white to violet. Weak ones are a warm white.
+   * Heavy rain and hail around the strike cool it toward a pale violet-blue.
    */
   private boltTint(b: LiveBolt): [number, number, number] {
     const vary = Math.sin(b.seed * 12.9898) * 0.5;
     const c = strikeColor(Math.min(1, Math.max(0, b.tree.strength + vary * 0.42)));
     const w = this.lw.sample(b.endX, b.endZ);
     const wet = Math.min(1, w.vis * 1.3 + w.hs * 0.5);
-    const lilac = wet * (0.35 + 0.35 * Math.abs(Math.sin(b.seed * 7.31)));
+    const violet = wet * (0.35 + 0.35 * Math.abs(Math.sin(b.seed * 7.31)));
     const air: [number, number, number] = [0.78, 0.80, 1];
     return [0, 1, 2].map((i) => {
       const base = c[i] * (0.62 + 0.38 * air[i]);
-      return base + ([1, 0.66, 0.97][i] - base) * lilac;
+      return base + ([0.84, 0.83, 1][i] - base) * violet;
     }) as [number, number, number];
   }
 
@@ -3141,14 +3310,32 @@ export class CloudRainRenderer {
         const br = brightness(b.course, b.isCg, b.age * 1000);
         return { b, br, pulse: br.main * b.brightness };
       })
-      .filter((x) => x.pulse > 0.02)
+      .filter((x) => x.pulse > 0.004)
       // A bolt keeps its slot against slightly brighter ones, and channels go before mere glows.
       .map((x) => ({ ...x, rank: x.pulse * (this.slotBolts.includes(x.b) ? 1.6 : 1) * (x.b.inside ? 0.5 : 1) }))
       .sort((a, b) => b.rank - a.rank);
-    const slots: ((typeof ranked)[number] | undefined)[] = this.slotBolts.map((b) =>
-      ranked.slice(0, FLASH_SLOTS).find((x) => x.b === b),
-    );
-    for (const x of ranked.slice(0, FLASH_SLOTS)) if (!slots.includes(x)) slots[slots.indexOf(undefined)] = x;
+    // Saved up to one a slot, so a few flashes together are all drawn finely; 20 a second after that.
+    const now = performance.now();
+    const earned = Math.floor((now - this.fineAt) / 50);
+    if (earned > 0) {
+      this.fineAt = now;
+      this.fineLeft = Math.min(FLASH_SLOTS, this.fineLeft + earned);
+    }
+    const slots: ((typeof ranked)[number] | undefined)[] = this.slotBolts.map((b) => ranked.find((x) => x.b === b && x.pulse > 0.02));
+    for (const x of ranked) {
+      // A bolt that has only ever been drawn simply stays so: changing over would make its channel jump.
+      if (x.pulse <= 0.02 || (x.b.lite && !x.b.detail) || slots.includes(x)) continue;
+      let at = slots.indexOf(undefined);
+      if (at < 0) {
+        for (let i = 0; i < FLASH_SLOTS; i++) if (slots[i]!.pulse < 0.35 && (at < 0 || slots[i]!.pulse < slots[at]!.pulse)) at = i;
+        if (at < 0 || x.pulse < 2 * slots[at]!.pulse) continue;
+      }
+      if (!x.b.inside && !x.b.detail) {
+        if (this.fineLeft <= 0) continue;
+        this.fineLeft--;
+      }
+      slots[at] = x;
+    }
     for (let i = 0; i < FLASH_SLOTS; i++) this.slotBolts[i] = slots[i]?.b ?? null;
 
     const cam = this.camera.position;
@@ -3173,12 +3360,7 @@ export class CloudRainRenderer {
       this.flashFB[i].set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2]);
 
       const distKm = cam.distanceTo(this.flashFB[i]) * 0.001;
-      const base =
-        b.kind === "sprite"
-          ? ([1, 0.32, 0.42] as [number, number, number])
-          : b.kind === "anvil"
-            ? ([1, 0.92, 0.72] as [number, number, number])
-            : (b.tint ??= this.boltTint(b));
+      const base = this.boltColour(b);
       this.flashBC[i].set(
         base[0] * Math.exp(-BETA_KM[0] * distKm),
         base[1] * Math.exp(-BETA_KM[1] * distKm),
@@ -3186,7 +3368,8 @@ export class CloudRainRenderer {
       );
       this.flashBW[i] =
         Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) *
-        (0.9 + 0.2 * b.tree.strength);
+        (0.9 + 0.2 * b.tree.strength) *
+        Math.sqrt(b.power);
 
       const inside = cloudGlow(b);
       for (let k = 0; k < 6; k++) {
@@ -3219,7 +3402,7 @@ export class CloudRainRenderer {
       show.width = this.flashBW[i];
       show.cool = br.reveal < 1 ? 0 : 1 - smooth(0.12, 0.55, br.main);
     }
-    this.shareLights(ranked.slice(FLASH_SLOTS));
+    this.lightCrowd(ranked.filter((x) => !this.slotBolts.includes(x.b)));
 
     const u = this.presentMat.uniforms;
     u.uFI.value = this.flashFI;
@@ -3230,33 +3413,157 @@ export class CloudRainRenderer {
     this.backMat.uniformsNeedUpdate = true;
   }
 
-  /** Lets the flashes without a slot of their own shine through light points of the four that have one. */
-  private shareLights(rest: { b: LiveBolt; pulse: number }[]): void {
-    if (!rest.length) return;
-    // Each slot keeps its light in three points and lends the other three.
-    for (let i = 0; i < FLASH_SLOTS; i++) {
-      for (let k = 0; k < 3; k++) {
-        const to = this.flashLP[i * 6 + k];
-        // The pairs are read before they are written: 0+1, 2+3, 4+5.
-        const p = this.flashLP[i * 6 + 2 * k];
-        const q = this.flashLP[i * 6 + 2 * k + 1];
-        const w = p.w + q.w;
-        const f = w > 0 ? q.w / w : 0;
-        to.set(p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, p.z + (q.z - p.z) * f, w);
-      }
-      for (let k = 3; k < 6; k++) this.flashLP[i * 6 + k].set(0, 0, 0, 0);
+  private boltColour(b: LiveBolt): [number, number, number] {
+    if (b.kind === "sprite") return [1, 0.32, 0.42];
+    if (b.kind === "anvil") return [1, 0.97, 0.93];
+    return (b.tint ??= this.boltTint(b));
+  }
+
+  /** Share of the light from x, y, z that comes through the cloud and hills between it and the eye, 0..1. */
+  private seeThrough(x: number, y: number, z: number): number {
+    const vol = this.volumeData;
+    if (!vol || this.volumeClear) return 1;
+    const cam = this.camera.position;
+    const nx = this.volNx;
+    const nz = this.volNy;
+    const nUp = this.volNz;
+    const dy = this.spanY / Math.max(1, nUp);
+    const STEPS = 24;
+    const step = Math.hypot(x - cam.x, y - cam.y, z - cam.z) / STEPS / Math.max(1, this.unit);
+    const u = this.presentMat.uniforms;
+    const gain = u.uFieldGain.value / 255;
+    let tau = 0;
+    // The last stretches are the cloud the channel itself is in.
+    for (let k = 1; k < STEPS - 2; k++) {
+      const px = cam.x + ((x - cam.x) * k) / STEPS;
+      const py = cam.y + ((y - cam.y) * k) / STEPS;
+      const pz = cam.z + ((z - cam.z) * k) / STEPS;
+      if (this.land && py < this.surfaceYAt(px, pz)) return 0;
+      const i = Math.floor((px / this.spanX + 0.5) * nx);
+      const l = Math.floor((pz / this.spanZ + 0.5) * nz);
+      const j = Math.floor((py - this.groundY) / dy);
+      if (i < 0 || l < 0 || j < 0 || i >= nx || l >= nz || j >= nUp) continue;
+      const o = ((l * nUp + j) * nx + i) * 4;
+      tau += Math.min(1, Math.max(vol[o], 0.4 * vol[o + 1]) * gain) * 4.5 * u.uDens.value * step * 0.5;
     }
-    const room = FLASH_SLOTS * 3;
-    rest.forEach(({ b, pulse }, n) => {
-      const i = n % FLASH_SLOTS;
-      const at = this.flashLP[i * 6 + 3 + (Math.floor(n / FLASH_SLOTS) % 3)];
-      let sum = 0;
-      for (let k = 3; k < 24; k += 4) sum += b.tree.lights[k];
-      // One point shines hotter than six along a channel, hence the smaller share.
-      const w = (0.6 * sum * cloudGlow(b) * pulse * (0.55 + 0.9 * b.tree.strength)) / Math.max(0.02, this.flashFI[i]);
-      if (n < room) at.set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2], w);
-      else at.w += w;
-    });
+    return Math.exp(-tau);
+  }
+
+  /**
+   * The flashes without a slot of their own, however many: each draws its channel with the crowd and
+   * lights the cloud through the glow grid, so a burst across the whole storm shows all of it.
+   */
+  private lightCrowd(rest: { b: LiveBolt; br: ReturnType<typeof brightness>; pulse: number }[]): void {
+    const crowd = this.bolts.crowd;
+    const cam = this.camera.position;
+    const u = this.presentMat.uniforms;
+    this.glowFrom.fill(0);
+    this.crowdFI = 0;
+    this.crowdNear = 0;
+    const unit = Math.max(1, this.unit);
+    const cellX = (this.boxMax.x - this.boxMin.x) / GLOW_N;
+    const cellZ = (this.boxMax.z - this.boxMin.z) / GLOW_N;
+    const from = this.glowFrom;
+    crowd.begin();
+    for (const { b, br, pulse } of rest) {
+      const FI = pulse * (0.55 + 0.9 * b.tree.strength);
+      this.crowdFI = Math.max(this.crowdFI, FI);
+      this.crowdNear = Math.max(this.crowdNear, FI / (1 + (Math.hypot(b.endX - cam.x, b.endZ - cam.z) / 5000) ** 2));
+
+      // Three of its six light points, carrying the light of all six, each shared among the four cells around it.
+      const lights = b.tree.lights;
+      const all = lights[3] + lights[7] + lights[11] + lights[15] + lights[19] + lights[23];
+      const share = (FI * cloudGlow(b) * all) / Math.max(1e-6, lights[3] + lights[11] + lights[23]);
+      for (let o = 0; o < 24; o += o === 8 ? 12 : 8) {
+        const light = lights[o + 3] * share;
+        const height = (lights[o + 1] - this.boxMin.y) / unit;
+        const gx = Math.max(0, Math.min(GLOW_N - 1.001, (lights[o] - this.boxMin.x) / cellX - 0.5));
+        const gz = Math.max(0, Math.min(GLOW_N - 1.001, (lights[o + 2] - this.boxMin.z) / cellZ - 0.5));
+        const i = Math.floor(gx);
+        const j = Math.floor(gz);
+        for (let c = 0; c < 4; c++) {
+          const k = light * (c & 1 ? gx - i : 1 - gx + i) * (c >> 1 ? gz - j : 1 - gz + j);
+          const n = ((j + (c >> 1)) * GLOW_N + i + (c & 1)) * 2;
+          from[n] += k;
+          from[n + 1] += k * height;
+        }
+      }
+
+      // A finely drawn one that has dimmed between its strokes only glows until it brightens again.
+      if (b.inside || (b.detail && pulse <= 0.02)) continue;
+      const colour = this.boltColour(b);
+      const x = (b.x + b.endX) / 2;
+      const y = (b.y + b.endY) / 2;
+      const z = (b.z + b.endZ) / 2;
+      const distKm = Math.hypot(x - cam.x, y - cam.y, z - cam.z) * 0.001;
+      const sideK = br.main > 1e-3 ? Math.min(1, br.branch / br.main) : 1;
+      crowd.show(
+        b,
+        () => (b.lite ??= quickBolt(b.tree, b.seed, b.high ? this.sunkInAnvil : this.sunkInCloud)),
+        {
+          fi: FI,
+          reveal: br.reveal,
+          side: Math.max(b.isCg ? 0.03 : 0.5, sideK),
+          width: Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) * (0.9 + 0.2 * b.tree.strength) * Math.sqrt(b.power),
+          through: (b.through ??= this.seeThrough(x, y, z)),
+          hue: [colour[0] * Math.exp(-BETA_KM[0] * distKm), colour[1] * Math.exp(-BETA_KM[1] * distKm), colour[2] * Math.exp(-BETA_KM[2] * distKm)].map((v, _, row) => v / Math.max(1e-3, ...row)) as [number, number, number],
+          cool: br.reveal < 1 ? 0 : 1 - smooth(0.12, 0.55, br.main),
+        },
+        cam,
+      );
+    }
+    crowd.end();
+    u.uGlowOn.value = this.crowdFI > 0 ? 1 : 0;
+    this.spreadGlow(cellX, cellZ);
+  }
+
+  /** Lets each cell's light reach the cells around it, once however many flashes put light there. */
+  private spreadGlow(cellX: number, cellZ: number): void {
+    const glow = this.glow;
+    glow.fill(0);
+    if (this.crowdFI <= 0) return;
+    const unit = Math.max(1, this.unit);
+    const dens = this.presentMat.uniforms.uDens.value as number;
+    const key = `${unit} ${cellX} ${cellZ} ${dens}`;
+    if (this.glowStamp?.key !== key) {
+      // Light falls off with distance as it does from the light points of the four slots.
+      const rx = Math.min(GLOW_N - 1, Math.ceil((4 * unit) / cellX));
+      const rz = Math.min(GLOW_N - 1, Math.ceil((4 * unit) / cellZ));
+      const weight = new Float32Array((2 * rx + 1) * (2 * rz + 1));
+      for (let j = -rz; j <= rz; j++) {
+        for (let i = -rx; i <= rx; i++) {
+          const d2 = ((i * cellX) ** 2 + (j * cellZ) ** 2) / (unit * unit);
+          if (d2 >= 16) continue;
+          const d = Math.sqrt(d2) * 4.5 * dens;
+          weight[(j + rz) * (2 * rx + 1) + i + rx] = (1 - d2 / 16) * ((2.3 / (1 + d2 * 1.4)) * Math.exp(-d * 0.13) + (0.95 / (1 + d2 * 0.3)) * Math.exp(-d * 0.035));
+        }
+      }
+      this.glowStamp = { key, rx, rz, weight };
+    }
+    const { rx, rz, weight } = this.glowStamp;
+    for (let c = 0; c < GLOW_N * GLOW_N; c++) {
+      const light = this.glowFrom[c * 2];
+      if (light < 0.002) continue;
+      const lit = this.glowFrom[c * 2 + 1];
+      const ci = c % GLOW_N;
+      const cj = (c - ci) / GLOW_N;
+      for (let j = Math.max(0, cj - rz); j <= Math.min(GLOW_N - 1, cj + rz); j++) {
+        for (let i = Math.max(0, ci - rx); i <= Math.min(GLOW_N - 1, ci + rx); i++) {
+          const k = weight[(j - cj + rz) * (2 * rx + 1) + i - ci + rx];
+          const n = (j * GLOW_N + i) * 2;
+          glow[n] += light * k;
+          glow[n + 1] += lit * k;
+        }
+      }
+    }
+    // A thousand flashes in one place look brighter than a hundred, not ten times brighter: the glow keeps
+    // growing without a ceiling, but slowly enough that the cloud keeps its shape.
+    for (let n = 0; n < glow.length; n += 2) {
+      if (glow[n] <= GLOW_KNEE) continue;
+      const k = (GLOW_KNEE * (1 + Math.log(glow[n] / GLOW_KNEE))) / glow[n];
+      glow[n] *= k;
+      glow[n + 1] *= k;
+    }
   }
 
   dispose(): void {

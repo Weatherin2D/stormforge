@@ -9,6 +9,32 @@ const RECHARGE_S = 1.5;
 const DRAINED_M = 2500;
 /** Longest flash that stays inside the cloud, m. */
 const INSIDE_REACH_M = 7000;
+/** Storms flashing faster than this, per minute, also throw bursts of flashes all over. */
+export const BURST_FROM = 20;
+/** Storms flashing faster than this send their crawlers on across the sky in chains. */
+export const CHAIN_FROM = 8;
+
+/** A size with no upper end: mostly near 1, now and then many times that. */
+export function heavy(random: () => number): number {
+  return 0.7 * Math.pow(Math.max(1e-12, 1 - random()), -0.45);
+}
+
+/** Bursts per minute from a storm flashing `rate` times a minute. No upper limit. */
+export function burstsPerMinute(rate: number): number {
+  return rate > BURST_FROM ? 2.5 * Math.pow(rate / BURST_FROM - 1, 0.6) : 0;
+}
+
+/** Flashes in one burst of such a storm. No upper limit. */
+export function burstSize(rate: number, random: () => number = Math.random): number {
+  return Math.round((6 + 0.9 * Math.pow(rate, 0.65)) * heavy(random));
+}
+
+/** Stretches in one crawler chain of such a storm; 1 is a single crawler. No upper limit. */
+export function chainLength(rate: number, random: () => number = Math.random): number {
+  if (rate <= CHAIN_FROM) return 1;
+  const more = Math.pow(rate / CHAIN_FROM, 0.55) - 0.6;
+  return 1 + Math.round(more * heavy(random) * (0.4 + 1.2 * random()));
+}
 
 /** Number of events in a stretch of time in which `mean` are expected. */
 export function poisson(mean: number, random: () => number = Math.random): number {
@@ -38,16 +64,22 @@ interface Storm {
  * upper limit: a storm flashes as often as its rate says. Flashes favour the most
  * active columns, but a place that has just flashed needs a moment to charge up
  * again, so a busy storm flickers all over instead of on one spot.
+ *
+ * On top of that rate a strong storm throws bursts: many flashes all over it within
+ * a second or two. How often, how many and how powerful grow with the storm.
  */
 export class FlashSpawner {
   private storms: Storm[] = [];
   private recent: { i: number; j: number; at: number }[] = [];
   private clock = 0;
+  /** Flashes of bursts under way, each with the time it is due. */
+  private queue: { due: number; hit: LightningStrike }[] = [];
 
   constructor(private readonly random: () => number = Math.random) {}
 
   /** Storm columns that can flash from now on. */
   setCandidates(candidates: LightningCandidate[]): void {
+    if (!candidates.length) this.queue = [];
     const byStorm = new Map<number, LightningCandidate[]>();
     for (const c of candidates) {
       const id = c.stormId || -(1 + c.i + c.j * 1000);
@@ -67,7 +99,7 @@ export class FlashSpawner {
   }
 
   /** The flashes of the next `wallSec` seconds. `dx` and `dy` are the cell sizes in m. */
-  spawn(wallSec: number, dx: number, dy: number, inCloud = true): LightningStrike[] {
+  spawn(wallSec: number, dx: number, dy: number, inCloud = true, crawlers = true): LightningStrike[] {
     if (wallSec <= 0) return [];
     this.clock += wallSec;
     const out: LightningStrike[] = [];
@@ -79,13 +111,62 @@ export class FlashSpawner {
           out.push(this.inside(storm, hit, dx, dy));
           continue;
         }
-        out.push(hit);
+        out.push(hit.kind === "spider" ? { ...hit, chain: chainLength(storm.rate, this.random) } : hit);
         if ((hit.kind === "poscg" || hit.kind === "anvil") && hit.score > 8 && this.random() < 0.08) {
           out.push({ i: hit.i, j: hit.j, k: hit.k, kind: "sprite", polarity: 1, endI: hit.i, endJ: hit.j, endK: hit.endK });
         }
       }
+      for (let n = poisson((burstsPerMinute(storm.rate) / 60) * wallSec, this.random); n > 0; n--) {
+        this.burst(storm, storm.rate, dx, dy, inCloud, crawlers);
+      }
+    }
+    if (this.queue.length) {
+      const later: typeof this.queue = [];
+      for (const q of this.queue) {
+        if (q.due <= this.clock) out.push(q.hit);
+        else later.push(q);
+      }
+      this.queue = later;
     }
     return out;
+  }
+
+  /** Sets off a burst in the storm that flashes fastest, however weak it is. False when there is none. */
+  burstNow(dx: number, dy: number, inCloud = true, crawlers = true): boolean {
+    let best: Storm | null = null;
+    for (const storm of this.storms) if (!best || storm.rate > best.rate) best = storm;
+    if (!best) return false;
+    this.burst(best, Math.max(60, best.rate), dx, dy, inCloud, crawlers);
+    return true;
+  }
+
+  /** Queues one burst: it starts somewhere in the storm and sweeps out over all of it. */
+  private burst(storm: Storm, rate: number, dx: number, dy: number, inCloud: boolean, crawlers: boolean): void {
+    const cells = storm.cells;
+    const any = () => cells[Math.floor(this.random() * cells.length)];
+    const size = burstSize(rate, this.random);
+    const seconds = 0.5 + 0.35 * Math.log2(1 + size / 8);
+    const origin = any();
+    const from = (c: LightningCandidate) => Math.hypot((c.i - origin.i) * dx, (c.j - origin.j) * dy);
+    let reach = 1;
+    for (const c of cells) reach = Math.max(reach, from(c));
+    const fierce = Math.sqrt(heavy(this.random)) * Math.max(1, Math.pow(rate / 100, 0.2));
+    for (let n = 0; n < size; n++) {
+      const cell = any();
+      const due = this.clock + seconds * ((0.65 * from(cell)) / reach + 0.35 * this.random());
+      const r = this.random();
+      let hit: LightningStrike;
+      if (crawlers && r < 0.35) {
+        const to = any();
+        hit = { i: cell.i, j: cell.j, k: cell.k, kind: "spider", polarity: 1, endI: to.i, endJ: to.j, endK: cell.k, chain: chainLength(rate, this.random) };
+      } else if (inCloud && r < 0.65) {
+        hit = { ...this.inside(storm, cell, dx, dy), inside: false };
+      } else {
+        const { i, j, k, kind, polarity, endI, endJ, endK } = cell;
+        hit = { i, j, k, kind, polarity, endI, endJ, endK };
+      }
+      this.queue.push({ due, hit: { ...hit, burst: true, power: fierce * (0.55 + 0.6 * this.random()) } });
+    }
   }
 
   private pick(storm: Storm, dx: number, dy: number): LightningCandidate {
