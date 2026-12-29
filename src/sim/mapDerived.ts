@@ -440,8 +440,9 @@ function packWbz(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       let height = 0;
-      let prev = wetBulbC(tempAt(f, grid.idx(i, j, 0), 0) - 273.15, rhAt(f, grid.idx(i, j, 0), 0));
-      for (let k = 1; k < nz; k++) {
+      const k0 = columnBaseK(nx, i, j);
+      let prev = wetBulbC(tempAt(f, grid.idx(i, j, k0), k0) - 273.15, rhAt(f, grid.idx(i, j, k0), k0));
+      for (let k = k0 + 1; k < nz; k++) {
         const id = grid.idx(i, j, k);
         const tw = wetBulbC(tempAt(f, id, k) - 273.15, rhAt(f, id, k));
         if (prev > 0 && tw <= 0) {

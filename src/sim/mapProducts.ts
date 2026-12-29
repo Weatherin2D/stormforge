@@ -1979,8 +1979,9 @@ function packWindDirection(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const u = grid.uCenter(f.u, i, j, 0);
-      const v = grid.vCenter(f.v, i, j, 0);
+      const k = columnBaseK(nx, i, j);
+      const u = grid.uCenter(f.u, i, j, k);
+      const v = grid.vCenter(f.v, i, j, k);
       const { dir, spd } = spdDirFromUv(u, v);
       const o = mapPix(i, j, nx, ny);
       if (spd < 0.1) {
