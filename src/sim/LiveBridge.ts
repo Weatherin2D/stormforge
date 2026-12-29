@@ -14,6 +14,7 @@ import type { RainPatches } from "./rainWrap";
 import type { TornadoReport } from "./tornado";
 import type { PrecipLoad } from "./precipLoad";
 import type { AirPack } from "./SimBackend";
+import type { StirAction, StirKind } from "./stir";
 
 export interface LiveState {
   type: "state";
@@ -104,6 +105,8 @@ export class LiveBridge {
   onLightningMap: ((candidates: LightningCandidate[]) => void) | null = null;
   /** A tornado was asked for, but no cloud is low enough to hang it from. */
   onTornadoRefused: (() => void) | null = null;
+  /** A disturbance went in, or found nothing to work on. */
+  onStirred: ((kind: StirKind, changed: boolean) => void) | null = null;
   /** Last reported backend from the worker. */
   solverKind: "cpu" | "gpu" | null = null;
   onSolverKind: ((
@@ -138,6 +141,11 @@ export class LiveBridge {
       if (data?.type === "solver" && (data.kind === "cpu" || data.kind === "gpu")) {
         this.solverKind = data.kind;
         this.onSolverKind?.(data.kind, data.volumeCaps);
+        return;
+      }
+      if (data?.type === "stirred") {
+        const d = ev.data as { kind: StirKind; changed: boolean };
+        this.onStirred?.(d.kind, d.changed);
         return;
       }
       if (data?.type === "tornadoRefused") {
@@ -257,13 +265,18 @@ export class LiveBridge {
   }
 
   /** Drop a tornado with this wind (m/s) under the strongest updraft. */
-  tornado(wind: number, spin?: 1 | -1): void {
-    this.worker.postMessage({ type: "tornado", wind, spin });
+  tornado(wind: number, spin?: 1 | -1, at?: MapSpot): void {
+    this.worker.postMessage({ type: "tornado", wind, spin, at });
   }
 
   /** Release a warm bubble at a place on the whole map, or in the middle. */
-  bubble(strength: number, at?: MapSpot): void {
-    this.worker.postMessage({ type: "bubble", strength, at });
+  bubble(strength: number, at?: MapSpot, radiusFrac?: number): void {
+    this.worker.postMessage({ type: "bubble", strength, at, radiusFrac });
+  }
+
+  /** Change the air at a place (stir.ts). */
+  stir(action: StirAction): void {
+    this.worker.postMessage({ type: "stir", action });
   }
 
   radiation(radiation: Partial<RadiationOptions>): void {

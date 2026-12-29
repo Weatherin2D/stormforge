@@ -100,6 +100,7 @@ export class Radar2DView {
   private onClose: (() => void) | null = null;
   private onWinds: ((on: boolean) => void) | null = null;
   private onBubble: ((at: MapSpot) => void) | null = null;
+  private onPlacing: ((on: boolean) => void) | null = null;
 
   constructor(host: HTMLElement) {
     this.count = this.prefs.panes;
@@ -151,7 +152,7 @@ export class Radar2DView {
           <button type="button" class="tool-btn active" data-tool="pan" title="Drag to move, scroll to zoom, double-click to fit">Move</button>
           <button type="button" class="tool-btn" data-tool="probe" title="Click a point for its sounding">Probe</button>
           <button type="button" class="tool-btn" data-tool="section" title="Click two points for a vertical slice">Cross-section</button>
-          <button type="button" class="tool-btn" data-tool="bubble" title="Click where a warm bubble should rise and start a storm">Bubble</button>
+          <button type="button" class="tool-btn" data-tool="bubble" title="Click the map to use the chosen tool there">Tools</button>
         </div>
         <div class="seg" role="group" aria-label="Number of maps">
           <button type="button" data-panes="1" title="One map">${paneIcon(1)}</button>
@@ -376,14 +377,22 @@ export class Radar2DView {
     this.onBubble = cb;
   }
 
-  /** Radius of a placed bubble, metres. */
+  /** Radius of the circle carried by the placing tool, metres. */
   setBubbleRadius(m: number): void {
     this.shared.bubbleRadius = m;
+    this.dirtyTop = true;
+    this.schedule();
   }
 
-  /** Pick up the warm bubble tool, or put it down again. */
-  toggleBubbleTool(): void {
-    this.setTool(this.tool === "bubble" ? "pan" : "bubble");
+  /** The placing tool was picked up or put down here; the app shows its panel to match. */
+  setOnPlacing(cb: (on: boolean) => void): void {
+    this.onPlacing = cb;
+  }
+
+  /** Pick up the placing tool, or put it down again. */
+  setPlacing(on: boolean): void {
+    if (on) this.setTool("bubble");
+    else if (this.tool === "bubble") this.setTool("pan");
   }
 
   // -- Views shown ---------------------------------------------------------------
@@ -878,11 +887,13 @@ export class Radar2DView {
   }
 
   private setTool(tool: Tool): void {
+    const was = this.tool === "bubble";
     this.tool = tool;
     this.root.dataset.tool = tool;
     this.shared.placing = tool === "bubble";
     // A bubble goes into the storm as it is now, not into the replay.
     if (tool === "bubble" && this.shared.replay !== null) this.goLive();
+    if (was !== (tool === "bubble")) this.onPlacing?.(tool === "bubble");
     this.syncButtons();
     this.dirtyTop = true;
     this.schedule();

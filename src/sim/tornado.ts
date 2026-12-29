@@ -695,6 +695,8 @@ export class TornadoSystem {
     frame: MapFrame = STILL,
     usual: 1 | -1 = 1,
     spin?: 1 | -1,
+    /** Only look this close to a chosen place (metres on this grid). */
+    near?: { x: number; y: number; reach: number },
   ): boolean {
     const { nx, ny, nz, dx, dy, dz } = grid;
     const clouds = lowClouds(grid, f);
@@ -710,6 +712,7 @@ export class TornadoSystem {
         const roomX = (u > 0 ? nx - a : a) * dx - 600 * Math.abs(u);
         const roomY = (v > 0 ? ny - b : b) * dy - 600 * Math.abs(v);
         const stays = frame.wrap || Math.min(roomX, roomY) > 0;
+        if (near && Math.hypot((a + 0.5) * dx - near.x, (b + 0.5) * dy - near.y) > near.reach) continue;
         const w = Math.max(0.1, f.w[grid.wIdx(a, b, k3)]) * (stays ? 1 : 0.2);
         if (w > best && cloudRoof(clouds, (a + 0.5) * dx, (b + 0.5) * dy, ROOF_REACH / 2)) {
           best = w;
