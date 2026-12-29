@@ -1,4 +1,6 @@
 /** The screen's side of the synoptic model: starts its worker when first needed, and passes on what it sends. */
+import type { AreaRain } from "../sim/areaRain";
+import type { StormReport } from "./ChannelModel";
 import type { LargeScaleFrame } from "../sim/largeScale";
 import type { SoundingLevel } from "../sim/thermo";
 import { clampLat, wrapLon, type Area } from "./area";
@@ -73,6 +75,8 @@ export class SynopticModel {
   tooMuch = false;
   /** Goes up with every change that has arrived in the weather. */
   shaped = 0;
+  /** Rain of the storm simulation inside, for the map. */
+  storm: StormReport | null = null;
   /** Next frame for the storm simulation. */
   onFrame: ((frame: LargeScaleFrame) => void) | null = null;
 
@@ -207,6 +211,7 @@ export class SynopticModel {
     const m = await this.ask((ask) => ({ type: "follow", ask, area, nz, dz, time, again }));
     this.playing = false;
     this.following = true;
+    this.storm = null;
     if (!again) {
       this.startHours = this.hours;
       this.startScript = this.script.slice();
@@ -230,8 +235,17 @@ export class SynopticModel {
     });
   }
 
+  /** The storm simulation over `area` tells how much rain has come down. */
+  stormRain(area: Area, seen: AreaRain): void {
+    if (!this.following) return;
+    this.storm = { ...area, ...seen };
+    this.send({ type: "storm", report: this.storm });
+    this.tell();
+  }
+
   release(): void {
     this.following = false;
+    this.storm = null;
     this.onFrame = null;
     if (this.worker) this.send({ type: "release" });
     this.tell();

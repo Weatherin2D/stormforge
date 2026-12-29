@@ -45,7 +45,7 @@ import { coldMicroWgsl } from "./coldMicroWgsl";
 import { calmCells } from "./edgeCalm";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
 import { UpstreamAir } from "./upstreamAir";
-import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale, warmInsideWgsl } from "./largeScale";
+import { clearLargeScale, LATTICE, LargeScaleFollower, startLargeScale, updateLargeScale, warmInsideWgsl } from "./largeScale";
 import { freshAirTable, freshAirWgsl } from "./freshAir";
 import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
@@ -588,6 +588,7 @@ const KERNELS: Record<string, KernelSpec> = {
   ]},
   warmInside: { wgsl: warmInsideWgsl(packedParams), entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
+    { binding: 3, readonly: false }, { binding: 4, readonly: false },
   ]},
   freshAir: { wgsl: freshAirWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
@@ -603,7 +604,7 @@ const KERNELS: Record<string, KernelSpec> = {
   ]},
   inflowAir: { wgsl: inflowAirWgsl(packedParams), entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: false },
-    { binding: 3, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: false },
   ]},
   moisture: { wgsl: moistureWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
@@ -978,8 +979,8 @@ export class WebGPUBackend implements SimBackend {
       coldPackNext: mk(g.n * 4, "coldPackNext")!,
       colThermo: mk(g.nz * 8, "colThermo")!,
       colWind: mk(colCount * 4, "colWind")!,
-      edgeUV: mk(3 * edgeCount, "edgeUV")!,
-      rise: mk(4 * g.nz, "rise")!,
+      edgeUV: mk(7 * edgeCount, "edgeUV")!,
+      rise: mk(4 * g.nz * LATTICE * LATTICE, "rise")!,
       vortices: mk(driveLength(g.nz), "vortices")!,
       freshAir: mk(8 * g.nz, "freshAir")!,
       edgeFlux: mk(4 * (g.nx + g.ny), "edgeFlux")!,
@@ -1087,13 +1088,17 @@ export class WebGPUBackend implements SimBackend {
   private uploadEdgeWinds(b: NonNullable<typeof this.b>): void {
     const g = this.grid;
     const faces = 2 * g.nz * (g.nx + g.ny);
-    const data = new Float32Array(3 * faces);
+    const data = new Float32Array(7 * faces);
     const put = (at: number, edge: DomainEdge, along: number, k: number) => {
       const s = edgeAir(edge, along, k);
       data[at] = edge === "west" || edge === "east" ? s.u : s.v;
       data[faces + at] = s.theta;
-      const cap = qsat(TFromTheta(s.theta, this.fields.p0[k]), this.fields.p0[k]) * inflowHumidity(k);
+      const cap = qsat(TFromTheta(s.theta, this.fields.p0[k]), this.fields.p0[k]) * Math.max(inflowHumidity(k), s.qc + s.qi > 0 ? 1 : 0);
       data[2 * faces + at] = Math.min(cap, s.qv);
+      data[3 * faces + at] = s.qc;
+      data[4 * faces + at] = s.qr;
+      data[5 * faces + at] = s.qi;
+      data[6 * faces + at] = s.qs;
     };
     for (let k = 0; k < g.nz; k++) {
       for (let j = 0; j < g.ny; j++) {
@@ -1866,11 +1871,11 @@ export class WebGPUBackend implements SimBackend {
         b.u, b.v, b.w, b.warmPack, b.warmPackNext, b.colThermo,
       ]);
       copy1d(b.warmPackNext, b.warmPack, g.n * 4, "warm");
-      if (!g.wrap) dispatch("inflowAir", rim, 1, 1, "inflowAir", [b.u, b.v, b.warmPack, b.edgeUV]);
       dispatch("advectCold", g.nx, g.ny, g.nz, "advectCold", [
         b.u, b.v, b.w, b.coldPack, b.coldPackNext, b.colThermo,
       ]);
       copy1d(b.coldPackNext, b.coldPack, g.n * 4, "cold");
+      if (!g.wrap) dispatch("inflowAir", rim, 1, 1, "inflowAir", [b.u, b.v, b.warmPack, b.edgeUV, b.coldPack]);
 
       dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
       dispatch("unpackCold", g.n, 1, 1, "unpackCold", [b.coldPack, b.qi, b.qs, b.qg, b.qh]);
@@ -2049,7 +2054,7 @@ export class WebGPUBackend implements SimBackend {
     const pass = enc.beginComputePass();
     pass.setPipeline(this.pipe.get("warmInside")!);
     pass.setBindGroup(0, this.unifBG!);
-    pass.setBindGroup(1, this.cachedBG("warmInside", "warmInside", [b.theta, b.qv, b.rise]));
+    pass.setBindGroup(1, this.cachedBG("warmInside", "warmInside", [b.theta, b.qv, b.rise, b.qc, b.qi]));
     pass.dispatchWorkgroups(Math.ceil(g.nx / TILE_X), Math.ceil(g.ny / TILE_Y), g.nz);
     pass.end();
     d.queue.submit([enc.finish()]);

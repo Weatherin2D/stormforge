@@ -497,10 +497,17 @@ export function musclAdvectScalars(
             ? { dTheta: 0, qScale: 1 }
             : sampleSynoptic(i / Math.max(1, nx - 1), j / Math.max(1, ny - 1), (k + 0.5) * dz);
           const th = (inflow ? inflow.theta : f.theta0[k]) + syn.dTheta;
-          const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * most;
+          const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * Math.max(most, inflow && inflow.qc + inflow.qi > 0 ? 1 : 0);
           outs[0][id] = th;
           outs[1][id] = Math.min(cap, Math.max(0, (inflow ? inflow.qv : f.qv0[k]) * syn.qScale));
           for (let s = 2; s < outs.length; s++) outs[s][id] = 0;
+          if (inflow) {
+            // Clouds and rain of the synoptic model drift in with the air.
+            outs[2][id] = inflow.qc;
+            outs[3][id] = inflow.qr;
+            outs[4][id] = inflow.qi;
+            outs[5][id] = inflow.qs;
+          }
         }
       }
     }

@@ -1,5 +1,5 @@
 /** What the storm simulation needs of the synoptic model: a sounding, and the air over its area. */
-import type { LargeScaleFrame } from "../sim/largeScale";
+import { FIELDS, LATTICE, type LargeScaleFrame } from "../sim/largeScale";
 import { dewpointFromE, exnerFromP, qsat, type SoundingLevel } from "../sim/thermo";
 import { CHANNEL_LAT, type ChannelModel, type ModelColumn } from "./ChannelModel";
 
@@ -12,8 +12,6 @@ export interface Area {
   yExtent: number;
 }
 
-/** Columns along each side of the area. */
-const LATTICE = 5;
 /** Latitudes the area can lie at: off the walls of the model, and where the Earth turns the wind enough. */
 export const PLACE_LAT = [CHANNEL_LAT[0] + 8, CHANNEL_LAT[1] - 12] as const;
 /** Larger areas hold whole highs and lows, m. */
@@ -49,7 +47,7 @@ function atHeight(c: ModelColumn, a: Float64Array, z: number): number {
 /** The air over the area now, at the levels of the storm simulation. */
 export function areaFrame(m: ChannelModel, area: Area, nz: number, dz: number, time: number): LargeScaleFrame {
   const n = LATTICE;
-  const data = new Float32Array(6 * nz * n * n);
+  const data = new Float32Array(FIELDS * nz * n * n);
   m.prepareColumns();
   const perLat = 111_195;
   for (let j = 0; j < n; j++) {
@@ -57,10 +55,10 @@ export function areaFrame(m: ChannelModel, area: Area, nz: number, dz: number, t
     for (let i = 0; i < n; i++) {
       const lon = area.lon + ((i / (n - 1) - 0.5) * area.xExtent) / (perLat * Math.cos((area.lat * Math.PI) / 180));
       const c = m.column(lon, lat);
-      const fields = [c.theta, c.q, c.u, c.v, c.ug, c.vg];
+      const fields = [c.theta, c.q, c.u, c.v, c.ug, c.vg, c.cloud, c.fall, c.made];
       for (let k = 0; k < nz; k++) {
         const z = (k + 0.5) * dz;
-        for (let f = 0; f < 6; f++) data[(f * nz + k) * n * n + j * n + i] = atHeight(c, fields[f], z);
+        for (let f = 0; f < FIELDS; f++) data[(f * nz + k) * n * n + j * n + i] = atHeight(c, fields[f], z);
       }
     }
   }

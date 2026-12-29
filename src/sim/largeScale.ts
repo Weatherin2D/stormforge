@@ -8,13 +8,16 @@
  * - the air blowing in through each edge changes with it (boundarySoundings.ts);
  * - the reference air and the balanced wind follow, so the pressure pattern of
  *   the synoptic model steers the wind (BalancedEnvironment, uBal, vBal);
+ * - clouds and rain of the synoptic model drift in with that air;
  * - on maps smaller than a cell of the synoptic model, the air already inside
- *   warms, cools, moistens and dries with its surroundings.
+ *   warms, cools, moistens and dries with its surroundings, each part of the map
+ *   by its own amount, and the cloud that forms there appears.
  */
 import type { Grid3D } from "./Grid3D";
+import { exnerFromP, qsat } from "./thermo";
 import { ensureBalancedWind, type SimFields } from "./InitFromSounding";
 
-/** The air over the area at one moment: six fields of nz × n × n values, south-west corner first. */
+/** The air over the area at one moment: nine fields of nz × n × n values, south-west corner first. */
 export interface LargeScaleFrame {
   /** Storm time, s. */
   time: number;
@@ -29,7 +32,16 @@ const U = 2;
 const V = 3;
 const UG = 4;
 const VG = 5;
-const FIELDS = 6;
+/** Cloud, falling rain and snow, and the cloud that has formed so far at each place. */
+const CLOUD = 6;
+const FALL = 7;
+const MADE = 8;
+export const FIELDS = 9;
+/** Columns along each side of the area. */
+export const LATTICE = 5;
+/** Temperatures between which cloud turns from water to ice, and rain to snow, K. */
+const ICE = [236, 266] as const;
+const SNOW = [271, 275] as const;
 
 /** Storm time between two looks at the synoptic model, s. */
 const EVERY = 300;
@@ -70,6 +82,7 @@ export function clearLargeScale(): void {
  */
 export function startLargeScale(first: LargeScaleFrame, whole: boolean): void {
   const { n, nz, data } = first;
+  if (n !== LATTICE || data.length !== FIELDS * nz * n * n) throw new Error("The air of the synoptic model has another shape.");
   if (change && !whole && side === n && levels === nz) {
     left = change.slice();
     leftFrom = first.time;
@@ -81,6 +94,10 @@ export function startLargeScale(first: LargeScaleFrame, whole: boolean): void {
     const mid = (n * n - 1) / 2;
     for (let s = 0; s < FIELDS * nz; s++) base.fill(data[s * n * n + mid], s * n * n, (s + 1) * n * n);
   }
+  // Clouds count as they are, not as a change.
+  base.fill(0, CLOUD * nz * n * n, MADE * nz * n * n);
+  left?.fill(0, CLOUD * nz * n * n);
+  if (whole) base.set(data.subarray(MADE * nz * n * n), MADE * nz * n * n);
   frames = [first];
   side = n;
   levels = nz;
@@ -152,14 +169,32 @@ export function hasLargeScale(nz: number): boolean {
   return change !== null && levels === nz;
 }
 
-/** Change of the air blowing in at one place. */
-export function largeScaleAir(xn: number, yn: number, k: number): { theta: number; qv: number; u: number; v: number } {
+/** Change of the air blowing in at one place, with the cloud and the rain in it. */
+export function largeScaleAir(xn: number, yn: number, k: number): {
+  theta: number; qv: number; u: number; v: number; cloud: number; fall: number;
+} {
   return {
+    cloud: Math.max(0, changeAt(CLOUD, xn, yn, k)),
+    fall: Math.max(0, changeAt(FALL, xn, yn, k)),
     theta: changeAt(THETA, xn, yn, k),
     qv: changeAt(QV, xn, yn, k),
     u: changeAt(U, xn, yn, k),
     v: changeAt(V, xn, yn, k),
   };
+}
+
+const between = ([lo, hi]: readonly [number, number], t: number) => Math.min(1, Math.max(0, (hi - t) / (hi - lo)));
+
+/** Water and ice in cloud, rain and snow in what falls, at temperature T (K). */
+export const iceShare = (T: number): number => between(ICE, T);
+export const snowShare = (T: number): number => between(SNOW, T);
+
+/**
+ * How well air of this relative humidity can hold the cloud of the model. A run may have been
+ * given a far drier sounding than the model has, and no cloud drifts into that.
+ */
+export function cloudFits(rh: number): number {
+  return Math.min(1, Math.max(0, (rh - 0.72) / 0.14));
 }
 
 /** Mean change over the map, for one field and level. */
@@ -204,13 +239,15 @@ export class LargeScaleFollower {
   private inBase: Float32Array | null = null;
   /** Change already in the balanced wind. */
   private inWind: Float32Array | null = null;
-  /** Heat and vapour for the air inside since the last call: θ, qv, 0, 0 for each level. */
+  /** The change of θ, qv and made cloud that the air inside has already. */
+  private inAir: Float32Array | null = null;
+  /** For the air inside since the last call: θ, qv, cloud water, cloud ice at each column of the lattice. */
   inside: Float32Array = new Float32Array(0);
 
   /** The fields were made new: whatever was added before is gone. */
   restart(): void {
     this.seen = -1;
-    this.inBase = this.inWind = null;
+    this.inBase = this.inWind = this.inAir = null;
   }
 
   /** Put the differences across the area into fields that have just been set from the sounding. */
@@ -227,6 +264,17 @@ export class LargeScaleFollower {
             const id = g.idx(i, j, k);
             f.theta[id] += changeAt(THETA, xc, yc, k);
             f.qv[id] = Math.max(0, f.qv[id] + changeAt(QV, xc, yc, k));
+            // The clouds that are over the area at the start.
+            const cloud = changeAt(CLOUD, xc, yc, k);
+            if (cloud > 1e-7) {
+              const T = f.theta[id] * exnerFromP(f.p0[k]);
+              const qs = qsat(T, f.p0[k]);
+              const fits = cloudFits(f.qv[id] / qs) * Math.min(1, cloud / 5e-5);
+              const ice = iceShare(T);
+              f.qv[id] += fits * Math.max(0, qs - f.qv[id]);
+              f.qc[id] += fits * cloud * (1 - ice);
+              f.qi[id] += fits * cloud * ice;
+            }
           }
           if (j < ny) f.u[g.uIdx(i, j, k)] += changeAt(U, i / nx, yc, k);
           if (i < nx) f.v[g.vIdx(i, j, k)] += changeAt(V, xc, j / ny, k);
@@ -248,7 +296,6 @@ export class LargeScaleFollower {
     const now = new Float32Array(4 * nz);
     const width = Math.max(g.xExtent, g.yExtent);
     const share = Math.min(1, Math.max(0, (INSIDE[1] - width) / (INSIDE[1] - INSIDE[0])));
-    this.inside = new Float32Array(4 * nz);
     for (let k = 0; k < nz; k++) {
       for (let s = 0; s < 4; s++) now[4 * k + s] = meanChange(s, k);
       const dT = now[4 * k] - old[4 * k];
@@ -257,10 +304,29 @@ export class LargeScaleFollower {
       f.qv0[k] = Math.max(1e-7, f.qv0[k] + dQ);
       f.u0[k] += now[4 * k + 2] - old[4 * k + 2];
       f.v0[k] += now[4 * k + 3] - old[4 * k + 3];
-      this.inside[4 * k] = dT * share;
-      this.inside[4 * k + 1] = dQ * share;
     }
     this.inBase = now;
+    // Each part of the map follows its own surroundings, so a front crosses it instead of
+    // reaching all of it at once.
+    const n2 = side * side;
+    const air = new Float32Array(3 * size);
+    air.set(change!.subarray(0, 2 * size));
+    air.set(change!.subarray(MADE * size, (MADE + 1) * size), 2 * size);
+    const had = this.inAir ?? new Float32Array(3 * size);
+    this.inside = new Float32Array(4 * size);
+    for (let k = 0; k < nz; k++) {
+      const ice = iceShare(f.theta0[k] * exnerFromP(f.p0[k]));
+      for (let c = 0; c < n2; c++) {
+        const o = c + n2 * k;
+        // Cloud that dries up again does so by itself in the storm simulation.
+        const made = share * Math.max(0, air[o + 2 * size] - had[o + 2 * size]);
+        this.inside[4 * o] = share * (air[o] - had[o]);
+        this.inside[4 * o + 1] = share * (air[o + size] - had[o + size]);
+        this.inside[4 * o + 2] = made * (1 - ice);
+        this.inside[4 * o + 3] = made * ice;
+      }
+    }
+    this.inAir = air;
     const wind = change!.slice(UG * size, (VG + 1) * size);
     const was = this.inWind ?? new Float32Array(wind.length);
     const step = wind.map((x, i) => x - was[i]);
@@ -288,25 +354,43 @@ export class LargeScaleFollower {
 
   /** The same for the air inside, on fields held in memory. */
   warmInside(g: Grid3D, f: SimFields): void {
-    const nxy = g.nx * g.ny;
-    for (let k = 0; k < g.nz; k++) {
-      const dT = this.inside[4 * k];
-      const dQ = this.inside[4 * k + 1];
-      if (dT === 0 && dQ === 0) continue;
-      for (let id = k * nxy; id < (k + 1) * nxy; id++) {
-        f.theta[id] += dT;
-        f.qv[id] = Math.max(0, f.qv[id] + dQ);
+    const { nx, ny, nz } = g;
+    const n = LATTICE;
+    const a = this.inside;
+    for (let k = 0; k < nz; k++) {
+      for (let j = 0; j < ny; j++) {
+        const y = (j / Math.max(1, ny - 1)) * (n - 1);
+        const b = Math.min(n - 2, Math.floor(y));
+        const fy = y - b;
+        for (let i = 0; i < nx; i++) {
+          const x = (i / Math.max(1, nx - 1)) * (n - 1);
+          const e = Math.min(n - 2, Math.floor(x));
+          const fx = x - e;
+          const o = 4 * (e + n * (b + n * k));
+          const w0 = (1 - fx) * (1 - fy);
+          const w1 = fx * (1 - fy);
+          const w2 = (1 - fx) * fy;
+          const w3 = fx * fy;
+          const p = o + 4 * n;
+          const id = i + nx * (j + ny * k);
+          f.theta[id] += a[o] * w0 + a[o + 4] * w1 + a[p] * w2 + a[p + 4] * w3;
+          f.qv[id] = Math.max(0, f.qv[id] + a[o + 1] * w0 + a[o + 5] * w1 + a[p + 1] * w2 + a[p + 5] * w3);
+          f.qc[id] += a[o + 2] * w0 + a[o + 6] * w1 + a[p + 2] * w2 + a[p + 6] * w3;
+          f.qi[id] += a[o + 3] * w0 + a[o + 7] * w1 + a[p + 3] * w2 + a[p + 7] * w3;
+        }
       }
     }
   }
 }
 
-/** Adds the values of `rise` (θ, qv for each level) to all air of that level. */
+/** The same on the graphics card. `rise` holds `inside`: θ, qv, cloud water and ice at each column. */
 export const warmInsideWgsl = (params: string) => /* wgsl */ `
 ${params}
 @group(1) @binding(0) var<storage, read_write> theta: array<f32>;
 @group(1) @binding(1) var<storage, read_write> qv: array<f32>;
 @group(1) @binding(2) var<storage, read> rise: array<vec4<f32>>;
+@group(1) @binding(3) var<storage, read_write> qc: array<f32>;
+@group(1) @binding(4) var<storage, read_write> qi: array<f32>;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -316,8 +400,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nx = i32(par.nx);
   let ny = i32(par.ny);
   if (i >= nx || j >= ny || k >= i32(par.nz)) { return; }
+  let n = ${LATTICE};
+  let x = f32(i) / f32(max(1, nx - 1)) * f32(n - 1);
+  let y = f32(j) / f32(max(1, ny - 1)) * f32(n - 1);
+  let a = min(n - 2, i32(floor(x)));
+  let b = min(n - 2, i32(floor(y)));
+  let o = a + n * (b + n * k);
+  let add = mix(mix(rise[o], rise[o + 1], x - f32(a)), mix(rise[o + n], rise[o + n + 1], x - f32(a)), y - f32(b));
   let at = i + nx * (j + ny * k);
-  theta[at] = theta[at] + rise[k].x;
-  qv[at] = max(0.0, qv[at] + rise[k].y);
+  theta[at] = theta[at] + add.x;
+  qv[at] = max(0.0, qv[at] + add.y);
+  qc[at] = qc[at] + add.z;
+  qi[at] = qi[at] + add.w;
 }
 `;

@@ -2,9 +2,10 @@
 import { niceStep, traceContour } from "../render/map2d/contours";
 import { MAP_FONT } from "../render/map2d/overlays";
 import { coastRings, landShare } from "./earth";
+import type { StormReport } from "./ChannelModel";
 import type { MapState } from "./synoptic.worker";
 
-export type WorldLayer = "rain" | "temp" | "upper" | "jet" | "storm";
+export type WorldLayer = "rain" | "cloud" | "temp" | "upper" | "jet" | "storm";
 
 type Rgb = [number, number, number];
 type Stop = [number, Rgb];
@@ -25,6 +26,11 @@ export const WORLD_LAYERS: LayerInfo[] = [
     unit: "mm/h",
     stops: [[0.05, [92, 142, 176]], [0.3, [74, 156, 214]], [0.8, [63, 190, 160]], [1.6, [232, 206, 88]], [3, [226, 112, 62]], [5, [196, 52, 84]]],
     ticks: [0.05, 1, 2, 3, 4, 5],
+  },
+  {
+    id: "cloud", label: "Clouds", title: "Share of the sky under cloud, with sea-level pressure", unit: "%",
+    stops: [[0, [40, 52, 66]], [40, [104, 116, 130]], [75, [176, 184, 192]], [100, [240, 243, 246]]],
+    ticks: [0, 25, 50, 75, 100],
   },
   {
     id: "temp", label: "Temperature", title: "Temperature about 1.5 km up, where fronts show best, with sea-level pressure",
@@ -114,6 +120,31 @@ export function valueAt(s: MapState, f: Float32Array, lon: number, lat: number):
   return (f[r + a] * (1 - fx) + f[r + b] * fx) * (1 - fy) + (f[r + s.nx + a] * (1 - fx) + f[r + s.nx + b] * fx) * fy;
 }
 
+/** Part of the storm's area, along each edge, in which its rain passes over into that of the model. */
+const SEAM = 0.12;
+
+/** Rain at a place: that of the storm simulation inside its area, and `around` outside. */
+function stormOver(r: StormReport | null, lon: number, lat: number, around: number): number {
+  if (!r) return around;
+  const perDeg = 111_195;
+  const y = ((lat - r.lat) * perDeg) / r.yExtent + 0.5;
+  if (y <= 0 || y >= 1) return around;
+  const east = ((((lon - r.lon + 180) % 360) + 360) % 360) - 180;
+  const x = (east * perDeg * Math.cos((r.lat * Math.PI) / 180)) / r.xExtent + 0.5;
+  if (x <= 0 || x >= 1) return around;
+  const { n, rain } = r;
+  const px = Math.min(n - 1, Math.max(0, x * n - 0.5));
+  const py = Math.min(n - 1, Math.max(0, y * n - 0.5));
+  const i = Math.min(n - 2, Math.floor(px));
+  const j = Math.min(n - 2, Math.floor(py));
+  const fx = px - i;
+  const fy = py - j;
+  const o = i + j * n;
+  const here = (rain[o] * (1 - fx) + rain[o + 1] * fx) * (1 - fy) + (rain[o + n] * (1 - fx) + rain[o + n + 1] * fx) * fy;
+  const w = Math.min(1, Math.min(x, 1 - x, y, 1 - y) / SEAM);
+  return around + (here - around) * w;
+}
+
 interface Centre {
   lon: number;
   lat: number;
@@ -173,7 +204,7 @@ export class WorldPainter {
     return land.share[Math.min(land.nx - 1, Math.floor((lon + 180) * 2)) + Math.floor((lat + 90) * 2) * land.nx] > 0.5;
   }
 
-  draw(canvas: HTMLCanvasElement, v: WorldView, s: MapState | null, layer: LayerInfo, arrows: boolean, place: WorldPlace | null, over?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void): void {
+  draw(canvas: HTMLCanvasElement, v: WorldView, s: MapState | null, layer: LayerInfo, arrows: boolean, place: WorldPlace | null, storm: StormReport | null = null, over?: (ctx: CanvasRenderingContext2D, w: number, h: number) => void): void {
     const ratio = window.devicePixelRatio || 1;
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
@@ -184,7 +215,7 @@ export class WorldPainter {
     }
     const ctx = canvas.getContext("2d")!;
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    this.paint(w, h, v, s, layer);
+    this.paint(w, h, v, s, layer, storm);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(this.image, 0, 0, w, h);
@@ -200,7 +231,7 @@ export class WorldPainter {
   }
 
   /** Colours, one dot for every 2 × 2 pixels. */
-  private paint(w: number, h: number, v: WorldView, s: MapState | null, layer: LayerInfo): void {
+  private paint(w: number, h: number, v: WorldView, s: MapState | null, layer: LayerInfo, storm: StormReport | null): void {
     const iw = Math.ceil(w / 2);
     const ih = Math.ceil(h / 2);
     const { image } = this;
@@ -236,8 +267,11 @@ export class WorldPainter {
             r0 += (176 - r0) * c;
             g0 += (184 - g0) * c;
             b0 += (192 - b0) * c;
-            value = valueAt(s, m.rain, lon, lat);
+            value = stormOver(storm, lon, lat, valueAt(s, m.rain, lon, lat));
             cover = Math.min(1, Math.max(0, (value - 0.04) / 0.2)) * 0.9;
+          } else if (layer.id === "cloud") {
+            value = 100 * valueAt(s, m.cloud, lon, lat);
+            cover = Math.min(0.95, value / 85);
           } else if (layer.id === "temp") {
             value = valueAt(s, m.t850, lon, lat);
             cover = 0.86 - 0.12 * g;

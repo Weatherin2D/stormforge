@@ -99,10 +99,10 @@ Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave coo
 
 The **Synoptic model** switch (a tab in setup, a panel in the running simulation) surrounds the run with weather that makes itself. `src/synoptic/ChannelModel.ts` solves the hydrostatic primitive equations on the sphere from 12° to 72° of one hemisphere, all the way round, about 1.9° × 1.1° with 12 layers, over real coastlines. Lows, highs, fronts and the jet stream grow from the contrast between warm and cold latitudes; sea and land feed in heat and moisture, and rain and deep convection release it. It is a model of believable weather, not a forecast: each seed gives other weather, and the same seed the same.
 
-- Click the map to place the area. The run starts with the air there as its sounding, unless you draw your own.
+- Click the map to place the area. The run starts with the air there as its sounding, unless you draw your own. Drawn fronts, highs and lows are left out while it is on.
 - While the storm runs, the model runs on with it in a worker. Every 15 minutes of storm time it sends the air around the area. `src/sim/largeScale.ts` passes on what has changed since the start: to the air blowing in at each edge, to the balanced wind, and, on areas up to about 300 km, to the air inside as well.
 - **Make your own weather** beside the map: draw lows, highs, tropical cyclones, fronts, dry lines, jets, upper troughs and ridges, and patches of other air; pull sliders for the whole map (temperature, precipitation, variability, storm track and more); or start from a ready-made pattern or an empty sky. `src/synoptic/shaping.ts` holds every piece and slider; `ChannelModel.shape` puts them into the air together with the wind that balances them. Until the weather runs on, every change can be undone. In a running storm changes build up slowly. Saves replay them.
-- The storm does not act back on the model. Drawn fronts, highs and lows are left out while it is on.
+- **Both ways.** Clouds and rain of the model drift in through the edges with its air (`src/sim/largeScale.ts`, `boundarySoundings.ts`), and small maps follow their surroundings part by part, so a front crosses them. The storm simulation reports its rain (`src/sim/areaRain.ts`): inside its area it takes the place of the storms the model would guess, warms the air aloft, dries the low air, and shows on the weather map.
 - Areas over 2,000 km and wrapped edges run without it.
 
 ## Notes

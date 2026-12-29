@@ -27,7 +27,7 @@ import {
   samplePatternColumn,
   type PatternColumn,
 } from "./synoptic";
-import { hasLargeScale, largeScaleAir, largeScaleVersion } from "./largeScale";
+import { cloudFits, hasLargeScale, iceShare, largeScaleAir, largeScaleVersion, snowShare } from "./largeScale";
 
 export const DOMAIN_EDGES = ["west", "east", "south", "north"] as const;
 export type DomainEdge = (typeof DOMAIN_EDGES)[number];
@@ -46,6 +46,11 @@ export interface BoundaryState {
   qv: number;
   u: number;
   v: number;
+  /** Cloud water, rain, cloud ice and snow that drift in with the air, kg/kg. */
+  qc: number;
+  qr: number;
+  qi: number;
+  qs: number;
 }
 
 interface EdgeProfile {
@@ -143,6 +148,8 @@ export interface EdgeEvolution {
 }
 
 const TABLE = 256;
+/** Values in the table for each point: those of BoundaryState, in its order. */
+const PER = 8;
 
 class ActiveBoundaries {
   synopticModel = false;
@@ -263,6 +270,9 @@ export function getActiveBoundarySoundings(): BoundarySoundingSetup {
 
 const patternScratch: { nz: number; column: PatternColumn } = { nz: 0, column: patternColumn(0) };
 
+/** Cloud water, rain, ice and snow of the point being filled. */
+const water = new Float32Array(4);
+
 /** Sounding, pattern, and evolution over one table point, for every level. */
 function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
   const along = n / TABLE;
@@ -290,6 +300,7 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
     let qv = p.qv[k];
     let u = p.u[k];
     let v = p.v[k];
+    water.fill(0);
     if (follows) {
       theta += syn.dTheta[k];
       const cap = qsat(TFromTheta(theta, pressure), pressure) * most;
@@ -307,21 +318,35 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
     if (outer) {
       const m = largeScaleAir(place.xn, place.yn, k);
       theta += m.theta;
-      qv = Math.min(qsat(TFromTheta(theta, pressure), pressure) * most, Math.max(0, qv + m.qv));
+      const T = TFromTheta(theta, pressure);
+      const qs = qsat(T, pressure);
+      qv = Math.min(qs * most, Math.max(0, qv + m.qv));
+      const fits = m.cloud + m.fall > 1e-7 ? cloudFits(qv / qs) : 0;
+      if (fits > 0) {
+        // Inside a cloud the air is saturated, or the cloud would be gone at the edge.
+        qv += fits * Math.min(1, m.cloud / 5e-5) * Math.max(0, qs - qv);
+        const ice = iceShare(T);
+        const snow = snowShare(T);
+        water[0] = fits * m.cloud * (1 - ice);
+        water[1] = fits * m.fall * (1 - snow);
+        water[2] = fits * m.cloud * ice;
+        water[3] = fits * m.fall * snow;
+      }
       u += m.u;
       v += m.v;
     }
-    const at = 4 * (n + (TABLE + 1) * k);
+    const at = PER * (n + (TABLE + 1) * k);
     t[at] = theta;
     t[at + 1] = qv;
     t[at + 2] = u;
     t[at + 3] = v;
+    t.set(water, at + 4);
   }
 }
 
 function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
   const kk = Math.max(0, Math.min(active.nz - 1, k | 0));
-  if (!active.profiles[edge].theta.length) return { theta: 300, qv: 0.01, u: 0, v: 0 };
+  if (!active.profiles[edge].theta.length) return { theta: 300, qv: 0.01, u: 0, v: 0, qc: 0, qr: 0, qi: 0, qs: 0 };
   const pattern = getActiveSynoptic();
   if (
     active.tableFor !== pattern ||
@@ -333,17 +358,23 @@ function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
     active.tableStep = patternStep();
     active.tableFor = pattern;
   }
-  const t = (active.table[edge] ??= new Float32Array(4 * (TABLE + 1) * active.nz).fill(NaN));
+  const t = (active.table[edge] ??= new Float32Array(PER * (TABLE + 1) * active.nz).fill(NaN));
   const n = Math.round(Math.max(0, Math.min(1, along)) * TABLE);
-  const o = 4 * (n + (TABLE + 1) * kk);
+  const o = PER * (n + (TABLE + 1) * kk);
   if (Number.isNaN(t[o])) fillEdgeColumn(t, edge, n);
   return {
     theta: t[o],
     qv: t[o + 1],
     u: t[o + 2] + active.frameU,
     v: t[o + 3] + active.frameV,
+    qc: t[o + 4],
+    qr: t[o + 5],
+    qi: t[o + 6],
+    qs: t[o + 7],
   };
 }
+
+const STATE = ["theta", "qv", "u", "v", "qc", "qr", "qi", "qs"] as const;
 
 /** Everything entering at one point on an edge. */
 export function edgeAir(edge: DomainEdge, along: number, k: number): BoundaryState {
@@ -375,19 +406,12 @@ export function sampleBoundaryInflow(
   }
   if (!edges.length) return null;
 
-  let theta = 0;
-  let qv = 0;
-  let u = 0;
-  let v = 0;
+  const sum: BoundaryState = { theta: 0, qv: 0, u: 0, v: 0, qc: 0, qr: 0, qi: 0, qs: 0 };
   for (const item of edges) {
     const s = readEdge(item.edge, item.along, k);
-    theta += s.theta;
-    qv += s.qv;
-    u += s.u;
-    v += s.v;
+    for (const key of STATE) sum[key] += s[key] / edges.length;
   }
-  const n = edges.length;
-  return { theta: theta / n, qv: qv / n, u: u / n, v: v / n };
+  return sum;
 }
 
 /** Dirichlet winds on the outer normal faces, from the matching edge sounding. */
