@@ -82,6 +82,8 @@ interface Ripple { x: number; z: number; t: number; life: number; rad: number }
 export interface FxFrame {
   /** Seconds since the last frame (0 holds everything still). */
   dt: number;
+  /** How much the rain, hail and snow in the air hide per metre here. */
+  ext: number;
   /** Camera movement since the last frame, metres east / south. */
   moveX: number;
   moveZ: number;
@@ -129,7 +131,8 @@ void main(){
   float side=position.x*2.-1.,tail=position.y;
   float sp=length(aV.xyz);vec3 dir=sp>1e-3?aV.xyz/sp:vec3(0.,-1.,0.);
   float Ln=aA.y<1.5?sp*aV.w:max(sp*aV.w,aP.w);vec3 hd=aP.xyz,tl=hd-dir*Ln;
-  vec3 ch=camv(hd),ct=camv(tl);vA=aA.x;vT=aA.y;vC=vec2(0.);vLw=1.;vPx=1.;vZ=1.;vS=vec3(aS,aP.w);
+  // Small things are lost in a white-out long before the landscape is.
+  vec3 ch=camv(hd),ct=camv(tl);vA=aA.x*hazed(hd,3.,3.,.1);vT=aA.y;vC=vec2(0.);vLw=1.;vPx=1.;vZ=1.;vS=vec3(aS,aP.w);
   if(ch.z<.08&&ct.z<.08){gl_Position=vec4(2.,2.,2.,1.);return;}
   if(ch.z<.08)ch=mix(ch,ct,(.08-ch.z)/(ct.z-ch.z));
   if(ct.z<.08)ct=mix(ct,ch,(.08-ct.z)/(ch.z-ct.z));
@@ -199,7 +202,7 @@ const RVS = /* glsl */ `${CAMERA_GLSL}
 uniform float uM;in vec4 aR;out vec2 vq;out float vA,vZ;
 void main(){
   vec2 cn=position.xy*2.-1.;
-  vec3 w=vec3(aR.x+cn.x*aR.w,.012,aR.y+cn.y*aR.w);vec3 c=camv(w);vq=cn;vZ=c.z;vA=uM>.5?aR.z:(1.-aR.z)*(1.-aR.z)*.7;
+  vec3 w=vec3(aR.x+cn.x*aR.w,.012,aR.y+cn.y*aR.w);vec3 c=camv(w);vq=cn;vZ=c.z;vA=(uM>.5?aR.z:(1.-aR.z)*(1.-aR.z)*.7)*hazed(w,3.,3.,.1);
   if(c.z<.1){gl_Position=vec4(2.,2.,2.,1.);return;}
   gl_Position=vec4(c.x/(c.z*uTN*uAsp),c.y/(c.z*uTN),0.,1.);}`;
 
@@ -231,6 +234,7 @@ export class NearFieldFX {
     uTN: { value: 1 },
     uH: { value: 1 },
     uAsp: { value: 1 },
+    uExt: { value: 0 },
   };
 
   private ibuf = new Float32Array(0);
@@ -701,6 +705,7 @@ export class NearFieldFX {
     sh.uTN.value = f.tanHalfFov;
     sh.uH.value = f.viewH;
     sh.uAsp.value = f.aspect;
+    sh.uExt.value = f.ext;
 
     let m = 0;
     for (const r of this.rips) {

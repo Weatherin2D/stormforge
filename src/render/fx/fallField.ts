@@ -36,8 +36,11 @@ export const CROWN_TOP = 19;
 /** Camera, and the plane-to-screen step that everything near shares. */
 export const CAMERA_GLSL = /* glsl */ `
 precision highp float;
-uniform vec3 uC;uniform mat3 uB;uniform float uTN,uH,uAsp;
+uniform vec3 uC;uniform mat3 uB;uniform float uTN,uH,uAsp,uExt;
 vec3 camv(vec3 w){vec3 v=w-uC;return vec3(dot(v,uB[0]),dot(v,uB[1]),dot(v,uB[2]));}
+// How much of something at w still shows through the rain, hail and snow in the air: k times as quickly hidden
+// as the landscape, from near metres off, and no thicker than most (per metre) so what is close by stays.
+float hazed(vec3 w,float k,float near,float most){return exp(-k*min(uExt,most)*max(length(w-uC)-near,0.));}
 `;
 
 /** A streak between two points, wpx pixels wide: sets gl_Position, vC (across -.5...5, along in widths), vLw, vZ. */
@@ -95,7 +98,7 @@ void main(){
   // Gusts drive the rain in sheets: bands of dense and thin rain sweep past with the wind.
   vec2 s=at-uSwept;
   float band=.6*sin(s.x*.33+.9*sin(s.y*.27))*sin(s.y*.21+1.)+.4*sin(s.x*.13+s.y*.15+2.);
-  a*=uAl*aR.x*(1.+uSheet*.62*band);
+  a*=uAl*aR.x*(1.+uSheet*.62*band)*hazed(p,1.,6.,.05);
   if(a<.006||!streak(p,p-v*uLen,aV.w*uWide,1.3,uH*.0045,.4)){gl_Position=vec4(2.,2.,2.,1.);vA=0.;return;}
   vA=min(vA*a,1.);
   // A drop is a lens that takes in nearly half the world, upside down: mostly sky, some of what lies behind it.
@@ -134,7 +137,7 @@ void main(){
   float y=mod(aO.z*H-aV.x*uT-uEddy*.5*cos(uT*.9+ph+aO.x*.4),H);
   vec3 p=vec3(at.x,y+uLift,at.y),v=vec3(uWind.x,-aV.x,uWind.y);
   float far=length(at)/R,top=smoothstep(1.,.86,y/H)*smoothstep(0.,.03,y/H+uLift);
-  float a=uAl*max(1.-smoothstep(.72,1.,far),0.)*top*through(p+vec3(0.,uFloor,0.),fract(id*.618034));
+  float a=uAl*max(1.-smoothstep(.72,1.,far),0.)*top*through(p+vec3(0.,uFloor,0.),fract(id*.618034))*hazed(p,1.,6.,.05);
   float len=max(length(v)*uLen,aO.w);
   if(a<.006||!streak(p,p-normalize(v)*len,aO.w,1.7,uLen>.004?uH*.0045:1e4,.65)){gl_Position=vec4(2.,2.,2.,1.);vA=0.;return;}
   vA*=a;vSd=aV.z;vPh=ph+uT*(.4+mod(id,5.)*.2);
