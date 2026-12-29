@@ -2948,6 +2948,7 @@ export class App {
       inside: hit.inside,
       chain: hit.chain,
       strength: hit.power,
+      burst: hit.burst,
       polarity: hit.polarity,
       x: start.x,
       y: start.y,

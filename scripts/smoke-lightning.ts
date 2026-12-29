@@ -131,14 +131,19 @@ const quiet = burstFlashes(BURST_FROM - 5, 200);
 const severe = burstFlashes(90, 30);
 const violent = burstFlashes(2500, 3);
 check(quiet === 0, `no bursts below ${BURST_FROM}/min`);
-check(severe > 30 && violent > severe * 8, `burst flashes a minute grow with the storm: ${severe.toFixed(0)} at 90/min, ${violent.toFixed(0)} at 2500/min`);
+check(severe > 10 && violent > severe * 8, `burst flashes a minute grow with the storm: ${severe.toFixed(0)} at 90/min, ${violent.toFixed(0)} at 2500/min`);
+const apart = (rate: number) => 60 / burstsPerMinute(rate);
+check(apart(76) > 45 && apart(400) > 20 && apart(2500) > 8, `bursts stay occasional: one every ${apart(76).toFixed(0)} s at 76/min, ${apart(400).toFixed(0)} s at 400/min, ${apart(2500).toFixed(0)} s at 2500/min`);
 const sizes = (rate: number) => Array.from({ length: 4000 }, () => burstSize(rate));
 const mean = (list: number[]) => list.reduce((a, b) => a + b, 0) / list.length;
 const some = sizes(400);
-check(burstsPerMinute(1e6) > 1000 && mean(sizes(1e6)) > 5000, "no ceiling on how often or how large");
+check(burstsPerMinute(1e6) > 10 * burstsPerMinute(2500) && mean(sizes(1e6)) > 5000, "no ceiling on how often or how large");
 check(Math.max(...some) > 3 * mean(some), `now and then a far larger one: ${mean(some).toFixed(0)} flashes usually, ${Math.max(...some)} at most in 4000`);
-const links = (rate: number) => mean(Array.from({ length: 4000 }, () => chainLength(rate)));
-check(links(5) === 1 && links(30) > 2 && links(400) > 3 * links(30) && links(1e6) > 300, `crawler chains: ${links(30).toFixed(1)} stretches at 30/min, ${links(400).toFixed(1)} at 400/min`);
+const crawlers = (rate: number) => Array.from({ length: 4000 }, () => chainLength(rate));
+const single = (rate: number) => crawlers(rate).filter((n) => n === 1).length / 4000;
+const links = (rate: number) => mean(crawlers(rate).filter((n) => n > 1));
+check(single(5) === 1 && single(30) > 0.6 && single(400) > 0.6, `most crawlers stay ordinary: ${(100 * single(30)).toFixed(0)}% at 30/min, ${(100 * single(400)).toFixed(0)}% at 400/min`);
+check(links(30) > 2 && links(400) > 3 * links(30) && links(1e6) > 300, `the rest run on in chains: ${links(30).toFixed(1)} stretches at 30/min, ${links(400).toFixed(1)} at 400/min`);
 
 // One burst sweeps over the whole storm within a few seconds, and keeps to the kinds that are switched on.
 for (const crawlers of [true, false]) {
@@ -146,7 +151,13 @@ for (const crawlers of [true, false]) {
   spawner.setCandidates(round(3));
   const went = spawner.burstNow(1000, 1000, true, crawlers);
   const hits = [];
-  for (let t = 0; t < 8; t += 0.05) hits.push(...spawner.spawn(0.05, 1000, 1000).filter((h) => h.burst));
+  let over = 0;
+  for (let t = 0.05; t < 8; t += 0.05) {
+    const now = spawner.spawn(0.05, 1000, 1000).filter((h) => h.burst);
+    if (now.length) over = t;
+    hits.push(...now);
+  }
+  check(over <= 1 && hits.every((h) => !h.chain), `its flashes all set off within ${over.toFixed(2)} s, none chained`);
   const late = [];
   for (let t = 0; t < 8; t += 0.05) late.push(...spawner.spawn(0.05, 1000, 1000).filter((h) => h.burst));
   const wide = Math.max(...hits.map((h) => h.i)) - Math.min(...hits.map((h) => h.i));

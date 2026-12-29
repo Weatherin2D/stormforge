@@ -180,12 +180,17 @@ interface FlashHit {
   strength?: number;
   /** A crawler that runs on across the storm: how many stretches in all. */
   chain?: number;
+  /** One of a burst: over more quickly than a flash on its own. */
+  burst?: boolean;
   /** A later stretch of a chain: already in its place, in the anvil when `high`. */
   seated?: boolean;
   high?: boolean;
   /** Seconds until the whole chain has run, when it flashes once more. */
   hold?: number;
 }
+
+/** A flash of a burst runs its course in this share of the usual time, so the burst is one short flurry. */
+const BURST_QUICK = 0.6;
 
 /** The glow of flashes without a slot lies on a grid of this many cells a side (the shader reads the same). */
 const GLOW_N = 16;
@@ -2514,6 +2519,14 @@ export class CloudRainRenderer {
       rng,
       extent,
     );
+    if (hit.burst) {
+      c.leader *= BURST_QUICK;
+      c.end *= BURST_QUICK;
+      for (const s of c.strokes) {
+        s.at *= BURST_QUICK;
+        s.ccLength *= BURST_QUICK;
+      }
+    }
     // A crawler that runs on sets off its further stretches; all of it flashes once more when it is complete.
     const hold = kind === "spider" && !hit.seated && (hit.chain ?? 1) > 1 ? this.chainOn(hit, seat.high === true, hit.chain!) : hit.hold ?? 0;
     if (hold > 0) {
@@ -2582,12 +2595,20 @@ export class CloudRainRenderer {
   private chainOn(first: FlashHit, high: boolean, links: number): number {
     const ex = first.endX ?? first.x;
     const ez = first.endZ ?? first.z;
-    const tips = [{ x: ex, z: ez, heading: Math.atan2(ez - first.z, ex - first.x), at: 0 }];
+    const onward = Math.atan2(ez - first.z, ex - first.x);
+    // Every point the chain has reached. Anvils are small and ragged: where one way ends at their edge, it
+    // breaks out again from another point.
+    const reached = [
+      { x: first.x, z: first.z, heading: onward + Math.PI, at: 0 },
+      { x: ex, z: ez, heading: onward, at: 0 },
+    ];
+    const tips = [reached[1]];
     // Quicker from stretch to stretch the longer the chain, so that a very long one still runs in a few seconds.
     const step = 0.04 + 0.16 * Math.min(1, 14 / links);
     const plan: { x: number; z: number; ex: number; ez: number; at: number }[] = [];
     let total = 0;
-    for (let n = 1; n < links && tips.length; n++) {
+    for (let stuck = 0; plan.length < links - 1 && stuck < 8; ) {
+      if (!tips.length) tips.push({ ...reached[Math.floor(Math.random() * reached.length)], heading: 2 * Math.PI * Math.random() });
       const fork = Math.random() < 0.22;
       const from = fork ? Math.floor(Math.random() * tips.length) : tips.length - 1;
       const tip = tips[from];
@@ -2595,12 +2616,16 @@ export class CloudRainRenderer {
       const hop = this.crawlHop(tip.x, tip.z, heading, high);
       if (!hop) {
         tips.splice(from, 1);
+        stuck++;
         continue;
       }
+      stuck = 0;
       const at = tip.at + step * (0.7 + 0.6 * Math.random());
       plan.push({ x: tip.x, z: tip.z, ex: hop.x, ez: hop.z, at });
       if (!fork) tips.splice(from, 1);
-      tips.push({ x: hop.x, z: hop.z, heading: hop.heading, at });
+      const node = { x: hop.x, z: hop.z, heading: hop.heading, at };
+      tips.push(node);
+      reached.push(node);
       total = Math.max(total, at);
     }
     for (const link of plan) {
@@ -2646,11 +2671,11 @@ export class CloudRainRenderer {
     return this.groundY + Math.max(0, m.base[l * m.nx + i]) + 60;
   }
 
-  /** The next stretch of a chain: onward if the cloud allows, turning more the longer it finds no way. */
+  /** The next stretch of a chain: onward if the cloud allows. The longer it finds no way, the more it turns and the shorter it jumps. */
   private crawlHop(x: number, z: number, heading: number, high: boolean): { x: number; z: number; heading: number } | null {
-    for (let t = 0; t < 14; t++) {
-      const h = heading + (Math.random() - 0.5) * (0.9 + 0.4 * t);
-      const far = 3500 + 6000 * Math.random();
+    for (let t = 0; t < 24; t++) {
+      const h = heading + (Math.random() - 0.5) * (0.9 + 0.25 * t);
+      const far = (3500 + 6000 * Math.random()) * Math.max(0.2, 1 - t / 20);
       const ex = x + Math.cos(h) * far;
       const ez = z + Math.sin(h) * far;
       if (!this.crawlFits(ex, ez, high)) continue;
