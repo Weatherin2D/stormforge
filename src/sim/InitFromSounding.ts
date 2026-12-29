@@ -2,6 +2,7 @@ import { Grid3D } from "./Grid3D";
 import type { SurfaceSpec } from "./surface";
 import { SynopticSetup, applySynopticFeatures } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
+import type { LargeScaleFrame } from "./largeScale";
 import {
   SoundingLevel,
   eFromDewpointC,
@@ -161,6 +162,8 @@ export interface InitOptions {
   surface?: SurfaceSpec | null;
   /** Per-edge soundings that feed lateral inflow. Omitted copies `sounding`. */
   boundaries?: BoundarySoundingSetup;
+  /** The synoptic model is on: the air over the area at the start. */
+  largeScale?: LargeScaleFrame | null;
 }
 
 /** Near-surface warm/moist bubble geometry, in the middle of the domain unless placed. */

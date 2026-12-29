@@ -1,6 +1,7 @@
 import { getToggles } from "./AdvancedSettings";
 import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
+import { addLargeScaleContrast, largeScaleVersion } from "./largeScale";
 import { paintedSeaVersion } from "./surface";
 import {
   fillSynopticEnvironment,
@@ -28,9 +29,12 @@ export class BalancedEnvironment {
   version = 0;
   /** Everything the values were worked out from. */
   private stamp: number[] = [];
+  /** A nest lies inside the map, so the synoptic model reaches it through its parent. */
+  private nest = false;
 
   /** Bring the values up to date with the running pattern. */
-  refresh(g: Grid3D, f: SimFields, hold = heldPattern()): void {
+  refresh(g: Grid3D, f: SimFields, hold = heldPattern(), nest = false): void {
+    this.nest = nest;
     this.fill(g, f, hold ? getActiveSynoptic() : null);
   }
 
@@ -43,6 +47,7 @@ export class BalancedEnvironment {
 
   private fill(g: Grid3D, f: SimFields, setup: SynopticSetup | null): void {
     const stamp = environmentStamp(g, f, setup);
+    if (!this.nest) stamp.push(largeScaleVersion());
     if (sameNumbers(stamp, this.stamp)) return;
     const nxy = g.nx * g.ny;
     if (this.theta.length !== g.n) {
@@ -65,6 +70,7 @@ export class BalancedEnvironment {
       this.liftK.fill(0);
       this.frontDist.fill(1);
     }
+    if (!this.nest) addLargeScaleContrast(g, this.theta, this.qv);
     this.stamp = stamp;
     this.version++;
   }

@@ -44,6 +44,7 @@ import { coldMicroWgsl } from "./coldMicroWgsl";
 import { calmCells } from "./edgeCalm";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
 import { UpstreamAir } from "./upstreamAir";
+import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale, warmInsideWgsl } from "./largeScale";
 import { freshAirTable, freshAirWgsl } from "./freshAir";
 import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
@@ -582,6 +583,9 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 0, readonly: false }, { binding: 1, readonly: false },
     { binding: 2, readonly: false }, { binding: 3, readonly: false },
   ]},
+  warmInside: { wgsl: warmInsideWgsl(packedParams), entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
+  ]},
   freshAir: { wgsl: freshAirWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: false }, { binding: 4, readonly: false }, { binding: 5, readonly: true },
@@ -775,6 +779,8 @@ export class WebGPUBackend implements SimBackend {
     coldPack: GPUBuffer; coldPackNext: GPUBuffer;
     colThermo: GPUBuffer; colWind: GPUBuffer;
     edgeUV: GPUBuffer;
+    /** Heat and vapour the synoptic model adds to each level. */
+    rise: GPUBuffer;
     vortices: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; landMask: GPUBuffer;
     rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
     mapBuf: GPUBuffer; radarAux: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
@@ -970,6 +976,7 @@ export class WebGPUBackend implements SimBackend {
       colThermo: mk(g.nz * 8, "colThermo")!,
       colWind: mk(colCount * 4, "colWind")!,
       edgeUV: mk(3 * edgeCount, "edgeUV")!,
+      rise: mk(4 * g.nz, "rise")!,
       vortices: mk(driveLength(g.nz), "vortices")!,
       freshAir: mk(8 * g.nz, "freshAir")!,
       edgeFlux: mk(4 * (g.nx + g.ny), "edgeFlux")!,
@@ -1068,6 +1075,7 @@ export class WebGPUBackend implements SimBackend {
 
   /** Air that will blow in through each edge. */
   private upstream: UpstreamAir | null = null;
+  private readonly largeScale = new LargeScaleFollower();
   private thermalTick = 0;
   private edgeLand: Float32Array = new Float32Array(0);
 
@@ -1302,6 +1310,7 @@ export class WebGPUBackend implements SimBackend {
     const sfc = interpolateProfile(sounding, 0);
     setPatternScale(grid.nx * grid.dx, grid.ny * grid.dy, sfc.T, sfc.p);
     initFromSounding(grid, sounding, this.fields, opts);
+    this.meetLargeScale(opts);
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
       grid.nz,
@@ -1369,6 +1378,7 @@ export class WebGPUBackend implements SimBackend {
     const sfc = interpolateProfile(sounding, 0);
     setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p);
     initFromSounding(this.grid, sounding, this.fields, opts);
+    this.meetLargeScale(opts);
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
       this.grid.nz,
@@ -2006,7 +2016,43 @@ export class WebGPUBackend implements SimBackend {
       advanceSynoptic(advanced, g.xExtent, g.yExtent);
       if (patternStep() !== at) this.uploadEdgeWinds(b);
     }
+    this.followLargeScale();
     if (this.fullReadback) await this.readbackFields();
+  }
+
+  /** Let the synoptic model move the surrounding air on (as FluidSolver does). */
+  private followLargeScale(): void {
+    updateLargeScale(this.time);
+    const f = this.fields;
+    const g = this.grid;
+    const b = this.b;
+    if (!this.largeScale.follow(g, f) || !b) return;
+    this.writeBuffer(b.theta0, f.theta0);
+    this.writeBuffer(b.qv0, f.qv0);
+    this.writeBuffer(b.u0, f.u0);
+    this.writeBuffer(b.v0, f.v0);
+    this.writeBuffer(b.uBal, f.uBal!);
+    this.writeBuffer(b.vBal, f.vBal!);
+    this.uploadColThermo(f, g, b);
+    this.uploadEdgeWinds(b);
+    this.writeBuffer(b.rise, this.largeScale.inside);
+    const d = this.dev();
+    this.setUniforms(g, 1);
+    const enc = d.device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(this.pipe.get("warmInside")!);
+    pass.setBindGroup(0, this.unifBG!);
+    pass.setBindGroup(1, this.cachedBG("warmInside", "warmInside", [b.theta, b.qv, b.rise]));
+    pass.dispatchWorkgroups(Math.ceil(g.nx / TILE_X), Math.ceil(g.ny / TILE_Y), g.nz);
+    pass.end();
+    d.queue.submit([enc.finish()]);
+  }
+
+  /** Start with the synoptic model, or without it. */
+  private meetLargeScale(opts: InitOptions): void {
+    if (opts.largeScale && !this.grid.wrap) startLargeScale(opts.largeScale, true);
+    else clearLargeScale();
+    this.largeScale.begin(this.grid, this.fields);
   }
 
   private async reduceWinds(): Promise<void> {

@@ -29,6 +29,7 @@
     "smoke-bubble": "tsx scripts/smoke-bubble.ts",
     "smoke-density-current": "tsx scripts/smoke-density-current.ts",
     "smoke-synoptic-low": "tsx scripts/smoke-synoptic-low.ts",
+    "smoke-synoptic-model": "tsx scripts/smoke-synoptic-model.ts",
     "smoke-wind-direction": "tsx scripts/smoke-wind-direction.ts",
     "smoke-lightning": "tsx scripts/smoke-lightning.ts",
     "smoke-day-length": "tsx scripts/smoke-day-length.ts",
@@ -63,6 +64,7 @@
     "smoke-sea-breeze": "tsx scripts/smoke-sea-breeze.ts",
     "smoke-highs-lows": "tsx scripts/smoke-highs-lows.ts",
     "smoke-webgpu-surface": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-surface",
+    "smoke-webgpu-synoptic": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-synoptic",
     "smoke-webgpu-air": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-air",
     "preview": "vite preview",
     "smoke-dynamics-diagnostics": "tsx scripts/smoke-dynamics-diagnostics.ts"

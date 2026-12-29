@@ -1,0 +1,439 @@
+/** The synoptic model on screen: its switch, the weather map, and the place of the storm simulation. */
+import { clampLat, worldObstacle, wrapLon } from "./area";
+import { MONTHS } from "./earth";
+import { newSeed, type SavedWorld, type SynopticModel } from "./SynopticModel";
+import { legendCss, toPixel, toPlace, valueAt, WORLD_LAYERS, WorldPainter, type WorldLayer, type WorldView } from "./worldMap";
+
+export interface Place {
+  lon: number;
+  lat: number;
+}
+
+export interface SynopticPanelOptions {
+  model: SynopticModel;
+  /** Inside the running simulation: the weather follows the storm clock and the place is fixed. */
+  live: boolean;
+  onToggle?: (on: boolean) => void;
+  onPlace?: (place: Place) => void;
+  /** The air at the place is another than before, and can be asked for. */
+  onAir?: () => void;
+}
+
+/** Where a first run lies in each hemisphere: the storm belts of North America and Australia. */
+const FIRST_PLACE = { north: { lon: -97, lat: 36 }, south: { lon: 150, lat: -34 } };
+
+export class SynopticPanel {
+  readonly root: HTMLElement;
+  on = false;
+  place: Place = { ...FIRST_PLACE.south };
+  /** Size of the storm simulation, km. */
+  private size = { x: 64, y: 64 };
+  private seed = newSeed();
+  private hours = 0;
+  private month = 11;
+  private wrapped = false;
+  private readonly model: SynopticModel;
+  private readonly live: boolean;
+  private layer: WorldLayer = "rain";
+  private arrows = false;
+  private readonly painter = new WorldPainter();
+  private view: WorldView = { lon: 150, lat: -42, zoom: 0 };
+  private readonly canvas: HTMLCanvasElement;
+  private shown = false;
+  private drawAsked = false;
+  private startTimer = 0;
+  private airAt = "";
+  private locked = false;
+  private readonly unlisten: () => void;
+  private readonly ro: ResizeObserver;
+
+  constructor(private readonly opts: SynopticPanelOptions) {
+    this.model = opts.model;
+    this.live = opts.live;
+    this.root = document.createElement("div");
+    this.root.className = "world";
+    this.root.innerHTML = `
+      <div class="world__head">
+        <label class="switch">
+          <input type="checkbox" role="switch" data-w="on" />
+          <span class="switch__track" aria-hidden="true"></span>
+          <span>Synoptic model</span>
+        </label>
+        <span class="world__state" data-w="state" aria-live="polite"></span>
+      </div>
+      <p class="hint" data-w="about"></p>
+      <div data-w="body" hidden>
+        <div class="world__bar">
+          <div class="seg" role="group" aria-label="Map layer">
+            ${WORLD_LAYERS.map((l) => `<button type="button" data-layer="${l.id}" title="${l.title}">${l.label}</button>`).join("")}
+          </div>
+          <button type="button" data-w="arrows" aria-pressed="false" title="Wind near the ground, or high up on the Upper air layer">Wind</button>
+        </div>
+        <div class="world__map">
+          <canvas data-w="map" tabindex="0" aria-label="Weather map of the world. Drag to move, scroll to zoom${opts.live ? "" : ", click to choose the place of the simulation"}."></canvas>
+          <div class="world__wait" data-w="wait" hidden>
+            <span data-w="wait-text">Growing highs and lows</span>
+            <div class="world__track"><div data-w="wait-bar"></div></div>
+          </div>
+          <div class="world__legend">
+            <div data-w="legend"></div>
+            <div class="world__ticks" data-w="ticks"></div>
+          </div>
+        </div>
+        <div class="world__bar">
+          ${opts.live ? "" : `
+          <button type="button" data-w="play" title="Let the weather run until it looks right">Run the weather</button>
+          <button type="button" data-w="new" title="Start again with other highs and lows">New weather</button>
+          <button type="button" data-w="find" title="Move your area to where storms are most likely right now">Find storm weather</button>
+          <div class="seg" role="group" aria-label="Hemisphere">
+            <button type="button" data-half="north">North</button>
+            <button type="button" data-half="south">South</button>
+          </div>`}
+          <button type="button" data-w="centre" title="Show your area in the middle of the map">Show my area</button>
+        </div>
+        <dl class="world__here" data-w="here"></dl>
+      </div>`;
+    this.canvas = this.get("map") as HTMLCanvasElement;
+    (this.get("on") as HTMLInputElement).addEventListener("change", (e) => {
+      const on = (e.target as HTMLInputElement).checked;
+      // In a running simulation the app switches, since the air has to follow.
+      if (!this.live) this.setOn(on);
+      this.opts.onToggle?.(on);
+    });
+    this.root.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest("button") as HTMLButtonElement | null;
+      if (!btn) return;
+      if (btn.dataset.layer) this.layer = btn.dataset.layer as WorldLayer;
+      else if (btn.dataset.half) this.setHalf(btn.dataset.half === "south");
+      else if (btn.dataset.w === "arrows") this.arrows = !this.arrows;
+      else if (btn.dataset.w === "play") this.model.play(!this.model.playing);
+      else if (btn.dataset.w === "new") this.renew();
+      else if (btn.dataset.w === "find") this.findStorms();
+      else if (btn.dataset.w === "centre") this.centre();
+      this.refresh();
+    });
+    this.bindMap();
+    this.unlisten = this.model.listen(() => this.refresh());
+    this.ro = new ResizeObserver(() => this.ask());
+    this.ro.observe(this.canvas);
+    this.refresh();
+  }
+
+  dispose(): void {
+    this.show(false);
+    this.unlisten();
+    this.ro.disconnect();
+    this.root.remove();
+  }
+
+  private get(name: string): HTMLElement {
+    return this.root.querySelector(`[data-w="${name}"]`) as HTMLElement;
+  }
+
+  /** On screen or not. Maps are only made for someone who looks. */
+  show(on: boolean): void {
+    this.shown = on;
+    if (on && this.on && !this.live && !this.startTimer) this.start();
+    this.model.watch(this, on && this.on);
+    if (on) this.ask();
+  }
+
+  setOn(on: boolean): void {
+    this.on = on;
+    (this.get("on") as HTMLInputElement).checked = on;
+    if (on) this.start();
+    else if (!this.live) this.model.play(false);
+    this.airAt = "";
+    this.model.watch(this, this.shown && on);
+    this.refresh();
+  }
+
+  /** Season, size and edges of the simulation as they are set now. */
+  setRun(run: { month: number; xKm: number; yKm: number; wrapped: boolean }): void {
+    this.size = { x: run.xKm, y: run.yKm };
+    this.wrapped = run.wrapped;
+    if (run.month !== this.month) {
+      this.month = run.month;
+      this.hours = 0;
+      // A slider passes many months on its way.
+      window.clearTimeout(this.startTimer);
+      if (this.on) this.startTimer = window.setTimeout(() => this.flush(), 400);
+    }
+    this.refresh();
+  }
+
+  /** Start the weather that was asked for, if that is still to be done. */
+  flush(): void {
+    if (!this.startTimer) return;
+    window.clearTimeout(this.startTimer);
+    this.startTimer = 0;
+    if (this.on) this.start();
+  }
+
+  /** Recorded runs cannot be switched. */
+  setLocked(on: boolean): void {
+    this.locked = on;
+    this.refresh();
+  }
+
+  /** The latitude was changed elsewhere. */
+  setLatitude(lat: number): void {
+    if (Math.abs(lat - this.place.lat) < 0.75) return;
+    const south = lat < 0;
+    if (south !== this.place.lat < 0) this.setHalf(south, false);
+    this.place.lat = clampLat(lat, south);
+    this.refresh();
+  }
+
+  /** What a save needs to bring this weather back. */
+  save(): SavedWorld {
+    const hours = this.mine() && this.model.ready ? this.model.hours : this.hours;
+    // Rounded down, so that the same step reaches it again.
+    return { on: this.on, seed: this.seed, hours: Math.floor(hours * 1e4) / 1e4, ...this.place };
+  }
+
+  /** Show a saved world, or one that a run has started already. */
+  restore(w: SavedWorld, month: number): void {
+    this.seed = w.seed;
+    this.hours = w.hours;
+    this.month = month;
+    this.place = { lon: w.lon, lat: w.lat };
+    this.centre();
+    if (w.on && !this.live) this.model.begin({ seed: w.seed, south: w.lat < 0, month, hours: w.hours });
+    this.setOn(w.on);
+  }
+
+  /** The area travels with its storm. */
+  moveTo(lon: number, lat: number): void {
+    if (Math.abs(lon - this.place.lon) + Math.abs(lat - this.place.lat) < 0.01) return;
+    this.place = { lon, lat };
+    this.refresh();
+  }
+
+  /** Why the model cannot drive this run, or nothing. */
+  obstacle(): string {
+    return worldObstacle(this.wrapped, this.size.x, this.size.y);
+  }
+
+  /** On, and the run can use it. */
+  get drives(): boolean {
+    return this.on && !this.obstacle() && !this.model.failed;
+  }
+
+  private mine(): boolean {
+    return this.model.has({ seed: this.seed, south: this.place.lat < 0, month: this.month });
+  }
+
+  private start(): void {
+    if (!this.mine()) this.model.begin({ seed: this.seed, south: this.place.lat < 0, month: this.month, hours: this.hours });
+  }
+
+  private renew(): void {
+    this.seed = newSeed();
+    this.hours = 0;
+    this.start();
+  }
+
+  private setHalf(south: boolean, tell = true): void {
+    if (south === this.place.lat < 0) return;
+    this.place = { ...(south ? FIRST_PLACE.south : FIRST_PLACE.north) };
+    this.hours = 0;
+    this.centre();
+    if (this.on) this.start();
+    if (tell) this.opts.onPlace?.(this.place);
+  }
+
+  /** The place with the most energy and shear for storms, on land. */
+  private findStorms(): void {
+    const s = this.model.map;
+    if (!s) return;
+    let best = 0;
+    for (let lat = 21; lat < 58; lat += 1) {
+      const y = this.place.lat < 0 ? -lat : lat;
+      for (let lon = -180; lon < 180; lon += 1.5) {
+        const cape = valueAt(s, s.maps.cape, lon, y);
+        if (cape < 200 || !this.painter.isLand(lon, y)) continue;
+        const shear = Math.hypot(
+          valueAt(s, s.maps.u250, lon, y) - valueAt(s, s.maps.u10, lon, y),
+          valueAt(s, s.maps.v250, lon, y) - valueAt(s, s.maps.v10, lon, y),
+        );
+        const score = Math.sqrt(cape) * Math.min(35, shear);
+        if (score > best) {
+          best = score;
+          this.place = { lon, lat: clampLat(y, y < 0) };
+        }
+      }
+    }
+    if (!best) return;
+    this.layer = "storm";
+    this.centre();
+    this.opts.onPlace?.(this.place);
+  }
+
+  private centre(): void {
+    this.view.lon = this.place.lon;
+    this.view.lat = this.place.lat;
+    this.ask();
+  }
+
+  private bindMap(): void {
+    const { canvas } = this;
+    let held: { x: number; y: number; lon: number; lat: number; moved: boolean } | null = null;
+    canvas.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      held = { x: e.clientX, y: e.clientY, lon: this.view.lon, lat: this.view.lat, moved: false };
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!held) return;
+      const dx = e.clientX - held.x;
+      const dy = e.clientY - held.y;
+      if (!held.moved && Math.hypot(dx, dy) < 5) return;
+      held.moved = true;
+      this.view.lon = wrapLon(held.lon - dx / (this.view.zoom * Math.SQRT1_2));
+      this.view.lat = held.lat + dy / this.view.zoom;
+      this.ask();
+    });
+    canvas.addEventListener("pointercancel", () => (held = null));
+    canvas.addEventListener("pointerup", (e) => {
+      const click = held && !held.moved;
+      held = null;
+      if (!click || this.live) return;
+      const box = canvas.getBoundingClientRect();
+      const at = toPlace(this.view, box.width, box.height, e.clientX - box.left, e.clientY - box.top);
+      this.choose(at.lon, at.lat);
+    });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const box = canvas.getBoundingClientRect();
+      const x = e.clientX - box.left;
+      const y = e.clientY - box.top;
+      const under = toPlace(this.view, box.width, box.height, x, y);
+      this.view.zoom *= Math.exp(-e.deltaY * 0.0015);
+      this.fit();
+      const now = toPixel(this.view, box.width, box.height, under.lon, under.lat);
+      this.view.lon = wrapLon(this.view.lon + (now.x - x) / (this.view.zoom * Math.SQRT1_2));
+      this.view.lat -= (now.y - y) / this.view.zoom;
+      this.ask();
+    }, { passive: false });
+    canvas.addEventListener("keydown", (e) => {
+      const step = e.shiftKey ? 5 : 1;
+      const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[e.key];
+      if (!move || this.live) return;
+      e.preventDefault();
+      this.choose(this.place.lon + move[0], this.place.lat + move[1]);
+    });
+  }
+
+  private choose(lon: number, lat: number): void {
+    this.place = { lon: wrapLon(lon), lat: clampLat(lat, this.place.lat < 0) };
+    this.opts.onPlace?.(this.place);
+    this.refresh();
+  }
+
+  /** Keep the zoom in bounds and the map over the hemisphere it shows. */
+  private fit(): void {
+    const h = this.canvas.clientHeight || 1;
+    const all = h / 62;
+    if (!this.view.zoom) this.view.zoom = all * 1.15;
+    this.view.zoom = Math.min(all * 8, Math.max(all, this.view.zoom));
+    const half = h / 2 / this.view.zoom;
+    const mid = this.place.lat < 0 ? -42 : 42;
+    const room = Math.max(0, 31 - half);
+    this.view.lat = Math.min(mid + room, Math.max(mid - room, this.view.lat));
+  }
+
+  private ask(): void {
+    if (this.drawAsked || !this.shown || !this.on) return;
+    this.drawAsked = true;
+    requestAnimationFrame(() => {
+      this.drawAsked = false;
+      this.fit();
+      const info = WORLD_LAYERS.find((l) => l.id === this.layer)!;
+      this.painter.draw(this.canvas, this.view, this.model.map, info, this.arrows, {
+        ...this.place, xKm: this.size.x, yKm: this.size.y,
+      });
+    });
+  }
+
+  private refresh(): void {
+    const { model } = this;
+    const why = this.obstacle();
+    this.get("body").hidden = !this.on;
+    (this.get("on") as HTMLInputElement).disabled = this.locked || (this.live && !!why);
+    this.get("about").textContent = why
+      ? why
+      : this.on
+        ? this.live
+          ? "Air from this weather blows in through the edges. Drawn fronts, highs and lows are left out while it is on."
+          : "Click the map to place your area. The run starts with the air there, and the weather keeps moving around it. Drawn fronts, highs and lows are left out."
+        : "Surrounds your area with a whole hemisphere of moving weather: highs, lows, fronts and a jet stream that form on their own and change the air blowing in.";
+    this.get("state").textContent = !this.on
+      ? ""
+      : model.failed
+        ? "Stopped. Switch it off and on to start again."
+        : model.ready
+          ? this.clock(model.hours)
+          : `Growing highs and lows, ${Math.floor(model.progress * 100)}%`;
+    const wait = this.get("wait");
+    wait.hidden = model.ready || model.failed;
+    (this.get("wait-bar") as HTMLElement).style.width = `${(model.progress * 100).toFixed(1)}%`;
+    for (const btn of this.root.querySelectorAll<HTMLButtonElement>("button[data-layer]")) this.press(btn, btn.dataset.layer === this.layer);
+    for (const btn of this.root.querySelectorAll<HTMLButtonElement>("button[data-half]")) this.press(btn, (btn.dataset.half === "south") === this.place.lat < 0);
+    this.press(this.get("arrows") as HTMLButtonElement, this.arrows);
+    if (!this.live) {
+      const play = this.get("play") as HTMLButtonElement;
+      play.textContent = model.playing ? "Stop the weather" : "Run the weather";
+      this.press(play, model.playing);
+      play.disabled = (this.get("find") as HTMLButtonElement).disabled = !model.ready;
+    }
+    const info = WORLD_LAYERS.find((l) => l.id === this.layer)!;
+    this.get("legend").style.background = legendCss(info);
+    const lo = info.stops[0][0];
+    const hi = info.stops[info.stops.length - 1][0];
+    this.get("ticks").innerHTML =
+      info.ticks.map((t) => `<span style="left:${(((t - lo) / (hi - lo)) * 100).toFixed(1)}%">${t < 1 && t > 0 ? "0" : t}</span>`).join("") +
+      `<em>${info.unit}</em>`;
+    this.describe();
+    this.ask();
+    if (!this.on || !model.ready || model.playing || !this.mine()) return;
+    const airAt = `${this.seed} ${this.month} ${model.hours} ${this.place.lon} ${this.place.lat}`;
+    if (airAt === this.airAt) return;
+    this.airAt = airAt;
+    this.opts.onAir?.();
+  }
+
+  private press(btn: HTMLButtonElement, on: boolean): void {
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+
+  private clock(hours: number): string {
+    const day = Math.floor(hours / 24) + 1;
+    return `${MONTHS[this.month - 1]}, day ${day}, ${String(Math.floor(hours % 24)).padStart(2, "0")}:00`;
+  }
+
+  /** The weather over the area, in numbers. */
+  private describe(): void {
+    const s = this.model.map;
+    const { lon, lat } = this.place;
+    const rows: [string, string][] = [["Your area", `${Math.abs(lat).toFixed(1)}° ${lat < 0 ? "S" : "N"}, ${Math.abs(lon).toFixed(1)}° ${lon < 0 ? "W" : "E"}`]];
+    if (s) {
+      const at = (f: Float32Array) => valueAt(s, f, lon, lat);
+      const wind = (a: Float32Array, b: Float32Array) => {
+        const u = at(a);
+        const v = at(b);
+        const from = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(((Math.atan2(-u, -v) * 180) / Math.PI + 360) / 45) % 8];
+        return `${from} ${Math.hypot(u, v).toFixed(0)} m/s`;
+      };
+      rows.push(
+        ["Pressure", `${at(s.maps.mslp).toFixed(0)} hPa`],
+        ["Temperature", `${at(s.maps.t2).toFixed(0)} °C`],
+        ["Wind", wind(s.maps.u10, s.maps.v10)],
+        ["Wind at 10 km", wind(s.maps.u250, s.maps.v250)],
+        ["Storm energy", `${Math.round(at(s.maps.cape) / 10) * 10} J/kg`],
+      );
+    }
+    this.get("here").innerHTML = rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
+  }
+}
