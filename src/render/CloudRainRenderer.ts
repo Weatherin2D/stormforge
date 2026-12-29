@@ -12,9 +12,11 @@ import {
   type ThunderType,
   type V3,
 } from "../audio/StormAudio";
-import { NearFieldFX } from "./fx/NearFieldFX";
+import { NearFieldFX, surplus } from "./fx/NearFieldFX";
 import { plantMask } from "./fx/plantMask";
 import { RainVeil, murk } from "./fx/RainVeil";
+import { SceneTones } from "./fx/tones";
+import type { PrecipLoad } from "../sim/precipLoad";
 import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
 import { MILD, type LandClimate } from "./land/LandMap";
 import { Plants, TREE_REACH } from "./land/Plants";
@@ -343,10 +345,12 @@ export class CloudRainRenderer {
   private readonly lw = new LocalWeather();
   /** Lets the rain, hail and snow pass behind trees and grass. */
   private readonly mask = plantMask();
-  private readonly fx = new NearFieldFX(this.mask);
-  private readonly veil = new RainVeil(this.mask);
+  /** The colours of the picture, which the rain, hail and snow in front of it take on. */
+  private readonly tones = new SceneTones();
+  private readonly fx = new NearFieldFX(this.mask, this.tones.uniforms);
+  private readonly veil = new RainVeil(this.mask, this.tones.uniforms);
   /** How much rain, hail and snow hide per metre: here, its change per metre east / south, the most nearby. */
-  private readonly murkNow = { ext: 0, gx: 0, gz: 0, max: 0, shade: 1 };
+  private readonly murkNow = { ext: 0, gx: 0, gz: 0, max: 0, shade: 1, sun: 0 };
   private readonly tornadoes = new TornadoView();
   private readonly audio = new StormAudio({ medium: (a, b) => this.lw.medium(a, b) });
   private fxOn = true;
@@ -810,6 +814,11 @@ export class CloudRainRenderer {
   /** Largest hailstone per column, from the simulation. */
   updateHailSize(map: { nx: number; ny: number; mm: Float32Array } | null): void {
     this.lw.setHail(map);
+  }
+
+  /** How hard it rains, hails and snows in every column, with no ceiling. Null: only what the volume says. */
+  updatePrecipLoad(load: PrecipLoad | null): void {
+    this.lw.setLoad(load);
   }
 
   setEnvironmentWind(_east: number, _north: number): void {}
@@ -1974,6 +1983,9 @@ export class CloudRainRenderer {
     sm.vis += (raw.vis - sm.vis) * k;
     sm.hs += (raw.hs - sm.hs) * k;
     sm.snow += (raw.snow - sm.snow) * k;
+    sm.rainAll += (raw.rainAll - sm.rainAll) * k;
+    sm.hailAll += (raw.hailAll - sm.hailAll) * k;
+    sm.snowAll += (raw.snowAll - sm.snowAll) * k;
     sm.prox += (raw.prox - sm.prox) * k;
     sm.hail = raw.hail > 0 ? raw.hail : sm.hs > 0.02 ? sm.hail : 0;
     this.wx = sm;
@@ -2079,6 +2091,14 @@ export class CloudRainRenderer {
     m.gz += ((s - n) / (2 * MURK_M) - m.gz) * k;
     m.max += (Math.max(c, e, w, s, n) - m.max) * k;
     m.shade += (0.7 + 0.3 * Math.exp(-up[0] * 0.12) - m.shade) * k;
+    // Sunlight that finds its way to the viewer, under or past the cloud.
+    const dir = this.sunDir;
+    let sun = 0;
+    if (dir.y > -0.06) {
+      const path = this.lw.medium([x / 1000, high, z / 1000], [x / 1000 + dir.x * 40, high + Math.max(0.02, dir.y) * 40, z / 1000 + dir.z * 40]);
+      sun = Math.exp(-0.9 * path[0] - 0.12 * path[1]) * smooth(-0.05, 0.06, dir.y);
+    }
+    m.sun += (sun - m.sun) * k;
   }
 
   /** Which ear something to the east / south is heard in: -1 left .. 1 right. */
@@ -2107,7 +2127,8 @@ export class CloudRainRenderer {
     const wind = this.precipWind();
     // Sun and flash light on the particles.
     const sy = this.sunDir.y;
-    const amb = (0.05 + 0.75 * smooth(-0.14, 0.32, sy)) * 0.62;
+    // By night the eye has got used to the dark, and rain still shows a little against the black.
+    const amb = (0.17 + 0.63 * smooth(-0.14, 0.32, sy)) * 0.62;
     // A close strike lights up the drops and the whole white-out; a far one only glimmers through.
     let flash = 0;
     if (this.lightningOn) {
@@ -2142,11 +2163,28 @@ export class CloudRainRenderer {
     // Under treetops there is less rain in the air.
     const wood = this.land && this.plants?.visible ? this.land : null;
     const shelter = wood ? wood.woodAt(cam.x, cam.z) * (1 - smooth(9, 18, agl)) : 0;
-    const thick = Math.min(1.6, P.density) * (1 - 0.45 * shelter);
-    const windX = Math.max(-34, Math.min(34, wind.x));
-    const windZ = Math.max(-34, Math.min(34, wind.z));
-    // Light bounces about between the drops, so thick rain glows paler than the ground under it.
-    const veilLum = M.shade * (1.3 + 0.55 * smooth(0.004, 0.03, M.ext));
+    const thick = P.density * (1 - 0.45 * shelter);
+    const windX = Math.max(-120, Math.min(120, wind.x));
+    const windZ = Math.max(-120, Math.min(120, wind.z));
+    const tanY = Math.tan((this.camera.fov * Math.PI) / 360);
+    const aspect = this.outVec.x / Math.max(1, this.outVec.y);
+    const hard = Math.max(surplus.rain(this.wx.rainAll), surplus.hail(this.wx.hailAll) * this.wx.hs);
+    // Light bounces about between the drops, so thick rain glows paler than the ground under it. The most
+    // violent rain shuts out the daylight again; snow stays bright.
+    const flaky = this.wx.snow / Math.max(0.02, this.wx.snow + this.wx.vis);
+    const veilLum = M.shade * (1.2 + 0.3 * flaky + 0.4 * smooth(0.004, 0.03, M.ext) - (0.4 - 0.6 * flaky) * smooth(0.03, 0.25, M.ext));
+    if (on && (this.fxShown || M.max > 1e-5)) {
+      this.tones.read(this.renderer, this.bloom.picture, this.camRight, this.camUp, this.camFwd, tanY * aspect, tanY);
+      const t = this.tones.uniforms;
+      t.uLum.value.set(lum[0], lum[1], lum[2]);
+      t.uVeil.value.set(amb * veilLum + near * 0.84, amb * 1.03 * veilLum + near * 0.92, amb * 1.1 * veilLum + near * 1.12);
+      t.uMurk.value = (1 - Math.exp(-45 * M.ext * thick)) * Math.min(1, P.opacity);
+      t.uIce.value = P.hail ? this.wx.hs * this.wx.prox * smooth(0.1, 1.2, this.wx.hailAll) : 0;
+      t.uSunD.value.copy(this.sunDir);
+      // Low sun is orange, high sun nearly white.
+      const low = 1 - smooth(0.02, 0.42, sy);
+      t.uSunL.value.set(1, 0.95 - 0.42 * low, 0.88 - 0.68 * low).multiplyScalar(0.62 * M.sun);
+    }
     this.veil.render(this.renderer, this.presentCam, {
       dt: fdt,
       moveX: mx,
@@ -2163,10 +2201,9 @@ export class CloudRainRenderer {
       gradX: M.gx * thick,
       gradZ: M.gz * thick,
       extMax: M.max * thick,
-      snow: this.wx.snow / Math.max(0.02, this.wx.snow + this.wx.vis),
-      mist: 0.5 * (1 - 0.9 * shelter) * smooth(0.0012, 0.012, M.ext) * (0.35 + 0.65 * smooth(6, 24, Math.hypot(windX, windZ))),
+      snow: flaky,
+      mist: 0.42 * (1 + 0.35 * Math.log2(hard)) * (1 - 0.9 * shelter) * smooth(0.0012, 0.012, M.ext) * (0.35 + 0.65 * smooth(6, 24, Math.hypot(windX, windZ))),
       opacity: on ? P.opacity : 0,
-      lum: [amb * veilLum + near * 0.9, amb * 1.03 * veilLum + near * 0.93, amb * 1.1 * veilLum + near],
     });
     this.fx.render(this.renderer, this.presentCam, {
       dt: fdt,
@@ -2192,7 +2229,6 @@ export class CloudRainRenderer {
       streak: this.precip.streak,
       opacity: opacity * this.precip.opacity,
       woodAt: wood ? (dx, dz) => wood.woodAt(cam.x + dx, cam.z + dz) : null,
-      lum,
       onHail: doHail,
     });
   }
@@ -3099,6 +3135,7 @@ export class CloudRainRenderer {
   dispose(): void {
     this.disposed = true;
     this.fx.dispose();
+    this.tones.dispose();
     this.veil.dispose();
     this.audio.dispose();
     this.ro?.disconnect();

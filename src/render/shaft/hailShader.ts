@@ -69,8 +69,8 @@ vec4 hailOnGround(vec2 q, vec2 far, vec3 rd, float px, float foot, float size, f
         // Small stones are milky; big ones are knobbly, with clear ice round a white core.
         float large = smoothstep(0.02, 0.06, D);
         float knob = large * a > 0.0 ? nz(n * 3.2 + h * 40.0) - 0.5 : 0.0;
-        vec3 ice = mix(vec3(0.68, 0.72, 0.76), mix(vec3(0.36, 0.45, 0.52), vec3(0.74, 0.77, 0.80), smoothstep(0.35, 0.85, face + 0.5 * knob)), large);
-        ice *= (0.36 + 0.80 * max(dot(n, light), 0.0)) * (1.0 + 0.5 * knob);
+        vec3 ice = mix(vec3(0.84, 0.86, 0.87), mix(vec3(0.46, 0.54, 0.59), vec3(0.86, 0.88, 0.89), smoothstep(0.3, 0.8, face + 0.5 * knob)), large);
+        ice *= (0.46 + 0.70 * max(dot(n, light), 0.0)) * (1.0 + 0.5 * knob);
         // A nearer stone covers what is there; one behind only fills what is left.
         float front = step(t, nearest);
         float all = a + solid * (1.0 - a);
@@ -87,7 +87,7 @@ vec4 hailOnGround(vec2 q, vec2 far, vec3 rd, float px, float foot, float size, f
   blur = clamp(blur * patchy, 0.0, 0.92);
   float bare = (1.0 - solid) * (1.0 - shade);
   float a = 1.0 - bare * (1.0 - blur);
-  vec3 rgb = stone * solid + vec3(0.54, 0.58, 0.63) * bare * blur;
+  vec3 rgb = stone * solid + vec3(0.62, 0.65, 0.68) * bare * blur;
   return vec4(rgb / max(a, 1e-4), a);
 }
 `;

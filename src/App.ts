@@ -2523,6 +2523,7 @@ export class App {
       this.renderer.setDropletsVisible(this.showDroplets);
       this.renderer.setRadarVisible(this.showRadar3d);
       if (this.showClouds) {
+        this.renderer.updatePrecipLoad(frame.load ?? null);
         this.renderer.updateVolume(
           (out) => {
             if (out.length === frame.volume.length) {
@@ -2877,6 +2878,7 @@ export class App {
       });
     }
     if (st.hail) this.renderer.updateHailSize(st.hail);
+    if (st.load) this.renderer.updatePrecipLoad(st.load);
     this.showTornadoReport(st.tornadoes, st);
     this.syncSunUi(true);
     this.updateStatsLine(false);

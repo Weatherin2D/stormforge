@@ -2,6 +2,8 @@ import type { SimBackend } from "./SimBackend";
 import { FrameStore } from "./FrameStore";
 import { stableOuterDt } from "./FluidSolver";
 import { volumeDisplaySize } from "./Grid3D";
+import type { SimFields } from "./InitFromSounding";
+import { precipLoad } from "./precipLoad";
 
 /** Used only when a grid is not available yet. Runs use stableOuterDt. */
 export const BATCH_FIXED_DT = 1;
@@ -65,6 +67,8 @@ export async function runBatch(
     syncDisplay?: () => Promise<void>;
     syncFields?: () => Promise<void>;
     packGpuMap?: (id: "refl", out: Uint8Array) => Promise<boolean>;
+    displayFields?: SimFields;
+    displayOpenK?: Uint16Array | null;
   };
 
   const capture = async (): Promise<void> => {
@@ -83,6 +87,7 @@ export async function runBatch(
       solarHour: solver.radiation.solarHour,
       volume,
       radar,
+      load: precipLoad(shown, gpu.displayFields ?? solver.fields, gpu.displayOpenK),
     });
   };
 

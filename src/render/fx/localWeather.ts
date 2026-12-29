@@ -8,7 +8,9 @@
  *   ((south * nUp + up) * nx + east) * 4
  * R = cloud liquid, G = cold / ice cloud, B = rain ((qr/1.5 g/kg)^0.65),
  * A = hail core ((qh/0.8 g/kg)^0.65).
+ * A byte is full at those amounts. Where it is, the simulation's own water (PrecipLoad) says how much more there is.
  */
+import { HAIL_FULL, lowLevels, lowWeight, PACK_POW, RAIN_FULL, type PrecipLoad } from "../../sim/precipLoad";
 import { hailZ, rainZ, zToDbz } from "../../sim/reflectivity";
 
 const clamp = (x: number, a: number, b: number): number => Math.min(b, Math.max(a, x));
@@ -37,18 +39,19 @@ export interface LocalWx {
   prox: number;
   /** Falling snow (or ice crystals aloft), 0..1. */
   snow: number;
+  /** Rain, hail and snow with no ceiling, on the scale of the channels: 1 = a full one, more in a violent storm. */
+  rainAll: number;
+  hailAll: number;
+  snowAll: number;
 }
 
-export const DRY: LocalWx = { rr: 0, dbz: 0, rate: 0, vis: 0, hs: 0, hail: 0, prox: 0, snow: 0 };
+export const DRY: LocalWx = {
+  rr: 0, dbz: 0, rate: 0, vis: 0, hs: 0, hail: 0, prox: 0, snow: 0, rainAll: 0, hailAll: 0, snowAll: 0,
+};
 
 /** Air density near the ground, kg/m^3. */
 const RHO0 = 1.15;
-/** Packed rain channel saturates here, kg/kg. */
-const RAIN_UNIT = 0.0015;
-const HAIL_UNIT = 0.0008;
 const FIELD_GAIN = 2.4;
-/** The lowest this many metres of the volume count as the air at the viewer's feet. */
-const LOW_M = 1050;
 
 export class LocalWeather {
   private data: Uint8Array | null = null;
@@ -63,6 +66,8 @@ export class LocalWeather {
   rain = 1;
   /** Largest stone the storm drops on each column, mm (south row first). */
   private hailMap: { nx: number; ny: number; mm: Float32Array } | null = null;
+  /** How hard it rains, hails and snows in every column, where a byte of the volume cannot say (south row first). */
+  private load: PrecipLoad | null = null;
 
   /** Height of the ground over the bottom of the model at x, z, m. */
   landHeight: (x: number, z: number) => number = () => 0;
@@ -78,6 +83,34 @@ export class LocalWeather {
 
   setHail(map: { nx: number; ny: number; mm: Float32Array } | null): void {
     this.hailMap = map && map.mm.length >= map.nx * map.ny ? map : null;
+  }
+
+  setLoad(load: PrecipLoad | null): void {
+    this.load = load;
+  }
+
+  /**
+   * How much really falls at x, z, given what a channel of the volume reads there (c: 0 rain, 1 hail, 2 snow).
+   * The two agree until the channel is nearly full; from there on the column's own amount takes over.
+   */
+  private beyond(x: number, z: number, agl: number, c: number, read: number): number {
+    const m = this.load;
+    const k = m ? ss(0.8, 1, read) : 0;
+    if (!m || k <= 0) return read;
+    const up = agl < 12 ? 0 : ss(30, 150, agl);
+    const fi = clamp((x / this.spanX + 0.5) * m.nx - 0.5, 0, m.nx - 1);
+    const fj = clamp((0.5 - z / this.spanZ) * m.ny - 0.5, 0, m.ny - 1);
+    const i = Math.min(m.nx - 2, Math.floor(fi));
+    const j = Math.min(m.ny - 2, Math.floor(fj));
+    const u = fi - i;
+    const v = fj - j;
+    const at = (a: number, b: number) => {
+      const o = (a + b * m.nx) * 3 + c;
+      return m.low[o] * (1 - up) + m.top[o] * up;
+    };
+    const all =
+      (at(i, j) * (1 - u) + at(i + 1, j) * u) * (1 - v) + (at(i, j + 1) * (1 - u) + at(i + 1, j + 1) * u) * v;
+    return read + k * Math.max(0, all - read);
   }
 
   /** Largest stone at x, z in cm. Recorded runs have no size map, so the hail amount stands in. */
@@ -125,8 +158,7 @@ export class LocalWeather {
 
   /** How many of the lowest slices count as "the air you stand in" (about the lowest LOW_M metres). */
   private lowSlices(): number {
-    const dz = this.height / Math.max(1, this.nUp);
-    return Math.max(1, Math.min(10, Math.min(this.nUp, Math.round(LOW_M / Math.max(1, dz)))));
+    return lowLevels(this.height / Math.max(1, this.nUp), this.nUp);
   }
 
   /**
@@ -140,8 +172,7 @@ export class LocalWeather {
     const j0 = Math.floor((land * this.nUp) / this.height);
     let best = 0;
     for (let j = 0; j < n; j++) {
-      const w = n > 1 ? 1 - 0.35 * (j / (n - 1)) : 1;
-      const v = this.slice(x, z, j0 + j, c) * w;
+      const v = this.slice(x, z, j0 + j, c) * lowWeight(j, n);
       if (v > best) best = v;
     }
     return best;
@@ -176,10 +207,13 @@ export class LocalWeather {
     // The cold channel is ice and snow; below the melting layer what is left of it is slush, not flakes.
     const cold = ss(this.freezeM - 420, this.freezeM - 60, land + agl);
     const snow = cold > 0 ? cold * ss(0.05, 1, Math.pow(this.reach(x, z, land, agl, 1), 1.15)) : 0;
-    if (rr < 0.006 && ha < 0.012) return snow > 0.004 ? { ...DRY, snow } : DRY;
+    const snowAll = snow * Math.max(1, this.beyond(x, z, agl, 2, snow) / Math.max(snow, 0.01));
+    if (rr < 0.006 && ha < 0.012) return snow > 0.004 ? { ...DRY, snow, snowAll } : DRY;
+    const rainAll = this.beyond(x, z, agl, 0, rr);
+    const hailAll = this.beyond(x, z, agl, 1, ha);
     // Rain and hail water content -> reflectivity (Z in mm^6/m^3).
-    const qr = RAIN_UNIT * Math.pow(rr, 1 / 0.65);
-    const qh = HAIL_UNIT * Math.pow(ha, 1 / 0.65);
+    const qr = RAIN_FULL * Math.pow(rainAll, 1 / PACK_POW);
+    const qh = HAIL_FULL * Math.pow(hailAll, 1 / PACK_POW);
     const mr = qr * 1000 * RHO0;
     const mh = qh * 1000 * RHO0;
     const zr = mr > 1e-6 ? Math.pow(10, (43.1 + 17.5 * Math.log10(mr)) / 10) : 0;
@@ -191,7 +225,7 @@ export class LocalWeather {
     const wet = 1 - ss(this.freezeM - 250, this.freezeM, land + agl);
     const dbz = Math.max(0, zToDbz(rainZ(mr) + (mh > 1e-6 ? hailZ(mh, hail * 10, wet) : 0)));
     // Marshall-Palmer all the way down: light rain is light, not zero.
-    const rate = zt > 0.02 ? Math.min(200, Math.pow(zt / 200, 0.625)) : 0;
+    const rate = zt > 0.02 ? Math.pow(zt / 200, 0.625) : 0;
     const lvRate = clamp(Math.log10(1 + rate) / 2.3, 0, 1);
     // The sim's rain byte already boosts drizzle, so it is a fair measure of "how much do I see".
     const lvSeen = 0.62 * Math.pow(clamp((rr - 0.01) / 0.55, 0, 1), 0.6);
@@ -205,6 +239,9 @@ export class LocalWeather {
       hail: hs > 0 ? hail : 0,
       prox: ss(0.012, 0.15, ha),
       snow,
+      rainAll,
+      hailAll,
+      snowAll,
     };
   }
 
@@ -220,8 +257,7 @@ export class LocalWeather {
       for (let i = 0; i < this.nx; i += st) {
         let v = 0;
         for (let j = 0; j < n; j++) {
-          const w = n > 1 ? 1 - 0.35 * (j / (n - 1)) : 1;
-          v = Math.max(v, this.at(i, j, l, 2) * w);
+          v = Math.max(v, this.at(i, j, l, 2) * lowWeight(j, n));
         }
         if (v < minRr) continue;
         const dx = ((i + 0.5) / this.nx - 0.5) * this.spanX - x;

@@ -13,6 +13,7 @@
 import * as THREE from "three";
 import type { LocalWx } from "./localWeather";
 import { PLANT_MASK_GLSL, type PlantMask } from "./plantMask";
+import { TONES_GLSL, type Tones } from "./tones";
 
 const ss = (a: number, b: number, x: number): number => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
@@ -38,11 +39,12 @@ export function murk(
   let e = 0;
   // Scaled on the simulation's rain channel, which is full (1) in the core of a strong storm: there
   // one sees some 450 m, and under 200 m when a gale drives the rain. Light rain hides next to nothing.
-  if (show.rain) e += 0.0086 * Math.pow(w.rr, 2.1) * (1 + 1.6 * gale);
-  if (show.hail) e += 0.009 * w.hs * w.prox * (1 + 0.8 * gale);
+  // A violent storm holds several times that much water, and there is no ceiling to what it hides.
+  if (show.rain) e += 0.0086 * Math.pow(w.rainAll, w.rainAll > 1 ? 1.65 : 2.1) * (1 + 1.6 * gale);
+  if (show.hail) e += 0.009 * w.hs * w.prox * (1 + 1.3 * Math.max(0, w.hailAll - 0.35)) * (1 + 0.8 * gale);
   // Snow hides far more than rain, and wind lifts it again: a blizzard closes in to tens of metres.
   // High up the "snow" is the cloud's own ice, which the cloud pass already draws.
-  if (show.snow) e += 0.017 * Math.pow(w.snow, 1.5) * (1 + 3.2 * gale) * (1 - 0.85 * ss(300, 1500, agl));
+  if (show.snow) e += 0.017 * Math.pow(w.snowAll, 1.5) * (1 + 3.2 * gale) * (1 - 0.85 * ss(300, 1500, agl));
   return e;
 }
 
@@ -54,9 +56,26 @@ void main(){vN=position.xy;gl_Position=vec4(position.xy,0.,1.);}`;
 const FS = /* glsl */ `
 precision highp float;
 in vec2 vN;out vec4 o;
-uniform mat3 uB,uF,uF2;uniform vec3 uLum;uniform float uMix;uniform vec2 uTan,uG,uOff;
+uniform mat3 uB,uF,uF2;uniform float uMix;uniform vec2 uTan,uG,uOff;
 uniform float uAgl,uE,uEmax,uFall,uCurt,uMist,uSnow,uAlpha,uSeed;uniform int uN;
+${TONES_GLSL}
 ${PLANT_MASK_GLSL}
+/**
+ * The light in the rain toward this pixel. Rain hands on what lies behind it, so a curtain is pale before a bright
+ * gap and dark before the core, has the colour of the sky it hangs in, and glows against the sun.
+ */
+vec3 veilLight(vec2 p,vec3 rd){
+  vec2 q=p*.5+.5;
+  vec3 near=toneRaw(q)*.28;
+  for(int k=0;k<uN;k++){float a=float(k)*1.0472+.3;near+=toneRaw(q+vec2(cos(a)*.15,sin(a)*.2))*.12;}
+  vec3 sky=skyRaw();
+  // Low down the ground takes light away, high up the cloud lets more in.
+  float rel=clamp(lumOf(near)/max(lumOf(sky),.02),.45,1.75);
+  // In a white-out light comes from all sides, and the differences go.
+  float open=1.-.72*smoothstep(.012,.07,uE);
+  vec3 c=murkLight(mix(sky,near,.2+.4*open))*mix(1.,rel,.62*open)*(1.+.1*clamp(rd.y*3.,-1.,1.));
+  return c+sunThrough(rd)*(.55+.45*open)*.8;
+}
 float h21(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 float vn(vec2 p){vec2 i=mod(floor(p),64.),f=fract(p);f=f*f*(3.-2.*f);vec2 j=mod(i+1.,64.);
   return mix(mix(h21(i),h21(vec2(j.x,i.y)),f.x),mix(h21(vec2(i.x,j.y)),h21(j),f.x),f.y);}
@@ -84,7 +103,8 @@ void main(){
   vec2 pl=foliageHere();float pa=pl.y,pd=pl.x*length(vec3(vN*uTan,1.));
   if(pa>.5)tg=max(tg,pd);
   vec4 p1=around(uF,rd),p2=uMix>0.?around(uF2,rd):p1;
-  float T=1.,Tp=1.,a=0.,b=13.,cols=420.,len=3.;vec3 C=vec3(0.),Cp=vec3(0.);
+  vec3 lit=veilLight(vN,rd);
+  float T=1.,Tp=1.,a=0.,b=13.,cols=1500.,len=1.6;vec3 C=vec3(0.),Cp=vec3(0.);
   for(int k=0;k<uN;k++){
     float e1=min(b,tg);if(e1<=a||T<.004)break;
     float m=mix(a,e1,.55);vec3 q=rd*m;
@@ -94,24 +114,25 @@ void main(){
     float cu=fa.x;
     float e=clamp(uE+dot(uG,q.xz),0.,uEmax)*mix(1.,.14+1.9*cu,uCurt);
     // The nearest shell is where the single drops are, and far off they blur together: fewer streaks in both.
-    float st=fa.y*(1.-.55*uSnow)*(k==0?.45:min(1.,1.35-.2*float(k)));
-    float s=1.-exp(-e*(e1-a)*(1.+1.5*st));vec3 L=uLum*(.86+.22*cu+.3*st);
+    float st=fa.y*(1.-.55*uSnow)*(k==0?.4:min(1.,1.35-.2*float(k)));
+    float s=1.-exp(-e*(e1-a)*(1.+1.5*st));vec3 L=soften(lit*(.84+.24*cu+.36*st));
     if(pa>0.&&pd>a){float sp=1.-exp(-e*(min(e1,pd)-a)*(1.+1.5*st));Cp=C+T*sp*L;Tp=T*(1.-sp);}
     C+=T*s*L;T*=1.-s;
     if(pa>.98&&pd<=b)break;
-    a=b;b*=2.35;cols=floor(cols*1.3);len*=(k<3?2.:1.);
+    a=b;b*=2.35;cols=k==0?546.:floor(cols*1.3);len=k==0?6.:len*(k<3?2.:1.);
   }
   // Spray torn off the ground by drops, stones and wind.
   if(uMist>.001&&tf<600.){
     vec2 w=rd.xz*tf+uOff;
     float n=vn(w/8.)*.6+vn(w/2.+9.)*.4;
     // Far off the wisps run together.
-    n=mix(.12+.88*smoothstep(.2,.85,n),.5,smoothstep(8.,45.,tf));
+    n=mix(.3+.7*smoothstep(.12,.92,n),.52,smoothstep(6.,38.,tf));
     float D=uMist*n*min(1.1/max(-rd.y,.01),30.)*smoothstep(1.,7.,tf),s=1.-exp(-D);
     // The spray is a metre deep: a plant hides the part of it that lies behind.
     float t1=max(uAgl-1.1,0.)/max(-rd.y,1e-4),sp=1.-exp(-D*clamp((pd-t1)/max(tf-t1,.01),0.,1.));
-    Cp+=Tp*sp*uLum*1.04;Tp*=1.-sp;
-    C+=T*s*uLum*1.04;T*=1.-s;
+    vec3 L=mix(lit,asLight(skyTone())*1.15,.5);
+    Cp+=Tp*sp*L;Tp*=1.-sp;
+    C+=T*s*L;T*=1.-s;
   }
   C=mix(C,Cp,pa);T=mix(T,Tp,pa);
   float al=1.-T;if(al<.002)discard;
@@ -138,10 +159,9 @@ export interface VeilFrame {
   extMax: number;
   /** 0..1 how much of what falls is snow. */
   snow: number;
-  /** 0..1 spray over the ground. */
+  /** Spray over the ground: 0..1, and more where it comes down harder than that. */
   mist: number;
   opacity: number;
-  lum: [number, number, number];
 }
 
 export class RainVeil {
@@ -162,18 +182,18 @@ export class RainVeil {
   /** Opacity eased in after the shader is built, so it never pops on. */
   private shown = 0;
 
-  constructor(mask: PlantMask) {
+  constructor(mask: PlantMask, tones: Tones) {
     this.mat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: VS,
       fragmentShader: FS,
       uniforms: {
         ...mask,
+        ...tones,
         uB: { value: new THREE.Matrix3() },
         uF: { value: new THREE.Matrix3() },
         uF2: { value: new THREE.Matrix3() },
         uMix: { value: 0 },
-        uLum: { value: new THREE.Vector3() },
         uTan: { value: new THREE.Vector2(1, 1) },
         uG: { value: new THREE.Vector2() },
         uOff: { value: new THREE.Vector2() },
@@ -255,7 +275,6 @@ export class RainVeil {
     this.frame(ax, u.uF.value as THREE.Matrix3);
     if (this.turn > 0) this.frame(ax2, u.uF2.value as THREE.Matrix3);
     u.uMix.value = ss(0, 1, this.turn);
-    (u.uLum.value as THREE.Vector3).set(f.lum[0], f.lum[1], f.lum[2]);
     (u.uTan.value as THREE.Vector2).set(f.tanHalfFov * f.aspect, f.tanHalfFov);
     (u.uG.value as THREE.Vector2).set(f.gradX, f.gradZ);
     (u.uOff.value as THREE.Vector2).set(this.offX, this.offZ);
