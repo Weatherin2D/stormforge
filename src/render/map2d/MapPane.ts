@@ -1,19 +1,18 @@
 /** One map: colours, overlays, title, and legend. Several can share a view. */
-import {
-  MAP_PRODUCTS,
-  legendTickHtml,
-  type MapProductId,
-} from "../../sim/mapProducts";
+import { MAP_PRODUCTS, type MapProductId } from "../../sim/mapProducts";
 import { isSatellite, mapBytes } from "../../sim/satelliteScene";
-import type { SurfaceWindSample } from "../../sim/surfaceWinds";
+import { windLevelOf, type SurfaceWindSample } from "../../sim/surfaceWinds";
 import type { DrawnFront } from "../../sim/synoptic";
-import { contourLevels, traceContour } from "./contours";
+import { bandLevels, fillCss, legendTicks, makeFill, onLegend, type Fill } from "./bands";
+import { ChartImage, PLAIN_LAND, type ChartMode, type LandSheet } from "./chart";
+import { contourLevels, thinLevels, traceContour } from "./contours";
 import { paintCells, paintSmooth, smoothFactor } from "./fieldImage";
 import { MapHistory } from "./history";
 import type { MapDisplay } from "./MapSettings";
 import {
   drawCoast,
   drawContours,
+  drawCentres,
   drawCross,
   drawFronts,
   drawGrid,
@@ -26,6 +25,8 @@ import {
   drawSignatures,
   drawTornadoes,
   drawWindBarbs,
+  sampleGap,
+  MAP_FONT,
   type LightningMark,
   type MapBox,
   type TornadoOverlay,
@@ -35,11 +36,12 @@ import { Palette, formatValue } from "./palette";
 import { SatelliteImage } from "./satellite";
 import { RadarScan, isRadarProduct, needsEcho, type ScanVortex } from "./radarScan";
 
-export type MapStyle = "smooth" | "cells";
+/** `chart`: filled in steps of round values with thin lines between, like printed weather charts. */
+export type MapStyle = "chart" | "smooth" | "cells";
 /** Radar products can also be drawn as the gates a radar would record. */
-export type RadarStyle = MapStyle | "gates";
+export type RadarStyle = "smooth" | "cells" | "gates";
 /** Satellite products can also be drawn as the photograph a satellite would take. */
-export type SatelliteStyle = MapStyle | "photo";
+export type SatelliteStyle = "smooth" | "cells" | "photo";
 
 export interface Cell {
   i: number;
@@ -84,6 +86,8 @@ export interface MapShared {
   bubbles: { x: number; y: number }[];
   /** Shoreline in parent-domain coordinates. */
   coast: number[][];
+  /** Heights and cover of the parent domain, or null for plain land. */
+  land: LandSheet | null;
   nestBox: { x0: number; y0: number; x1: number; y1: number } | null;
   inNest: boolean;
   /** The maps are closed: new pictures are kept, but not painted until they open. */
@@ -93,6 +97,14 @@ export interface MapShared {
   /** Replay time in simulation seconds, or null for live. */
   replay: number | null;
 }
+
+/** Pressure and height charts are read by their lines, so these always have them. */
+const LINED = new Set<MapProductId>(["mslp", "z500", "thickness"]);
+const MOST_CENTRES = 8;
+/** Charts on which highs and lows are marked, with the least they must stand out. */
+const CENTRES: Partial<Record<MapProductId, number>> = { mslp: 0.4, psfc: 0.4, z500: 12 };
+/** Maps that stay empty over land without water. */
+const NEEDS_WATER = new Set<MapProductId>(["sst", "coast"]);
 
 const palettes = new Map<MapProductId, Palette>();
 
@@ -118,6 +130,7 @@ export class MapPane {
   private readonly top: HTMLCanvasElement;
   private readonly nameEl: HTMLElement;
   private readonly unitsEl: HTMLElement;
+  private readonly rangeEl: HTMLElement;
   private readonly emptyEl: HTMLElement;
   private readonly barEl: HTMLElement;
   private readonly ticksEl: HTMLElement;
@@ -132,14 +145,23 @@ export class MapPane {
   private time = 0;
   private scan: RadarScan | null = null;
   private stale = false;
+  private chart: ChartImage | null = null;
+  /** The chart still has to take in the newest field or colours. */
+  private chartNew = true;
+  private fill: Fill | null = null;
+  private legendKey = "";
+  private centres: { x: number; y: number; high: boolean; label: string }[] = [];
   private photo: SatelliteImage | null = null;
   /** Newest satellite scene, and whether `photo` still has to take it in. */
   private scene: Uint8Array | null = null;
   private sceneNew = false;
   private vortices: ScanVortex[] = [];
   private winds: SurfaceWindSample[] = [];
+  private levelWinds: SurfaceWindSample[] | null = null;
   private fronts: DrawnFront[] = [];
   private lines: { label: string; paths: number[][] }[] = [];
+  private lo = 0;
+  private hi = -1;
   private paintedStyle = "";
   private w = 0;
   private h = 0;
@@ -149,9 +171,12 @@ export class MapPane {
     this.root = document.createElement("section");
     this.root.className = "map-pane";
     this.root.innerHTML = `
-      <button type="button" class="map-pane__title" title="Choose a view for this map">
-        <span class="map-pane__name"></span><span class="map-pane__units"></span>
-      </button>
+      <header class="map-pane__head">
+        <button type="button" class="map-pane__title" title="Choose a view for this map">
+          <span class="map-pane__name"></span><span class="map-pane__units"></span>
+        </button>
+        <span class="map-pane__range" title="Lowest and highest value on this map now"></span>
+      </header>
       <div class="map-pane__view">
         <canvas class="map-pane__base"></canvas>
         <canvas class="map-pane__top"></canvas>
@@ -168,6 +193,7 @@ export class MapPane {
     this.top = q<HTMLCanvasElement>(".map-pane__top");
     this.nameEl = q(".map-pane__name");
     this.unitsEl = q(".map-pane__units");
+    this.rangeEl = q(".map-pane__range");
     this.emptyEl = q(".map-pane__empty");
     this.barEl = q(".map-pane__bar");
     this.ticksEl = q(".map-pane__ticks");
@@ -182,9 +208,9 @@ export class MapPane {
     this.product = id;
     this.nameEl.textContent = meta.title;
     this.unitsEl.textContent = /^[—–]$/.test(meta.units) ? "" : meta.units;
-    this.barEl.style.background = meta.legendCss;
-    this.ticksEl.innerHTML = legendTickHtml(meta);
-    this.ticksEl.classList.toggle("scaled", !!meta.scale);
+    this.fill = null;
+    this.rangeEl.textContent = "";
+    this.syncLegend();
   }
 
   /** Drop the picture, because it belongs to another product or grid. */
@@ -197,6 +223,9 @@ export class MapPane {
     this.echo = null;
     this.scene = null;
     this.lines = [];
+    this.centres = [];
+    this.levelWinds = null;
+    this.rangeEl.textContent = "";
     this.history.clear();
   }
 
@@ -208,11 +237,15 @@ export class MapPane {
     winds: SurfaceWindSample[],
     fronts: DrawnFront[],
     record: boolean,
+    levelWinds: SurfaceWindSample[] | null = null,
   ): void {
     if (rgba.length !== mapBytes(this.product, this.shared.nx, this.shared.ny)) return;
     this.filled = true;
     this.liveRgba = rgba;
     this.liveTime = time;
+    // Barbs belong to the height of the map, not always to the ground.
+    if (windLevelOf(this.product)) winds = levelWinds ?? [];
+    this.levelWinds = levelWinds;
     if (record) {
       const vortices = isRadarProduct(this.product) ? this.shared.tornadoes.radar : undefined;
       this.history.add({ time, hour, rgba, echo: this.liveEcho ?? undefined, vortices, winds, fronts });
@@ -265,16 +298,27 @@ export class MapPane {
     return s.radarStyle === "cells" ? "cells" : "smooth";
   }
 
+  private lined(): boolean {
+    return this.shared.contours || (LINED.has(this.product) && this.style() === "chart");
+  }
+
   showLive(winds: SurfaceWindSample[], fronts: DrawnFront[]): void {
-    this.winds = winds;
+    this.winds = windLevelOf(this.product) ? (this.levelWinds ?? []) : winds;
     this.fronts = fronts;
     if (this.liveRgba) this.load(this.liveRgba, this.liveEcho, this.liveTime, this.shared.tornadoes.radar);
   }
 
   setLiveOverlays(winds: SurfaceWindSample[], fronts: DrawnFront[]): void {
     if (this.shared.replay !== null) return;
-    this.winds = winds;
+    if (!windLevelOf(this.product)) this.winds = winds;
     this.fronts = fronts;
+  }
+
+  /** True when the barbs wanted now are closer together than those that came with the map. */
+  lacksWinds(): boolean {
+    if (!this.shared.winds || this.shared.hidden || !windLevelOf(this.product) || !this.filled) return false;
+    if (!this.levelWinds) return true;
+    return this.levelWinds.length > 1 && sampleGap(this.levelWinds) > this.shared.barbStride;
   }
 
   showAt(time: number): void {
@@ -311,34 +355,101 @@ export class MapPane {
     }
     this.time = time;
     this.vortices = vortices;
-    this.traceLines();
+    this.readField();
     this.paintField();
+    this.traceLines();
   }
 
   /** Redo the parts that depend on the display options. */
   restyle(): void {
     if (!this.filled) return;
-    this.traceLines();
     if (this.paintedStyle !== this.styleKey()) this.paintField();
+    this.traceLines();
   }
 
   private styleKey(): string {
     return this.gated() ? `gates ${this.shared.display.clutter}` : this.style();
   }
 
-  private traceLines(): void {
-    this.lines = [];
+  /** Lowest and highest value of the map, and the highs and lows on it. */
+  private readField(): void {
+    const { nx, ny } = this.shared;
+    const { field } = this;
     const palette = paletteFor(this.product);
-    if (!this.shared.contours || palette.discrete) return;
     let lo = Infinity;
     let hi = -Infinity;
-    for (const t of this.field) {
+    for (const t of field) {
+      if (t < 0) continue;
       if (t < lo) lo = t;
       if (t > hi) hi = t;
     }
+    this.lo = lo;
+    this.hi = hi;
+    const known = hi >= lo && !!palette.meta.scale && !palette.discrete && !isSatellite(this.product);
+    const nothing = known && palette.solidFrom > 0 && hi <= palette.clearTo;
+    this.rangeEl.textContent = !known || nothing
+      ? ""
+      : palette.solidFrom > 0 || isRadarProduct(this.product) && !palette.signed
+        ? `max ${palette.format(hi, false)}`
+        : `${palette.format(lo, false)} to ${palette.format(hi, false)}`;
+
+    this.centres = [];
+    const least = CENTRES[this.product];
     const scale = palette.meta.scale;
-    if (!scale) return;
-    for (const level of contourLevels(palette.meta, lo, hi)) {
+    if (!least || !scale || !known) return;
+    const reach = Math.max(3, Math.round(Math.max(nx, ny) / 9));
+    const span = scale.max - scale.min;
+    const found: { x: number; y: number; high: boolean; t: number; by: number }[] = [];
+    for (let y = 2; y < ny - 2; y++) {
+      for (let x = 2; x < nx - 2; x++) {
+        const here = field[x + y * nx];
+        if (here < 0) continue;
+        let low = true;
+        let high = true;
+        let sum = 0;
+        let count = 0;
+        for (let b = Math.max(0, y - reach); b <= Math.min(ny - 1, y + reach) && (low || high); b++) {
+          for (let a = Math.max(0, x - reach); a <= Math.min(nx - 1, x + reach); a++) {
+            const t = field[a + b * nx];
+            if (t < 0 || (a === x && b === y)) continue;
+            // Of equal cells the first one counts.
+            const before = b < y || (b === y && a < x);
+            if (t < here || (t === here && before)) low = false;
+            if (t > here || (t === here && before)) high = false;
+            sum += t;
+            count++;
+          }
+        }
+        const by = count ? Math.abs(sum / count - here) * span : 0;
+        if ((low || high) && by >= least) found.push({ x, y, high, t: here, by });
+      }
+    }
+    // The strongest first, and none on top of another.
+    found.sort((a, b) => b.by - a.by);
+    const kept: typeof found = [];
+    for (const f of found) {
+      if (kept.length < MOST_CENTRES && kept.every((k) => Math.hypot(k.x - f.x, k.y - f.y) > reach * 1.6)) kept.push(f);
+    }
+    this.centres = kept.map((k) => ({
+      x: (k.x + 0.5) / nx,
+      y: (k.y + 0.5) / ny,
+      high: k.high,
+      label: palette.format(k.t, false),
+    }));
+  }
+
+  private traceLines(): void {
+    this.lines = [];
+    const palette = paletteFor(this.product);
+    const scale = palette.meta.scale;
+    if (!this.lined() || palette.discrete || !scale || !(this.hi > this.lo)) return;
+    const from = scale.min + Math.max(0, this.lo) * (scale.max - scale.min);
+    const to = scale.min + this.hi * (scale.max - scale.min);
+    // On a chart the lines run along the steps of the fill.
+    const levels = this.fill?.levels.length
+      ? thinLevels(this.fill.levels.filter((v) => v > from && v < to), LINED.has(this.product) ? 14 : 8)
+      : contourLevels(palette.meta, this.lo, this.hi);
+    for (const level of levels) {
       const t = (level - scale.min) / (scale.max - scale.min);
       this.lines.push({
         label: trimZeros(formatValue(level, palette.meta)),
@@ -347,24 +458,96 @@ export class MapPane {
     }
   }
 
+  /** Work out the colours, and paint the picture where no graphics card does it. */
   private paintField(): void {
     const { nx, ny } = this.shared;
     const style = this.style();
     const palette = paletteFor(this.product);
     this.paintedStyle = this.styleKey();
     this.stale = true;
-    if (this.gated()) {
-      return;
-    }
-    const smooth = style === "smooth" && !palette.discrete;
-    const f = style === "cells" || (style === "smooth" && palette.discrete) ? 1 : smoothFactor(nx, ny);
+    this.chartNew = true;
+    const levels = style === "chart" && this.hi >= this.lo
+      ? bandLevels(palette, palette.value(this.lo) ?? 0, palette.value(this.hi) ?? 0)
+      : [];
+    if (!this.fill || levels.join() !== this.fill.levels.join()) this.fill = makeFill(palette, levels);
+    this.syncLegend();
+    if (this.gated() || this.openChart()) return;
+    const whole = style === "cells" || palette.discrete;
+    const f = whole ? 1 : smoothFactor(nx, ny);
     this.image.width = nx * f;
     this.image.height = ny * f;
     const ctx = this.image.getContext("2d")!;
     const out = ctx.createImageData(nx * f, ny * f);
-    if (smooth) paintSmooth(this.field, nx, ny, palette, f, out.data);
-    else paintCells(this.field, palette, out.data);
+    if (whole) paintCells(this.field, this.fill.rgba, out.data);
+    else paintSmooth(this.field, nx, ny, this.fill.rgba, f, out.data);
     ctx.putImageData(out, 0, 0);
+  }
+
+  private openChart(): ChartImage | null {
+    if (this.chart?.lost) this.chart = null;
+    if (!this.chart) {
+      this.chart = ChartImage.create();
+      this.chartNew = true;
+    }
+    return this.chart;
+  }
+
+  /** The ground of the area with the map over it, or the ground alone. */
+  private drawChart(ctx: CanvasRenderingContext2D, box: MapBox, mode: ChartMode): boolean {
+    const part = this.onScreen(box);
+    const { x, y, w, h } = part;
+    if (w < 1 || h < 1) return true;
+    const chart = this.openChart();
+    if (!chart) return false;
+    const s = this.shared;
+    if (this.chartNew && this.filled && this.fill) {
+      this.chartNew = false;
+      chart.load(this.field, s.nx, s.ny);
+      chart.setFill(this.fill);
+    }
+    const n = s.inNest ? s.nestBox : null;
+    const canvas = chart.draw(
+      mode,
+      part,
+      s.display.ground ? s.land : null,
+      n ? { x: n.x0, y: 1 - n.y1, w: n.x1 - n.x0, h: n.y1 - n.y0 } : { x: 0, y: 0, w: 1, h: 1 },
+      this.style() === "chart" ? 0.42 : 0,
+    );
+    const d = this.dpr;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(canvas, 0, canvas.height - h, w, h, x / d, y / d, w / d, h / d);
+    return true;
+  }
+
+  private chartMode(): ChartMode {
+    const palette = paletteFor(this.product);
+    if (this.style() === "cells") return "cells";
+    return palette.circular ? "directions" : palette.discrete ? "classes" : "smooth";
+  }
+
+  /** Colour bar and labels, to match the way the map is filled. */
+  private syncLegend(): void {
+    const palette = paletteFor(this.product);
+    this.fill ??= makeFill(palette, []);
+    const width = this.barEl.clientWidth;
+    const key = `${this.product} ${width} ${this.fill.levels.join()}`;
+    if (key === this.legendKey) return;
+    this.legendKey = key;
+    this.barEl.style.background = `${fillCss(palette, this.fill)}, ${PLAIN_LAND}`;
+    const ctx = this.top.getContext("2d")!;
+    ctx.save();
+    ctx.font = `500 12px ${MAP_FONT}`;
+    const ticks = legendTicks(palette, width || 400, (text) => ctx.measureText(text).width);
+    ctx.restore();
+    this.ticksEl.replaceChildren(
+      ...ticks.map((tick) => {
+        const el = document.createElement("span");
+        el.textContent = tick.text;
+        el.style.left = `${(tick.at * 100).toFixed(2)}%`;
+        el.style.transform = `translateX(${-tick.shift * 100}%)`;
+        return el;
+      }),
+    );
   }
 
   /** Turn the radar once over the latest map. */
@@ -439,6 +622,7 @@ export class MapPane {
       c.width = Math.max(1, Math.round(w * dpr));
       c.height = Math.max(1, Math.round(h * dpr));
     }
+    this.syncLegend();
   }
 
   /** The map rectangle for the shared zoom and centre. */
@@ -475,13 +659,20 @@ export class MapPane {
     const extent = { xKm: s.extentX / 1000, yKm: s.extentY / 1000 };
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.w, this.h);
-    ctx.fillStyle = "#0b1016";
+    ctx.fillStyle = PLAIN_LAND;
     ctx.fillRect(box.x, box.y, box.w, box.h);
-    this.emptyEl.textContent = this.filled ? "" : "Waiting for the first map…";
+    this.emptyEl.textContent = !this.filled
+      ? "Waiting for the first map…"
+      : NEEDS_WATER.has(this.product) && this.hi < this.lo
+        ? "There is no sea or lake in this area."
+        : "";
     const photo = this.filled ? this.photograph() : null;
-    // Without its echoes a velocity map would fill clear air.
-    if (this.filled && this.gated()) {
-      if (this.echo || !needsEcho(this.product)) {
+    if (photo) {
+      this.drawPhoto(ctx, box, photo);
+    } else if (!this.filled || this.gated()) {
+      this.drawChart(ctx, box, "ground");
+      // Without its echoes a velocity map would fill clear air.
+      if (this.filled && (this.echo || !needsEcho(this.product))) {
         ctx.save();
         ctx.beginPath();
         ctx.rect(box.x, box.y, box.w, box.h);
@@ -489,10 +680,8 @@ export class MapPane {
         this.drawGates(ctx, box);
         ctx.restore();
       }
-    } else if (this.filled && photo) {
-      this.drawPhoto(ctx, box, photo);
-    } else if (this.filled) {
-      ctx.imageSmoothingEnabled = this.style() === "smooth" && !paletteFor(this.product).discrete;
+    } else if (!this.drawChart(ctx, box, this.chartMode())) {
+      ctx.imageSmoothingEnabled = this.style() !== "cells" && !paletteFor(this.product).discrete;
       ctx.drawImage(this.image, box.x, box.y, box.w, box.h);
     }
     ctx.save();
@@ -502,11 +691,12 @@ export class MapPane {
     if (s.coast.length) drawCoast(ctx, (x, y) => this.parentPx(box, x, y), s.coast);
     if (s.display.rangeRings && isRadarProduct(this.product)) drawRadarRings(ctx, box, extent);
     else if (s.grid) drawGrid(ctx, box, size, extent);
-    if (s.contours && this.lines.length) drawContours(ctx, box, size, this.lines);
+    if (this.lines.length) drawContours(ctx, box, size, this.lines);
     if (s.winds) drawWindBarbs(ctx, box, size, s.nx, s.ny, this.winds, s.south, s.display.barbSize, s.barbStride);
     if (s.showFronts && this.fronts.length) {
       drawFronts(ctx, (x, y) => this.parentPx(box, x, y), this.fronts);
     }
+    if (this.centres.length) drawCentres(ctx, box, this.centres);
     // The other styles do not draw the scan, but it still finds the signatures.
     if (s.showTornadoes && this.filled && needsEcho(this.product) && this.vortices.length && (this.echo || !this.gated())) {
       const found = this.sweep().signatures;
@@ -567,6 +757,8 @@ export class MapPane {
   dispose(): void {
     this.photo?.dispose();
     this.photo = null;
+    this.chart?.dispose();
+    this.chart = null;
   }
 
   /** Base and overlay together, for the saved picture. */
@@ -577,22 +769,24 @@ export class MapPane {
 
   /** Colour scale with its tick labels, for the saved picture. */
   drawLegend(ctx: CanvasRenderingContext2D, x: number, y: number, w: number): void {
-    const { lut, meta } = paletteFor(this.product);
-    const n = lut.length / 3;
+    const palette = paletteFor(this.product);
+    const { rgba } = (this.fill ??= makeFill(palette, []));
+    const n = rgba.length / 4;
+    const classes = palette.discrete && !palette.circular ? palette.classes() : null;
+    ctx.fillStyle = PLAIN_LAND;
+    ctx.fillRect(x, y, w, 8);
     for (let px = 0; px < w; px++) {
-      const o = Math.round((px / Math.max(1, w - 1)) * (n - 1)) * 3;
-      ctx.fillStyle = `rgb(${lut[o]},${lut[o + 1]},${lut[o + 2]})`;
-      ctx.fillRect(x + px, y, 1.5, 8);
+      const u = px / Math.max(1, w - 1);
+      const t = classes ? classes[Math.min(classes.length - 1, Math.floor(u * classes.length))] : u;
+      const o = Math.round(t * (n - 1)) * 4;
+      ctx.fillStyle = `rgba(${rgba[o]},${rgba[o + 1]},${rgba[o + 2]},${rgba[o + 3] / 255})`;
+      ctx.fillRect(x + px, y, 1, 8);
     }
     ctx.fillStyle = "#f3f5f6";
     ctx.textAlign = "left";
-    meta.ticks.forEach((tick, i) => {
-      const s = meta.scale;
-      const t = s
-        ? (s.values[i] - s.min) / (s.max - s.min)
-        : i / Math.max(1, meta.ticks.length - 1);
-      ctx.fillText(tick, x + t * (w - ctx.measureText(tick).width), y + 22);
-    });
+    for (const tick of legendTicks(palette, w, (text) => ctx.measureText(text).width)) {
+      ctx.fillText(tick.text, x + tick.at * w - tick.shift * ctx.measureText(tick.text).width, y + 22);
+    }
   }
 
   private markLegend(cell: Cell | null): void {
@@ -600,7 +794,7 @@ export class MapPane {
     const on = t !== null;
     this.markEl.classList.toggle("on", on);
     if (!on) return;
-    const p = Math.min(1, Math.max(0, t));
+    const p = onLegend(paletteFor(this.product), t);
     this.markEl.style.left = `${p * 100}%`;
     const label = this.markEl.firstElementChild as HTMLElement;
     label.textContent = paletteFor(this.product).format(t);

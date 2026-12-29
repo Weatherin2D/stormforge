@@ -1,5 +1,5 @@
-/** Paint a grid of scale positions as a smooth or cell-by-cell image. */
-import { NO_DATA, Palette, lutIndex } from "./palette";
+/** Paint a grid of scale positions as a smooth or cell-by-cell image, for cross-sections and where charts lack WebGL. */
+import { LUT_SIZE, NO_DATA } from "./palette";
 
 /** Longest side of the smooth image. More is wasted: the grid has no finer detail. */
 const MAX_SIDE = 900;
@@ -12,13 +12,14 @@ export function smoothFactor(nx: number, ny: number): number {
 /**
  * Cubic upsampling of the scale positions, coloured afterwards. Each sample is
  * held between its two nearest cells, so no peak or hole appears that the
- * simulation did not produce, and a cell centre keeps its exact value.
+ * simulation did not produce, and a cell centre keeps its exact value. `fill` holds
+ * RGBA for the positions 0..1.
  */
 export function paintSmooth(
   field: Float32Array,
   nx: number,
   ny: number,
-  palette: Palette,
+  fill: Uint8Array,
   factor: number,
   out: Uint8ClampedArray,
 ): void {
@@ -43,7 +44,6 @@ export function paintSmooth(
     }
   }
   const down = kernel(ny, factor);
-  const { lut } = palette;
   for (let y = 0; y < h; y++) {
     const r0 = down.index[y * 4] * w;
     const r1 = down.index[y * 4 + 1] * w;
@@ -52,7 +52,7 @@ export function paintSmooth(
     const k = y * 5;
     for (let x = 0; x < w; x++) {
       const t = cubic(wide[r0 + x], wide[r1 + x], wide[r2 + x], wide[r3 + x], down.weight, k);
-      putColour(t, lut, out, (y * w + x) * 4);
+      putColour(t, fill, out, (y * w + x) * 4);
     }
   }
 }
@@ -60,22 +60,22 @@ export function paintSmooth(
 /** One flat colour per grid cell. */
 export function paintCells(
   field: Float32Array,
-  palette: Palette,
+  fill: Uint8Array,
   out: Uint8ClampedArray,
 ): void {
-  for (let i = 0; i < field.length; i++) putColour(field[i], palette.lut, out, i * 4);
+  for (let i = 0; i < field.length; i++) putColour(field[i], fill, out, i * 4);
 }
 
-function putColour(t: number, lut: Uint8Array, out: Uint8ClampedArray, o: number): void {
+function putColour(t: number, fill: Uint8Array, out: Uint8ClampedArray, o: number): void {
   if (t < 0) {
     out[o + 3] = 0;
     return;
   }
-  const n = lutIndex(t);
-  out[o] = lut[n];
-  out[o + 1] = lut[n + 1];
-  out[o + 2] = lut[n + 2];
-  out[o + 3] = 255;
+  const n = Math.min(LUT_SIZE - 1, Math.round(t * (LUT_SIZE - 1))) * 4;
+  out[o] = fill[n];
+  out[o + 1] = fill[n + 1];
+  out[o + 2] = fill[n + 2];
+  out[o + 3] = fill[n + 3];
 }
 
 function cubic(

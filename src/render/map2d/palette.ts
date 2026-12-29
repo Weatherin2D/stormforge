@@ -8,12 +8,13 @@
  * the scale.
  */
 import type { MapProductId, MapProductMeta } from "../../sim/mapProducts";
+import { CLEAR } from "../../sim/mapRamps";
 
 /** Scale position of a cell with no data. Exact in a Float32Array. */
 export const NO_DATA = -0.0625;
 
-const BG: [number, number, number] = [10, 16, 28];
-const LUT_SIZE = 1024;
+const BG = CLEAR;
+export const LUT_SIZE = 1024;
 
 /** Classes and compass directions: the space between two values means nothing. */
 const DISCRETE = new Set<MapProductId>([
@@ -25,6 +26,9 @@ const DISCRETE = new Set<MapProductId>([
   "aspect",
 ]);
 
+/** Directions: the scale runs in a circle. */
+const CIRCULAR = new Set<MapProductId>(["wdir", "aspect"]);
+
 interface Stop {
   t: number;
   r: number;
@@ -34,6 +38,12 @@ interface Stop {
 
 export class Palette {
   readonly discrete: boolean;
+  readonly circular: boolean;
+  /** Below `clearTo` there is nothing to show; from `solidFrom` on the colours are full. */
+  readonly clearTo: number;
+  readonly solidFrom: number;
+  /** Two signs with a pale zero in the middle. */
+  readonly signed: boolean;
   /** RGB for 0..1 in LUT_SIZE steps. */
   readonly lut: Uint8Array;
   private readonly stops: Stop[];
@@ -44,10 +54,33 @@ export class Palette {
   constructor(readonly meta: MapProductMeta) {
     this.stops = parseStops(meta.legendCss);
     this.discrete = DISCRETE.has(meta.id);
+    this.circular = CIRCULAR.has(meta.id);
+    const solid = this.stops.findIndex((p) => !isBackground(p));
+    this.solidFrom = solid > 0 ? this.stops[solid].t : 0;
+    this.clearTo = solid > 0 ? this.stops[solid - 1].t : 0;
+    const mid = this.stops.find((p) => Math.abs(p.t - 0.5) < 1e-3);
+    this.signed =
+      !!meta.scale && Math.abs(meta.scale.min + meta.scale.max) < 1e-6 && !!mid && Math.min(mid.r, mid.g, mid.b) > 225;
     this.lut = buildLut(this.stops);
     const first = this.stops[0];
-    this.bgOnScale =
-      !!first && first.r === BG[0] && first.g === BG[1] && first.b === BG[2];
+    this.bgOnScale = !!first && isBackground(first);
+  }
+
+  /** Positions of the colour stops above the empty end. */
+  marks(): number[] {
+    const out = this.stops.filter((p) => p.t >= this.solidFrom).map((p) => p.t);
+    return out.filter((t, i) => i === 0 || t > out[i - 1]);
+  }
+
+  /** Position of every class, for maps that show kinds of things. */
+  classes(): number[] {
+    const s = this.meta.scale;
+    return s ? s.values.map((v) => (v - s.min) / (s.max - s.min)) : this.stops.map((p) => p.t);
+  }
+
+  /** The class that stands for "none". */
+  isClear(t: number): boolean {
+    return this.bgOnScale && !this.circular && t < this.classes()[1] / 2;
   }
 
   /** Scale position (0..1) of every pixel, or NO_DATA. */
@@ -93,9 +126,6 @@ export class Palette {
   }
 
   private className(t: number): string {
-    if (this.meta.id === "preciptype") {
-      return ["none", "snow", "mixed", "rain", "hail"][Math.round(t * 100 / 26)] ?? "hail";
-    }
     const scale = this.meta.scale;
     const v = this.value(t);
     if (!scale || v === null) return "—";
@@ -135,6 +165,10 @@ export class Palette {
     }
     return best;
   }
+}
+
+function isBackground(p: Stop): boolean {
+  return p.r === BG[0] && p.g === BG[1] && p.b === BG[2];
 }
 
 function clampIndex(t: number): number {

@@ -40,6 +40,8 @@ export interface LiveState {
   /** Radar for the maps while they are closed, when it was asked for and at hand, and what it took. */
   radar: { id: MapProductId; rgba: Uint8Array; ms: number } | null;
   winds: SurfaceWindSample[] | null;
+  /** Wind at the height of `map`, for maps of the air aloft. */
+  mapWinds: SurfaceWindSample[] | null;
   /** Where the fronts are now, so the map line follows the simulation. */
   fronts: DrawnFront[];
   /** Accumulated precip swath (nx×ny RGBA), when requested. */
@@ -361,6 +363,8 @@ export class LiveBridge {
     radar?: MapProductId | null;
     winds: boolean;
     windStride?: number;
+    /** Send the wind at the height of the map along with it. */
+    mapWinds?: boolean;
     wantSwath?: boolean;
     wantColdPool?: boolean;
     fieldMode?: OverlayField;

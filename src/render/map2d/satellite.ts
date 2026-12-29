@@ -33,7 +33,7 @@ const DETAIL = 1024;
 /** Cells the cloud heights are carried on past the edge of a cloud. */
 const SPREAD = 6;
 
-interface Program {
+export interface Program {
   id: WebGLProgram;
   at(name: string): WebGLUniformLocation | null;
 }
@@ -70,7 +70,7 @@ function openStage(): Stage | null {
   return stage;
 }
 
-function link(gl: WebGL2RenderingContext, fragment: string): Program {
+export function link(gl: WebGL2RenderingContext, fragment: string): Program {
   const id = gl.createProgram()!;
   for (const [type, source] of [
     [gl.VERTEX_SHADER, quadVertex],

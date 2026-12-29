@@ -6,7 +6,7 @@ import { BUBBLE_RADIUS_FRAC, InitOptions, type MapSpot } from "./InitFromSoundin
 import { RadiationOptions } from "./SurfaceRadiation";
 import { MapProductId } from "./mapProducts";
 import { mapBytes } from "./satelliteScene";
-import { sampleSurfaceWinds, SurfaceWindSample } from "./surfaceWinds";
+import { sampleLevelWinds, sampleSurfaceWinds, windLevelOf, SurfaceWindSample } from "./surfaceWinds";
 import { DrawnFront, getActiveSynoptic } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
@@ -73,6 +73,8 @@ interface ViewMsg {
   winds: boolean;
   /** Cells between wind samples. Left out for the 3D arrows. */
   windStride?: number;
+  /** Send the wind at the height of the map along with it. */
+  mapWinds?: boolean;
   wantSwath?: boolean;
   wantColdPool?: boolean;
   fieldMode?: OverlayField;
@@ -253,6 +255,7 @@ function publish(extra: {
   mapId: MapProductId | null;
   radar?: { id: MapProductId; rgba: Uint8Array; ms: number } | null;
   winds: SurfaceWindSample[] | null;
+  mapWinds?: SurfaceWindSample[] | null;
   strikes: LightningStrike[];
   swath?: Uint8Array | null;
   coldPool?: Uint8Array | null;
@@ -310,6 +313,7 @@ function publish(extra: {
     mapId: extra.mapId,
     radar: extra.radar ?? null,
     winds: extra.winds,
+    mapWinds: extra.mapWinds ?? null,
     fronts: frontPositions(),
     swath: extra.swath ?? null,
     coldPool: extra.coldPool ?? null,
@@ -835,6 +839,10 @@ async function handleMessage(msg: unknown): Promise<void> {
       }
       if (!packed) solver.packMapProduct(data.map, map);
     }
+    const level = map && data.mapWinds ? windLevelOf(data.map!) : null;
+    const mapWinds = level
+      ? sampleLevelWinds(mapped, overGround(mappedFields, solver.frameVelocity()), level, data.windStride ?? 4)
+      : null;
     // The fields are copied twice a second anyway. The closed maps wait for such a copy, so they
     // cost no trip to the graphics card and still show one exact moment.
     let radar: { id: MapProductId; rgba: Uint8Array; ms: number } | null = null;
@@ -894,6 +902,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       mapId: data.map,
       radar,
       winds,
+      mapWinds,
       strikes: [],
       swath,
       coldPool,
