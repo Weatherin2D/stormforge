@@ -197,6 +197,8 @@ export class HybridNestBackend implements SimBackend {
       await this.gpu.syncFields();
       this.host.ingestParentFields(this.gpu.fields);
       this.host.time = this.gpu.time;
+      // The air inside has its share already, from the parent on the graphics card.
+      this.host.followLargeScale(false);
       this.host.advanceNestOnly(dt);
       this.nestActive = !!this.host.getNestRect();
     }

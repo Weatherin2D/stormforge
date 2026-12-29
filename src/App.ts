@@ -64,6 +64,10 @@ import { drawMapBase, drawViewer } from "./render/spotMap";
 import { StirPanel, stirAction, type ToolScene, type ToolUse } from "./render/StirPanel";
 import type { MapSpot } from "./sim/InitFromSounding";
 import type { OverlayField } from "./render/fields";
+import { clampLat, worldObstacle, wrapLon, type Area } from "./synoptic/area";
+import { readWorld, SynopticModel, type SavedWorld } from "./synoptic/SynopticModel";
+import { SynopticPanel } from "./synoptic/SynopticPanel";
+import type { LargeScaleFrame } from "./sim/largeScale";
 
 type SessionMode = "live" | "batching" | "playback";
 
@@ -228,6 +232,18 @@ export class App {
   private simFronts: DrawnFront[] = [];
   /** The pattern the front editor last handed over, before merging. */
   private lastEditorSetup: SynopticSetup | null = null;
+  /** The synoptic model. Setup and the running simulation share it. */
+  private readonly model = new SynopticModel();
+  private worldPanel: SynopticPanel | null = null;
+  /** The running simulation follows the synoptic model. */
+  private worldOn = false;
+  /** Place of the area at storm time 0. */
+  private worldPlace = { lon: 150, lat: -34 };
+  /** Goes up with every start and switch, so that a late answer is dropped. */
+  private worldAsk = 0;
+  private worldReach = 0;
+  /** The model was on: what is drawn stays out until it is applied again. */
+  private frontsHeld = false;
   private playbackAccumMs = 0;
   /** Pending save to apply after the new run mounts (for load-save flow). */
   private pendingLoadSave: StormforgeSave | null = null;
@@ -235,7 +251,10 @@ export class App {
   constructor(private host: HTMLElement) {
     this.host.innerHTML = "";
     this.home = new HomeScreen(() => this.enterSetup());
-    this.setup = new SetupScreen((v) => void this.startRun(v));
+    this.setup = new SetupScreen((v) => void this.startRun(v), this.model);
+    this.model.listen(() => {
+      if (this.worldOn && this.model.failed) this.leaveWorld();
+    });
     this.setup.hide();
     this.host.appendChild(this.home.root);
     this.host.appendChild(this.setup.root);
@@ -279,6 +298,7 @@ export class App {
           <button type="button" id="btn-reset" title="Start this run again from the current sounding">Restart</button>
         </div>
         <div class="sim-bar__panels">
+          <button type="button" id="btn-world" aria-expanded="false" aria-controls="world-drawer" title="The highs, lows and fronts around this run">Synoptic model</button>
           <button type="button" id="btn-open-sounding" aria-expanded="false" title="Edit the sounding and fronts while the run continues">Sounding</button>
           <button type="button" id="btn-sim-menu" aria-expanded="false" aria-controls="sim-menu">Settings</button>
         </div>
@@ -382,6 +402,13 @@ export class App {
             <span id="playback-meta" class="playback-meta">frame 0/0</span>
           </div>
         </div>
+        <aside id="world-drawer" class="sim-drawer world-drawer hidden" aria-label="Synoptic model">
+          <header class="sim-drawer__head">
+            <h2>Weather around this run</h2>
+            <button type="button" id="btn-world-close" class="icon-btn" aria-label="Close">×</button>
+          </header>
+          <div class="sim-drawer__body" id="world-host"></div>
+        </aside>
         <aside id="sim-menu" class="sim-drawer sim-menu hidden" aria-label="Settings">
           <header class="sim-drawer__head">
             <h2>Settings</h2>
@@ -621,7 +648,7 @@ export class App {
     }
     if (state.synopticModel) {
       this.soundingFeed?.setStatus(
-        "Edges feed soundings from the live synoptic model. Apply still sets the background sounding the model builds from.",
+        "The edges follow the drawn fronts, highs and lows. Apply still sets the background sounding they build on.",
       );
       return;
     }
@@ -677,6 +704,7 @@ export class App {
 
   private openSoundingDrawer(): void {
     this.setSettingsOpen(false);
+    this.setWorldOpen(false);
     this.setDrawer("#sounding-drawer", "#btn-open-sounding", true);
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
@@ -691,8 +719,136 @@ export class App {
   }
 
   private setSettingsOpen(open: boolean): void {
-    if (open) this.closeSoundingDrawer();
+    if (open) {
+      this.closeSoundingDrawer();
+      this.setWorldOpen(false);
+    }
     this.setDrawer("#sim-menu", "#btn-sim-menu", open);
+  }
+
+  private setWorldOpen(open: boolean): void {
+    if (open) {
+      this.closeSoundingDrawer();
+      this.setSettingsOpen(false);
+    }
+    this.setDrawer("#world-drawer", "#btn-world", open);
+    this.worldPanel?.show(open);
+  }
+
+  /** Where the area lies now. It moves over the ground when it follows its storm. */
+  private worldArea(east = 0, north = 0): Area {
+    const { lon, lat } = this.worldPlace;
+    const grid = this.solver!.grid;
+    const perDeg = 111_195;
+    return {
+      lon: wrapLon(lon + east / (perDeg * Math.cos((lat * Math.PI) / 180))),
+      lat: clampLat(lat + north / perDeg, lat < 0),
+      xExtent: grid.xExtent,
+      yExtent: grid.yExtent,
+    };
+  }
+
+  /** Weather time to have in hand, so that the storm never waits for the model, s. */
+  private worldLead(): number {
+    return Math.max(1800, 2 * this.simSpeed);
+  }
+
+  /** Switch the synoptic model on or off while the run goes on. */
+  private async setWorld(on: boolean): Promise<void> {
+    if (!this.solver || this.sessionMode !== "live") return;
+    const ask = ++this.worldAsk;
+    this.worldPanel?.setOn(on);
+    if (!on) {
+      this.leaveWorld();
+      return;
+    }
+    if (!(await this.model.whenReady()) || ask !== this.worldAsk || !this.solver) return;
+    const { frameEast = 0, frameNorth = 0 } = this.live?.state ?? {};
+    // The place on the panel is where the area is now, wherever the run began.
+    const now = this.worldPanel!.place;
+    this.worldPlace = {
+      lon: wrapLon(now.lon - frameEast / (111_195 * Math.cos((now.lat * Math.PI) / 180))),
+      lat: now.lat - frameNorth / 111_195,
+    };
+    try {
+      const { grid, time } = this.solver;
+      const frame = await this.model.follow(this.worldArea(frameEast, frameNorth), grid.nz, grid.dz, time);
+      if (ask !== this.worldAsk || !this.solver) return;
+      this.worldOn = true;
+      this.worldReach = time;
+      this.sendWorldFrames();
+      this.live?.largeScale(frame, true);
+      this.live?.synoptic(this.runSynoptic());
+      this.pushFrontsToMap();
+    } catch (err) {
+      console.warn("The synoptic model did not start:", err);
+    }
+  }
+
+  private sendWorldFrames(): void {
+    this.model.onFrame = (frame) => this.live?.largeScale(frame);
+  }
+
+  /** Let the run go on without the synoptic model. */
+  private leaveWorld(): void {
+    this.model.release();
+    if (!this.worldOn) return;
+    this.worldOn = false;
+    this.frontsHeld = true;
+    this.live?.largeScale(null);
+  }
+
+  /**
+   * Weather for a run that starts inside the synoptic model: waits until it is there.
+   * Gives null for a run without it, and "stop" when the user changed their mind.
+   */
+  private async prepareWorld(
+    values: SetupValues, world: SavedWorld, loaded: boolean,
+  ): Promise<{ frame: LargeScaleFrame; sounding: SoundingLevel[] | null } | null | "stop"> {
+    const { model } = this;
+    if (loaded) model.begin({ seed: world.seed, south: world.lat < 0, month: values.month, hours: world.hours, calm: world.calm === true, script: world.script ?? [] });
+    const ask = this.worldAsk;
+    let answer: "go" | "without" | "stop" = "go";
+    if (!model.ready && !model.failed) {
+      const wait = document.createElement("div");
+      wait.className = "batch-overlay world-overlay";
+      wait.innerHTML = `
+        <div class="batch-overlay-card" role="dialog" aria-modal="true" aria-label="Preparing the weather">
+          <h3>Preparing the weather</h3>
+          <p>Highs, lows and fronts are growing around your area. The run starts by itself.</p>
+          <div class="world__track"><div></div></div>
+          <div class="leave-sim-actions">
+            <button type="button" data-answer="stop">Cancel</button>
+            <button type="button" data-answer="without">Start without it</button>
+          </div>
+        </div>`;
+      const bar = wait.querySelector(".world__track > div") as HTMLElement;
+      const stop = model.listen(() => (bar.style.width = `${(model.progress * 100).toFixed(1)}%`));
+      this.host.append(wait);
+      const pressed = new Promise<"without" | "stop">((done) => {
+        wait.addEventListener("click", (e) => {
+          const a = (e.target as HTMLElement).dataset.answer;
+          if (a === "without" || a === "stop") done(a);
+        });
+      });
+      answer = await Promise.race([pressed, model.whenReady().then(() => "go" as const)]);
+      stop();
+      wait.remove();
+    }
+    if (answer === "stop" || ask !== this.worldAsk) return "stop";
+    if (answer === "without" || !model.ready) return null;
+    try {
+      const area: Area = {
+        lon: world.lon, lat: world.lat,
+        xExtent: (values.extentXKm ?? 64) * 1000, yExtent: (values.extentYKm ?? 64) * 1000,
+      };
+      model.play(false);
+      const frame = await model.follow(area, values.nz, values.zTop / values.nz, 0);
+      return { frame, sounding: world.air ? await model.sounding(area.lon, area.lat, values.zTop) : null };
+    } catch (err) {
+      console.warn("The run starts without the synoptic model:", err);
+      return null;
+    }
   }
 
   /** Drawers sit beside the view, so the view is resized with them. */
@@ -735,6 +891,7 @@ export class App {
    */
   private applyFronts(setup: SynopticSetup): void {
     this.lastEditorSetup = cloneSynoptic(setup);
+    if (!this.worldOn) this.frontsHeld = false;
     const merged = this.mergeSimPositions(setup);
     this.synoptic = merged;
     this.solver?.setSynoptic(this.runSynoptic());
@@ -745,6 +902,8 @@ export class App {
       const fronts = merged.fronts.filter((f) => f.enabled).length;
       status.textContent = this.solver?.grid.wrap
         ? "The edges of this run wrap around, so fronts, highs and lows are left out."
+        : this.worldOn
+          ? "The synoptic model is on, so drawn fronts are left out."
         : `Applied · ${fronts} front${fronts === 1 ? "" : "s"} active`;
     }
   }
@@ -754,7 +913,11 @@ export class App {
    * joined edges, so a wrapped run leaves the pattern out. Saves still keep it.
    */
   private runSynoptic(): SynopticSetup {
-    return this.solver?.grid.wrap ? { ...this.synoptic, enabled: false } : this.synoptic;
+    return this.frontsOut() ? { ...this.synoptic, enabled: false } : this.synoptic;
+  }
+
+  private frontsOut(): boolean {
+    return !!this.solver?.grid.wrap || this.worldOn || this.frontsHeld;
   }
 
   /**
@@ -790,7 +953,7 @@ export class App {
 
   /** Draw the active fronts on the 2D map so they are visible while running. */
   private pushFrontsToMap(): void {
-    this.radar2d?.setFronts(this.solver?.grid.wrap ? [] : this.synoptic.fronts);
+    this.radar2d?.setFronts(this.frontsOut() ? [] : this.synoptic.fronts);
   }
 
   private syncPauseButton(): void {
@@ -834,6 +997,7 @@ export class App {
     const batching = this.sessionMode === "batching";
     const lockPhysics = review || batching;
     this.soundingFeed?.setDisabled(lockPhysics);
+    this.worldPanel?.setLocked(lockPhysics);
     for (const id of [
       "#btn-tools",
       "#btn-reset",
@@ -912,6 +1076,8 @@ export class App {
       if (this.isDrawerOpen("#sounding-drawer")) this.closeSoundingDrawer();
       else this.openSoundingDrawer();
     });
+    q("#btn-world").addEventListener("click", () => this.setWorldOpen(!this.isDrawerOpen("#world-drawer")));
+    q("#btn-world-close").addEventListener("click", () => this.setWorldOpen(false));
     q("#btn-pause").addEventListener("click", () => {
       if (this.sessionMode === "batching") return;
       if (this.sessionMode === "playback") {
@@ -966,8 +1132,17 @@ export class App {
       toggleTools();
     });
 
-    q("#btn-reset").addEventListener("click", () => {
+    q("#btn-reset").addEventListener("click", async () => {
       if (this.sessionMode !== "live" || !this.solver) return;
+      let largeScale: LargeScaleFrame | null = null;
+      if (this.worldOn) {
+        const { grid } = this.solver;
+        const ask = this.worldAsk;
+        // Back to the weather this run began with.
+        largeScale = await this.model.follow(this.worldArea(), grid.nz, grid.dz, 0, true).catch(() => null);
+        if (ask !== this.worldAsk || !this.solver) return;
+        this.worldReach = 0;
+      }
       const levels = this.syncSoundingFromEditors();
       this.sounding = levels.map((l) => ({ ...l }));
       this.boundaries = defaultBoundarySoundings(this.sounding);
@@ -980,6 +1155,7 @@ export class App {
         // Without it a new sounding would flatten the painted land.
         surface: this.surfaceOf(this.pendingSetup),
         boundaries: this.boundaries,
+        largeScale,
       };
       this.solver.reset(levels, opts);
       this.live?.reset(levels, opts);
@@ -1674,7 +1850,29 @@ export class App {
     }
   }
 
-  private async startRun(values: SetupValues): Promise<void> {
+  private async startRun(values: SetupValues, loaded = false): Promise<void> {
+    this.worldAsk++;
+    const world = readWorld(values.world);
+    let largeScale: LargeScaleFrame | null = null;
+    if (world?.on && !worldObstacle(values.wrapEdges === true, values.extentXKm ?? 64, values.extentYKm ?? 64)) {
+      const air = await this.prepareWorld(values, world, loaded);
+      if (air === "stop") {
+        this.pendingLoadSave = null;
+        if (this.worldOn && !this.model.following) void this.setWorld(false);
+        return;
+      }
+      largeScale = air?.frame ?? null;
+      if (air?.sounding?.length) {
+        values = { ...values, sounding: air.sounding, boundaries: undefined };
+      }
+    }
+    if (!largeScale) this.model.release();
+    this.worldOn = !!largeScale;
+    this.worldReach = 0;
+    this.frontsHeld = false;
+    if (world) this.worldPlace = { lon: world.lon, lat: world.lat };
+    else this.worldPlace.lat = clampLat(values.latitudeDeg, values.latitudeDeg < 0);
+    if (largeScale) this.sendWorldFrames();
     this.runName = values.name;
     this.bubbleStrength = values.bubbleStrength;
     this.setToolsOpen(false);
@@ -1719,7 +1917,7 @@ export class App {
     );
     this.solver = await this.createSolver(grid);
     this.synoptic = values.synoptic;
-    const synoptic = grid.wrap ? { ...values.synoptic, enabled: false } : values.synoptic;
+    const synoptic = this.runSynoptic();
     const surface = this.surfaceOf(values);
     this.solver.rebuild(grid, this.sounding, {
       bubbleStrength: values.bubbleStrength,
@@ -1762,6 +1960,7 @@ export class App {
         synoptic,
         surface,
         boundaries: this.boundaries,
+        largeScale,
       },
       radiation,
       clockPaused: this.clockPaused,
@@ -2060,6 +2259,22 @@ export class App {
       this.scheduleFrontsApply(setup);
     };
     frontsHost?.appendChild(this.frontEditor.root);
+
+    this.worldPanel?.dispose();
+    this.worldPanel = new SynopticPanel({ model: this.model, live: true, onToggle: (on) => void this.setWorld(on) });
+    const parent = this.solver!.grid;
+    this.worldPanel.setRun({
+      month: this.solver!.radiation.month, xKm: parent.xExtent / 1000, yKm: parent.yExtent / 1000, wrapped: parent.wrap,
+    });
+    this.worldPanel.restore(
+      {
+        seed: this.model.setup?.seed ?? readWorld(this.pendingSetup?.world)?.seed ?? 1,
+        hours: 0, ...this.worldPlace, on: this.worldOn, calm: this.model.setup?.calm,
+      },
+      this.solver!.radiation.month,
+    );
+    this.simScreen.querySelector("#world-host")!.replaceChildren(this.worldPanel.root);
+    this.setWorldOpen(false);
     this.pushFrontsToMap();
 
     this.loadedBoundaryEdge = null;
@@ -2119,6 +2334,24 @@ export class App {
       if (this.batchCancel) this.returnToMenu();
       else if (status) status.textContent = "Batch failed.";
       return;
+    }
+
+    if (this.worldOn) {
+      if (status) status.textContent = "Running the synoptic model ahead of the storm…";
+      await Promise.race([
+        this.model.reachAndWait(values.durationSec + 900, this.worldArea()),
+        new Promise<void>((done) => {
+          const look = window.setInterval(() => {
+            if (!this.batchCancel && this.worldOn) return;
+            window.clearInterval(look);
+            done();
+          }, 200);
+        }),
+      ]);
+      if (this.batchCancel) {
+        this.returnToMenu();
+        return;
+      }
     }
 
     try {
@@ -2196,6 +2429,16 @@ export class App {
       synopticModelFeed: feed.synopticModel,
       boundaries: cloneBoundarySoundings(this.boundaries),
       synoptic: JSON.parse(JSON.stringify(this.synoptic)),
+      // The sounding is the one the run began with, so the weather goes back to that hour as well.
+      world: {
+        on: this.worldOn,
+        seed: this.model.setup?.seed ?? 1,
+        hours: Math.floor(this.model.startHours * 1e4) / 1e4,
+        ...this.worldPlace,
+        air: false,
+        calm: this.model.setup?.calm === true,
+        script: this.model.startScript,
+      },
       followStorm: this.followStorm,
       // Radiation fields at save time (lat, month, startHour captured from solver)
       latitudeDeg: this.solver.radiation.latitudeDeg,
@@ -2246,7 +2489,7 @@ export class App {
 
     // Start a fresh run with the saved setup. startRun() will call mountSimView()
     // which calls applyPendingLoad() at the end.
-    void this.startRun(save.setup);
+    void this.startRun(save.setup, true);
   }
 
   /**
@@ -2400,6 +2643,12 @@ export class App {
     this.creator = null;
     this.frontEditor?.root.remove();
     this.frontEditor = null;
+    this.setWorldOpen(false);
+    this.worldPanel?.dispose();
+    this.worldPanel = null;
+    this.worldAsk++;
+    this.worldOn = false;
+    this.model.release();
     this.solver = null;
     this.syncSessionControls();
     this.simScreen.classList.remove("active");
@@ -2688,6 +2937,15 @@ export class App {
       this.solver.setSolarHour(st.solarHour);
     }
     this.renderer.setGroundFrameOffset(st.frameEast ?? 0, st.frameNorth ?? 0);
+    if (this.worldOn && this.sessionMode === "live") {
+      const area = this.worldArea(st.frameEast, st.frameNorth);
+      const target = st.time + this.worldLead();
+      if (target > this.worldReach + 120) {
+        this.worldReach = target;
+        this.model.reach(target, area);
+      }
+      this.worldPanel?.moveTo(area.lon, area.lat);
+    }
     const parent = this.solver.grid;
     this.liveStrikeGrid = st.nest
       ? {

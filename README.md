@@ -79,7 +79,7 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 1. **Launch** from the home screen into setup.
 2. **Setup** — set resolution **X / Y / Z**, domain **altitude**, and warm-bubble strength, click the small map where the first storm should start, then **Start**. In the simulation, **Tools** releases more (see below).
 3. **Sim** — orbit the 3D view (drag / scroll).
-4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). Choose **West / East / South / North**, then **Apply to edges**. That updates only the air feeding in through those edges; the running storm stays. **Reset** still rebuilds the whole domain. Turn on **Feed edges from the synoptic model** and each edge follows the live fronts, pressure centers, marine layer, and jet.
+4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). Choose **West / East / South / North**, then **Apply to edges**. That updates only the air feeding in through those edges; the running storm stays. **Reset** still rebuilds the whole domain. Turn on **Feed edges from the drawn fronts** and each edge follows the live fronts, pressure centers, marine layer, and jet.
 5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
 
 6. **Tools** (T) — change the running weather by hand: warm bubble, cold blast, moisture, dry air, wind, spin, cloud seeding, clearing, lightning and tornado. Pick one, then click the 3D view, the small map or a 2D map.
@@ -95,6 +95,16 @@ Drawn highs, lows, and fronts set the **initial** air mass and a geostrophic / s
 
 Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave cooling from liquid/ice water path run on a slow clock (~2 minutes of simulated time). The sun runs on simulated time too: **Day length** sets how many storm hours a full day takes (2 h to start with, 24 h for a true day), and on short days the graphics solver updates the ground up to four times as often.
 
+### Synoptic model
+
+The **Synoptic model** switch (a tab in setup, a panel in the running simulation) surrounds the run with weather that makes itself. `src/synoptic/ChannelModel.ts` solves the hydrostatic primitive equations on the sphere from 12° to 72° of one hemisphere, all the way round, about 1.9° × 1.1° with 12 layers, over real coastlines. Lows, highs, fronts and the jet stream grow from the contrast between warm and cold latitudes; sea and land feed in heat and moisture, and rain and deep convection release it. It is a model of believable weather, not a forecast: each seed gives other weather, and the same seed the same.
+
+- Click the map to place the area. The run starts with the air there as its sounding, unless you draw your own.
+- While the storm runs, the model runs on with it in a worker. Every 15 minutes of storm time it sends the air around the area. `src/sim/largeScale.ts` passes on what has changed since the start: to the air blowing in at each edge, to the balanced wind, and, on areas up to about 300 km, to the air inside as well.
+- **Make your own weather** beside the map: draw lows, highs, tropical cyclones, fronts, dry lines, jets, upper troughs and ridges, and patches of other air; pull sliders for the whole map (temperature, precipitation, variability, storm track and more); or start from a ready-made pattern or an empty sky. `src/synoptic/shaping.ts` holds every piece and slider; `ChannelModel.shape` puts them into the air together with the wind that balances them. Until the weather runs on, every change can be undone. In a running storm changes build up slowly. Saves replay them.
+- The storm does not act back on the model. Drawn fronts, highs and lows are left out while it is on.
+- Areas over 2,000 km and wrapped edges run without it.
+
 ## Notes
 
 - Defaults (~64×64×40, 12 km) target interactive CPU fluid + WebGL volume rendering.
@@ -109,6 +119,7 @@ Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave coo
 - `public/` — favicon, PWA manifest, service worker, icons
 - `src/home/` — landing screen
 - `src/sim/` — grid, fluid, microphysics, sounding init, synoptic, cumulus
+- `src/synoptic/` — synoptic model, its worker, and the weather map
 - `src/skewt/` — Skew-T editor
 - `src/render/` — Three.js volume renderer
 - `src/setup/` — setup screen

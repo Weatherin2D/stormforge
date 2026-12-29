@@ -6,6 +6,7 @@ import { SurfaceWindSample } from "./surfaceWinds";
 import type { LightningCandidate, LightningStrike } from "./FluidSolver";
 import type { DrawnFront, SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
+import type { LargeScaleFrame } from "./largeScale";
 import type { OverlayField } from "../render/fields";
 import type { ColumnProbe, SectionImage, SectionRequest, ProbeRequest } from "./inspect";
 import { FrameStore } from "./FrameStore";
@@ -300,6 +301,11 @@ export class LiveBridge {
   /** Change the soundings that feed the domain edges. Does not reset the run. */
   boundaries(setup: BoundarySoundingSetup): void {
     this.worker.postMessage({ type: "boundaries", setup });
+  }
+
+  /** Air of the synoptic model: the first frame of a run that is under way, a later one, or none to switch it off. */
+  largeScale(frame: LargeScaleFrame | null, start = false): void {
+    this.worker.postMessage({ type: "largeScale", frame, start });
   }
 
   /** Keep the domain centered on the storm (Galilean frame). */

@@ -32,6 +32,8 @@ flat storm-scale maps) must stay the same model. Change both together and run `s
 - New kernels must honour the wrap flag (`grid.wrap`, `par.wrap`).
 - Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), and integer `%` in
   shared neighbour helpers.
+- What the synoptic model (`src/synoptic`) adds goes through `src/sim/largeScale.ts` in both. Run
+  `smoke-synoptic-model`, `smoke-synoptic-shaping` and, on a graphics card, `smoke-webgpu-synoptic`.
 - For a change that should only be faster, compare the fields bit by bit before and after. Fix
   `Math.random` first: the land mask is drawn at random on every rebuild.
 
