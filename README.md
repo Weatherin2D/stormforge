@@ -77,10 +77,12 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 ## How to use
 
 1. **Launch** from the home screen into setup.
-2. **Setup** — set resolution **X / Y / Z**, domain **altitude**, and warm-bubble strength, click the small map where the first storm should start, then **Start**. In the simulation, **Add bubble** releases more: click the small map in 3D, or the map itself in Maps.
+2. **Setup** — set resolution **X / Y / Z**, domain **altitude**, and warm-bubble strength, click the small map where the first storm should start, then **Start**. In the simulation, **Tools** releases more (see below).
 3. **Sim** — orbit the 3D view (drag / scroll).
 4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). Choose **West / East / South / North**, then **Apply to edges**. That updates only the air feeding in through those edges; the running storm stays. **Reset** still rebuilds the whole domain. Turn on **Feed edges from the drawn fronts** and each edge follows the live fronts, pressure centers, marine layer, and jet.
 5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
+
+6. **Tools** (T) — change the running weather by hand: warm bubble, cold blast, moisture, dry air, wind, spin, cloud seeding, clearing, lightning and tornado. Pick one, then click the 3D view, the small map or a 2D map.
 
 ## Dynamics
 

@@ -10,6 +10,7 @@ import {
   shiftBalancedWind,
   InitOptions,
 } from "./InitFromSounding";
+import { applyStir, type StirAction } from "./stir";
 import { stepMicrophysics } from "./Microphysics";
 import { SoundingLevel, G, TFromTheta, belowSaturation, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
@@ -657,6 +658,25 @@ export class FluidSolver implements SimBackend {
     };
     this.lastBubbleOpts = merged;
     this.releaseBubble(merged);
+  }
+
+  /** A hand-made disturbance (stir.ts), here and in the nest. */
+  stir(action: StirAction): boolean {
+    const g = this.grid;
+    let changed = applyStir(g, this.fields, action, this.heightGrid);
+    this.sealBuriedVelocity();
+    this.clearBuriedScalars();
+    const child = this.child;
+    const nest = this.nestRect;
+    if (!child || !nest) return changed;
+    changed =
+      applyStir(child.grid, child.fields, action, child.heightGrid, {
+        x: (action.at.x - nest.x0) * g.xExtent,
+        y: (action.at.y - nest.y0) * g.yExtent,
+      }) || changed;
+    child.sealBuriedVelocity();
+    child.clearBuriedScalars();
+    return changed;
   }
 
   /** Warm the air at the chosen spot, above the painted ground, here and in the nest. */

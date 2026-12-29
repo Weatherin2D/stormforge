@@ -38,6 +38,7 @@ import { GroundHail } from "./groundHail";
 import { largestHail } from "./hailSize";
 import { precipLoad, type PrecipLoad } from "./precipLoad";
 import { RainWrap } from "./rainWrap";
+import type { StirAction } from "./stir";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
 
 /** Live physics: WebGPU on flat storm-scale, else CPU FluidSolver. */
@@ -180,6 +181,16 @@ function shownFrame(s: LiveSolver): MapFrame {
     groundNorth: ground.north,
     move: s.frameVelocity(),
     wrap: s.grid.wrap,
+  };
+}
+
+/** A place on the whole map, as metres on the grid the tornadoes are made on. */
+function tornadoSpot(at: MapSpot, frame: MapFrame, s: LiveSolver) {
+  const cell = Math.max(s.displayGrid.dx, s.displayGrid.dy);
+  return {
+    x: at.x * s.grid.xExtent - frame.east,
+    y: at.y * s.grid.yExtent - frame.north,
+    reach: Math.max(4000, 2 * cell),
   };
 }
 
@@ -508,8 +519,9 @@ async function handleMessage(msg: unknown): Promise<void> {
         hydrostatic?: "on" | "off" | "auto";
       }
     | { type: "reset"; sounding: SoundingLevel[]; opts: InitOptions }
-    | { type: "bubble"; strength: number; at?: MapSpot }
-    | { type: "tornado"; wind: number; spin?: 1 | -1 }
+    | { type: "bubble"; strength: number; at?: MapSpot; radiusFrac?: number }
+    | { type: "tornado"; wind: number; spin?: 1 | -1; at?: MapSpot }
+    | { type: "stir"; action: StirAction }
     | { type: "stormSettings"; tornadoStrength: number; hailLimitCm: number; enableTornadoes: boolean }
     | { type: "radiation"; radiation: Partial<RadiationOptions> }
     | { type: "clock"; paused: boolean }
@@ -598,7 +610,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
     solver.respawnBubble({
       bubbleStrength: data.strength,
-      bubbleRadiusFrac: BUBBLE_RADIUS_FRAC,
+      bubbleRadiusFrac: data.radiusFrac ?? BUBBLE_RADIUS_FRAC,
       bubbleAt: data.at,
     });
     return;
@@ -615,8 +627,19 @@ async function handleMessage(msg: unknown): Promise<void> {
       shownFrame(solver),
       getActiveSynoptic().latitudeDeg < 0 ? -1 : 1,
       data.spin,
+      data.at && tornadoSpot(data.at, shownFrame(solver), solver),
     );
     if (!made) (self as unknown as { postMessage(message: unknown): void }).postMessage({ type: "tornadoRefused" });
+    return;
+  }
+  if (data.type === "stir") {
+    if (cpuEdit.prepareCpuEdit) await cpuEdit.prepareCpuEdit();
+    const changed = solver.stir?.(data.action) ?? false;
+    (self as unknown as { postMessage(message: unknown): void }).postMessage({
+      type: "stirred",
+      kind: data.action.kind,
+      changed,
+    });
     return;
   }
   if (data.type === "radiation") {

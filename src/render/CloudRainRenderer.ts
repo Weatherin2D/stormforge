@@ -1033,6 +1033,54 @@ export class CloudRainRenderer {
     };
   }
 
+  /** The element the view is drawn on, for telling clicks on it from clicks on panels. */
+  get canvas(): HTMLCanvasElement {
+    return this.renderer.domElement;
+  }
+
+  /**
+   * The place on the map that the pointer is on, 0..1 from the west and south: the ground under it,
+   * or under the cloud base when it points at the sky. Null when that is outside the map.
+   */
+  aimSpot(clientX: number, clientY: number): { xn: number; yn: number } | null {
+    const r = this.canvas.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return null;
+    this.camera.updateMatrixWorld(true);
+    const dir = new THREE.Vector3(((clientX - r.left) / r.width) * 2 - 1, 1 - ((clientY - r.top) / r.height) * 2, 0.5)
+      .unproject(this.camera)
+      .sub(this.camera.position)
+      .normalize();
+    const from = this.camera.position;
+    const inside = (x: number, z: number) => Math.abs(x) <= this.spanX / 2 && Math.abs(z) <= this.spanZ / 2;
+    const spot = (x: number, z: number) => (inside(x, z) ? { xn: x / this.spanX + 0.5, yn: 0.5 - z / this.spanZ } : null);
+    if (dir.y >= -0.002) {
+      const up = this.groundY + Math.max(800, this.baseShown * this.unit) - from.y;
+      if (up <= 0 || dir.y < 0.01) return null;
+      const t = up / dir.y;
+      return spot(from.x + dir.x * t, from.z + dir.z * t);
+    }
+    // Walk down the ray until it is under the ground, in steps that grow with the distance.
+    let last = 0;
+    const far = Math.hypot(this.spanX, this.spanZ, this.spanY);
+    for (let t = 2; t < far; last = t, t += Math.max(2, t * 0.02)) {
+      const x = from.x + dir.x * t;
+      const z = from.z + dir.z * t;
+      if (from.y + dir.y * t <= this.surfaceYAt(x, z)) return spot(from.x + dir.x * last, from.z + dir.z * last);
+    }
+    return null;
+  }
+
+  /** Where a point above the ground of the map shows on the view, in its own pixels; null when behind. */
+  screenOf(xn: number, yn: number, aboveM: number): { x: number; y: number } | null {
+    const x = (xn - 0.5) * this.spanX;
+    const z = -(yn - 0.5) * this.spanZ;
+    this.camera.updateMatrixWorld(true);
+    const at = new THREE.Vector3(x, this.surfaceYAt(x, z) + aboveM, z).applyMatrix4(this.camera.matrixWorldInverse);
+    if (at.z > -this.camera.near) return null;
+    at.applyMatrix4(this.camera.projectionMatrix);
+    return { x: ((at.x + 1) / 2) * this.canvas.clientWidth, y: ((1 - at.y) / 2) * this.canvas.clientHeight };
+  }
+
   setSunFrac(frac: number): void {
     this.sunFrac = Math.min(1, Math.max(0, frac));
   }
@@ -2912,16 +2960,19 @@ export class CloudRainRenderer {
    * A test flash of one kind at the storm: at the near edge of the heaviest rain (where the channel
    * is in the clear), or a few km ahead when it is dry. False when there is no storm cloud to strike from. Strength 0..1, or left out for a random one.
    */
-  strikeNow(kind: LightningKind | "random", strength?: number): boolean {
+  strikeNow(kind: LightningKind | "random", strength?: number, near?: { xn: number; yn: number }): boolean {
     const kinds: LightningKind[] = ["negcg", "poscg", "ic", "ca", "spider", "anvil", "ribbon", "bead", "sprite"];
     const k = kind === "random" ? kinds[Math.floor(Math.random() * kinds.length)] : kind;
-    const core = this.lw.findCore();
+    const core = near ? null : this.lw.findCore();
     const cam = this.camera.position;
     this.camera.updateMatrixWorld(true);
     this.camFwd.setFromMatrixColumn(this.camera.matrixWorld, 2).normalize().negate();
     let cx: number;
     let cz: number;
-    if (core) {
+    if (near) {
+      cx = (near.xn - 0.5) * this.spanX;
+      cz = -(near.yn - 0.5) * this.spanZ;
+    } else if (core) {
       // The near edge of the rain, on the side facing the viewer, where the channel is not hidden behind the shaft.
       const dx = cam.x - core[0];
       const dz = cam.z - core[1];
