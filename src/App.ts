@@ -532,6 +532,8 @@ export class App {
                     <option value="ic">Intra-cloud</option>
                     <option value="ca">Cloud-to-air</option>
                     <option value="spider">Spider crawler</option>
+                    <option value="chain">Crawler chain</option>
+                    <option value="burst">Burst over the whole storm</option>
                     <option value="sprite">Sprite</option>
                   </select>
                 </label>
@@ -1516,8 +1518,13 @@ export class App {
       (q("#strike-strength-val") as HTMLElement).textContent = Math.round(Number(strikeStrength.value) * 100) + "%";
     });
     q("#btn-strike").addEventListener("click", () => {
-      const kind = (q("#strike-kind") as HTMLSelectElement).value as LightningKind | "random";
-      const struck = this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value));
+      const kind = (q("#strike-kind") as HTMLSelectElement).value as LightningKind | "random" | "chain" | "burst";
+      // A burst needs the sizes of the storm, which the flash spawner holds; the rest are fired by the view.
+      let struck: boolean | undefined;
+      if (kind === "burst") {
+        const g = this.liveStrikeGrid ?? this.solver?.grid;
+        struck = !!g && this.flashes.burstNow(g.xExtent / g.nx, g.yExtent / g.ny, getToggles().enableIC, getToggles().enableSpider);
+      } else struck = this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value));
       if (struck === false) {
         // Lightning only comes out of storm cloud, so before one has formed there is nothing to strike from.
         const btn = q("#btn-strike") as HTMLButtonElement;
@@ -2939,6 +2946,8 @@ export class App {
       j: hit.j,
       kind: hit.kind,
       inside: hit.inside,
+      chain: hit.chain,
+      strength: hit.power,
       polarity: hit.polarity,
       x: start.x,
       y: start.y,
@@ -3228,7 +3237,8 @@ export class App {
   private spawnWallLightning(wallSec: number): void {
     if (this.paused || !this.solver) return;
     const g = this.liveStrikeGrid ?? this.solver.grid;
-    for (const hit of this.flashes.spawn(wallSec, g.xExtent / g.nx, g.yExtent / g.ny, getToggles().enableIC)) {
+    const tog = getToggles();
+    for (const hit of this.flashes.spawn(wallSec, g.xExtent / g.nx, g.yExtent / g.ny, tog.enableIC, tog.enableSpider)) {
       if (this.lightningFreq < 1 && Math.random() >= this.lightningFreq) continue;
       this.placeStrike(hit);
     }
