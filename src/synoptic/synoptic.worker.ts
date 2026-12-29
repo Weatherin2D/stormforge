@@ -3,7 +3,7 @@ import type { LargeScaleFrame } from "../sim/largeScale";
 import type { SoundingLevel } from "../sim/thermo";
 import { areaFrame, soundingAt, type Area } from "./area";
 import { type Piece, type Shape, type ShapeEvent, type Tuning } from "./shaping";
-import { ChannelModel, type ModelMaps, type ModelSnapshot } from "./ChannelModel";
+import { ChannelModel, type ModelMaps, type ModelSnapshot, type StormReport } from "./ChannelModel";
 
 export interface WorldSetup {
   seed: number;
@@ -27,6 +27,8 @@ export type ToModel =
   | { type: "reach"; time: number; area: Area }
   /** Weather made by hand. Until time moves on, each one replaces the one before. */
   | { type: "shape"; rev: number; shape: Shape }
+  /** Rain of the storm simulation inside. */
+  | { type: "storm"; report: StormReport }
   | { type: "release" };
 
 export interface MapState {
@@ -291,6 +293,7 @@ function handle(m: ToModel): void {
   } else if (m.type === "follow" && model) {
     playing = false;
     settle();
+    model.stormInside(null);
     if (m.again && origin) {
       model.restore(origin.snap);
       script.length = origin.script;
@@ -307,7 +310,10 @@ function handle(m: ToModel): void {
   } else if (m.type === "shape") {
     rev = m.rev;
     shapeNow(m.shape);
+  } else if (m.type === "storm") {
+    if (follow) model?.stormInside(m.report);
   } else if (m.type === "release") {
+    model?.stormInside(null);
     follow = null;
     playFrom = { wall: performance.now(), time: model?.time ?? 0 };
   }

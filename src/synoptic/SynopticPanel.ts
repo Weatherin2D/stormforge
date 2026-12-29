@@ -119,7 +119,13 @@ export class SynopticPanel {
       else if (btn.dataset.w === "new") this.renew(false);
       else if (btn.dataset.w === "calm") this.renew(true);
       else if (btn.dataset.w === "find") this.findStorms();
-      else if (btn.dataset.w === "centre") this.centre();
+      else if (btn.dataset.w === "centre") {
+        // While a storm runs, close enough to see its rain in the weather around it.
+        const deg = Math.max(this.size.x, this.size.y) / 111;
+        if (this.live) this.view.zoom = Math.max(this.view.zoom, Math.min(this.canvas.clientWidth, this.canvas.clientHeight) / (4 * deg));
+        this.fit();
+        this.centre();
+      }
       this.refresh();
     });
     this.bindMap();
@@ -367,7 +373,7 @@ export class SynopticPanel {
     const h = this.canvas.clientHeight || 1;
     const all = h / 62;
     if (!this.view.zoom) this.view.zoom = all * 1.15;
-    this.view.zoom = Math.min(all * 8, Math.max(all, this.view.zoom));
+    this.view.zoom = Math.min(all * 40, Math.max(all, this.view.zoom));
     const half = h / 2 / this.view.zoom;
     const mid = this.place.lat < 0 ? -42 : 42;
     const room = Math.max(0, 31 - half);
@@ -383,7 +389,7 @@ export class SynopticPanel {
       const info = WORLD_LAYERS.find((l) => l.id === this.layer)!;
       this.painter.draw(this.canvas, this.view, this.model.map, info, this.arrows, {
         ...this.place, xKm: this.size.x, yKm: this.size.y,
-      }, (ctx, w, h) => this.shaping.draw(ctx, w, h, this.view));
+      }, this.model.storm, (ctx, w, h) => this.shaping.draw(ctx, w, h, this.view));
     });
   }
 
@@ -396,9 +402,9 @@ export class SynopticPanel {
       ? why
       : this.on
         ? this.live
-          ? "Air from this weather blows in through the edges. Drawn fronts, highs and lows are left out while it is on."
-          : "Click the map to place your area. The run starts with the air there, and the weather keeps moving around it. Drawn fronts, highs and lows are left out."
-        : "Surrounds your area with a whole hemisphere of moving weather: highs, lows, fronts and a jet stream that form on their own and change the air blowing in.";
+          ? "Air, clouds and rain of this weather come in through the edges, and the rain of your storms acts back on it. Drawn fronts, highs and lows are left out while it is on."
+          : "Click the map to place your area. The run starts with the air and the clouds there, and the weather keeps moving around it. Drawn fronts, highs and lows are left out."
+        : "Surrounds your area with a whole hemisphere of moving weather: highs, lows, fronts and a jet stream that form on their own and bring their air, clouds and rain into it.";
     this.get("state").textContent = !this.on
       ? ""
       : model.failed

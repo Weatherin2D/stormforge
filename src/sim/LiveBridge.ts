@@ -6,6 +6,7 @@ import { SurfaceWindSample } from "./surfaceWinds";
 import type { LightningCandidate, LightningStrike } from "./FluidSolver";
 import type { DrawnFront, SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
+import type { AreaRain } from "./areaRain";
 import type { LargeScaleFrame } from "./largeScale";
 import type { OverlayField } from "../render/fields";
 import type { ColumnProbe, SectionImage, SectionRequest, ProbeRequest } from "./inspect";
@@ -104,6 +105,8 @@ export class LiveBridge {
   onLightning: ((strikes: LightningStrike[]) => void) | null = null;
   /** Latest storm columns that can flash between sim updates. */
   onLightningMap: ((candidates: LightningCandidate[]) => void) | null = null;
+  /** Rain over the map, for the synoptic model around it. */
+  onAreaRain: ((rain: AreaRain) => void) | null = null;
   /** A tornado was asked for, but no cloud is low enough to hang it from. */
   onTornadoRefused: (() => void) | null = null;
   /** A disturbance went in, or found nothing to work on. */
@@ -156,6 +159,10 @@ export class LiveBridge {
       if (data?.type === "ltg") {
         const strikes = (ev.data as { strikes?: LightningStrike[] }).strikes ?? [];
         if (strikes.length) this.onLightning?.(strikes);
+        return;
+      }
+      if (data?.type === "areaRain") {
+        this.onAreaRain?.(ev.data as AreaRain);
         return;
       }
       if (data?.type === "ltgmap") {
