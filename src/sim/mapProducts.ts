@@ -22,10 +22,14 @@ import {
   type PlannedProductId,
 } from "./mapPlanned";
 import { surfacePressureBiasHpa } from "./synoptic";
+import { isSatellite, mapBytes, packScene, type SkyState } from "./satelliteScene";
 import {
   columnBaseK,
+  coverAlbedo,
+  drawnGround,
   isSurfaceProduct,
   packSurfaceProduct,
+  waterShare,
 } from "./surface";
 import {
   CP,
@@ -307,20 +311,25 @@ const CAPE_LEGEND: RgbaStop[] = [
 ];
 
 /** Pivotal Weather simulated IR (cold tops enhanced). */
+/**
+ * Weather-service enhancement for the 11 µm window: grey for the ground and warm
+ * cloud, then colours from -32 °C down. No two temperatures share a colour, because
+ * the map reads values back from what is painted.
+ */
 const IR_STOPS: RgbaStop[] = [
-  [-90, 233, 245, 245],
-  [-80, 192, 208, 233],
-  [-70, 128, 165, 210],
-  [-60, 43, 108, 179],
-  [-50, 44, 64, 150],
-  [-40, 118, 43, 165],
-  [-30, 124, 29, 94],
-  [-20, 250, 48, 36],
-  [-10, 171, 84, 20],
-  [0, 255, 176, 25],
-  [10, 239, 203, 1],
-  [20, 112, 125, 123],
-  [40, 167, 190, 188],
+  [-90, 255, 196, 250],
+  [-82, 214, 70, 190],
+  [-77, 60, 6, 22],
+  [-70, 214, 14, 10],
+  [-64, 250, 122, 0],
+  [-59, 246, 232, 20],
+  [-52, 24, 196, 44],
+  [-46, 6, 60, 120],
+  [-40, 20, 110, 214],
+  [-32, 120, 214, 236],
+  [-30, 214, 214, 214],
+  [0, 118, 118, 118],
+  [40, 14, 14, 14],
 ];
 
 /** Pivotal Weather relative humidity: dry brown → saturated green. */
@@ -1237,7 +1246,11 @@ export function packMapProduct(
   grid: Grid3D,
   fields: SimFields,
   out: Uint8Array,
+  sky?: SkyState,
 ): void {
+  if (sky && isSatellite(id) && out.length >= mapBytes(id, grid.nx, grid.ny)) {
+    packScene(grid, fields, sky, out);
+  }
   switch (id) {
     case "refl":
       packReflectivity(grid, fields, out);
@@ -1528,30 +1541,25 @@ export function packReflectivity(grid: Grid3D, f: SimFields, out: Uint8Array): v
   }
 }
 
-/** Sunlight from the south-west, a third of the way up: rise of a slope that faces it. */
-const SUN_SLOPE = 0.35;
-
 /**
- * Visible satellite: sunlight a cloud sends back, from its optical depth. Clear
- * ground stays dark. Slopes of the cloud top that face the sun are brighter and
- * those behind are in shade, which is what makes towers stand out of an anvil.
+ * Visible satellite: the share of overhead sunlight that cloud and ground send back.
+ * How the light really falls is worked out where the picture is drawn, from the scene.
  */
 function packVisible(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, dx, dy } = grid;
-  const { depth, top } = cloudDepth(grid, f);
+  const { nx, ny } = grid;
+  const { depth } = cloudDepth(grid, f);
+  const land = drawnGround(nx * ny);
+  const water = waterShare(grid);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const c = i + j * nx;
-      const tau = depth[c];
-      let alb = cloudAlbedo(tau);
-      const west = i > 0 ? c - 1 : c;
-      const east = i < nx - 1 ? c + 1 : c;
-      const south = j > 0 ? c - nx : c;
-      const north = j < ny - 1 ? c + nx : c;
-      if (tau > 1 && Math.min(depth[west], depth[east], depth[south], depth[north]) > 1) {
-        const rise = (top[east] - top[west]) / (2 * dx) + (top[north] - top[south]) / (2 * dy);
-        alb *= 1 + SUN_SLOPE * clamp(rise, -1, 0.5);
-      }
+      const wet = water ? water[c] : 0;
+      const dry = coverAlbedo(0, land.soil?.[c] ?? 0.4, land.veg?.[c] ?? 0.3);
+      const snow = 1 - Math.exp(-Math.max(0, f.snowDepth[c] || 0) / 0.015);
+      const ground = (dry + (0.75 - dry) * snow) * (1 - wet) + 0.06 * wet;
+      const cloud = cloudAlbedo(depth[c]);
+      // Light bounces between the ground and the cloud above it.
+      const alb = cloud + ((1 - cloud) ** 2 * ground) / (1 - cloud * ground);
       const g = (18 + clamp(alb, 0, 1) * 237) | 0;
       const o = mapPix(i, j, nx, ny);
       out[o] = g;

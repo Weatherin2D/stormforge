@@ -11,11 +11,12 @@ import type {
   SectionRequest,
 } from "../sim/inspect";
 import { formatSolarClock } from "../sim/SurfaceRadiation";
+import { isSatellite, mapBytes } from "../sim/satelliteScene";
 import type { MapSpot } from "../sim/InitFromSounding";
 import type { SurfaceWindSample } from "../sim/surfaceWinds";
 import type { DrawnFront } from "../sim/synoptic";
 import { traceContour } from "./map2d/contours";
-import { MapPane, paletteFor, type Cell, type MapShared, type MapStyle, type RadarStyle } from "./map2d/MapPane";
+import { MapPane, paletteFor, type Cell, type MapShared, type MapStyle, type RadarStyle, type SatelliteStyle } from "./map2d/MapPane";
 import { MapSettings, readDisplay, type MapDisplay } from "./map2d/MapSettings";
 import { MAP_FONT, type LightningMark, type TornadoOverlay } from "./map2d/overlays";
 import { ProbePanel } from "./map2d/ProbePanel";
@@ -39,6 +40,7 @@ interface Prefs {
   products: MapProductId[];
   style: MapStyle;
   radarStyle: RadarStyle;
+  satelliteStyle: SatelliteStyle;
   display: MapDisplay;
   grid: boolean;
   contours: boolean;
@@ -114,6 +116,7 @@ export class Radar2DView {
       centerY: 0.5,
       style: this.prefs.style,
       radarStyle: this.prefs.radarStyle,
+      satelliteStyle: this.prefs.satelliteStyle,
       display: this.prefs.display,
       barbStride: 1,
       grid: this.prefs.grid,
@@ -161,6 +164,7 @@ export class Radar2DView {
         </div>
         <div class="seg" role="group" aria-label="Map style">
           <button type="button" data-style="gates" title="Range gates and beams, as a radar records them">Gates</button>
+          <button type="button" data-style="photo" title="As a satellite would see it, with sunlight, shadows and fine cloud detail">Photo</button>
           <button type="button" data-style="smooth" title="Smooth between cells. Cell centres keep their exact value">Smooth</button>
           <button type="button" data-style="cells" title="Show each simulation cell">Cells</button>
         </div>
@@ -244,6 +248,7 @@ export class Radar2DView {
       else if (d.panes) this.setPanes(Number(d.panes) as PaneCount);
       else if (d.style) {
         if (isRadarProduct(this.getProduct())) this.shared.radarStyle = d.style as RadarStyle;
+        else if (isSatellite(this.getProduct())) this.shared.satelliteStyle = d.style as SatelliteStyle;
         else this.shared.style = d.style as MapStyle;
         this.restyle();
       } else if (d.layer) this.toggleLayer(d.layer as Layer);
@@ -488,7 +493,7 @@ export class Radar2DView {
   }
 
   acceptMap(id: MapProductId, rgba: Uint8Array, bucket: number, time: number, hour: number): void {
-    if (rgba.length !== this.shared.nx * this.shared.ny * 4) return;
+    if (rgba.length !== mapBytes(id, this.shared.nx, this.shared.ny)) return;
     this.time = time;
     this.hour = hour;
     for (const p of this.visiblePanes()) {
@@ -645,7 +650,10 @@ export class Radar2DView {
     const radar = isRadarProduct(this.getProduct());
     set("[data-tool]", (d) => d.tool === this.tool);
     set("[data-panes]", (d) => Number(d.panes) === this.visiblePanes().length);
-    set("[data-style]", (d) => d.style === (radar ? this.shared.radarStyle : this.shared.style));
+    const satellite = isSatellite(this.getProduct());
+    const s = this.shared;
+    set("[data-style]", (d) => d.style === (radar ? s.radarStyle : satellite ? s.satelliteStyle : s.style));
+    this.root.querySelector("[data-style='photo']")!.classList.toggle("hidden", !satellite);
     this.root.querySelector("[data-style='gates']")!.classList.toggle("hidden", !radar);
     set("[data-layer]", (d) => this.shared[d.layer as Layer]);
     set("[data-domain]", (d) => d.domain === this.domain);
@@ -1107,6 +1115,7 @@ export class Radar2DView {
       products: this.panes.map((p) => p.product),
       style: s.style,
       radarStyle: s.radarStyle,
+      satelliteStyle: s.satelliteStyle,
       display: s.display,
       grid: s.grid,
       contours: s.contours,
@@ -1125,6 +1134,7 @@ export class Radar2DView {
     this.stopPlay();
     if (this.frame) cancelAnimationFrame(this.frame);
     this.ro.disconnect();
+    for (const p of this.panes) p.dispose();
     window.removeEventListener("keydown", this.onKeyDown);
     this.root.remove();
   }
@@ -1156,6 +1166,7 @@ function loadPrefs(): Prefs {
     products: [...DEFAULT_PRODUCTS],
     style: "smooth",
     radarStyle: "gates",
+    satelliteStyle: "photo",
     display: readDisplay(null),
     grid: true,
     contours: false,
@@ -1170,6 +1181,9 @@ function loadPrefs(): Prefs {
       if (saved.style === "cells") prefs.style = "cells";
       if (saved.radarStyle === "smooth" || saved.radarStyle === "cells") {
         prefs.radarStyle = saved.radarStyle;
+      }
+      if (saved.satelliteStyle === "smooth" || saved.satelliteStyle === "cells") {
+        prefs.satelliteStyle = saved.satelliteStyle;
       }
       prefs.display = readDisplay(saved.display);
       saved.products?.forEach?.((id, i) => {

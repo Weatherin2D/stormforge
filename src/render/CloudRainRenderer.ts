@@ -31,6 +31,9 @@ import type { AirPack } from "../sim/SimBackend";
 import { traceShareBetween } from "../sim/airTraceWgsl";
 import { RainWrapView, type PlacedRain } from "./fx/rainWrapView";
 import { TornadoView, type TornadoSight } from "./fx/tornadoView";
+import { PathSlots } from "./fx/pathSlots";
+import { Farmland } from "./land/Farmland";
+import { pathLines, type PathLine, type StormMarks } from "../sim/damage";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
 import {
@@ -352,6 +355,14 @@ export class CloudRainRenderer {
   /** How much rain, hail and snow hide per metre: here, its change per metre east / south, the most nearby. */
   private readonly murkNow = { ext: 0, gx: 0, gz: 0, max: 0, shade: 1, sun: 0 };
   private readonly tornadoes = new TornadoView();
+  /** Storms harm trees and ground. */
+  private damageOn = false;
+  private readonly slots = new PathSlots();
+  private paths: PathLine[] = [];
+  private marks: StormMarks | null = null;
+  /** Where the trees of the plain farmland stand; only there while there is damage to show. */
+  private farm: Farmland | null = null;
+  private climate: LandClimate = MILD;
   private readonly audio = new StormAudio({ medium: (a, b) => this.lw.medium(a, b) });
   private fxOn = true;
   /** Settings from the Precip (visual) group. */
@@ -429,6 +440,14 @@ export class CloudRainRenderer {
   private roarMs = -Infinity;
   private readonly noLand = (() => {
     const t = new THREE.DataArrayTexture(new Uint8Array(8), 1, 1, 2);
+    t.needsUpdate = true;
+    return t;
+  })();
+  /** What the plants read on plain farmland: level, moderately damp, and no grass, which the ground itself is drawn with. */
+  private readonly farmLand = (() => {
+    const t = new THREE.DataArrayTexture(new Float32Array([0, 0, 0, 0, 4000, 0.5, 0, 0]), 1, 1, 2);
+    t.format = THREE.RGBAFormat;
+    t.type = THREE.FloatType;
     t.needsUpdate = true;
     return t;
   })();
@@ -553,7 +572,8 @@ export class CloudRainRenderer {
         uTorA: { value: this.tornadoes.a },
         uTorB: { value: this.tornadoes.b },
         uTorC: { value: this.tornadoes.c },
-        uPath: { value: this.tornadoes.path },
+        uPath: { value: this.slots.at },
+        uPathS: { value: this.slots.along },
         uPathN: { value: 0 },
         uTorTurn: { value: this.tornadoes.turn },
         uTorTex: { value: this.tornadoTarget.textures[0] },
@@ -779,11 +799,65 @@ export class CloudRainRenderer {
 
   /** Damage paths over the ground. `east` and `north` are where the 3D area's corner is now, m. */
   setTornadoPaths(tracks: TornadoTrack[], east: number, north: number): void {
-    this.tornadoes.setPaths(tracks, east, north, this.spanX, this.spanZ, Math.max(this.unit, 1));
+    if (!this.damageOn) return;
+    this.paths = pathLines(tracks, east, north, this.spanX, this.spanZ);
+    this.slots.set(this.paths, this.camera.position.x, this.camera.position.z, Math.max(this.unit, 1));
+    this.tellPlants();
+  }
+
+  /** Whether storms harm trees and ground. Off, everything stands and grows as if nothing had happened. */
+  setDamage(on: boolean): void {
+    if (on === this.damageOn) return;
+    this.damageOn = on;
+    this.paths = [];
+    this.marks = null;
+    this.slots.clear();
+    this.growLand();
+    this.tellPlants();
+  }
+
+  /** The strongest gusts and largest hail so far, from the simulation. */
+  updateStormMarks(marks: StormMarks): void {
+    if (!this.damageOn) return;
+    this.marks = marks;
+    this.tellPlants();
+  }
+
+  /** What to ask the simulation for: everything so far, or only news. */
+  wantsMarks(): "all" | "new" | null {
+    return this.damageOn ? (this.marks ? "new" : "all") : null;
+  }
+
+  private tellPlants(): void {
+    this.plants?.setDamage(this.damageOn ? { lines: this.paths, marks: this.marks, spanX: this.spanX, spanZ: this.spanZ } : null);
+  }
+
+  /** Plants for the painted land, or trees on the farmland for a storm to break. */
+  private growLand(): void {
+    const u = this.presentMat.uniforms;
+    const farm = !this.land && this.damageOn ? new Farmland(Math.max(this.unit, 1), this.climate) : null;
+    if (!this.land && !farm && !this.farm) return;
+    this.farm = farm;
+    u.uLand.value = this.land?.texture ?? (farm ? this.farmLand : this.noLand);
+    if ((this.land || farm) && !this.plants) this.plants = new Plants(u, this.mask);
+    if (this.plants && this.grown !== (this.land ?? farm)) this.plants.setLand((this.grown = this.land ?? farm));
+  }
+  private grown: LandMap | Farmland | null = null;
+
+  /** New land, with every tree on it whole again. */
+  private growAgain(): void {
+    this.grown = this.farm = null;
+    this.plants?.setLand(null);
+    this.growLand();
+    this.tellPlants();
   }
 
   clearTornadoes(): void {
     this.tornadoes.clear();
+    this.paths = [];
+    this.marks = null;
+    this.slots.clear();
+    this.growAgain();
     this.rainWrap.clear();
     this.wrapNext = null;
     this.presentMat.uniforms.uWrapN.value = 0;
@@ -838,8 +912,9 @@ export class CloudRainRenderer {
     (u.uClim.value as THREE.Vector4).x = climate.tempC;
     this.sea.setLand(m, this.spanX, this.spanZ);
     this.seaStarts = 2;
-    if (m && !this.plants) this.plants = new Plants(u, this.mask);
-    this.plants?.setLand(m);
+    this.climate = climate;
+    this.marks = null;
+    this.growAgain();
     // The viewer stays as high over the ground as before.
     p.y = this.surfaceYAt(p.x, p.z) + Math.max(this.eyeM, agl);
     this.prevCamX = this.prevCamZ = this.prevCamY = NaN;
@@ -847,8 +922,8 @@ export class CloudRainRenderer {
   }
 
   /** What the land around the viewer is doing, for tests. */
-  landLife(): { waveM: number; plants: number } {
-    return { waveM: this.sea.on ? this.sea.height : 0, plants: this.plants?.drawn ?? 0 };
+  landLife(): { waveM: number; plants: number; down: number; stripped: number } {
+    return { waveM: this.sea.on ? this.sea.height : 0, plants: this.plants?.drawn ?? 0, ...(this.plants?.damaged() ?? { down: 0, stripped: 0 }) };
   }
 
   /** Height of the painted land over the bottom of the model, m. */
@@ -875,7 +950,7 @@ export class CloudRainRenderer {
 
   /** Moves the waves and the gusts on. */
   private updateLandWind(dt: number): void {
-    if (!this.land) return;
+    if (!this.land && !this.farm) return;
     const still = this.rainFallMps <= 0;
     (this.presentMat.uniforms.uClim.value as THREE.Vector4).z = still ? 0 : 1;
     const t = still ? 0 : dt;
@@ -1872,7 +1947,7 @@ export class CloudRainRenderer {
     this.tornadoes.update(dt, Math.max(this.unit, 1), (x, z) => this.cloudRoofAt(x, z), this.camera.position.x, this.camera.position.z);
     u.uTorN.value = this.cloudsOn && this.tornadoPassReady() ? this.tornadoes.count : 0;
 
-    u.uPathN.value = this.tornadoes.visible ? this.tornadoes.pathCount : 0;
+    u.uPathN.value = this.slots.count;
 
     this.updateLight();
     this.updateNearField(dt);

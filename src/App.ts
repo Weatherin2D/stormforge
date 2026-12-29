@@ -156,6 +156,8 @@ export class App {
   private showFronts3d = true;
   /** Mesocyclone vortex rings. */
   private showTornadoes = true;
+  /** Storms harm trees and ground. */
+  private showDamage = false;
   private tornadoLogKey = "";
   /** Domain Galilean frame follows estimated storm motion. */
   private followStorm = false;
@@ -311,8 +313,9 @@ export class App {
               <h3>Sky</h3>
               <button type="button" id="btn-clouds" class="sf-chip active" title="3D cloud volume">Clouds</button>
               <button type="button" id="btn-droplets" class="sf-chip active" title="Rain and snow particles">Rain and snow</button>
-              <button type="button" id="btn-tornadoes" class="sf-chip active" title="Funnels, debris and damage paths under rotating storms">Tornadoes</button>
+              <button type="button" id="btn-tornadoes" class="sf-chip active" title="Funnels and debris under rotating storms">Tornadoes</button>
               <h3>Ground</h3>
+              <button type="button" id="btn-damage" class="sf-chip" aria-pressed="false" title="Storms harm the land: wind strips, breaks and uproots trees, hail shreds their leaves, and tornadoes tear off bark and scour the ground. Turn off to make everything whole again.">Damage</button>
               <button type="button" id="btn-radar3d" class="sf-chip" title="Radar plane in the 3D view">Radar</button>
               <button type="button" id="btn-winds" class="sf-chip" title="Surface wind arrows">Wind arrows</button>
               <button type="button" id="btn-swath" class="sf-chip" title="Accumulated precipitation swath">Rain swath</button>
@@ -1223,6 +1226,7 @@ export class App {
       q("#btn-swath").classList.toggle("active", this.showSwath);
       q("#btn-coldpool").classList.toggle("active", this.showColdPool);
       q("#btn-tornadoes").classList.toggle("active", this.showTornadoes);
+      this.syncDamage();
       q("#btn-follow-storm")?.classList.toggle("active", this.followStorm);
       q("#btn-walk")?.classList.toggle("active", this.walkPace);
       q("#btn-sound")?.classList.toggle("active", this.soundOn);
@@ -1317,6 +1321,10 @@ export class App {
     });
     q("#btn-tornadoes").addEventListener("click", () => {
       this.showTornadoes = !this.showTornadoes;
+      syncViewToggles();
+    });
+    q("#btn-damage").addEventListener("click", () => {
+      this.showDamage = !this.showDamage;
       syncViewToggles();
     });
     q("#btn-to-tornado").addEventListener("click", () => {
@@ -2084,6 +2092,14 @@ export class App {
     }
   }
 
+  /** Shows the Damage switch and tells the 3D view about it. */
+  private syncDamage(): void {
+    const btn = this.simScreen.querySelector("#btn-damage");
+    btn?.classList.toggle("active", this.showDamage);
+    btn?.setAttribute("aria-pressed", String(this.showDamage));
+    this.renderer?.setDamage(this.showDamage);
+  }
+
   /** Gives the 3D view the painted land again, after its grid or the part it shows has changed. */
   private syncLand(part: NestRect | null = this.landPart): void {
     this.landPart = part;
@@ -2227,6 +2243,7 @@ export class App {
       setAdvanced({ fov });
       this.advancedSync?.syncFromStore();
     };
+    this.syncDamage();
     this.renderer.setWalkMode(this.walkPace);
     this.renderer.setSpeakerSafe(this.speakerSafe);
     this.renderer.setSoundVolume(this.soundVolume);
@@ -2466,6 +2483,7 @@ export class App {
         showRadar2d: this.showRadar2d,
         showSurfaceWinds: this.showSurfaceWinds,
         showDroplets: this.showDroplets,
+        showDamage: this.showDamage,
         mapProduct: this.mapProduct,
         simSpeed,
         cloudLookPreset: lookPreset,
@@ -2528,6 +2546,8 @@ export class App {
     this.showRadar2d = v.showRadar2d;
     this.showSurfaceWinds = v.showSurfaceWinds;
     this.showDroplets = v.showDroplets !== false;
+    this.showDamage = v.showDamage === true;
+    this.syncDamage();
     this.mapProduct = v.mapProduct;
 
     q("#btn-clouds").classList.toggle("active", this.showClouds);
@@ -3086,6 +3106,7 @@ export class App {
     }
     if (st.hail) this.renderer.updateHailSize(st.hail);
     if (st.load) this.renderer.updatePrecipLoad(st.load);
+    if (st.marks) this.renderer.updateStormMarks(st.marks);
     this.showTornadoReport(st.tornadoes, st);
     this.syncSunUi(true);
     this.updateStatsLine(false);
@@ -3354,6 +3375,7 @@ export class App {
           fieldMode:
             packOverlay && this.fieldMode !== "off" ? this.fieldMode : "off",
           mapDomain: this.radar2d?.mapDomain() ?? "parent",
+          marks: wantVolume || pictureFirst ? this.renderer?.wantsMarks() : null,
           probe,
           section,
         })

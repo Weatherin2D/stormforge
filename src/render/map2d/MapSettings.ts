@@ -8,6 +8,8 @@ export interface MapDisplay {
   /** Clear-air and ground speckle around the radar site. */
   clutter: boolean;
   rangeRings: boolean;
+  /** Visible satellite in natural colours instead of grey. */
+  trueColour: boolean;
 }
 
 export const DEFAULT_DISPLAY: MapDisplay = {
@@ -15,6 +17,7 @@ export const DEFAULT_DISPLAY: MapDisplay = {
   barbSize: 1,
   clutter: true,
   rangeRings: false,
+  trueColour: true,
 };
 
 /** Barb spacings on offer, in cells. */
@@ -30,6 +33,7 @@ export function readDisplay(saved: unknown): MapDisplay {
   }
   if (typeof s.clutter === "boolean") out.clutter = s.clutter;
   if (typeof s.rangeRings === "boolean") out.rangeRings = s.rangeRings;
+  if (typeof s.trueColour === "boolean") out.trueColour = s.trueColour;
   return out;
 }
 
@@ -60,6 +64,9 @@ export class MapSettings {
       <label class="check-inline"><input type="checkbox" id="map2d-clutter" />Speckle around the radar</label>
       <label class="check-inline"><input type="checkbox" id="map2d-rings" />Range rings</label>
       <p class="hint">The grain in the radar gates is added for looks. The number under the cursor is the simulation's own value.</p>
+      <h4>Satellite imagery</h4>
+      <label class="check-inline"><input type="checkbox" id="map2d-true-colour" />True colour in the visible view</label>
+      <p class="hint">Off shows the single grey band of a weather satellite. Cloud detail finer than a simulation cell is added for looks. The number under the cursor is the simulation's own value.</p>
       <button type="button" id="map2d-settings-reset">Reset to defaults</button>
     `;
     const q = <T extends HTMLElement>(sel: string) => this.root.querySelector(sel) as T;
@@ -67,11 +74,13 @@ export class MapSettings {
     this.size = q("#map2d-barb-size");
     const clutter = q<HTMLInputElement>("#map2d-clutter");
     const rings = q<HTMLInputElement>("#map2d-rings");
+    const colour = q<HTMLInputElement>("#map2d-true-colour");
     const pull = () => {
       this.mesh.value = String(Math.max(0, MESH.indexOf(display.barbCells)));
       this.size.value = String(display.barbSize);
       clutter.checked = display.clutter;
       rings.checked = display.rangeRings;
+      colour.checked = display.trueColour;
       this.label();
     };
     this.root.addEventListener("input", () => {
@@ -79,6 +88,7 @@ export class MapSettings {
       display.barbSize = Number(this.size.value);
       display.clutter = clutter.checked;
       display.rangeRings = rings.checked;
+      display.trueColour = colour.checked;
       this.onChange?.();
       this.label();
     });

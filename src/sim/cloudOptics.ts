@@ -18,6 +18,11 @@ function depthOf(f: SimFields, id: number, grams: number, k: typeof VISIBLE): nu
   );
 }
 
+/** Visible optical depth of one cell. `grams`: air above a square metre of it, g. */
+export function visibleDepth(f: SimFields, id: number, grams: number): number {
+  return depthOf(f, id, grams, VISIBLE);
+}
+
 /** Visible optical depth of every column, and the height (m) one optical depth into the cloud from above. */
 export function cloudDepth(grid: Grid3D, f: SimFields): { depth: Float32Array; top: Float32Array } {
   const { nx, ny, nz, dz } = grid;

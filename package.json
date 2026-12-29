@@ -54,6 +54,7 @@
     "smoke-map-products": "tsx scripts/smoke-map-products.ts",
     "smoke-map-values": "tsx scripts/smoke-map-values.ts",
     "smoke-reflectivity": "tsx scripts/smoke-reflectivity.ts",
+    "smoke-satellite": "tsx scripts/smoke-satellite.ts",
     "smoke-map-legends": "tsx scripts/smoke-map-legends.ts",
     "smoke-inspect": "tsx scripts/smoke-inspect.ts",
     "smoke-surface": "tsx scripts/smoke-surface.ts",

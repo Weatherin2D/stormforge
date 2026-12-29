@@ -33,6 +33,8 @@ export interface SavedView {
   showSurfaceWinds: boolean;
   /** Rain/snow particles. Absent in older saves means on. */
   showDroplets?: boolean;
+  /** Storms harm trees and ground. Absent in older saves means off. */
+  showDamage?: boolean;
   mapProduct: MapProductId;
   simSpeed: SimSpeed;
   cloudLookPreset: string;

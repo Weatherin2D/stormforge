@@ -53,6 +53,7 @@ import {
   SolarStatus,
   buildLandMask,
   reseedLandMask,
+  sunDirection,
 } from "./SurfaceRadiation";
 import { mixGridScale } from "./stepDynamics";
 import { graupelFallSpeed, stepColdMicrophysics } from "./coldMicrophysics";
@@ -3175,7 +3176,12 @@ export class FluidSolver implements SimBackend {
       });
       return;
     }
-    packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out);
+    const { latitudeDeg, month, solarHour } = this.radiation;
+    packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
+      time: this.time,
+      sun: sunDirection(latitudeDeg, month, solarHour),
+      frame: this.frameOffset(),
+    });
   }
 
   cloudRainStats(): { cloudMax: number; rainMax: number; cloudMass: number } {
