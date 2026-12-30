@@ -126,6 +126,8 @@ export class Plants {
     const make = (vertexShader: string, fragmentShader: string, extra: Record<string, THREE.IUniform>, cutout: boolean, side: THREE.Side) =>
       new THREE.ShaderMaterial({
         glslVersion: THREE.GLSL3,
+        // The distance haze takes the sky's colour, so it needs the same table.
+        defines: this.shared.uSkyC ? { SKY_TABLE: "" } : {},
         vertexShader,
         fragmentShader,
         uniforms: { ...this.shared, ...this.own, ...extra },

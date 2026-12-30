@@ -97,17 +97,18 @@ function miePhase(c: number) { const g = HAZE_G, k = 3 / (8 * Math.PI) * (1 - g 
 // Its columns run over the sun's cosine with a square spacing round 0 (t |t|, t from -1 to 1): fine round the horizon,
 // where the twilight's light falls off by orders of magnitude (with 24 even columns the light at -6° came out ~3x too
 // bright, at -12° ~5x).
-const MS_ROWS = 16, MS_COLS = 64, MS_TOP = 30, MS_DIRS = 32, MS_STEPS = 12
+const MS_ROWS = 16, MS_COLS = 64, MS_TOP = 30, MS_DIRS = 16, MS_STEPS = 8
 const msMu = (j: number) => { const x = -1 + 2 * j / (MS_COLS - 1); return x * Math.abs(x) }
 const msCol = (mu: number) => { const m = Math.min(Math.max(mu, -1), 1); return (Math.sign(m) * Math.sqrt(Math.abs(m)) + 1) / 2 * (MS_COLS - 1) }
-function multipleTable(haze: number, albedo: number) {
-  const out = new Float32Array(MS_ROWS * MS_COLS * 3), dirs: V3[] = []
-  // Directions spread evenly over the sphere (a Fibonacci lattice).
-  for (let k = 0; k < MS_DIRS; k++) { const y = 1 - 2 * (k + .5) / MS_DIRS, s = Math.sqrt(1 - y * y), a = k * 2.39996323; dirs.push([s * Math.cos(a), y, s * Math.sin(a)]) }
-  const e = [0, 1, 2].map(c => extinctions(haze, c)), L2 = [0, 0, 0], F = [0, 0, 0], T = [0, 0, 0], w = 1 / MS_DIRS
+// Directions spread evenly over the sphere (a Fibonacci lattice).
+const msDirs: V3[] = []
+for (let k = 0; k < MS_DIRS; k++) { const y = 1 - 2 * (k + .5) / MS_DIRS, s = Math.sqrt(1 - y * y), a = k * 2.39996323; msDirs.push([s * Math.cos(a), y, s * Math.sin(a)]) }
+/** One column (one sun cosine) of the table. All 64 take half a second; a sky needs only a few, so each is made when first read. */
+function multipleColumn(out: Float32Array, j: number, haze: number, albedo: number) {
+  const dirs = msDirs, e = [0, 1, 2].map(c => extinctions(haze, c)), L2 = [0, 0, 0], F = [0, 0, 0], T = [0, 0, 0], w = 1 / MS_DIRS
   for (let i = 0; i < MS_ROWS; i++) {
     const h = MS_TOP * (i / (MS_ROWS - 1)) ** 2 + .01, r0 = EARTH + h
-    for (let j = 0; j < MS_COLS; j++) {
+    {
       const mus = msMu(j), sx = Math.sqrt(1 - mus * mus)
       L2.fill(0); F.fill(0)
       for (const d of dirs) {
@@ -131,7 +132,6 @@ function multipleTable(haze: number, albedo: number) {
       for (let c = 0; c < 3; c++) out[(i * MS_COLS + j) * 3 + c] = L2[c] / (1 - Math.min(F[c], .99))
     }
   }
-  return out
 }
 
 /** The sky's table: radiance over the view's elevation (rows, 0 to 90 degrees, square spacing) and azimuth from the sun (columns, 0-180). */
@@ -154,17 +154,54 @@ export const SUN_LEVELS = 16, SUN_TOP = 20
 /** Elevation, rad, of row v (0-1) of the sky's table: square spacing, fine near the horizon. */
 export const rowElevation = (v: number) => v * v * Math.PI / 2
 
-let msCache: { haze: number; albedo: number; table: Float32Array } | null = null
+interface Multiple { haze: number; albedo: number; table: Float32Array; done: Uint8Array }
+let msCache: Multiple | null = null
 function multiple(haze: number, albedo: number) {
-  if (!msCache || msCache.haze !== haze || msCache.albedo !== albedo) msCache = { haze, albedo, table: multipleTable(haze, albedo) }
-  return msCache.table
+  if (!msCache || msCache.haze !== haze || msCache.albedo !== albedo) msCache = { haze, albedo, table: new Float32Array(MS_ROWS * MS_COLS * 3), done: new Uint8Array(MS_COLS) }
+  return msCache
 }
 /** The multiple scattering at height h for the sun at cosine mus, into out (RGB). */
-function multipleAt(table: Float32Array, h: number, mus: number, out: number[]) {
+function multipleAt(ms: Multiple, h: number, mus: number, out: number[]) {
   const fi = Math.sqrt(Math.min(Math.max(h - .01, 0), MS_TOP) / MS_TOP) * (MS_ROWS - 1), fj = msCol(mus)
   const i = Math.min(Math.floor(fi), MS_ROWS - 2), j = Math.min(Math.floor(fj), MS_COLS - 2), a = fi - i, b = fj - j
+  for (let n = j; n <= j + 1; n++) if (!ms.done[n]) { multipleColumn(ms.table, n, ms.haze, ms.albedo); ms.done[n] = 1 }
+  const table = ms.table
   const i00 = (i * MS_COLS + j) * 3, i01 = i00 + 3, i10 = i00 + MS_COLS * 3, i11 = i10 + 3
   for (let c = 0; c < 3; c++) out[c] = (table[i00 + c] * (1 - b) + table[i01 + c] * b) * (1 - a) + (table[i10 + c] * (1 - b) + table[i11 + c] * b) * a
+}
+
+/** Radiance along direction d (length len to the top of the air) from the viewer, the sun toward `sun`. */
+function ray(d: V3, sun: V3, len: number, ms: Multiple, haze: number): V3 {
+  const r0 = EARTH + VIEWER, n = 24, edge = Math.sin(SUN_RADIUS), M = [0, 0, 0]
+  const cosT = d[0] * sun[0] + d[1] * sun[1] + d[2] * sun[2], pr = rayleighPhase(cosT), pm = miePhase(cosT), L: V3 = [0, 0, 0], T = [1, 1, 1]
+  const e = [0, 1, 2].map(c => extinctions(haze, c))
+  for (let k = 0; k < n; k++) {
+    // Steps finer near the viewer (the dense low air; the long grazing paths of a low view).
+    const a = ((k / n) ** 2) * len, b = (((k + 1) / n) ** 2) * len, t = (a + b) / 2, ds = b - a
+    const px = d[0] * t, py = r0 + d[1] * t, pz = d[2] * t, r = Math.hypot(px, py, pz), h = r - EARTH, rho = densities(h)
+    // The sun at the sample (as sunTransmittance, inline: a full table runs this ~25 000 times).
+    const smu = (sun[0] * px + sun[1] * py) / r, mh = horizonMu(r), seen = smooth((smu - mh + edge) / (2 * edge)), st = seen > 0 ? columnTo(r, Math.max(smu, mh)) : null
+    multipleAt(ms, h, smu, M)
+    for (let c = 0; c < 3; c++) {
+      const ext = Math.max(e[c][0] * rho[0] + e[c][1] * rho[1] + e[c][2] * rho[2], 1e-9), sr = RAYLEIGH[c] * rho[0], sm = haze * rho[1], sunT = st ? transmitColumn(st, haze, c) * seen : 0
+      const S = sunT * (sr * pr + sm * pm) + M[c] * (sr + sm), step = Math.exp(-ext * ds)
+      L[c] += T[c] * S * (1 - step) / ext; T[c] *= step
+    }
+  }
+  return L
+}
+
+/**
+ * The sky's radiance (as computeSky) toward a few chosen directions only: every view elevation (rad, 0 up) with every
+ * azimuth from the sun (rad, 0-PI), RGB, row by row into `out`.
+ */
+export function skyRadiance(sunElevation: number, elevations: ArrayLike<number>, azimuths: ArrayLike<number>, haze: number, albedo: number, out: Float32Array) {
+  const ms = multiple(haze, albedo), sun: V3 = [Math.cos(sunElevation), Math.sin(sunElevation), 0], r0 = EARTH + VIEWER
+  for (let i = 0; i < elevations.length; i++) {
+    const se = Math.sin(elevations[i]), ce = Math.cos(elevations[i]), len = toSphere(r0, se, TOP)
+    for (let j = 0; j < azimuths.length; j++) out.set(ray([ce * Math.cos(azimuths[j]), se, ce * Math.sin(azimuths[j])], sun, len, ms, haze), (i * azimuths.length + j) * 3)
+  }
+  return out
 }
 
 /**
@@ -174,27 +211,13 @@ function multipleAt(table: Float32Array, h: number, mus: number, out: number[]) 
 export function computeSky(sunElevation: number, haze: number, albedo: number): SkyState {
   const ms = multiple(haze, albedo), mus = Math.sin(sunElevation), sun: V3 = [Math.cos(sunElevation), mus, 0]
   const sky = new Float32Array(SKY_ROWS * SKY_COLS * 3)
-  const r0 = EARTH + VIEWER, n = 24, e = [0, 1, 2].map(c => extinctions(haze, c)), edge = Math.sin(SUN_RADIUS), M = [0, 0, 0]
+  const r0 = EARTH + VIEWER
   for (let row = 0; row < SKY_ROWS; row++) {
     const el = rowElevation(row / (SKY_ROWS - 1)), ce = Math.cos(el), se = Math.sin(el)
     const len = toSphere(r0, se, TOP)
     for (let col = 0; col < SKY_COLS; col++) {
-      const az = col / (SKY_COLS - 1) * Math.PI, d: V3 = [ce * Math.cos(az), se, ce * Math.sin(az)], cosT = d[0] * sun[0] + d[1] * sun[1]
-      const pr = rayleighPhase(cosT), pm = miePhase(cosT), L = [0, 0, 0], T = [1, 1, 1]
-      for (let k = 0; k < n; k++) {
-        // Steps finer near the viewer (the dense low air; the long grazing paths of a low view).
-        const a = ((k / n) ** 2) * len, b = (((k + 1) / n) ** 2) * len, t = (a + b) / 2, ds = b - a
-        const px = d[0] * t, py = r0 + d[1] * t, pz = d[2] * t, r = Math.hypot(px, py, pz), h = r - EARTH, rho = densities(h)
-        // The sun at the sample (as sunTransmittance, inline: this loop runs ~25 000 times).
-        const smu = (sun[0] * px + sun[1] * py) / r, mh = horizonMu(r), seen = smooth((smu - mh + edge) / (2 * edge)), st = seen > 0 ? columnTo(r, Math.max(smu, mh)) : null
-        multipleAt(ms, h, smu, M)
-        for (let c = 0; c < 3; c++) {
-          const ext = Math.max(e[c][0] * rho[0] + e[c][1] * rho[1] + e[c][2] * rho[2], 1e-9), sr = RAYLEIGH[c] * rho[0], sm = haze * rho[1], sunT = st ? transmitColumn(st, haze, c) * seen : 0
-          const S = sunT * (sr * pr + sm * pm) + M[c] * (sr + sm), step = Math.exp(-ext * ds)
-          L[c] += T[c] * S * (1 - step) / ext; T[c] *= step
-        }
-      }
-      sky.set(L, (row * SKY_COLS + col) * 3)
+      const az = col / (SKY_COLS - 1) * Math.PI, d: V3 = [ce * Math.cos(az), se, ce * Math.sin(az)]
+      sky.set(ray(d, sun, len, ms, haze), (row * SKY_COLS + col) * 3)
     }
   }
   // Irradiance of the sky on the horizontal: the table integrated over the upper hemisphere (both halves of the azimuth).
