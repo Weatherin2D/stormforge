@@ -110,6 +110,13 @@ The **Synoptic model** switch (a tab in setup, a panel in the running simulation
 - **Both ways.** Clouds and rain of the model drift in through the edges with its air (`src/sim/largeScale.ts`, `boundarySoundings.ts`), and small maps follow their surroundings part by part, so a front crosses them. The storm simulation reports its rain (`src/sim/areaRain.ts`): inside its area it takes the place of the storms the model would guess, warms the air aloft, dries the low air, and shows on the weather map.
 - Areas over 2,000 km and wrapped edges run without it.
 
+### Resolution
+
+Two switches under **Resolution** in setup, each with settings of its own and ready-made choices from **Low end** to **Extreme**. Both are off to start with, and saves keep them.
+
+- **Multi resolution** — layers are very thin at the ground and get thicker and thicker towards the top (`src/sim/levels.ts`, tables for the graphics card in `levelsWgsl.ts`). Set the surface layer, how high the finest part reaches, the gradient, the thickest layer, the number of layers and the pressure rounds. On painted land the finest part reaches up over the highest ground.
+- **Clear air at lower resolution** — away from clouds, rain, drafts and fronts the wind transport is worked out for blocks of cells instead of every cell (`src/sim/clearAir.ts`). Heat, moisture and pressure keep every cell, so none is lost. Set the block size, the margin around clouds, what counts as cloud, draft or front, how fast old detail fades in and how often it looks for clouds. It has no effect with hydrostatic balance.
+
 ## Notes
 
 - Defaults (~64×64×40, 12 km) target interactive CPU fluid + WebGL volume rendering.

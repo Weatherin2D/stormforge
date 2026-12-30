@@ -3,10 +3,13 @@
  * height, and a storm on thin surface layers beside one on equal layers.
  */
 import { setToggles } from "../src/sim/AdvancedSettings";
+import { DEFAULT_CLEAR_AIR } from "../src/sim/clearAir";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { Grid3D, sliceSource, volumeDisplaySize } from "../src/sim/Grid3D";
 import { Levels, planOverLand } from "../src/sim/levels";
 import { MAX_GPU_LAYERS } from "../src/sim/levelsWgsl";
+import { drawLandscape, type LandFields } from "../src/sim/landShapes";
+import { heightCap, SURFACE_N } from "../src/sim/surface";
 import { defaultSounding } from "../src/sim/thermo";
 import { LAYER_PRESETS } from "../src/setup/DetailControls";
 
@@ -73,5 +76,29 @@ console.log(`thin at the ground: water ${fine.water.toFixed(2)}, updraft ${fine.
 check(Math.abs(fine.water / even.water - 1) < 0.02, "the same water on both");
 check(even.up > 15 && Math.abs(fine.up / even.up - 1) < 0.25, "a storm of the same strength on both");
 check(fine.low > even.low && fine.layersLow >= 3 * even.layersLow, "more of the draft near the ground is seen on thin layers");
+
+// Calm, dry air over a mountain, with both switches on, and a coarse map in hydrostatic balance.
+for (const [name, cell, id] of [["a mountain", 2000, "peak"], ["cells of 12 km", 12000, "hills"]] as const) {
+  const zTop = 14000;
+  const n = 28;
+  const g = new Grid3D({ nx: n, ny: n, nz: 36, zTop, xExtent: n * cell, yExtent: n * cell, layers: planOverLand(plan, cell < 4000 ? 2000 : 600), clearAir: DEFAULT_CLEAR_AIR });
+  const many = SURFACE_N * SURFACE_N;
+  const blank = () => new Float32Array(many);
+  const land: LandFields = { terrain: blank(), water: blank(), kind: blank(), waterTemp: blank(), soil: blank(), veg: blank() };
+  drawLandscape(id, land, { seed: 1, ceiling: Math.min(heightCap(g.lv), cell < 4000 ? 2000 : 600), cellM: g.xExtent / SURFACE_N, waterC: 20 });
+  const s = new FluidSolver(g);
+  s.setRadiation({ enabled: true, latitudeDeg: 35, month: 6, solarHour: 12, diurnalSpeed: 1 });
+  s.rebuild(g, defaultSounding(zTop, 57).map((l) => ({ ...l, Td: l.T - 35 })), {
+    bubbleStrength: 0,
+    synoptic: { marine: false, latitudeDeg: 35, enabled: false, jetstream: false, fronts: [], centers: [] },
+    surface: { ...land, sstC: 20 },
+  });
+  const most = (a: Float32Array) => a.reduce((m, x) => (Number.isFinite(x) ? Math.max(m, Math.abs(x)) : Infinity), 0);
+  const u0 = most(s.fields.u);
+  for (let t = 0; t < 60; t++) s.step(cell < 4000 ? 10 : 60);
+  const w = most(s.fields.w);
+  const u = most(s.fields.u);
+  check(w < 15 && u < u0 + 25, `${name}: the air stays calm, w ${w.toFixed(2)}, u ${u0.toFixed(1)} -> ${u.toFixed(1)} m/s over ground up to ${most(land.terrain).toFixed(0)} m`);
+}
 console.log(bad ? `FAIL: ${bad} of the checks` : "OK");
 if (bad) throw new Error(`${bad} of the checks failed`);

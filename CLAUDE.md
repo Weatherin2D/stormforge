@@ -34,6 +34,8 @@ flat storm-scale maps) must stay the same model. Change both together and run `s
   shared neighbour helpers.
 - What the synoptic model (`src/synoptic`) adds goes through `src/sim/largeScale.ts` in both. Run
   `smoke-synoptic-model`, `smoke-synoptic-shaping` and, on a graphics card, `smoke-webgpu-synoptic`.
+- Layers may differ in thickness: never use `g.dz` for a height or a slope, but `g.lv` (`levels.ts`) or `lev` and
+  `line` in WGSL. Run `smoke-layers`, `smoke-clear-air`, `smoke-webgpu-layers` and `smoke-webgpu-clear-air`.
 - For a change that should only be faster, compare the fields bit by bit before and after. Fix
   `Math.random` first: the land mask is drawn at random on every rebuild.
 
