@@ -255,6 +255,12 @@
   display: none;
 }
 
+.setup-group .detail-more .seg button {
+  min-width: 0;
+  padding: 0 2px;
+  font-size: 13px;
+}
+
 /* The layers of the run, drawn to scale. */
 .layer-view {
   display: grid;

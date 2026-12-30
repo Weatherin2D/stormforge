@@ -1715,12 +1715,20 @@ export class WebGPUBackend implements SimBackend {
   }
 
   /** Ground state per column (layout in surfaceEnergyWgsl.ts), for tests. */
-  async readGround(): Promise<Float32Array> {
+  readGround(): Promise<Float32Array> {
+    return this.readFloats(this.b!.ground, this.byteLen(this.grid.nx * this.grid.ny * GROUND_STRIDE));
+  }
+
+  /** Blocks with full detail (clearAir.ts), 1 for each, for tests. */
+  readDetail(): Promise<Float32Array> {
+    return this.readFloats(this.b!.mask, this.b!.mask.size);
+  }
+
+  private async readFloats(from: GPUBuffer, bytes: number): Promise<Float32Array> {
     const d = this.dev();
-    const bytes = this.byteLen(this.grid.nx * this.grid.ny * GROUND_STRIDE);
     const rb = d.createReadbackBuffer(bytes);
     const enc = d.device.createCommandEncoder();
-    enc.copyBufferToBuffer(this.b!.ground, 0, rb, 0, bytes);
+    enc.copyBufferToBuffer(from, 0, rb, 0, bytes);
     d.queue.submit([enc.finish()]);
     await rb.mapAsync(GPUMapMode.READ);
     const out = new Float32Array(rb.getMappedRange()).slice();
