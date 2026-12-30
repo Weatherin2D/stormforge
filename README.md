@@ -78,7 +78,9 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 
 1. **Launch** from the home screen into setup.
 2. **Setup** — set resolution **X / Y / Z**, domain **altitude**, and warm-bubble strength, click the small map where the first storm should start, then **Start**. In the simulation, **Tools** releases more (see below).
-3. **Sim** — orbit the 3D view (drag / scroll).
+3. **Sim** — drag to look, scroll to zoom, WASD or the arrow keys to move. Press **?** for all keys.
+   - The card in the bottom right corner has the temperature, dewpoint, humidity, wind and pressure where you stand (`src/sim/pointAir.ts`). Click its units to change them, or press **C** to hide it.
+   - Radar, wind arrows, rain swath, cold pool and the 3D field under **Layers** are drawn over the picture, clouds included (`src/render/Overlays3D.ts`).
 4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). Choose **West / East / South / North**, then **Apply to edges**. That updates only the air feeding in through those edges; the running storm stays. **Reset** still rebuilds the whole domain. Turn on **Feed edges from the drawn fronts** and each edge follows the live fronts, pressure centers, marine layer, and jet.
 5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
 

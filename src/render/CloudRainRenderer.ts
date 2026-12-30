@@ -14,6 +14,7 @@ import {
   type V3,
 } from "../audio/StormAudio";
 import { NearFieldFX, surplus } from "./fx/NearFieldFX";
+import { Overlays3D } from "./Overlays3D";
 import { plantMask } from "./fx/plantMask";
 import { RainVeil, murk } from "./fx/RainVeil";
 import { SceneTones } from "./fx/tones";
@@ -105,6 +106,11 @@ export interface WeatherHud {
   windMs: number;
   /** Direction the wind blows FROM, degrees clockwise from north. */
   windFromDeg: number;
+  /** The same wind without its gusts, m/s toward east and north, and the share of it that a tornado makes. */
+  windE: number;
+  windN: number;
+  twistE: number;
+  twistN: number;
   aglM: number;
   speedMs: number;
   /** Particles are on screen right now. */
@@ -513,6 +519,7 @@ export class CloudRainRenderer {
   })();
   private readonly camUnits = new THREE.Vector3();
   private readonly grain = grainTexture();
+  private readonly overlays = new Overlays3D();
   private readonly sea = new SeaSurface(shaftVertexShader, this.presentCam);
   /** Made with the land pass's uniforms, once there is painted land. */
   private plants: Plants | null = null;
@@ -834,16 +841,28 @@ export class CloudRainRenderer {
   private freezeUnits(): number {
     return Math.min(99, this.lw.freezeM / Math.max(this.unit, 1));
   }
-  setRadarVisible(_on: boolean): void {}
-  setWindsVisible(_on: boolean): void {}
+  /** The radar map, lying on the ground. */
+  setRadarVisible(on: boolean): void {
+    this.overlays.show("radar", on);
+  }
+  /** Arrows for the wind just above the ground. */
+  setWindsVisible(on: boolean): void {
+    this.overlays.showArrows(on);
+  }
   setGroundFrameOffset(_eastM: number, _northM: number): void {}
   setRadarDetail(_scale: number): void {}
-  setFieldMode(_mode: OverlayField): void {}
-  getFieldMode(): OverlayField {
-    return "off";
+  setFieldMode(mode: OverlayField): void {
+    this.overlays.setField(mode);
   }
-  setShowSwath(_on: boolean): void {}
-  setShowColdPool(_on: boolean): void {}
+  getFieldMode(): OverlayField {
+    return this.overlays.getField();
+  }
+  setShowSwath(on: boolean): void {
+    this.overlays.show("swath", on);
+  }
+  setShowColdPool(on: boolean): void {
+    this.overlays.show("cold", on);
+  }
   setShowFronts(_on: boolean): void {}
   setShowTornadoes(on: boolean): void {
     this.tornadoes.visible = on;
@@ -964,6 +983,7 @@ export class CloudRainRenderer {
       : null;
     const m = this.land;
     const u = this.presentMat.uniforms;
+    this.overlays.setRelief(m ? this.landHeight : null);
     u.uLand.value = m?.texture ?? this.noLand;
     (u.uLandK.value as THREE.Vector4).set(m ? 1 : 0, m?.top ?? 0, m?.runOut ?? 1, m?.texel ?? 1);
     (u.uClim.value as THREE.Vector4).x = climate.tempC;
@@ -1077,17 +1097,27 @@ export class CloudRainRenderer {
     if (i < 0 || l < 0 || i >= this.gridNx || l >= this.gridNy) return 0;
     return (this.coverData[(l * this.gridNx + i) * 4 + 1] / 255) * 0.1;
   }
-  updateSwath(_pack: (out: Uint8Array) => void): void {}
-  updateColdPool(_pack: (out: Uint8Array) => void): void {}
+  updateSwath(bytes: Uint8Array): void {
+    this.overlays.updatePicture("swath", bytes, this.gridNx, this.gridNy, false);
+  }
+  updateColdPool(bytes: Uint8Array): void {
+    this.overlays.updatePicture("cold", bytes, this.gridNx, this.gridNy, false);
+  }
   updateFronts(_fronts: DrawnFront[]): void {}
-  updateField(_pack: (out: Uint8Array) => void): void {}
-  updateRadar(_pack: (out: Uint8Array) => void): void {}
+  updateField(pack: (out: Uint8Array) => void): void {
+    this.overlays.updateField(pack);
+  }
+  /** The reflectivity map of a grid of nx by ny cells. `part` is what the 3D area shows of it, when that is less. */
+  updateRadar(bytes: Uint8Array, nx: number, ny: number, part: Pick<NestRect, "x0" | "y0" | "x1" | "y1"> | null = null): void {
+    this.overlays.updatePicture("radar", bytes, nx, ny, true, part);
+  }
   /**
    * The simulation's wind just above the ground, sampled on a coarse grid. The rain, hail and wind
    * sound follow it where the viewer stands, so outflow, inflow and rotation push them the way the
    * storm does, instead of one steady wind everywhere.
    */
   updateWinds(samples: SurfaceWindSample[]): void {
+    this.overlays.updateArrows(samples);
     const n = samples.length;
     if (n < 1) return;
     const j0 = samples[0].j;
@@ -1147,12 +1177,23 @@ export class CloudRainRenderer {
     this.sea.cut();
   }
 
+  /** What the view shows now, as a PNG. */
+  picture(): Promise<Blob | null> {
+    // The browser clears the canvas once a frame is on screen, so draw and read in one go.
+    this.render();
+    return new Promise((done) => this.renderer.domElement.toBlob(done, "image/png"));
+  }
+
   playerState(): {
     xn: number;
     yn: number;
     altitudeM: number;
     eastM: number;
     northM: number;
+    /** Height of the ground here over the bottom of the model, m. */
+    landM: number;
+    /** Compass bearing the viewer faces, degrees. */
+    facingDeg: number;
   } {
     const xn = this.spanX > 0 ? this.camera.position.x / this.spanX + 0.5 : 0.5;
     const yn = this.spanZ > 0 ? -this.camera.position.z / this.spanZ + 0.5 : 0.5;
@@ -1162,6 +1203,8 @@ export class CloudRainRenderer {
       altitudeM: this.camera.position.y - this.surfaceYAt(this.camera.position.x, this.camera.position.z),
       eastM: this.camera.position.x,
       northM: -this.camera.position.z,
+      landM: this.landHeight(this.camera.position.x, this.camera.position.z),
+      facingDeg: ((((-this.yaw * 180) / Math.PI) % 360) + 360) % 360,
     };
   }
 
@@ -1407,6 +1450,7 @@ export class CloudRainRenderer {
     this.gridNx = Math.max(1, grid.nx);
     this.gridNy = Math.max(1, grid.ny);
     this.gridLv = grid.lv;
+    this.overlays.setGrid(grid, sx, sz, -height / 2);
     this.setLand(null, null);
     this.coverTex?.dispose();
     this.coverTex = null;
@@ -2045,6 +2089,7 @@ export class CloudRainRenderer {
       });
     } else this.bolts.active = false;
     this.bloom.present(this.renderer, this.bloomAmt, this.bolts.active ? this.bolts.target.texture : null);
+    this.overlays.render(this.renderer, this.camera);
     let near = 0;
     if (this.lightningOn) for (let i = 0; i < FLASH_SLOTS; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
     if (this.lightningOn) near = Math.max(near, this.crowdNear);
@@ -2425,12 +2470,17 @@ export class CloudRainRenderer {
     const wind = this.windNow();
     const from = (Math.atan2(-(this.wfU ? this.locE : this.surfE), -(this.wfU ? this.locN : this.surfN)) * 180) / Math.PI;
     const th = this.audio.lastThunder;
+    const twist = this.tornadoes.windAt(this.camera.position.x, this.camera.position.z);
     return {
       dbz: this.wx.dbz,
       rate: this.wx.rate,
       hailCm: this.wx.hs > 0.05 ? this.wx.hail : 0,
       windMs: wind.speed,
       windFromDeg: (from + 360) % 360,
+      windE: this.wfU ? this.locE : this.surfE,
+      windN: this.wfU ? this.locN : this.surfN,
+      twistE: twist.e,
+      twistN: twist.n,
       aglM: Math.max(0, this.camera.position.y - this.surfaceYAt(this.camera.position.x, this.camera.position.z)),
       speedMs: this.camSpeed,
       particles: this.fxShown,
@@ -3618,6 +3668,7 @@ export class CloudRainRenderer {
     this.lightVol.dispose();
     this.lightVolPrev.dispose();
     this.bloom.dispose();
+    this.overlays.dispose();
     this.bolts.dispose();
     this.presentMesh.geometry.dispose();
     this.presentMat.dispose();
@@ -3717,11 +3768,11 @@ export class CloudRainRenderer {
     };
     const setMoveKey = (code: string, downKey: boolean): boolean => {
       switch (code) {
-        case "KeyS":
+        case "KeyW":
         case "ArrowUp":
           this.moveKeys.forward = downKey;
           return true;
-        case "KeyW":
+        case "KeyS":
         case "ArrowDown":
           this.moveKeys.back = downKey;
           return true;
@@ -3786,8 +3837,8 @@ export class CloudRainRenderer {
     const k = this.moveKeys;
     let ax = 0;
     let az = 0;
-    if (k.forward) az -= 1;
-    if (k.back) az += 1;
+    if (k.forward) az += 1;
+    if (k.back) az -= 1;
     if (k.left) ax -= 1;
     if (k.right) ax += 1;
     if (ax === 0 && az === 0) return;

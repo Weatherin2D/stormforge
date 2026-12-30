@@ -12,6 +12,7 @@
 
 import type { SetupValues } from "../setup/SetupScreen";
 import type { MapProductId } from "./mapProducts";
+import type { OverlayField } from "../render/fields";
 import type { AdvancedToggles, AdvancedValues } from "./AdvancedSettings";
 
 /** Simulation-time rates (sim seconds per wall second) offered in the live menu. */
@@ -35,6 +36,11 @@ export interface SavedView {
   showDroplets?: boolean;
   /** Storms harm trees and ground. Absent in older saves means off. */
   showDamage?: boolean;
+  /** Layers of the 3D view. Absent in older saves means off, and on for the tornadoes. */
+  showSwath?: boolean;
+  showColdPool?: boolean;
+  showTornadoes?: boolean;
+  fieldMode?: OverlayField;
   mapProduct: MapProductId;
   simSpeed: SimSpeed;
   cloudLookPreset: string;
@@ -46,6 +52,8 @@ export interface SavedView {
     erosionIce: number;
     /** Metres; how far volumetric clouds stay readable before haze. Optional on older saves. */
     lodDistance?: number;
+    /** Green cast of a severe storm, 0..1. Absent in older saves means none. */
+    greenHue?: number;
   };
   lightningFreq: number;
   clockPaused: boolean;
@@ -126,13 +134,18 @@ export function saveFromSetup(
 /** Trigger a browser download of the save file. */
 export function downloadSave(save: StormforgeSave): void {
   const json = JSON.stringify(save);
-  const blob = new Blob([json], { type: "application/json" });
+  saveFile(new Blob([json], { type: "application/json" }), save.name, "sfz");
+}
+
+/** Hand a file to the browser to download, with a name that every system accepts. */
+export function saveFile(blob: Blob, name: string, ending: string): void {
   const a = document.createElement("a");
-  const safeName = save.name.replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "_") || "stormforge";
+  const safeName = name.replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "_") || "stormforge";
   a.href = URL.createObjectURL(blob);
-  a.download = `${safeName}.sfz`;
+  a.download = `${safeName}.${ending}`;
   a.click();
-  URL.revokeObjectURL(a.href);
+  // Some browsers only start reading a little later.
+  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
 }
 
 /** Parse and validate a JSON string as a StormforgeSave. Throws on failure. */

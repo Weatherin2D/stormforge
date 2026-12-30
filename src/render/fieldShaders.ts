@@ -22,13 +22,13 @@ uniform float uDiverging;
 uniform float uThreshold;
 uniform float uDensity;
 
-// Matches cloud volume packing: Data3DTexture(nx, nz, ny) → (east, up, N→S).
+// Matches cloud volume packing: Data3DTexture(nx, nz, ny) → (east, up, N→S), and north is -z.
 vec3 toFieldTex(vec3 p){
   vec3 s = uBoxMax - uBoxMin;
   return vec3(
     (p.x - uBoxMin.x) / s.x,
     (p.y - uBoxMin.y) / s.y,
-    (uBoxMax.z - p.z) / s.z
+    (p.z - uBoxMin.z) / s.z
   );
 }
 

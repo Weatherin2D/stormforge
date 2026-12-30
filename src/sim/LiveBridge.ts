@@ -20,6 +20,7 @@ import type { PrecipLoad } from "./precipLoad";
 import type { StormMarks } from "./damage";
 import type { AirPack } from "./SimBackend";
 import type { StirAction, StirKind } from "./stir";
+import type { AirRequest, AirSample } from "./pointAir";
 
 export interface LiveState {
   type: "state";
@@ -93,6 +94,8 @@ export interface LiveState {
   probe: ColumnProbe | null;
   /** Vertical curtain, when a cross-section is defined. */
   section: SectionImage | null;
+  /** The air where the viewer is, when it was asked for. */
+  here: AirSample | null;
   /** Live worker backend: WebGPU storm-scale or CPU fallback. */
   solverKind?: "cpu" | "gpu";
 }
@@ -379,6 +382,8 @@ export class LiveBridge {
     mapDomain?: "parent" | "nest";
     /** Gusts and hail so far, for the damage: "new" only when there is more, "all" in any case. */
     marks?: "new" | "all" | null;
+    /** Where the viewer is, for the conditions readout. */
+    here?: AirRequest | null;
   }): boolean {
     if (this.busy || !this.ready) return false;
     this.busy = true;

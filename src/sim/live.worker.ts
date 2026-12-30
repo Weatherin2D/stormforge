@@ -9,7 +9,7 @@ import { RadiationOptions } from "./SurfaceRadiation";
 import { MapProductId } from "./mapProducts";
 import { mapBytes } from "./satelliteScene";
 import { sampleLevelWinds, sampleSurfaceWinds, windLevelOf, SurfaceWindSample } from "./surfaceWinds";
-import { DrawnFront, getActiveSynoptic } from "./synoptic";
+import { DrawnFront, getActiveSynoptic, surfacePressureBiasHpa } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
 import { AreaRainWatch } from "./areaRain";
@@ -43,6 +43,7 @@ import { largestHail } from "./hailSize";
 import { precipLoad, type PrecipLoad } from "./precipLoad";
 import { StormMemory, type StormMarks } from "./damage";
 import { RainWrap } from "./rainWrap";
+import { sampleAir, type AirRequest, type AirSample } from "./pointAir";
 import type { StirAction } from "./stir";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
 
@@ -87,6 +88,8 @@ interface ViewMsg {
   mapDomain?: "parent" | "nest";
   /** The strongest gusts and hail so far: "new" when there is more, "all" in any case. */
   marks?: "new" | "all" | null;
+  /** Where the viewer is, for the conditions readout. */
+  here?: AirRequest | null;
 }
 
 function surfaceDth(s: SimBackend): number {
@@ -269,6 +272,7 @@ function publish(extra: {
   probe?: ColumnProbe | null;
   section?: SectionImage | null;
   marks?: StormMarks | null;
+  here?: AirSample | null;
   refreshStats?: boolean;
 }): void {
   if (!solver) return;
@@ -328,6 +332,7 @@ function publish(extra: {
     hail: extra.volume ? hail : null,
     load: extra.volume ? load : null,
     marks: extra.marks ?? null,
+    here: extra.here ?? null,
     ground: extra.ground ?? null,
     hailEast: lying.nx ? lying.offI / lying.nx : 0,
     hailNorth: lying.ny ? lying.offJ / lying.ny : 0,
@@ -905,6 +910,13 @@ async function handleMessage(msg: unknown): Promise<void> {
     const section = data.section
       ? sampleSection(mapped, mappedFields, data.section)
       : null;
+    let here: AirSample | null = null;
+    if (data.here) {
+      const nest = live.getNestInfo();
+      const x = nest ? nest.x0 + data.here.xn * (nest.x1 - nest.x0) : data.here.xn;
+      const y = nest ? nest.y0 + data.here.yn * (nest.y1 - nest.y0) : data.here.yn;
+      here = sampleAir(shown, shownFields, data.here, live.displayOpenK, solver.frameVelocity(), surfacePressureBiasHpa(x, y));
+    }
     publish({
       volume,
       air,
@@ -922,6 +934,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       probe,
       section,
       marks: data.marks ? memory.take(data.marks === "all") : null,
+      here,
       refreshStats: !!data.wantVolume,
     });
   } catch (err) {
