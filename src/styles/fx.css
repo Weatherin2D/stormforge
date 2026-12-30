@@ -3,7 +3,7 @@
 .sim-status {
   flex-wrap: wrap;
   row-gap: 2px;
-  max-width: calc(100% - 24px);
+  max-width: calc(100% - 256px);
 }
 
 .wx-hud {

@@ -44,10 +44,9 @@ import {
   type RadiationOptions,
 } from "./sim/SurfaceRadiation";
 import { MAP_PRODUCTS, MapProductId, paintLegend } from "./sim/mapProducts";
-import { sampleSurfaceWinds } from "./sim/surfaceWinds";
 import { MILD, type LandClimate } from "./render/land/LandMap";
 import { FrameStore } from "./sim/FrameStore";
-import { asSimSpeed, downloadSave, parseSave, StormforgeSave } from "./sim/SaveFile";
+import { asSimSpeed, downloadSave, parseSave, saveFile, SIM_SPEEDS, StormforgeSave } from "./sim/SaveFile";
 import type { SimSpeed } from "./sim/SaveFile";
 import {
   getAdvanced,
@@ -62,6 +61,9 @@ import {
 import { efClass, type TornadoReport } from "./sim/tornado";
 import { nestGrid, normalizeNest, setupNeedsCpu, type NestRect, type SurfaceSpec } from "./sim/surface";
 import { drawMapBase, drawViewer } from "./render/spotMap";
+import { ConditionsCard, compass } from "./render/ConditionsCard";
+import { FIELD_INFO, SWATH_COLORS } from "./render/fields";
+import type { AirRequest, AirSample } from "./sim/pointAir";
 import { StirPanel, stirAction, type ToolScene, type ToolUse } from "./render/StirPanel";
 import type { MapSpot } from "./sim/InitFromSounding";
 import type { OverlayField } from "./render/fields";
@@ -71,6 +73,9 @@ import { SynopticPanel } from "./synoptic/SynopticPanel";
 import type { LargeScaleFrame } from "./sim/largeScale";
 
 type SessionMode = "live" | "batching" | "playback";
+
+/** What the browser tab says outside a run. */
+const HOME_TITLE = document.title;
 
 const MONTH_NAMES = [
   "Jan",
@@ -149,6 +154,16 @@ export class App {
   private speakerSafe = true;
   private soundVolume = 0.75;
   private wxHudMs = 0;
+  /** Temperature, moisture and wind where the viewer stands. */
+  private readonly conditions = new ConditionsCard();
+  /** The last answer for it, and when and where it was asked for. */
+  private air: AirSample | null = null;
+  private airAsk = { at: 0, xn: -1, yn: -1, agl: 0 };
+  /** The storm changed while the run was paused, so the picture has to be fetched once. */
+  private heldStale = false;
+  /** The layers that were last fetched while paused. */
+  private heldLayers = "";
+  private noteTimer = 0;
   /** Accumulated precip swath on the ground. */
   private showSwath = false;
   /** Cold-pool shade on the ground. */
@@ -338,6 +353,11 @@ export class App {
               <button type="button" id="btn-walk" class="sf-chip" title="Slow walking pace with footsteps, to get right up close to the rain. Shift jogs. (F)">Walk pace</button>
               <button type="button" id="btn-to-rain" class="sf-chip" title="Drop to the ground at the heaviest rain in the domain">Go to rain</button>
               <button type="button" id="btn-to-tornado" class="sf-chip" title="Stand about 2 km from the strongest tornado, facing it" disabled>Go to tornado</button>
+              <h3>Screen</h3>
+              <button type="button" id="btn-conditions" class="sf-chip" title="Temperature, dewpoint, wind and pressure where you are (C)">Conditions</button>
+              <button type="button" id="btn-hide-ui" class="sf-chip" title="Clear everything off the view (H)">Hide panels</button>
+              <button type="button" id="btn-picture" class="sf-chip" title="Save what you see as a picture, without the panels (P)">Save picture</button>
+              <button type="button" id="btn-keys" class="sf-chip" title="List of keyboard shortcuts (?)">Keys</button>
               <h3>Sound</h3>
               <button type="button" id="btn-sound" class="sf-chip" title="Rain, wind, hail and thunder, made live from the storm (N)">Sound</button>
               <button type="button" id="btn-speaker-safe" class="sf-chip active" title="Cuts deep bass small speakers cannot play and limits peaks, so they do not crackle. Turn off for headphones or a subwoofer.">Speaker-safe bass</button>
@@ -348,7 +368,7 @@ export class App {
             </div>
           </details>
           <div class="sim-status" id="viewport-hint">
-            <span id="look-hint">Drag to look · scroll to zoom</span>
+            <span id="look-hint">Drag to look · WASD to move · ? for keys</span>
             <span id="player-where">0.0 km E · 0.0 km N · 2 m</span>
             <span id="wx-hud" class="wx-hud"></span>
             <span id="tornado-hud" class="wx-hud wx-hud--tornado" hidden></span>
@@ -368,10 +388,44 @@ export class App {
               <p class="hint" id="teleport-where">Center · 2 m</p>
             </div>
           </div>
-          <div id="radar-legend" class="radar-legend hidden" aria-hidden="true">
-            <div class="radar-legend-title">dBZ</div>
-            <div class="radar-legend-bar"></div>
-            <div class="radar-legend-ticks"><span>5</span><span>30</span><span>50</span><span>70</span></div>
+          <div class="sim-corner" id="sim-corner">
+            <div id="field-legend" class="radar-legend hidden">
+              <div class="radar-legend-title"></div>
+              <div class="radar-legend-bar"></div>
+              <div class="radar-legend-ticks"></div>
+            </div>
+            <div id="swath-legend" class="radar-legend hidden">
+              <div class="radar-legend-title">Rain so far, mm</div>
+              <div class="radar-legend-bar"></div>
+              <div class="radar-legend-ticks"></div>
+            </div>
+            <div id="radar-legend" class="radar-legend hidden" aria-hidden="true">
+              <div class="radar-legend-title">dBZ</div>
+              <div class="radar-legend-bar"></div>
+              <div class="radar-legend-ticks"><span>5</span><span>30</span><span>50</span><span>70</span></div>
+            </div>
+          </div>
+          <div id="view-note" class="view-note hidden" role="status"></div>
+          <div id="keys-help" class="leave-sim-confirm hidden" role="dialog" aria-modal="true" aria-labelledby="keys-title">
+            <div class="leave-sim-card keys-card">
+              <h3 id="keys-title">Keys</h3>
+              <dl>
+                <div><dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows</dt><dd>Move</dd></div>
+                <div><dt><kbd>Shift</kbd></dt><dd>Move faster</dd></div>
+                <div><dt>Drag, scroll</dt><dd>Look, zoom</dd></div>
+                <div><dt><kbd>Space</kbd></dt><dd>Pause or resume</dd></div>
+                <div><dt><kbd>[</kbd><kbd>]</kbd></dt><dd>Slower, faster</dd></div>
+                <div><dt><kbd>M</kbd></dt><dd>3D or maps</dd></div>
+                <div><dt><kbd>T</kbd></dt><dd>Tools</dd></div>
+                <div><dt><kbd>F</kbd></dt><dd>Walk pace</dd></div>
+                <div><dt><kbd>N</kbd></dt><dd>Sound</dd></div>
+                <div><dt><kbd>C</kbd></dt><dd>Conditions</dd></div>
+                <div><dt><kbd>H</kbd></dt><dd>Hide panels</dd></div>
+                <div><dt><kbd>P</kbd></dt><dd>Save picture</dd></div>
+                <div><dt><kbd>Esc</kbd></dt><dd>Close what is open</dd></div>
+              </dl>
+              <div class="leave-sim-actions"><button type="button" id="btn-keys-close">Close</button></div>
+            </div>
           </div>
           <div id="leave-sim-confirm" class="leave-sim-confirm hidden" role="dialog" aria-modal="true" aria-labelledby="leave-sim-title">
             <div class="leave-sim-card">
@@ -623,6 +677,8 @@ export class App {
       this.simScreen.querySelector("#radar-legend .radar-legend-ticks") as HTMLElement,
       MAP_PRODUCTS.refl,
     );
+    this.simScreen.querySelector("#sim-corner")!.append(this.conditions.root);
+    this.paintSwathLegend();
 
     this.viewport = this.simScreen.querySelector("#viewport") as HTMLElement;
     this.statsEl = this.simScreen.querySelector("#sim-stats") as HTMLElement;
@@ -878,6 +934,119 @@ export class App {
     return !this.simScreen.querySelector(panel)?.classList.contains("hidden");
   }
 
+  /** Makes the buttons, the 3D view and the maps agree about which layers are on. */
+  private syncLayers(): void {
+    const chip = (id: string, on: boolean) => {
+      const btn = this.simScreen.querySelector(id);
+      btn?.classList.toggle("active", on);
+      btn?.setAttribute("aria-pressed", String(on));
+    };
+    chip("#btn-clouds", this.showClouds);
+    chip("#btn-droplets", this.showDroplets);
+    chip("#btn-swath", this.showSwath);
+    chip("#btn-coldpool", this.showColdPool);
+    chip("#btn-tornadoes", this.showTornadoes);
+    chip("#btn-follow-storm", this.followStorm);
+    chip("#btn-walk", this.walkPace);
+    chip("#btn-sound", this.soundOn);
+    chip("#btn-speaker-safe", this.speakerSafe);
+    chip("#btn-radar3d", this.showRadar3d);
+    chip("#btn-winds", this.showSurfaceWinds);
+    chip("#btn-conditions", this.conditions.on);
+    this.syncDamage();
+    this.syncViewSwitch();
+    (this.simScreen.querySelector("#sel-field") as HTMLSelectElement).value = this.fieldMode;
+
+    // The maps cover the 3D view and have a legend and wind arrows of their own.
+    const view3d = !this.showRadar2d;
+    const show = (id: string, on: boolean) => {
+      const el = this.simScreen.querySelector(id);
+      el?.classList.toggle("hidden", !on);
+      el?.setAttribute("aria-hidden", String(!on));
+    };
+    const live = this.sessionMode === "live";
+    show("#radar-legend", view3d && this.showRadar3d);
+    show("#swath-legend", view3d && live && this.showSwath);
+    show("#field-legend", view3d && live && this.fieldMode !== "off");
+    this.paintFieldLegend();
+    // Recordings hold no temperatures or winds.
+    this.conditions.root.classList.toggle("hidden", !view3d || !live || !this.conditions.on);
+
+    this.radar2d?.setVisible(!view3d);
+    this.radar2d?.setWindsVisible(this.showSurfaceWinds && !view3d);
+    const r = this.renderer;
+    if (!r) return;
+    r.setVolumeVisible(this.showClouds);
+    r.setRadarVisible(this.showRadar3d);
+    r.setWindsVisible(this.showSurfaceWinds && view3d);
+    r.setDropletsVisible(this.showDroplets && view3d);
+    r.setShowSwath(this.showSwath && view3d && live);
+    r.setShowColdPool(this.showColdPool && view3d && live);
+    r.setShowTornadoes(this.showTornadoes);
+    r.setShowFronts(this.showFronts3d && view3d);
+    r.setFieldMode(view3d && live ? this.fieldMode : "off");
+  }
+
+  private paintFieldLegend(): void {
+    if (this.fieldMode === "off") return;
+    const box = this.simScreen.querySelector("#field-legend")!;
+    const info = FIELD_INFO[this.fieldMode];
+    box.querySelector(".radar-legend-title")!.textContent = `${info.title}, ${info.units}`;
+    (box.querySelector(".radar-legend-bar") as HTMLElement).style.background = `linear-gradient(90deg, ${info.stops.join(", ")})`;
+    const ticks = [info.min, (info.min + info.max) / 2, info.max];
+    box.querySelector(".radar-legend-ticks")!.innerHTML = ticks.map((t) => `<span>${t}</span>`).join("");
+  }
+
+  private paintSwathLegend(): void {
+    const box = this.simScreen.querySelector("#swath-legend")!;
+    const n = SWATH_COLORS.length;
+    const bands = SWATH_COLORS.map(([, c], k) => `rgb(${c.join(",")}) ${(k * 100) / n}% ${((k + 1) * 100) / n}%`);
+    (box.querySelector(".radar-legend-bar") as HTMLElement).style.background = `linear-gradient(90deg, ${bands.join(", ")})`;
+    const from = [0.5, ...SWATH_COLORS.slice(0, -1).map(([mm]) => mm)];
+    const ticks = box.querySelector(".radar-legend-ticks") as HTMLElement;
+    ticks.classList.add("radar-legend-ticks--bands");
+    ticks.innerHTML = from.map((mm) => `<span>${mm}</span>`).join("");
+  }
+
+  /** A line at the top of the view that goes away by itself. */
+  private note(text: string): void {
+    const el = this.simScreen.querySelector("#view-note") as HTMLElement;
+    el.textContent = text;
+    el.classList.remove("hidden");
+    window.clearTimeout(this.noteTimer);
+    this.noteTimer = window.setTimeout(() => el.classList.add("hidden"), 2500);
+  }
+
+  private setPanelsHidden(hidden: boolean): void {
+    if (this.viewport.classList.contains("bare") === hidden || (hidden && this.showRadar2d)) return;
+    this.viewport.classList.toggle("bare", hidden);
+    if (hidden) this.note("Panels hidden. Press H to bring them back.");
+  }
+
+  private setKeysHelp(open: boolean): void {
+    this.simScreen.querySelector("#keys-help")!.classList.toggle("hidden", !open);
+  }
+
+  /** Go one step up or down the list of speeds. */
+  private changeSpeed(by: 1 | -1): void {
+    if (this.sessionMode !== "live") return;
+    const n = SIM_SPEEDS.indexOf(this.simSpeed) + by;
+    if (n < 0 || n >= SIM_SPEEDS.length) return;
+    const el = this.simScreen.querySelector("#sim-speed") as HTMLSelectElement;
+    el.value = String(SIM_SPEEDS[n]);
+    el.dispatchEvent(new Event("change"));
+    this.note(`Speed: ${el.selectedOptions[0].textContent}`);
+  }
+
+  private async savePicture(): Promise<void> {
+    if (!this.renderer || this.showRadar2d) return;
+    const picture = await this.renderer.picture();
+    if (!picture) return;
+    const clock = this.solver?.getSolarStatus().clock.replace(/:/g, "-") ?? "";
+    saveFile(picture, `${this.runName} ${clock}`, "png");
+    this.note("Picture saved to your downloads.");
+  }
+
   /** The 3D / Maps switch shows which of the two is on screen. */
   private syncViewSwitch(): void {
     const set = (id: string, on: boolean) => {
@@ -891,6 +1060,7 @@ export class App {
 
   private setPaused(paused: boolean): void {
     this.paused = paused;
+    this.heldLayers = "";
     this.live?.lightning(paused);
     if (!paused) this.lightningWall = 0;
     this.syncPauseButton();
@@ -1062,7 +1232,7 @@ export class App {
       } else if (batching) {
         hint.textContent = "Integrating batch run…";
       } else {
-        hint.textContent = "Drag to look · scroll to zoom";
+        hint.textContent = "Drag to look · WASD to move · ? for keys";
       }
     }
     this.syncPauseButton();
@@ -1104,28 +1274,6 @@ export class App {
       this.setClockPaused((q("#live-pause") as HTMLInputElement).checked);
     });
 
-    window.addEventListener("keydown", (e) => {
-      if (e.code !== "Space") return;
-      if (!this.simScreen.classList.contains("active")) return;
-      if (this.sessionMode === "batching") return;
-      const t = e.target as HTMLElement | null;
-      if (
-        t &&
-        (t.tagName === "INPUT" ||
-          t.tagName === "TEXTAREA" ||
-          t.tagName === "SELECT" ||
-          t.isContentEditable)
-      ) {
-        return;
-      }
-      e.preventDefault();
-      if (this.sessionMode === "playback") {
-        this.setPlaybackPlaying(!this.playbackPlaying);
-      } else {
-        this.setPaused(!this.paused);
-      }
-    });
-
     this.tools = new StirPanel(
       q("#viewport"),
       () => this.toolScene(),
@@ -1137,12 +1285,6 @@ export class App {
       if (this.sessionMode === "live" && this.solver) this.setToolsOpen(!this.tools.open);
     };
     q("#btn-tools").addEventListener("click", toggleTools);
-    window.addEventListener("keydown", (e) => {
-      if (e.code !== "KeyT" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (!this.simScreen.classList.contains("active")) return;
-      if ((e.target as HTMLElement | null)?.closest("input, textarea, select")) return;
-      toggleTools();
-    });
 
     q("#btn-reset").addEventListener("click", async () => {
       if (this.sessionMode !== "live" || !this.solver) return;
@@ -1174,6 +1316,8 @@ export class App {
       // Warmer or drier air changes what grows on the painted land.
       this.syncLand();
       this.radar2d?.restart();
+      // While paused nothing else would fetch the new start.
+      this.heldStale = true;
       this.refreshSoundingFeedStatus();
       if (this.followStorm) {
         this.solver.setFollowStorm(true);
@@ -1218,51 +1362,9 @@ export class App {
       if (e.target === e.currentTarget) this.setLeaveConfirm(false);
     });
 
-    const anyRadar = () => this.showRadar3d || this.showRadar2d;
-    const ensureOneView = () => {
-      if (!this.showClouds && !anyRadar()) this.showClouds = true;
-    };
-
-    const syncViewToggles = () => {
-      q("#btn-clouds").classList.toggle("active", this.showClouds);
-      q("#btn-droplets").classList.toggle("active", this.showDroplets);
-      q("#btn-swath").classList.toggle("active", this.showSwath);
-      q("#btn-coldpool").classList.toggle("active", this.showColdPool);
-      q("#btn-tornadoes").classList.toggle("active", this.showTornadoes);
-      this.syncDamage();
-      q("#btn-follow-storm")?.classList.toggle("active", this.followStorm);
-      q("#btn-walk")?.classList.toggle("active", this.walkPace);
-      q("#btn-sound")?.classList.toggle("active", this.soundOn);
-      q("#btn-speaker-safe")?.classList.toggle("active", this.speakerSafe);
-      q("#btn-radar3d").classList.toggle("active", this.showRadar3d);
-      this.syncViewSwitch();
-      q("#btn-winds").classList.toggle("active", this.showSurfaceWinds);
-      const legend = q("#radar-legend");
-      // 3D legend only when 3D radar is on and 2D overlay is not covering
-      const show3dLegend = this.showRadar3d && !this.showRadar2d;
-      legend.classList.toggle("hidden", !show3dLegend);
-      legend.setAttribute("aria-hidden", show3dLegend ? "false" : "true");
-      this.radar2d?.setVisible(this.showRadar2d);
-      this.renderer?.setWindsVisible(
-        this.showSurfaceWinds && !this.showRadar2d,
-      );
-      this.radar2d?.setWindsVisible(
-        this.showSurfaceWinds && this.showRadar2d,
-      );
-      this.renderer?.setDropletsVisible(this.showDroplets && !this.showRadar2d);
-      this.renderer?.setShowSwath(this.showSwath && !this.showRadar2d);
-      this.renderer?.setShowColdPool(this.showColdPool && !this.showRadar2d);
-      this.renderer?.setShowTornadoes(this.showTornadoes);
-      this.renderer?.setShowFronts(this.showFronts3d && !this.showRadar2d);
-      this.renderer?.setFieldMode(
-        this.showRadar2d ? "off" : this.fieldMode,
-      );
-    };
-
     q("#btn-clouds").addEventListener("click", () => {
       this.showClouds = !this.showClouds;
-      ensureOneView();
-      syncViewToggles();
+      this.syncLayers();
       if (this.sessionMode === "playback") {
         this.showPlaybackFrame(this.playbackIndex);
       }
@@ -1271,8 +1373,7 @@ export class App {
     q("#btn-radar3d").addEventListener("click", () => {
       this.showRadar3d = !this.showRadar3d;
       if (this.showRadar3d) this.mapBucket = -1;
-      ensureOneView();
-      syncViewToggles();
+      this.syncLayers();
       if (this.sessionMode === "playback") {
         this.showPlaybackFrame(this.playbackIndex);
       }
@@ -1280,8 +1381,7 @@ export class App {
 
     q("#btn-radar2d").addEventListener("click", () => {
       this.showRadar2d = !this.showRadar2d;
-      ensureOneView();
-      syncViewToggles();
+      this.syncLayers();
       if (this.showRadar2d && this.tools.open) this.radar2d?.setPlacing(true);
       if (this.sessionMode === "playback") {
         this.showPlaybackFrame(this.playbackIndex);
@@ -1289,26 +1389,20 @@ export class App {
     });
 
     q("#btn-view3d").addEventListener("click", () => this.closeMaps2d());
-    window.addEventListener("keydown", (e) => {
-      if (e.code !== "KeyM" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (!this.simScreen.classList.contains("active")) return;
-      const t = e.target as HTMLElement | null;
-      if (t?.closest("input, textarea, select")) return;
-      q("#btn-radar2d").click();
-    });
 
     q("#btn-winds").addEventListener("click", () => {
       if (this.sessionMode === "playback" || this.sessionMode === "batching") {
         return;
       }
       this.showSurfaceWinds = !this.showSurfaceWinds;
-      syncViewToggles();
-      this.pushSurfaceWinds();
+      this.liveWindsAsk = 0;
+      this.liveWindStride = -1;
+      this.syncLayers();
     });
 
     q("#btn-droplets").addEventListener("click", () => {
       this.showDroplets = !this.showDroplets;
-      syncViewToggles();
+      this.syncLayers();
       if (this.sessionMode === "playback") {
         this.showPlaybackFrame(this.playbackIndex);
       }
@@ -1316,19 +1410,19 @@ export class App {
 
     q("#btn-swath").addEventListener("click", () => {
       this.showSwath = !this.showSwath;
-      syncViewToggles();
+      this.syncLayers();
     });
     q("#btn-coldpool").addEventListener("click", () => {
       this.showColdPool = !this.showColdPool;
-      syncViewToggles();
+      this.syncLayers();
     });
     q("#btn-tornadoes").addEventListener("click", () => {
       this.showTornadoes = !this.showTornadoes;
-      syncViewToggles();
+      this.syncLayers();
     });
     q("#btn-damage").addEventListener("click", () => {
       this.showDamage = !this.showDamage;
-      syncViewToggles();
+      this.syncLayers();
     });
     q("#btn-to-tornado").addEventListener("click", () => {
       if (this.renderer?.goToTornado()) this.refreshPlayerHud();
@@ -1345,24 +1439,24 @@ export class App {
       this.followStorm = !this.followStorm;
       this.solver?.setFollowStorm(this.followStorm);
       this.live?.followStorm(this.followStorm);
-      syncViewToggles();
+      this.syncLayers();
     });
     const setWalk = (on: boolean) => {
       this.walkPace = on;
       this.renderer?.setWalkMode(on);
-      syncViewToggles();
+      this.syncLayers();
     };
     const setSound = (on: boolean) => {
       // Browsers only start sound from a click or key press, which is what calls this.
       this.soundOn = this.renderer ? this.renderer.setSoundEnabled(on) : false;
-      syncViewToggles();
+      this.syncLayers();
     };
     q("#btn-walk")?.addEventListener("click", () => setWalk(!this.walkPace));
     q("#btn-sound")?.addEventListener("click", () => setSound(!this.soundOn));
     q("#btn-speaker-safe")?.addEventListener("click", () => {
       this.speakerSafe = !this.speakerSafe;
       this.renderer?.setSpeakerSafe(this.speakerSafe);
-      syncViewToggles();
+      this.syncLayers();
     });
     q("#rng-volume")?.addEventListener("input", (e) => {
       this.soundVolume = Math.min(1, Math.max(0, Number((e.target as HTMLInputElement).value) / 100));
@@ -1374,19 +1468,53 @@ export class App {
       this.renderer.teleportTo(core.xn, core.yn, 2);
       this.refreshPlayerHud();
     });
+    q("#btn-conditions").addEventListener("click", () => {
+      this.conditions.setOn(!this.conditions.on);
+      this.syncLayers();
+    });
+    q("#btn-hide-ui").addEventListener("click", () => this.setPanelsHidden(true));
+    q("#btn-picture").addEventListener("click", () => void this.savePicture());
+    q("#btn-keys").addEventListener("click", () => this.setKeysHelp(true));
+    q("#btn-keys-close").addEventListener("click", () => this.setKeysHelp(false));
+    q("#keys-help").addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) this.setKeysHelp(false);
+    });
+
+    const shortcuts: Record<string, () => void> = {
+      Space: () => q("#btn-pause").click(),
+      KeyT: toggleTools,
+      KeyM: () => q("#btn-radar2d").click(),
+      KeyF: () => setWalk(!this.walkPace),
+      KeyN: () => setSound(!this.soundOn),
+      KeyC: () => q("#btn-conditions").click(),
+      KeyH: () => this.setPanelsHidden(!this.viewport.classList.contains("bare")),
+      KeyP: () => void this.savePicture(),
+      BracketLeft: () => this.changeSpeed(-1),
+      BracketRight: () => this.changeSpeed(1),
+    };
     window.addEventListener("keydown", (e) => {
-      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.code !== "KeyF" && e.code !== "KeyN") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (!this.simScreen.classList.contains("active")) return;
       const t = e.target as HTMLElement | null;
-      if (t?.closest("input, textarea, select")) return;
-      if (e.code === "KeyF") setWalk(!this.walkPace);
-      else setSound(!this.soundOn);
+      if (t?.closest("input, textarea, select, [contenteditable]")) return;
+      const act = e.key === "?" ? () => this.setKeysHelp(q("#keys-help").classList.contains("hidden")) : shortcuts[e.code];
+      if (!act) return;
+      e.preventDefault();
+      // A key that is held down counts once.
+      if (!e.repeat) act();
+    });
+    // A slider or list that was used with the mouse gives the keys back to the view.
+    let byMouse = false;
+    this.simScreen.addEventListener("pointerdown", () => (byMouse = true), true);
+    this.simScreen.addEventListener("keydown", () => (byMouse = false), true);
+    this.simScreen.addEventListener("change", (e) => {
+      const t = e.target as HTMLElement;
+      if (byMouse && t.matches("select, input[type=range], input[type=checkbox]")) t.blur();
     });
     q("#sel-field").addEventListener("change", () => {
       const v = (q("#sel-field") as HTMLSelectElement).value;
       this.fieldMode = (v || "off") as typeof this.fieldMode;
-      syncViewToggles();
+      this.syncLayers();
     });
 
     this.bindTeleport();
@@ -1413,15 +1541,21 @@ export class App {
         e.preventDefault();
         return;
       }
-      if (this.isDrawerOpen("#sim-menu")) {
-        this.setSettingsOpen(false);
-        e.preventDefault();
-        return;
-      }
-      if (this.tools.open) {
-        this.setToolsOpen(false);
-        e.preventDefault();
-      }
+      // A list or a map tool that uses the key itself has already said so.
+      if (e.defaultPrevented) return;
+      const close = [
+        [!q("#keys-help").classList.contains("hidden"), () => this.setKeysHelp(false)],
+        [this.isDrawerOpen("#sim-menu"), () => this.setSettingsOpen(false)],
+        [this.isDrawerOpen("#sounding-drawer"), () => this.closeSoundingDrawer()],
+        [this.isDrawerOpen("#world-drawer"), () => this.setWorldOpen(false)],
+        [this.tools.open, () => this.setToolsOpen(false)],
+        [!q("#teleport-panel").classList.contains("hidden"), () => q("#btn-teleport").click()],
+        [this.viewport.classList.contains("bare"), () => this.setPanelsHidden(false)],
+      ] as const;
+      const open = close.find(([is]) => is);
+      if (!open || !this.simScreen.classList.contains("active")) return;
+      open[1]();
+      e.preventDefault();
     });
 
     const speedEl = q("#sim-speed") as HTMLSelectElement;
@@ -1665,6 +1799,7 @@ export class App {
   private useTool(use: ToolUse): void {
     if (this.sessionMode !== "live" || !this.solver || !this.live) return;
     const { tool, at } = use;
+    this.heldStale = true;
     if (tool === "bubble") {
       const g = this.solver.grid;
       this.live.bubble(use.strength, at, use.radiusM / Math.min(g.xExtent, g.yExtent, g.zTop));
@@ -1744,13 +1879,34 @@ export class App {
       `${Math.abs(km).toFixed(1)} km ${km >= 0 ? pos : neg}`;
     const place = `${fmt(east, "E", "W")} · ${fmt(north, "N", "S")} · ${Math.round(p.altitudeM)} m`;
     const where = this.simScreen.querySelector("#player-where");
-    if (where) where.textContent = place;
+    if (where) where.textContent = `${place} · facing ${compass(p.facingDeg)}`;
     const spot = this.simScreen.querySelector("#teleport-where");
     if (spot && !this.simScreen.querySelector("#teleport-panel")?.classList.contains("hidden")) {
       spot.textContent = place;
       this.drawTeleportMap();
     }
     this.refreshWeatherHud();
+  }
+
+  /** Where to read the air for the conditions card, or null when it needs nothing now. */
+  private airWanted(now: number): AirRequest | null {
+    if (!this.renderer || this.showRadar2d || !this.conditions.on || now - this.airAsk.at < 250) return null;
+    const p = this.renderer.playerState();
+    return { xn: p.xn, yn: p.yn, agl: p.altitudeM, land: p.landM };
+  }
+
+  private refreshConditions(h: ReturnType<CloudRainRenderer["weatherHud"]>): void {
+    const { air } = this;
+    // The solver does not hold the wind of a tornado itself, only of the storm around it.
+    const twist = 1 - Math.min(1, Math.max(0, (h.aglM - 500) / 1500));
+    const e = air ? air.u + h.twistE * twist : h.windE;
+    const n = air ? air.v + h.twistN * twist : h.windN;
+    this.conditions.update({
+      air,
+      windMs: Math.hypot(e, n),
+      windFromDeg: (Math.atan2(-e, -n) * 180) / Math.PI,
+      aglM: h.aglM,
+    });
   }
 
   /** Rain, hail, wind and the last thunder, a few times a second. */
@@ -1760,15 +1916,15 @@ export class App {
     if (now - this.wxHudMs < 250) return;
     this.wxHudMs = now;
     const h = this.renderer.weatherHud();
-    const dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+    this.refreshConditions(h);
     const wind =
       h.windMs < 0.5
         ? "calm"
-        : `wind ${h.windMs.toFixed(0)} m/s from ${dirs[Math.round(h.windFromDeg / 22.5) % 16]}`;
+        : `wind ${h.windMs.toFixed(0)} m/s from ${compass(h.windFromDeg)}`;
     const precip =
       h.vis < 0.03
         ? h.nearRain
-          ? `dry here · rain ${h.nearRain.km < 10 ? h.nearRain.km.toFixed(1) : h.nearRain.km.toFixed(0)} km ${dirs[Math.round(h.nearRain.deg / 22.5) % 16]} (Go to rain)`
+          ? `dry here · rain ${h.nearRain.km < 10 ? h.nearRain.km.toFixed(1) : h.nearRain.km.toFixed(0)} km ${compass(h.nearRain.deg)} (Go to rain)`
           : "dry here"
         : h.rate < 0.05
           ? "drizzle"
@@ -1779,7 +1935,9 @@ export class App {
     const parts = snowing ? [snowing, ...(h.rate >= 0.05 ? [precip] : [])] : [precip];
     if (lying) parts.push(lying);
     const wxEl = this.simScreen.querySelector("#wx-hud");
-    if (wxEl) wxEl.textContent = `${parts.join(" · ")} · ${wind}`;
+    // The conditions card has the wind.
+    if (this.sessionMode !== "live" || !this.conditions.on) parts.push(wind);
+    if (wxEl) wxEl.textContent = parts.join(" · ");
     const torEl = this.simScreen.querySelector("#tornado-hud") as HTMLElement | null;
     const tor = this.renderer.tornadoSight();
     const goBtn = this.simScreen.querySelector("#btn-to-tornado") as HTMLButtonElement | null;
@@ -1792,7 +1950,7 @@ export class App {
       }
       if (tor) {
         const s = tor.state;
-        const at = `${(tor.dist / 1000).toFixed(1)} km ${dirs[Math.round(tor.deg / 22.5) % 16]}`;
+        const at = `${(tor.dist / 1000).toFixed(1)} km ${compass(tor.deg)}`;
         const width = s.width < 1000 ? `${Math.round(s.width / 10) * 10} m` : `${(s.width / 1000).toFixed(1)} km`;
         torEl.textContent = s.onGround
           ? `🌪 Tornado EF${Math.max(0, efClass(s.wind))} · ${s.wind.toFixed(0)} m/s · ${width} wide · ${s.spin > 0 ? "anticlockwise" : "clockwise"}${s.rain >= 0.6 ? " · rain-wrapped" : ""} · ${at}`
@@ -1874,6 +2032,9 @@ export class App {
 
   private async startRun(values: SetupValues, loaded = false): Promise<void> {
     this.worldAsk++;
+    // An edit of the last run's fronts must not reach this one.
+    window.clearTimeout(this.frontsApplyTimer);
+    this.frontsApplyTimer = 0;
     const world = readWorld(values.world);
     let largeScale: LargeScaleFrame | null = null;
     if (world?.on && !worldObstacle(values.wrapEdges === true, values.extentXKm ?? 64, values.extentYKm ?? 64)) {
@@ -1957,6 +2118,11 @@ export class App {
     this.liveVolumeSeen = false;
     this.liveRetry = 0;
     this.liveNestGridKey = "";
+    this.simFronts = [];
+    this.lastEditorSetup = null;
+    this.pendingStrikes = [];
+    this.air = null;
+    this.heldStale = false;
     this.livePayload = {
       grid: {
         nx: grid.nx,
@@ -2002,20 +2168,6 @@ export class App {
     this.mapProduct = "refl";
     this.mapBucket = -1;
     this.mapPackedProduct = null;
-    this.simScreen
-      .querySelector("#btn-clouds")
-      ?.classList.toggle("active", true);
-    this.simScreen
-      .querySelector("#btn-droplets")
-      ?.classList.toggle("active", true);
-    this.simScreen
-      .querySelector("#btn-radar3d")
-      ?.classList.toggle("active", false);
-    this.syncViewSwitch();
-    this.simScreen
-      .querySelector("#btn-winds")
-      ?.classList.toggle("active", false);
-    this.simScreen.querySelector("#radar-legend")?.classList.add("hidden");
     this.syncSessionControls();
 
     // Wait for CSS layout so canvases/viewport get real non-zero sizes
@@ -2064,27 +2216,7 @@ export class App {
   private closeMaps2d(): void {
     if (!this.showRadar2d) return;
     this.showRadar2d = false;
-    if (!this.showClouds && !this.showRadar3d) this.showClouds = true;
-    const q = (sel: string) => this.simScreen.querySelector(sel) as HTMLElement;
-    q("#btn-clouds")?.classList.toggle("active", this.showClouds);
-    q("#btn-radar3d")?.classList.toggle("active", this.showRadar3d);
-    this.syncViewSwitch();
-    const legend = q("#radar-legend");
-    if (legend) {
-      const show3dLegend = this.showRadar3d;
-      legend.classList.toggle("hidden", !show3dLegend);
-      legend.setAttribute("aria-hidden", show3dLegend ? "false" : "true");
-    }
-    this.radar2d?.setVisible(false);
-    this.renderer?.setVolumeVisible(this.showClouds);
-    this.renderer?.setWindsVisible(this.showSurfaceWinds);
-    this.radar2d?.setWindsVisible(false);
-    this.renderer?.setDropletsVisible(this.showDroplets);
-    this.renderer?.setShowSwath(this.showSwath);
-    this.renderer?.setShowColdPool(this.showColdPool);
-    this.renderer?.setShowTornadoes(this.showTornadoes);
-    this.renderer?.setShowFronts(this.showFronts3d);
-    this.renderer?.setFieldMode(this.fieldMode);
+    this.syncLayers();
     if (this.sessionMode === "playback") {
       // Recordings hold cloud and radar only.
       this.renderer?.clearTornadoes();
@@ -2318,6 +2450,7 @@ export class App {
     this.stopLoop();
     this.loop(this.lastTs);
 
+    this.syncLayers();
     if (this.sessionMode === "batching" && this.pendingSetup) {
       void this.beginBatch(this.pendingSetup);
     }
@@ -2484,6 +2617,10 @@ export class App {
         showSurfaceWinds: this.showSurfaceWinds,
         showDroplets: this.showDroplets,
         showDamage: this.showDamage,
+        showSwath: this.showSwath,
+        showColdPool: this.showColdPool,
+        showTornadoes: this.showTornadoes,
+        fieldMode: this.fieldMode,
         mapProduct: this.mapProduct,
         simSpeed,
         cloudLookPreset: lookPreset,
@@ -2526,7 +2663,6 @@ export class App {
     this.pendingLoadSave = null;
 
     const v = save.view;
-    const q = (id: string) => this.simScreen.querySelector(id) as HTMLElement;
 
     // -- Solar time ------------------------------------------------------------
     if (this.solver) {
@@ -2538,7 +2674,7 @@ export class App {
     // -- Sim speed -------------------------------------------------------------
     this.simSpeed = asSimSpeed(v.simSpeed);
     const speedEl = this.simScreen.querySelector("#sim-speed") as HTMLSelectElement | null;
-    if (speedEl) speedEl.value = String(v.simSpeed);
+    if (speedEl) speedEl.value = String(this.simSpeed);
 
     // -- Display toggles -------------------------------------------------------
     this.showClouds = v.showClouds;
@@ -2547,19 +2683,12 @@ export class App {
     this.showSurfaceWinds = v.showSurfaceWinds;
     this.showDroplets = v.showDroplets !== false;
     this.showDamage = v.showDamage === true;
-    this.syncDamage();
+    this.showSwath = v.showSwath === true;
+    this.showColdPool = v.showColdPool === true;
+    this.showTornadoes = v.showTornadoes !== false;
+    this.fieldMode = v.fieldMode && v.fieldMode in FIELD_INFO ? v.fieldMode : "off";
     this.mapProduct = v.mapProduct;
-
-    q("#btn-clouds").classList.toggle("active", this.showClouds);
-    q("#btn-droplets").classList.toggle("active", this.showDroplets);
-    q("#btn-radar3d").classList.toggle("active", this.showRadar3d);
-    this.syncViewSwitch();
-    q("#btn-winds").classList.toggle("active", this.showSurfaceWinds);
-
-    this.renderer?.setVolumeVisible(this.showClouds);
-    this.renderer?.setDropletsVisible(this.showDroplets && !this.showRadar2d);
-    this.renderer?.setRadarVisible(this.showRadar3d);
-    this.radar2d?.setVisible(this.showRadar2d);
+    this.syncLayers();
     if (this.showRadar2d) this.radar2d?.setProduct(v.mapProduct);
 
     // -- Cloud look preset -----------------------------------------------------
@@ -2591,6 +2720,14 @@ export class App {
       if (input) input.value = String(dist);
       if (span) span.textContent = `${Math.round(dist / 1000)} km`;
       this.renderer?.setCloudTune({ lodDistance: dist });
+    }
+    {
+      const green = ct.greenHue ?? 0;
+      const input = this.simScreen.querySelector("#cloud-green-hue") as HTMLInputElement | null;
+      const span = this.simScreen.querySelector("#cloud-green-hue-val") as HTMLElement | null;
+      if (input) input.value = String(green);
+      if (span) span.textContent = `${Math.round(green * 100)}%`;
+      this.renderer?.setCloudTune({ greenHue: green });
     }
     const lf = v.lightningFreq ?? 1;
     this.lightningFreq = lf;
@@ -2654,6 +2791,15 @@ export class App {
 
   private returnToMenu(): void {
     this.setLeaveConfirm(false);
+    this.setKeysHelp(false);
+    this.setPanelsHidden(false);
+    this.setToolsOpen(false);
+    if (!this.simScreen.querySelector("#teleport-panel")!.classList.contains("hidden")) {
+      (this.simScreen.querySelector("#btn-teleport") as HTMLElement).click();
+    }
+    window.clearTimeout(this.frontsApplyTimer);
+    this.frontsApplyTimer = 0;
+    document.title = HOME_TITLE;
     this.stopLoop();
     this.frameStore = null;
     this.sessionMode = "live";
@@ -2686,6 +2832,7 @@ export class App {
   private enterPlayback(store: FrameStore): void {
     this.frameStore = store;
     this.sessionMode = "playback";
+    this.syncLayers();
     this.playbackIndex = 0;
     this.playbackAccumMs = 0;
     this.playbackSpeed = Number(
@@ -2757,9 +2904,7 @@ export class App {
         );
       }
       if (this.showRadar3d) {
-        this.renderer.updateRadar((out) => {
-          out.set(frame.radar);
-        });
+        this.radarOnGround(frame.radar, this.radar2d?.mapDomain() === "nest");
       }
       this.renderer.setSimTime(frame.t);
       this.renderer.render();
@@ -2791,23 +2936,6 @@ export class App {
   private markMapPacked(product: MapProductId): void {
     this.mapBucket = this.outputBucket(this.solver?.time ?? 0);
     this.mapPackedProduct = product;
-  }
-
-  /** Push live surface winds to the active view (3D mesh or 2D overlay). */
-  private pushSurfaceWinds(): void {
-    if (!this.showSurfaceWinds || !this.solver) return;
-    if (this.sessionMode !== "live") return;
-    const samples = sampleSurfaceWinds(
-      this.solver.grid,
-      this.solver.fields,
-      undefined,
-      this.showRadar2d ? this.radar2d?.windStride() : undefined,
-    );
-    if (this.showRadar2d && this.radar2d) {
-      this.radar2d.updateWinds(samples);
-    } else {
-      this.renderer?.updateWinds(samples);
-    }
   }
 
   private updateStatsLine(fromPlayback: boolean, tOverride?: number): void {
@@ -2959,7 +3087,7 @@ export class App {
     // Sim time and the sun are shown with the cloud picture they belong to.
     // A step-only message can be several sim-seconds ahead of the volume the
     // renderer still shows, so the clock waits for a frame that carries one.
-    const pictureExpected = this.showClouds && !this.showRadar2d;
+    const pictureExpected = !this.showRadar2d;
     const rewound = st.time < this.solver.time;
     if (!pictureExpected || !!st.volume || rewound || !this.liveVolumeSeen) {
       this.solver.time = st.time;
@@ -3036,7 +3164,7 @@ export class App {
       cloudMass: st.cloudMass,
     };
     if (st.ground) this.renderer.updateGroundCover(st.ground, st.hailEast, st.hailNorth);
-    if (st.volume && this.showClouds && !this.showRadar2d) {
+    if (st.volume && !this.showRadar2d) {
       this.liveVolumeSeen = true;
       const vol = st.volume;
       this.renderer.updateVolume(
@@ -3070,10 +3198,7 @@ export class App {
       this.closedMapDue = performance.now() + Math.max(1000, st.closedMap.ms * 50);
     }
     if (st.map && st.mapId === "refl" && this.showRadar3d) {
-      const bytes = st.map;
-      this.renderer.updateRadar((out) => {
-        if (out.length === bytes.length) out.set(bytes);
-      });
+      this.radarOnGround(st.map, !!st.nest && this.radar2d?.mapDomain() === "nest");
       this.markMapPacked("refl");
     }
     if (st.winds) {
@@ -3092,24 +3217,15 @@ export class App {
       this.radar2d?.setFronts(st.fronts);
       if (!this.showRadar2d) this.renderer.updateFronts(st.fronts);
     }
-    if (st.swath) {
-      const bytes = st.swath;
-      this.renderer.updateSwath((out) => {
-        if (out.length === bytes.length) out.set(bytes);
-      });
-    }
-    if (st.coldPool) {
-      const bytes = st.coldPool;
-      this.renderer.updateColdPool((out) => {
-        if (out.length === bytes.length) out.set(bytes);
-      });
-    }
+    if (st.swath) this.renderer.updateSwath(st.swath);
+    if (st.coldPool) this.renderer.updateColdPool(st.coldPool);
     if (st.field && st.fieldMode && st.fieldMode !== "off") {
       const bytes = st.field;
       this.renderer.updateField((out) => {
         if (out.length === bytes.length) out.set(bytes);
       });
     }
+    if (st.here) this.air = st.here;
     if (st.hail) this.renderer.updateHailSize(st.hail);
     if (st.load) this.renderer.updatePrecipLoad(st.load);
     if (st.marks) this.renderer.updateStormMarks(st.marks);
@@ -3117,6 +3233,13 @@ export class App {
     this.syncSunUi(true);
     this.updateStatsLine(false);
     this.feedLive();
+  }
+
+  /** Lay the reflectivity map under the storm. It covers the whole map, or the nest when that is what the maps show. */
+  private radarOnGround(bytes: Uint8Array, ofNest: boolean): void {
+    if (!this.solver || !this.renderer) return;
+    const { nx, ny } = ofNest && this.liveStrikeGrid ? this.liveStrikeGrid : this.solver.grid;
+    this.renderer.updateRadar(bytes, nx, ny, ofNest ? null : this.landPart);
   }
 
   private showTornadoReport(report: TornadoReport, st: LiveState): void {
@@ -3292,7 +3415,6 @@ export class App {
               ? 100
               : 50;
     const wantVolume =
-      this.showClouds &&
       !this.showRadar2d &&
       (owesPicture || now - this.liveVolumeAsk >= volumeMs) &&
       // Asked halfway through the current fade so the next pack is already
@@ -3322,20 +3444,21 @@ export class App {
       !!this.showRadar2d &&
       !!this.radar2d &&
       this.radar2d.inspectGeneration() !== this.inspectSentGen;
+    // Rides along with the next picture.
+    const here = this.airWanted(now);
     const viewDue =
       wantVolume || map !== null || windsDue || overlayDue || inspectDue;
     // Physics waits for the picture it owes, but not for one that never comes.
     const holdForPicture =
       owesPicture &&
       (map !== null ||
-        (this.showClouds && !this.showRadar2d && now - this.liveVolumeAsk < 1000));
+        (!this.showRadar2d && now - this.liveVolumeAsk < 1000));
     const physicsDue = owed >= simDt * 0.999 && !holdForPicture;
     // Prefer physics while behind the selected rate — but never block the
     // view while the worker is busy, or realtime can deadlock.
     // A solver that cannot hold the rate stays "behind" forever; without a
     // guard the picture would starve while the sim (and sun) race ahead.
     const pictureStarved =
-      this.showClouds &&
       !this.showRadar2d &&
       now - this.liveVolumeAsk >= Math.max(500, volumeMs * 4);
     const catchingUp =
@@ -3344,7 +3467,6 @@ export class App {
       physicsDue &&
       !pictureStarved;
     const pictureFirst =
-      this.showClouds &&
       !this.showRadar2d &&
       !this.liveVolumeSeen &&
       this.liveLastKind !== "view";
@@ -3387,9 +3509,12 @@ export class App {
           marks: wantVolume || pictureFirst ? this.renderer?.wantsMarks() : null,
           probe,
           section,
+          here,
         })
       ) {
         this.liveLastKind = "view";
+        if (here) this.airAsk = { at: now, xn: here.xn, yn: here.yn, agl: here.agl };
+        this.heldStale = false;
         if (wantVolume || pictureFirst || map !== null) this.liveSinceView = 0;
         if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
         if (rainWinds) this.liveRainWindAsk = now;
@@ -3407,7 +3532,6 @@ export class App {
       live.step({
         dt: simDt,
         viewNext:
-          this.showClouds &&
           !this.showRadar2d &&
           pictureOwed(this.liveSinceView + simDt, simDt, interval),
       })
@@ -3417,6 +3541,39 @@ export class App {
       this.lightningWall = 0;
       this.liveLastKind = "step";
     }
+  }
+
+  /** While paused: fetch what a changed layer, a tool or a walk to another place needs. */
+  private feedHeld(live: LiveBridge): void {
+    if (!this.renderer || this.sessionMode !== "live") return;
+    const now = performance.now();
+    const layers = [this.showSwath, this.showColdPool, this.fieldMode, this.showSurfaceWinds, this.showRadar3d].join();
+    const changed = this.heldStale || layers !== this.heldLayers;
+    let here = this.airWanted(now);
+    if (here && !changed) {
+      const g = this.solver!.grid;
+      const last = this.airAsk;
+      const moved = Math.hypot((here.xn - last.xn) * g.xExtent, (here.yn - last.yn) * g.yExtent);
+      if (this.air && moved < 5 && Math.abs(here.agl - last.agl) < 2) here = null;
+    }
+    if (!changed && !here) return;
+    const asked = live.view({
+      wantVolume: this.heldStale,
+      map: changed && this.showRadar3d ? "refl" : null,
+      winds: changed && this.showSurfaceWinds,
+      wantSwath: changed && this.showSwath,
+      wantColdPool: changed && this.showColdPool,
+      fieldMode: changed ? this.fieldMode : "off",
+      mapDomain: this.radar2d?.mapDomain() ?? "parent",
+      here,
+    });
+    if (!asked) return;
+    this.liveLastKind = "view";
+    if (here) this.airAsk = { at: now, xn: here.xn, yn: here.yn, agl: here.agl };
+    if (!changed) return;
+    if (this.showSurfaceWinds) this.liveWindStride = 0;
+    this.heldLayers = layers;
+    this.heldStale = false;
   }
 
   private loop = (ts: number): void => {
@@ -3510,6 +3667,8 @@ export class App {
         if (winds) this.liveWindStride = windStride;
         this.liveLastKind = "view";
       }
+    } else if (this.paused && !this.showRadar2d && this.solver && !this.ensureLive().busy) {
+      this.feedHeld(this.ensureLive());
     }
 
     if (this.solver && this.renderer) {

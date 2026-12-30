@@ -146,6 +146,8 @@ export class FieldView {
       this.sliceMat.uniforms.uDiverging.value = info.diverging ? 1 : 0;
       this.volumeThreshold = info.threshold;
       this.volumeMat.uniforms.uThreshold.value = info.threshold;
+      // Damp air fills most of the sky, so it has to be thin to see through.
+      this.volumeMat.uniforms.uDensity.value = this.volumeDensity * (mode === "moisture" ? 0.25 : 1);
     }
     this.applyVisibility();
   }

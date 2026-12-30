@@ -57,6 +57,7 @@
     "smoke-satellite": "tsx scripts/smoke-satellite.ts",
     "smoke-map-legends": "tsx scripts/smoke-map-legends.ts",
     "smoke-inspect": "tsx scripts/smoke-inspect.ts",
+    "smoke-point-air": "tsx scripts/smoke-point-air.ts",
     "smoke-surface": "tsx scripts/smoke-surface.ts",
     "smoke-land": "tsx scripts/smoke-land.ts",
     "smoke-sea": "tsx scripts/smoke-sea.ts",
