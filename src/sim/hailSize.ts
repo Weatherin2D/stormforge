@@ -73,7 +73,7 @@ export function largestHail(
   f: SimFields,
   rotation?: Float32Array | null,
 ): Float32Array {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxy = nx * ny;
   const out = new Float32Array(nxy);
   const column = new Float32Array(nxy);
@@ -113,7 +113,7 @@ export function largestHail(
       let k0 = 0;
       while (k0 < nz - 1 && TFromTheta(f.theta[ij + nxy * k0], f.p0[k0]) > 273.15) k0++;
       const d = biggest * Math.pow(column[ij] / peak, 0.3);
-      out[ij] = Math.min(limit, 1000 * Math.max(0, d - meltLoss(d, k0 * dz)));
+      out[ij] = Math.min(limit, 1000 * Math.max(0, d - meltLoss(d, lv.zf[k0])));
     }
   }
   return out;

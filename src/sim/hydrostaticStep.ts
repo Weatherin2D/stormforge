@@ -23,7 +23,7 @@ export function diagnoseW(
   f: SimFields,
   openK?: Uint16Array | null,
 ): void {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const nxny = nx * ny;
   const nu = nx + 1;
   const nv = ny + 1;
@@ -39,7 +39,7 @@ export function diagnoseW(
         const kv1 = k * nx * nv + (j + 1) * nx;
         const du = (f.u[ku + i + 1] - f.u[ku + i]) / dx;
         const dv = (f.v[kv1 + i] - f.v[kv + i]) / dy;
-        mass -= rho * (du + dv) * dz;
+        mass -= rho * (du + dv) * lv.h[k];
         const rhowT = f.rho0w[k + 1];
         let w = rhowT > 1e-6 ? mass / rhowT : 0;
         if (w > W_CAP) {
@@ -73,7 +73,7 @@ export function hydrostaticPressure(
   thetaEnv?: Float32Array | null,
   qvEnv?: Float32Array | null,
 ): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
   const useEnv = !!(thetaEnv && qvEnv && thetaEnv.length >= nxny * nz);
   // Top-down: dπ/dz = g (θv - θv_ref) / θv_ref² proxy. Store π' in f.p.
@@ -90,7 +90,7 @@ export function hydrostaticPressure(
         const thv0 = thRef * (1 + 0.608 * qRef);
         const buoy = (thv - thv0) / Math.max(thv0, 1);
         if (k < nz - 1) {
-          pi += (G * buoy * dz) / Math.max(thRef, 1);
+          pi += (G * buoy * lv.hw[k + 1]) / Math.max(thRef, 1);
         }
         f.p[id] = pi;
       }

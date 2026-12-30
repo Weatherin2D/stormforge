@@ -48,7 +48,7 @@ export function mapBytes(id: MapProductId, nx: number, ny: number): number {
 const drift = { time: 0, highE: 0, highN: 0, lowE: 0, lowN: 0, streakE: 1, streakN: 0 };
 
 function follow(grid: Grid3D, f: SimFields, split: number, time: number): void {
-  const at = (z: number) => Math.min(grid.nz - 1, Math.max(0, Math.round(z / grid.dz - 0.5)));
+  const at = (z: number) => Math.min(grid.nz - 1, Math.max(0, Math.round(grid.lv.levelOf(z))));
   const high = at(split + 3000);
   const low = at(2500);
   let dt = time - drift.time;
@@ -77,12 +77,12 @@ function follow(grid: Grid3D, f: SimFields, split: number, time: number): void {
 
 /** Fill planes 1 and up, and the tail. `out` must hold mapBytes(). */
 export function packScene(grid: Grid3D, f: SimFields, sky: SkyState, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const n = nx * ny;
   // Ice cloud above about -25 °C, everything warmer below.
   let ks = 1;
   while (ks < nz - 1 && TFromTheta(f.theta0[ks], f.p0[ks]) > 248) ks++;
-  const split = ks * dz;
+  const split = lv.zf[ks];
   follow(grid, f, split, sky.time);
 
   const layers = [cloudLayer(grid, f, ks, nz), cloudLayer(grid, f, 0, ks)];
@@ -149,18 +149,18 @@ function cloudLayer(
   from: number,
   to: number,
 ): { depth: Float32Array; top: Float32Array; base: Float32Array } {
-  const { nx, ny, dz } = grid;
+  const { nx, ny, lv } = grid;
   const n = nx * ny;
   const depth = new Float32Array(n);
   const top = new Float32Array(n);
   const base = new Float32Array(n);
   for (let k = from; k < to; k++) {
-    const grams = f.rho0[k] * dz * 1000;
+    const grams = f.rho0[k] * lv.h[k] * 1000;
     for (let c = 0, id = k * n; c < n; c++, id++) depth[c] += visibleDepth(f, id, grams);
   }
   const above = new Float32Array(n);
   for (let k = to - 1; k >= from; k--) {
-    const grams = f.rho0[k] * dz * 1000;
+    const grams = f.rho0[k] * lv.h[k] * 1000;
     for (let c = 0, id = k * n; c < n; c++, id++) {
       if (depth[c] < 0.02) continue;
       const tau = visibleDepth(f, id, grams);
@@ -168,9 +168,9 @@ function cloudLayer(
       const next = above[c] + tau;
       // The eye settles one optical depth in, or halfway into thin cloud.
       const seen = Math.min(1, depth[c] * 0.5);
-      if (above[c] < seen && next >= seen) top[c] = (k + 1 - (seen - above[c]) / tau) * dz;
+      if (above[c] < seen && next >= seen) top[c] = lv.faceHeight(k + 1 - (seen - above[c]) / tau);
       const most = depth[c] * 0.95;
-      if (above[c] < most && next >= most) base[c] = (k + 1 - (most - above[c]) / tau) * dz;
+      if (above[c] < most && next >= most) base[c] = lv.faceHeight(k + 1 - (most - above[c]) / tau);
       above[c] = next;
     }
   }

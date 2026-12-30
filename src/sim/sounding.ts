@@ -8,6 +8,7 @@ import {
   thetaFromT,
 } from "./thermo";
 import { computeThermoIndices, ParcelPoint } from "./cape";
+import type { Levels } from "./levels";
 
 /** Everything the setup panels show about a sounding. */
 export interface SoundingSummary {
@@ -170,12 +171,12 @@ export const FOLLOW_SUPERCELL_SHEAR = 15;
 export function domainMotionFromProfile(
   u0: Float32Array,
   v0: Float32Array,
-  dz: number,
+  lv: Levels,
 ): { u: number; v: number } {
   const n = Math.min(u0.length, v0.length);
-  if (n < 1 || !(dz > 0)) return { u: 0, v: 0 };
+  if (n < 1) return { u: 0, v: 0 };
   const at = (z: number): { u: number; v: number } => {
-    const fk = z / dz - 0.5;
+    const fk = lv.levelOf(z);
     if (fk <= 0) return { u: u0[0], v: v0[0] };
     if (fk >= n - 1) return { u: u0[n - 1], v: v0[n - 1] };
     const k0 = fk | 0;
@@ -189,7 +190,7 @@ export function domainMotionFromProfile(
     let u = 0;
     let v = 0;
     let w = 0;
-    for (let z = z0; z <= z1 + 1e-6; z += Math.max(dz, 100)) {
+    for (let z = z0; z <= z1 + 1e-6; z += lv.even ? Math.max(lv.dz, 100) : 100) {
       const p = at(z);
       u += p.u;
       v += p.v;

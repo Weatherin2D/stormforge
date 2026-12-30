@@ -920,7 +920,7 @@ function meltSnowCover(
   sunFrac: number,
 ): void {
   if (!(dt > 0) || !(exner0 > 0)) return;
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
   const sun = Math.max(0, Math.min(1, sunFrac));
   for (let j = 0; j < ny; j++) {
@@ -934,7 +934,7 @@ function meltSnowCover(
         waterPath +=
           (f.qc[id] + f.qi[id] + 0.5 * (f.qs[id] + f.qg[id])) *
           f.rho0[k] *
-          dz;
+          lv.h[k];
       }
       const direct = sun * Math.exp(-waterPath / 0.2);
       const tC = f.theta[ij] * exner0 - T0;

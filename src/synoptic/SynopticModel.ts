@@ -1,4 +1,5 @@
 /** The screen's side of the synoptic model: starts its worker when first needed, and passes on what it sends. */
+import type { Levels } from "../sim/levels";
 import type { AreaRain } from "../sim/areaRain";
 import type { StormReport } from "./ChannelModel";
 import type { LargeScaleFrame } from "../sim/largeScale";
@@ -206,9 +207,9 @@ export class SynopticModel {
    * Tie the weather to the storm simulation at storm time `time`. `again` goes back
    * to where the last run began.
    */
-  async follow(area: Area, nz: number, dz: number, time: number, again = false): Promise<LargeScaleFrame> {
+  async follow(area: Area, lv: Levels, time: number, again = false): Promise<LargeScaleFrame> {
     if (this.shapeWaits) this.sendShape();
-    const m = await this.ask((ask) => ({ type: "follow", ask, area, nz, dz, time, again }));
+    const m = await this.ask((ask) => ({ type: "follow", ask, area, nz: lv.nz, zTop: lv.zTop, plan: lv.plan, time, again }));
     this.playing = false;
     this.following = true;
     this.storm = null;

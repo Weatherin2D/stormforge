@@ -5,7 +5,7 @@
  * anvil presence, cloud base / BASE_SCALE.
  */
 import type { Grid3D } from "./Grid3D";
-import { volumeDisplaySize } from "./Grid3D";
+import { restack, volumeDisplaySize } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import { TFromTheta } from "./thermo";
 
@@ -51,7 +51,7 @@ export function packMeteoLabVolume(
   f: SimFields,
   out: Uint8Array,
 ): void {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const n = nx * ny * nz;
   const layer = nx * ny;
   const mass = new Float32Array(n);
@@ -73,8 +73,8 @@ export function packMeteoLabVolume(
         ICE_EXTINCTION * f.qi[id] +
         SNOW_EXTINCTION * f.qs[id] +
         RIMER_EXTINCTION * rimers;
-      if (cloudOpacity(m) > 0.5) base = (z + 0.5) * dz;
-      fallen[id] = base - (z + 0.5) * dz;
+      if (cloudOpacity(m) > 0.5) base = lv.zc[z];
+      fallen[id] = base - lv.zc[z];
     }
   }
 
@@ -163,7 +163,32 @@ export function packMeteoLabVolume(
   }
 
   // Max-pool onto the display grid so thin cloud is not dropped.
-  const d = volumeDisplaySize(nx, ny, nz);
+  const d = volumeDisplaySize(nx, ny, nz, lv);
+  if (!lv.even) {
+    let tmp = out;
+    restack(lv, d, out, (o, i, j, k) => {
+      const i0 = i * d.sx;
+      const j0 = j * d.sy;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      for (let jj = j0; jj < Math.min(ny, j0 + d.sy); jj++) {
+        for (let ii = i0; ii < Math.min(nx, i0 + d.sx); ii++) {
+          const id = ii + nx * (jj + ny * k);
+          r = Math.max(r, cloudOpacity(mass[id]));
+          g = Math.max(g, shafts[id]);
+          b = Math.max(b, tower[id]);
+          a = Math.max(a, share[id]);
+        }
+      }
+      tmp[o] = byte01(r);
+      tmp[o + 1] = byte01(clamp01(g / SHAFT_MAX));
+      tmp[o + 2] = byte01(clamp01(b / UPDRAUGHT_SCALE));
+      tmp[o + 3] = byte01(clamp01(a));
+    }, (t) => (tmp = t));
+    return;
+  }
   for (let k = 0; k < d.nz; k++) {
     const k0 = Math.min(nz - 1, k * d.sz);
     const k1 = Math.min(nz, k0 + d.sz);
@@ -215,9 +240,9 @@ export function packMeteoLabColumns(
   out: Uint8Array,
   display = true,
 ): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const layer = nx * ny;
-  const d = display ? volumeDisplaySize(nx, ny, nz) : { nx, ny, nz, sx: 1, sy: 1, sz: 1 };
+  const d = display ? volumeDisplaySize(nx, ny, nz, lv) : { nx, ny, nz, sx: 1, sy: 1, sz: 1 };
   const need = d.nx * d.ny * 4;
   if (out.length < need) return;
 
@@ -239,8 +264,8 @@ export function packMeteoLabColumns(
   const wAt = (i: number, j: number, k: number): number =>
     wCenter(f, grid, i, j, k);
 
-  const zTop = Math.min(nz - 1, Math.ceil(BASE_SEARCH / dz));
-  const z5 = Math.min(nz - 1, Math.ceil(5000 / dz));
+  const zTop = Math.min(nz - 1, Math.ceil(lv.faceOf(BASE_SEARCH)));
+  const z5 = Math.min(nz - 1, Math.ceil(lv.faceOf(5000)));
   const bases: number[] = [];
   const baseOf = new Float32Array(layer);
   baseOf.fill(-1);
@@ -253,7 +278,7 @@ export function packMeteoLabColumns(
           const below = opacityAt(i, j, z - 1);
           const o = opacityAt(i, j, z);
           const frac = (ANVIL_OPACITY - below) / Math.max(o - below, 1e-6);
-          baseOf[c] = (z - 1 + clamp01(frac) + 0.5) * dz;
+          baseOf[c] = lv.heightAt(z - 1 + clamp01(frac));
           bases.push(baseOf[c]);
           break;
         }
@@ -273,8 +298,8 @@ export function packMeteoLabColumns(
 
       // Rotation proxy: max |ζ|-like shear of w around the column at 1–6 km.
       let spin = 0;
-      const z1 = Math.max(1, Math.floor(1000 / dz));
-      const z6 = Math.min(nz - 2, Math.ceil(6000 / dz));
+      const z1 = Math.max(1, Math.floor(lv.faceOf(1000)));
+      const z6 = Math.min(nz - 2, Math.ceil(lv.faceOf(6000)));
       for (let z = z1; z <= z6; z++) {
         if (wAt(i, j, z) < 5) continue;
         const iL = Math.max(0, i - 1);
@@ -299,10 +324,10 @@ export function packMeteoLabColumns(
         const below = opacityAt(i, j, z - 1);
         const op = opacityAt(i, j, z);
         const frac = (ANVIL_OPACITY - below) / Math.max(op - below, 1e-6);
-        anvilBase = (z - 1 + clamp01(frac) + 0.5) * dz;
+        anvilBase = lv.heightAt(z - 1 + clamp01(frac));
         const tower = wAt(i, j, z);
         const sh = shareAt(i, j, z);
-        const zThick = Math.min(nz - 1, z + Math.max(1, Math.round(1000 / dz)));
+        const zThick = Math.min(nz - 1, z + Math.max(1, Math.round(lv.climb(z, 1000))));
         const thick = opacityAt(i, j, zThick);
         presence =
           clamp01((sh - 0.6) / 0.2) *

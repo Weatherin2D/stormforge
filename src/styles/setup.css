@@ -241,3 +241,32 @@
     margin-left: auto;
   }
 }
+
+/* Settings that belong to the switch above them. */
+.detail-more {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+}
+
+.detail-more[hidden] {
+  display: none;
+}
+
+/* The layers of the run, drawn to scale. */
+.layer-view {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 12px;
+}
+
+.layer-view canvas {
+  display: block;
+  width: 44px;
+  height: 140px;
+  color: var(--text-2);
+  background: var(--line);
+  border-radius: 4px;
+}

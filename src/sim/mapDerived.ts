@@ -242,7 +242,7 @@ function buildProfile(
   for (let k = 0; k < n; k++) {
     const src = k + k0;
     const id = grid.idx(i, j, src);
-    profZ[k] = (src + 0.5) * grid.dz;
+    profZ[k] = grid.lv.zc[src];
     profP[k] = f.p0[src];
     if (exnerP[src] !== profP[k]) {
       exnerP[src] = profP[k];
@@ -351,7 +351,7 @@ function waterPath(
 ): number {
   let path = 0;
   for (let k = 0; k < grid.nz; k++) {
-    path += f.rho0[k] * Math.max(0, pick(grid.idx(i, j, k))) * grid.dz * 1000;
+    path += f.rho0[k] * Math.max(0, pick(grid.idx(i, j, k))) * grid.lv.h[k] * 1000;
   }
   return path;
 }
@@ -414,7 +414,7 @@ function packLapse700500(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { nx, ny } = grid;
   const low = betweenLevels(f, 70000);
   const high = betweenLevels(f, 50000);
-  const km = ((high.k + high.up - low.k - low.up) * grid.dz) / 1000;
+  const km = (grid.lv.heightAt(high.k + high.up) - grid.lv.heightAt(low.k + low.up)) / 1000;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const fall = airAt(grid, f, i, j, 70000).t - airAt(grid, f, i, j, 50000).t;
@@ -424,13 +424,13 @@ function packLapse700500(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 }
 
 function packLapse03(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k0 = columnBaseK(nx, i, j);
-      const k3 = Math.min(nz - 1, k0 + Math.max(1, Math.round(3000 / dz)));
+      const k3 = Math.min(nz - 1, k0 + Math.max(1, Math.round(lv.climb(k0, 3000))));
       const fall = tempAt(f, grid.idx(i, j, k0), k0) - tempAt(f, grid.idx(i, j, k3), k3);
-      paintNorm((fall * 1000) / (Math.max(1, k3 - k0) * dz), 3, 10, RAMPS.scalar, out, mapPix(i, j, nx, ny));
+      paintNorm((fall * 1000) / (Math.max(1, lv.zc[k3] - lv.zc[k0])), 3, 10, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -447,7 +447,7 @@ function packWbz(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         const tw = wetBulbC(tempAt(f, id, k) - 273.15, rhAt(f, id, k));
         if (prev > 0 && tw <= 0) {
           const frac = (prev - 0) / Math.max(1e-6, prev - tw);
-          height = (k - 1 + frac + 0.5) * grid.dz;
+          height = grid.lv.heightAt(k - 1 + frac);
           break;
         }
         prev = tw;
@@ -570,17 +570,16 @@ function packDryIntrusion(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 }
 
 function packBlHumidity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
-  const depth = Math.max(1, Math.round(1000 / Math.max(dz, 1)));
+  const { nx, ny, nz, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k0 = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const k1 = Math.min(nz - 1, k0 + depth);
+      const k1 = Math.min(nz - 1, k0 + Math.max(1, Math.round(lv.climb(k0, 1000))));
       let sum = 0;
       let n = 0;
       for (let k = k0; k <= k1; k++) {
-        sum += rhAt(f, grid.idx(i, j, k), k);
-        n++;
+        sum += rhAt(f, grid.idx(i, j, k), k) * lv.h[k];
+        n += lv.h[k];
       }
       paintNorm(n > 0 ? sum / n : 0, 0, 100, RAMPS.humid, out, mapPix(i, j, nx, ny));
     }
@@ -655,7 +654,7 @@ function packCloudDepth(grid: Grid3D, f: SimFields, out: Uint8Array): void {
     for (let i = 0; i < nx; i++) {
       const top = cloudTopIndex(f, grid, i, j);
       const base = cloudBaseIndex(f, grid, i, j);
-      const depth = top >= 0 && base >= 0 ? (top - base) * grid.dz : 0;
+      const depth = top >= 0 && base >= 0 ? grid.lv.zc[top] - grid.lv.zc[base] : 0;
       paintNorm(depth, 0, 15000, RAMPS.height, out, mapPix(i, j, nx, ny));
     }
   }
@@ -663,10 +662,10 @@ function packCloudDepth(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 /** Cloud above the level where rising air of the storm's surroundings stops being lighter. */
 function packOvershoot(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   ensureProfile(nz);
   for (let k = 0; k < nz; k++) {
-    profZ[k] = (k + 0.5) * dz;
+    profZ[k] = lv.zc[k];
     profP[k] = f.p0[k];
     profT[k] = TFromTheta(f.theta0[k], f.p0[k]);
     profQv[k] = f.qv0[k];
@@ -674,7 +673,7 @@ function packOvershoot(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   const { el } = liftMostUnstable(nz);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const top = (cloudTopIndex(f, grid, i, j) + 1) * dz;
+      const top = lv.zf[cloudTopIndex(f, grid, i, j) + 1];
       paintNorm(el > 0 ? Math.max(0, top - el) : 0, 0, 3000, RAMPS.scalar, out, mapPix(i, j, nx, ny));
     }
   }
@@ -760,12 +759,12 @@ function packBrn(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 /** Strongest wind of a layer (heights above the ground) in every column. */
 function packLayerWind(grid: Grid3D, f: SimFields, out: Uint8Array, from: number, to: number, max: number): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k0 = columnBaseK(nx, i, j);
-      const first = Math.min(nz - 1, k0 + Math.round(from / dz));
-      const last = Math.min(nz - 1, Math.max(first, k0 + Math.round(to / dz)));
+      const first = Math.min(nz - 1, k0 + Math.round(lv.span(k0, from)));
+      const last = Math.min(nz - 1, Math.max(first, k0 + Math.round(lv.span(k0, to))));
       let most = 0;
       for (let k = first; k <= last; k++) {
         most = Math.max(most, Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k)));
@@ -836,7 +835,7 @@ function packPrecipPhaseRate(
 
 /** Rain and snow falling below the cloud base where none of it reaches the ground. */
 function packVirga(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       let path = 0;
@@ -844,7 +843,7 @@ function packVirga(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         const base = cloudBaseIndex(f, grid, i, j);
         for (let k = columnBaseK(nx, i, j); k < (base < 0 ? nz : base); k++) {
           const id = grid.idx(i, j, k);
-          path += f.rho0[k] * (f.qr[id] + f.qs[id] + f.qg[id] + f.qh[id]) * dz * 1000;
+          path += f.rho0[k] * (f.qr[id] + f.qs[id] + f.qg[id] + f.qh[id]) * lv.h[k] * 1000;
         }
       }
       paintNorm(path, 0, 2000, RAMPS.rain, out, mapPix(i, j, nx, ny));
@@ -873,7 +872,7 @@ function packHydrometeorClass(grid: Grid3D, f: SimFields, out: Uint8Array): void
       mass.fill(0);
       for (let k = 0; k < nz; k++) {
         const id = grid.idx(i, j, k);
-        species.forEach((q, n) => (mass[n] += f.rho0[k] * q[id] * grid.dz));
+        species.forEach((q, n) => (mass[n] += f.rho0[k] * q[id] * grid.lv.h[k]));
       }
       let code = 0;
       // Less than 5 g/m² in the whole column is clear air.
@@ -898,16 +897,16 @@ function heightAtPressure(
   j: number,
   targetPa: number,
 ): number {
-  const { nz, dz } = grid;
+  const { nz, lv } = grid;
   const k0 = columnBaseK(grid.nx, i, j);
   if (f.p0[k0] <= targetPa) {
     // The level is below the ground: go down through air of the usual lapse rate,
     // as weather services do, so hills leave no step in the chart.
     const t0 = tempAt(f, grid.idx(i, j, k0), k0) * (1 + 0.608 * Math.max(0, f.qv[grid.idx(i, j, k0)]));
     const down = ((RD * t0) / G) * Math.log(targetPa / f.p0[k0]);
-    return (k0 + 0.5) * dz - down * (1 + (0.00325 * down) / t0);
+    return lv.zc[k0] - down * (1 + (0.00325 * down) / t0);
   }
-  let z = (k0 + 0.5) * dz;
+  let z = lv.zc[k0];
   let reached = false;
   for (let k = k0; k < nz - 1; k++) {
     const pA = f.p0[k];

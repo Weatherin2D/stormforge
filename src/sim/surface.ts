@@ -5,6 +5,7 @@
  */
 import { Grid3D, gridFromExtentAndResolution, nearIdx } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
+import type { Levels } from "./levels";
 import { TFromTheta } from "./thermo";
 
 export const SURFACE_N = 128;
@@ -218,29 +219,27 @@ export function crestCap(zTop: number): number {
 }
 
 /** Highest terrain that still leaves OPEN_LEVELS cell centres above the ground. */
-export function heightCap(zTop: number, dz: number, nz: number): number {
-  const byLevels = (Math.max(0, nz - OPEN_LEVELS) + 0.5) * dz;
-  return Math.max(0, Math.min(crestCap(zTop), byLevels));
+export function heightCap(lv: Levels): number {
+  const byLevels = lv.heightAt(Math.max(0, lv.nz - OPEN_LEVELS));
+  return Math.max(0, Math.min(crestCap(lv.zTop), byLevels));
 }
 
 export function capHeight(
   metres: number,
   water: number,
-  zTop: number,
-  dz: number,
-  nz: number,
+  lv: Levels,
 ): number {
   if (water > 0.5) return 0;
-  const cap = heightCap(zTop, dz, nz);
+  const cap = heightCap(lv);
   if (metres <= 0) return 0;
   return metres < cap ? metres : cap;
 }
 
-export function openLevel(height: number, dz: number, nz: number): number {
+export function openLevel(height: number, lv: Levels): number {
   if (height <= 0) return 0;
-  let k = Math.ceil(height / dz - 0.5);
+  let k = Math.ceil(lv.levelOf(height));
   if (k < 0) k = 0;
-  const maxK = Math.max(0, nz - OPEN_LEVELS);
+  const maxK = Math.max(0, lv.nz - OPEN_LEVELS);
   if (k > maxK) k = maxK;
   return k;
 }
@@ -298,6 +297,8 @@ export function nestGrid(parent: Grid3D, nest: NestRect): Grid3D {
     parent.zTop,
     parent.xExtent * fx,
     parent.yExtent * fy,
+    false,
+    parent.lv.plan,
   );
 }
 
@@ -514,9 +515,9 @@ export function buildHeights(
   const height = new Float32Array(grid.nx * grid.ny);
   const openK = new Uint16Array(grid.nx * grid.ny);
   for (let s = 0; s < height.length; s++) {
-    const h = capHeight(raw[s], water[s] || 0, grid.zTop, grid.dz, grid.nz);
+    const h = capHeight(raw[s], water[s] || 0, grid.lv);
     height[s] = h;
-    openK[s] = openLevel(h, grid.dz, grid.nz);
+    openK[s] = openLevel(h, grid.lv);
   }
   return { height, openK };
 }

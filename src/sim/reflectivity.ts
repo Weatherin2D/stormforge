@@ -135,14 +135,14 @@ const ECHO_TOP_DBZ = 18;
 
 /** Height (m) where the echo of a column last drops below 18 dBZ, between levels. 0 without one. */
 export function echoTopHeight(grid: Grid3D, f: SimFields, c: number, hailMm: number): number {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz } = grid;
   const nxny = nx * ny;
   let above = NO_ECHO;
   for (let k = nz - 1; k >= 0; k--) {
     const dbz = cellDbz(f, c + k * nxny, k, hailMm);
     if (dbz >= ECHO_TOP_DBZ) {
       const part = k < nz - 1 ? (dbz - ECHO_TOP_DBZ) / (dbz - above) : 0;
-      return (k + 0.5 + part) * dz;
+      return grid.lv.heightAt(k + part);
     }
     above = dbz;
   }
@@ -158,7 +158,7 @@ export function columnVil(grid: Grid3D, f: SimFields, c: number, hailMm: number)
   let vil = 0;
   for (let k = 0; k < grid.nz; k++) {
     const z = cellZ(f, c + k * nxny, k, hailMm);
-    if (z > 1) vil += 3.44e-6 * Math.pow(Math.min(z, VIL_CAP), 4 / 7) * grid.dz;
+    if (z > 1) vil += 3.44e-6 * Math.pow(Math.min(z, VIL_CAP), 4 / 7) * grid.lv.h[k];
   }
   return vil;
 }

@@ -1,3 +1,6 @@
+import { clampClearAir, type ClearAirPlan } from "./clearAir";
+import { Levels, type LayerPlan } from "./levels";
+
 export interface GridConfig {
   nx: number;
   ny: number;
@@ -17,6 +20,10 @@ export interface GridConfig {
   yExtent?: number;
   /** Air leaving through one side comes back in through the opposite side. */
   wrap?: boolean;
+  /** Thin layers near the ground and thick ones aloft. Left out: all the same. */
+  layers?: LayerPlan | null;
+  /** Coarser wind where there is no cloud. Left out: every cell everywhere. */
+  clearAir?: ClearAirPlan | null;
 }
 
 /** Reference grid count where dx ≈ base cell size. */
@@ -49,7 +56,9 @@ export class Grid3D {
   readonly xyExtent: number;
   readonly dx: number;
   readonly dy: number;
+  /** Layer thickness; the mean one when the layers differ. Heights come from `lv`. */
   readonly dz: number;
+  readonly lv: Levels;
   /** Cell-center count. */
   readonly n: number;
   readonly nu: number;
@@ -60,6 +69,7 @@ export class Grid3D {
    * same face, stored twice. Nests and the upstream strips are never wrapped.
    */
   readonly wrap: boolean;
+  readonly clearAir: ClearAirPlan | null;
 
   constructor(cfg: GridConfig) {
     this.nx = Math.max(8, Math.floor(cfg.nx));
@@ -67,6 +77,7 @@ export class Grid3D {
     this.nz = Math.max(8, Math.floor(cfg.nz));
     this.zTop = Math.max(2000, cfg.zTop);
     this.wrap = cfg.wrap === true;
+    this.clearAir = cfg.clearAir ? clampClearAir(cfg.clearAir) : null;
 
     if (
       cfg.xExtent != null &&
@@ -89,7 +100,8 @@ export class Grid3D {
     }
     this.xyExtent = Math.max(this.xExtent, this.yExtent);
     // Z always refines with nz for fixed altitude
-    this.dz = this.zTop / this.nz;
+    this.lv = new Levels(this.nz, this.zTop, cfg.layers);
+    this.dz = this.lv.dz;
     this.n = this.nx * this.ny * this.nz;
     this.nu = (this.nx + 1) * this.ny * this.nz;
     this.nv = this.nx * (this.ny + 1) * this.nz;
@@ -200,9 +212,17 @@ export function volumeDisplaySize(
   nx: number,
   ny: number,
   nz: number,
+  /** Layers of the grid. Unequal ones are drawn on slices of equal height, as many as the caps allow. */
+  lv?: Levels,
 ): { nx: number; ny: number; nz: number; sx: number; sy: number; sz: number } {
   const sx = Math.max(1, Math.ceil(nx / volumeDispNx));
   const sy = Math.max(1, Math.ceil(ny / volumeDispNy));
+  if (lv && !lv.even) {
+    // Room for the thin layers, as far as the card may be asked for it.
+    const most = Math.min(128, Math.round(volumeDispNz * 1.75));
+    const rows = Math.min(most, Math.max(nz, Math.ceil(lv.zTop / lv.hMin)));
+    return { sx, sy, sz: 1, nx: Math.ceil(nx / sx), ny: Math.ceil(ny / sy), nz: rows };
+  }
   const sz = Math.max(1, Math.ceil(nz / volumeDispNz));
   return {
     sx,
@@ -214,6 +234,59 @@ export function volumeDisplaySize(
   };
 }
 
+/** Which layers slice `row` of `rows` equally high slices shows. */
+export interface SliceSource {
+  /** Its middle lies between layer lo and the next one, this share of the way up. */
+  lo: number;
+  up: number;
+  /** Layers whose middle lies inside the slice, first and one past the last. */
+  from: number;
+  to: number;
+}
+
+export function sliceSource(lv: Levels, rows: number, row: number): SliceSource {
+  const high = lv.zTop / rows;
+  const at = Math.max(0, Math.min(lv.nz - 1, lv.levelOf((row + 0.5) * high)));
+  const lo = Math.min(lv.nz - 2, Math.floor(at));
+  const first = (z: number) => Math.max(0, Math.min(lv.nz, Math.ceil(lv.levelOf(z) - 1e-9)));
+  return { lo, up: at - lo, from: first(row * high), to: row === rows - 1 ? lv.nz : first((row + 1) * high) };
+}
+
+/**
+ * Fill a display volume of a grid with unequal layers. A slice thinner than the layers blends the two around it,
+ * a thicker one shows the strongest of those inside, so thin fog is not lost.
+ * `write` puts the four bytes of display column i, j on layer k at an offset of the buffer `into` was given.
+ */
+export function restack(
+  lv: Levels,
+  d: { nx: number; ny: number; nz: number },
+  out: Uint8Array,
+  write: (o: number, i: number, j: number, k: number) => void,
+  into: (tmp: Uint8Array) => void,
+): void {
+  const plane = d.nx * d.ny * 4;
+  const tmp = new Uint8Array(plane * lv.nz);
+  into(tmp);
+  for (let k = 0, o = 0; k < lv.nz; k++) {
+    for (let j = 0; j < d.ny; j++) for (let i = 0; i < d.nx; i++, o += 4) write(o, i, j, k);
+  }
+  const wide = d.nx * 4;
+  for (let row = 0; row < d.nz; row++) {
+    const s = sliceSource(lv, d.nz, row);
+    for (let j = 0; j < d.ny; j++) {
+      const to = wide * (row + d.nz * (d.ny - 1 - j));
+      const at = wide * j;
+      const a = s.lo * plane + at;
+      const b = a + plane;
+      for (let x = 0; x < wide; x++) {
+        let v = tmp[a + x] + (tmp[b + x] - tmp[a + x]) * s.up;
+        for (let k = s.from; k < s.to; k++) if (tmp[k * plane + at + x] > v) v = tmp[k * plane + at + x];
+        out[to + x] = v;
+      }
+    }
+  }
+}
+
 /** Copy a full-resolution RGBA volume into a stride-sampled display buffer. */
 export function copyFullVolumeToDisplay(
   src: Uint8Array,
@@ -221,10 +294,19 @@ export function copyFullVolumeToDisplay(
   ny: number,
   nz: number,
   dst: Uint8Array,
+  lv?: Levels,
 ): void {
-  const d = volumeDisplaySize(nx, ny, nz);
+  const d = volumeDisplaySize(nx, ny, nz, lv);
   const need = d.nx * d.ny * d.nz * 4;
   if (dst.length < need || src.length < nx * ny * nz * 4) return;
+  if (lv && !lv.even) {
+    let tmp = dst;
+    restack(lv, d, dst, (o, i, j, k) => {
+      const s = (Math.min(nx - 1, i * d.sx) + nx * (k + nz * (ny - 1 - Math.min(ny - 1, j * d.sy)))) * 4;
+      for (let c = 0; c < 4; c++) tmp[o + c] = src[s + c];
+    }, (t) => (tmp = t));
+    return;
+  }
   if (d.sx === 1 && d.sy === 1 && d.sz === 1) {
     dst.set(src.subarray(0, need));
     return;
@@ -303,6 +385,8 @@ export function gridFromExtentAndResolution(
   extentX: number,
   extentY: number,
   wrap = false,
+  layers: LayerPlan | null = null,
+  clearAir: ClearAirPlan | null = null,
 ): Grid3D {
   return new Grid3D({
     nx,
@@ -312,6 +396,8 @@ export function gridFromExtentAndResolution(
     xExtent: extentX,
     yExtent: extentY,
     wrap,
+    layers,
+    clearAir,
   });
 }
 

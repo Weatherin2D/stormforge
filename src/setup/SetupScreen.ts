@@ -17,7 +17,10 @@ import { stableOuterDt } from "../sim/FluidSolver";
 import { SoundingLevel } from "../sim/thermo";
 import { SoundingCreator } from "../skewt/creator";
 import { SynopticEditor } from "./SynopticEditor";
+import { DetailControls, detailControlsHtml } from "./DetailControls";
 import { TerrainEditor } from "./TerrainEditor";
+import type { ClearAirPlan } from "../sim/clearAir";
+import { planOverLand, type LayerPlan } from "../sim/levels";
 import { SynopticSetup } from "../sim/synoptic";
 import { readWorld, type SavedWorld, type SynopticModel } from "../synoptic/SynopticModel";
 import { SynopticPanel } from "../synoptic/SynopticPanel";
@@ -125,6 +128,10 @@ export interface SetupValues {
   wrapEdges?: boolean;
   /** The map moves over the ground with the storms. */
   followStorm?: boolean;
+  /** Multi resolution: thin layers at the ground, thick ones aloft. Absent or null: all the same. */
+  layers?: LayerPlan | null;
+  /** Lower resolution in clear air. Absent or null: the same everywhere. */
+  clearAir?: ClearAirPlan | null;
   /** Painted height, metres, 128×128. Absent on older saves. */
   terrain?: number[];
   /** Painted sea mask, 0–1, 128×128. */
@@ -143,6 +150,23 @@ export interface SetupValues {
   nest?: NestRect | null;
 }
 
+/** The grid a run with these values gets. */
+export function runGrid(v: SetupValues): Grid3D {
+  let highest = 0;
+  for (const h of v.terrain ?? []) highest = Math.max(highest, h);
+  return gridFromExtentAndResolution(
+    v.nx,
+    v.ny,
+    v.nz,
+    v.zTop,
+    (v.extentXKm ?? 64) * 1000,
+    (v.extentYKm ?? 64) * 1000,
+    v.wrapEdges === true,
+    planOverLand(v.layers, highest),
+    v.clearAir ?? null,
+  );
+}
+
 export class SetupScreen {
   readonly root: HTMLElement;
   private warnEl: HTMLElement;
@@ -155,6 +179,7 @@ export class SetupScreen {
   private soundingFeed: ReturnType<typeof bindSoundingFeed> | null = null;
   private fronts: SynopticEditor;
   private terrain: TerrainEditor;
+  private detail: DetailControls;
   private world: SynopticPanel;
   /** The sounding is being set by the app, not drawn by the user. */
   private settingLevels = false;
@@ -250,6 +275,8 @@ export class SetupScreen {
             <p class="hint" id="sf-land-hint" hidden>Painted land stays put, so the map cannot move with the storm. The run also uses the processor instead of the graphics card, which is slower.</p>
             <p class="hint" id="sf-wrap-hint" hidden>With wrapped edges, fronts, highs and lows are left out and no outside air comes in.</p>
           </section>
+
+          ${detailControlsHtml}
 
           <section class="setup-group">
             <h2>First storm</h2>
@@ -510,6 +537,7 @@ export class SetupScreen {
       bind();
     });
     this.checkbox("#sf-wrap-edges").addEventListener("change", bind);
+    this.detail = new DetailControls(this.root, this.checkbox("#sf-nz"), bind);
 
     for (const radio of this.root.querySelectorAll('input[name="sf-runmode"]')) {
       radio.addEventListener("change", () => this.syncRunModeUi());
@@ -517,7 +545,7 @@ export class SetupScreen {
 
     this.root.querySelector("#sf-start")?.addEventListener("click", () => {
       const values = this.readValues();
-      const grid = this.gridFromValues(values);
+      const grid = runGrid(values);
       const stateBytes = grid.estimateBytes();
       const maxStateBytes = 2 * 1024 * 1024 * 1024;
       if (stateBytes > maxStateBytes) {
@@ -531,7 +559,7 @@ export class SetupScreen {
           values.durationSec,
           values.outputIntervalSec,
         );
-        const disp = volumeDisplaySize(values.nx, values.ny, values.nz);
+        const disp = volumeDisplaySize(values.nx, values.ny, values.nz, grid.lv);
         const bytes = estimateBatchBytes(
           disp.nx,
           disp.ny,
@@ -721,6 +749,7 @@ export class SetupScreen {
       wrapEdges: this.checkbox("#sf-wrap-edges").checked,
       // Painted land does not move, so a map with land on it cannot either.
       followStorm: this.checkbox("#sf-follow-storm").checked && !this.terrain.isPainted(),
+      ...this.detail?.read(),
       ...this.terrain.exportSurface(),
     };
   }
@@ -818,6 +847,7 @@ export class SetupScreen {
     hydro.checked = v.hydrostatic === true;
     hydro.dataset.userTouched = "1";
     this.checkbox("#sf-wrap-edges").checked = v.wrapEdges === true;
+    this.detail.write(v);
     this.checkbox("#sf-follow-storm").checked = v.followStorm === true;
 
     (this.root.querySelector("#sf-duration") as HTMLInputElement).value = String(
@@ -902,17 +932,6 @@ export class SetupScreen {
     el.hidden = !text;
     el.textContent = text;
     el.style.color = ok ? "var(--ok)" : "var(--danger)";
-  }
-
-  private gridFromValues(v: SetupValues): Grid3D {
-    return gridFromExtentAndResolution(
-      v.nx,
-      v.ny,
-      v.nz,
-      v.zTop,
-      (v.extentXKm ?? 64) * 1000,
-      (v.extentYKm ?? 64) * 1000,
-    );
   }
 
   private readSynoptic(): SynopticSetup {
@@ -1032,7 +1051,7 @@ export class SetupScreen {
       drawMapBase(ctx, w, h, this.terrain.exportSurface(), xKm * 1000, null);
       const at = this.bubbleAt ?? { x: 0.5, y: 0.5 };
       if (v.bubbleStrength > 0) {
-        const { bubbleR } = bubbleGeometry(this.gridFromValues(v), BUBBLE_RADIUS_FRAC, at);
+        const { bubbleR } = bubbleGeometry(runGrid(v), BUBBLE_RADIUS_FRAC, at);
         drawBubble(ctx, at.x * w, (1 - at.y) * h, (bubbleR / xKm / 1000) * w, (bubbleR / yKm / 1000) * h);
       }
       this.root.querySelector("#sf-bubble-spot")!.classList.toggle("off", !(v.bubbleStrength > 0));
@@ -1048,7 +1067,7 @@ export class SetupScreen {
       btn.classList.toggle("active", btn.dataset.scale === v.scale);
       btn.setAttribute("aria-pressed", String(btn.dataset.scale === v.scale));
     }
-    const grid = this.gridFromValues(v);
+    const grid = runGrid(v);
     const hint = this.root.querySelector("#sf-domain-hint") as HTMLElement | null;
     if (hint) {
       const xKm = (grid.xExtent / 1000).toFixed(0);
@@ -1060,7 +1079,8 @@ export class SetupScreen {
       const dy = grid.dy >= 1000
         ? `${(grid.dy / 1000).toFixed(grid.dy >= 10000 ? 0 : 1)} km`
         : `${Math.round(grid.dy)} m`;
-      const dz = Math.round(grid.dz);
+      const { h, even } = grid.lv;
+      const dz = even ? `${Math.round(grid.dz)}` : `${Math.round(h[0])} (at the ground) to ${Math.round(h[grid.nz - 1])} (at the top)`;
       hint.textContent =
         `Each cell is ${dx} × ${dy} × ${dz} m. ${xKm} × ${yKm} × ${zKm} km in ${grid.cellCount().toLocaleString()} cells.`;
     }
@@ -1077,6 +1097,7 @@ export class SetupScreen {
       ? "This is the air of the synoptic model at your area. Draw on it to start with your own sounding instead."
       : "The run starts with your own sounding, inside the weather of the synoptic model.";
     const painted = this.terrain.isPainted();
+    this.detail?.sync(grid.lv, Math.min(grid.dx, grid.dy), v.hydrostatic === true, painted);
     (this.root.querySelector("#sf-land-hint") as HTMLElement).hidden = !painted;
     this.checkbox("#sf-follow-storm").disabled = painted;
     this.terrain.setExtent(v.extentXKm ?? 64, v.extentYKm ?? 64);
@@ -1086,7 +1107,7 @@ export class SetupScreen {
     ) as HTMLElement | null;
     if (batchHint && v.runMode === "batch") {
       const frames = estimateFrameCount(v.durationSec, v.outputIntervalSec);
-      const disp = volumeDisplaySize(v.nx, v.ny, v.nz);
+      const disp = volumeDisplaySize(v.nx, v.ny, v.nz, grid.lv);
       const bytes = estimateBatchBytes(disp.nx, disp.ny, disp.nz, frames);
       const mb = bytes / (1024 * 1024);
       const hydro = !!(
@@ -1120,7 +1141,7 @@ export class SetupScreen {
 
     if (v.runMode === "batch") {
       const frames = estimateFrameCount(v.durationSec, v.outputIntervalSec);
-      const disp = volumeDisplaySize(v.nx, v.ny, v.nz);
+      const disp = volumeDisplaySize(v.nx, v.ny, v.nz, grid.lv);
       const bytes = estimateBatchBytes(disp.nx, disp.ny, disp.nz, frames);
       if (bytes > BATCH_MEMORY_CAP_BYTES) {
         msgs.push(

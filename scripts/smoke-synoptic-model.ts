@@ -71,7 +71,7 @@ const area = { lon: -95, lat: 40, xExtent: 64000, yExtent: 64000 };
 const sounding = soundingAt(m, area.lon, area.lat, 12000);
 check(sounding.every((l) => l.Td <= l.T + 1e-6), "sounding from the model is not over-saturated");
 const T0 = m.time;
-const frame = () => areaFrame(m, area, grid.nz, grid.dz, m.time - T0);
+const frame = () => areaFrame(m, area, grid.lv, m.time - T0);
 const first = frame();
 /** A quiet place changes little in two hours. Fifteen times that shows whether the storm simulation follows. */
 const strong = () => {
@@ -118,7 +118,7 @@ check(Math.abs(soon - before) < 0.4, `switching off does not jump: ${(soon - bef
 for (let t = 0; t < 3900; t += 60) cpu.step(60);
 check(Math.abs(cpu.fields.uBal![grid.uIdx(12, 12, 14)] - wind0) < 0.05, "an hour later the change is gone");
 const quiet = edgeAir("west", 0.5, 10).theta;
-startLargeScale(areaFrame(m, area, grid.nz, grid.dz, cpu.time), false);
+startLargeScale(areaFrame(m, area, grid.lv, cpu.time), false);
 cpu.step(60);
 check(Math.abs(edgeAir("west", 0.5, 10).theta - quiet) < 0.1, "switching on in the middle of a run does not jump");
 

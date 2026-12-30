@@ -8,6 +8,7 @@ import { TFromTheta, humidityLimit, qsat } from "./thermo";
 import { sampleSynoptic } from "./synoptic";
 import { inflowHumidity, sampleBoundaryInflow } from "./boundarySoundings";
 import { musclFace, sampleWind } from "./advection";
+import { anchorsAlong, type ClearAirMask } from "./clearAir";
 
 /** Displacement of a row of faces over one step, in cells. */
 const moved = { x: new Float64Array(0), y: new Float64Array(0), z: new Float64Array(0) };
@@ -103,6 +104,93 @@ function carryRow(
   }
 }
 
+/** Wind of one layer worked out at every block-th face, for clear air. */
+let anchorRows = new Float32Array(0);
+
+/**
+ * Carry layer k of a wind. Where `mask` wants full detail each face is worked out by itself, in the rest only
+ * every block-th face is, and the others take the change that lies between (see clearAir.ts).
+ * `moves` sets how far the faces from..to-1 of row j come from. Faces before `i0` and from `i1` on stay as they are.
+ */
+function carryLayer(
+  mask: ClearAirMask | null, dt: number, dst: Float32Array, src: Float32Array,
+  n0: number, n1: number, n2: number, k: number, px: number, py: number,
+  i0: number, i1: number, j0: number, j1: number,
+  moves: (j: number, from: number, to: number) => void,
+  /** Layers of cells this layer of faces touches. */
+  kA: number, kB: number,
+): void {
+  const layer = mask ? mask.bx * mask.by : 0;
+  let open = false;
+  if (mask) for (let c = 0; c < layer && !open; c++) open = !mask.on[c + kA * layer] && !mask.on[c + kB * layer];
+  if (!mask || !open) {
+    for (let j = j0; j < j1; j++) {
+      moves(j, i0, i1);
+      carryRow(dst, src, n0, n1, n2, i0, i1, j, k, px, py);
+    }
+    return;
+  }
+  const { bx, by, on, plan } = mask;
+  const b = plan.block;
+  const keep = Math.exp(-dt / plan.settleS);
+  const clear = (p: number, q: number) => {
+    const c = Math.min(bx - 1, p) + bx * Math.min(by - 1, q);
+    return !on[c + kA * layer] && !on[c + kB * layer];
+  };
+  const ax = anchorsAlong(n0, b);
+  const ay = anchorsAlong(n1, b);
+  if (anchorRows.length < ax * ay) anchorRows = new Float32Array(ax * ay);
+  const plane = n0 * n1 * k;
+  // What the anchors gain, with the detail that fades taken off.
+  for (let q = 0; q < ay; q++) {
+    const j = Math.min(q * b, n1 - 1);
+    for (let p = 0; p < ax; p++) {
+      const i = Math.min(p * b, n0 - 1);
+      const p0 = Math.max(0, p - 1);
+      const q0 = Math.max(0, q - 1);
+      if (!(clear(p0, q0) || clear(p, q0) || clear(p0, q) || clear(p, q))) continue;
+      const at = i + n0 * j + plane;
+      let v = src[at];
+      if (i >= i0 && i < i1 && j >= j0 && j < j1) {
+        moves(j, i, i + 1);
+        carryRow(dst, src, n0, n1, n2, i, i + 1, j, k, px, py);
+        v = dst[at];
+      }
+      anchorRows[p + ax * q] = v - keep * src[at];
+    }
+  }
+  for (let j = j0; j < j1; j++) {
+    const q = Math.floor(j / b);
+    const row = n0 * j + plane;
+    const q1 = Math.min(q + 1, ay - 1);
+    const fy = (j - q * b) / Math.max(1, Math.min(q * b + b, n1 - 1) - q * b);
+    // A face lies between two cells: both have to be clear.
+    const qB = j % b === 0 ? Math.max(0, q - 1) : q;
+    for (let i = i0; i < i1; ) {
+      const p = Math.floor(i / b);
+      const end = Math.min(i1, (p + 1) * b);
+      let from = i;
+      if (clear(p, q) && clear(p, qB)) {
+        // The first face of a block belongs to the block before it as well.
+        const first = i % b === 0 && p > 0 && !(clear(p - 1, q) && clear(p - 1, qB)) ? 1 : 0;
+        if (first) {
+          moves(j, i, i + 1);
+          carryRow(dst, src, n0, n1, n2, i, i + 1, j, k, px, py);
+        }
+        const p1 = Math.min(p + 1, ax - 1);
+        const a = anchorRows[p + ax * q] * (1 - fy) + anchorRows[p + ax * q1] * fy;
+        const z = anchorRows[p1 + ax * q] * (1 - fy) + anchorRows[p1 + ax * q1] * fy;
+        const step = (z - a) / Math.max(1, Math.min(p * b + b, n0 - 1) - p * b);
+        for (from = i + first; from < end; from++) dst[row + from] = keep * src[row + from] + a + step * (from - p * b);
+      } else {
+        moves(j, i, end);
+        carryRow(dst, src, n0, n1, n2, i, end, j, k, px, py);
+      }
+      i = end;
+    }
+  }
+}
+
 /** Carry the face winds along the flow (semi-Lagrangian, see sampleWind). */
 export function musclAdvectVelocity(
   grid: Grid3D,
@@ -113,13 +201,13 @@ export function musclAdvectVelocity(
   tmpW: Float32Array,
   openK?: Uint16Array | null,
   useEdgeSoundings = true,
+  mask: ClearAirMask | null = null,
 ): void {
   const g = grid;
-  const { nx, ny, nz, dx, dy, dz, wrap } = g;
+  const { nx, ny, nz, dx, dy, lv, wrap } = g;
   const { u, v, w } = f;
   const cx = dt / dx;
   const cy = dt / dy;
-  const cz = dt / dz;
   const px = wrap ? nx : 0;
   const py = wrap ? ny : 0;
   const nxny = nx * ny;
@@ -132,11 +220,12 @@ export function musclAdvectVelocity(
 
   // --- u ---
   for (let k = 0; k < nz; k++) {
-    for (let j = 0; j < ny; j++) {
+    const cz = dt / lv.h[k];
+    carryLayer(mask, dt, tmpU, u, nx + 1, ny, nz, k, px, py, wrap ? 0 : 1, wrap ? nx + 1 : nx, 0, ny, (j, from, to) => {
       const at = (nx + 1) * (j + ny * k);
       const vRow = nx * (j + (ny + 1) * k);
       const wRow = nx * j + nxny * k;
-      for (let i = wrap ? 0 : 1, end = wrap ? nx : nx - 1; i <= end; i++) {
+      for (let i = from; i < to; i++) {
         const iL = i > 0 ? i - 1 : nx - 1;
         const iR = i < nx ? i : 0;
         const vc = 0.25 * (v[vRow + iL] + v[vRow + iR] + v[vRow + nx + iL] + v[vRow + nx + iR]);
@@ -145,13 +234,15 @@ export function musclAdvectVelocity(
         my[i] = vc * cy;
         mz[i] = wc * cz;
       }
-      carryRow(tmpU, u, nx + 1, ny, nz, wrap ? 0 : 1, wrap ? nx + 1 : nx, j, k, px, py);
+    }, k, k);
+    for (let j = 0; j < ny; j++) {
+      const at = (nx + 1) * (j + ny * k);
       if (!wrap) {
         // openEdges() sets the real edge wind; carry the old value to it.
         for (let i = 0; i <= nx; i += nx) {
           tmpU[at + i] = useEdgeSoundings
             ? u[at + i]
-            : f.u0[k] + sampleSynoptic(i === 0 ? 0 : 1, j / Math.max(1, ny - 1), (k + 0.5) * dz).du;
+            : f.u0[k] + sampleSynoptic(i === 0 ? 0 : 1, j / Math.max(1, ny - 1), lv.zc[k]).du;
         }
       }
       if (openK) {
@@ -164,6 +255,23 @@ export function musclAdvectVelocity(
 
   // --- v ---
   for (let k = 0; k < nz; k++) {
+    const cz = dt / lv.h[k];
+    carryLayer(mask, dt, tmpV, v, nx, ny + 1, nz, k, px, py, 0, nx, wrap ? 0 : 1, wrap ? ny + 1 : ny, (j, from, to) => {
+      const at = nx * (j + (ny + 1) * k);
+      const jB = g.nearJ(j - 1);
+      const jT = g.nearJ(j);
+      const uB = (nx + 1) * (jB + ny * k);
+      const uT = (nx + 1) * (jT + ny * k);
+      const wB = nx * jB + nxny * k;
+      const wT = nx * jT + nxny * k;
+      for (let i = from; i < to; i++) {
+        const uc = 0.25 * (u[uB + i] + u[uB + i + 1] + u[uT + i] + u[uT + i + 1]);
+        const wc = 0.25 * (w[wB + i] + w[wT + i] + w[wB + nxny + i] + w[wT + nxny + i]);
+        mx[i] = uc * cx;
+        my[i] = v[at + i] * cy;
+        mz[i] = wc * cz;
+      }
+    }, k, k);
     for (let j = 0; j <= ny; j++) {
       const at = nx * (j + (ny + 1) * k);
       const jB = g.nearJ(j - 1);
@@ -172,21 +280,8 @@ export function musclAdvectVelocity(
         for (let i = 0; i < nx; i++) {
           tmpV[at + i] = useEdgeSoundings
             ? v[at + i]
-            : f.v0[k] + sampleSynoptic(i / Math.max(1, nx - 1), j === 0 ? 0 : 1, (k + 0.5) * dz).dv;
+            : f.v0[k] + sampleSynoptic(i / Math.max(1, nx - 1), j === 0 ? 0 : 1, lv.zc[k]).dv;
         }
-      } else {
-        const uB = (nx + 1) * (jB + ny * k);
-        const uT = (nx + 1) * (jT + ny * k);
-        const wB = nx * jB + nxny * k;
-        const wT = nx * jT + nxny * k;
-        for (let i = 0; i < nx; i++) {
-          const uc = 0.25 * (u[uB + i] + u[uB + i + 1] + u[uT + i] + u[uT + i + 1]);
-          const wc = 0.25 * (w[wB + i] + w[wT + i] + w[wB + nxny + i] + w[wT + nxny + i]);
-          mx[i] = uc * cx;
-          my[i] = v[at + i] * cy;
-          mz[i] = wc * cz;
-        }
-        carryRow(tmpV, v, nx, ny + 1, nz, 0, nx, j, k, px, py);
       }
       if (openK) {
         for (let i = 0; i < nx; i++) {
@@ -200,23 +295,23 @@ export function musclAdvectVelocity(
   tmpW.fill(0, 0, nxny);
   tmpW.fill(0, nz * nxny, (nz + 1) * nxny);
   for (let k = 1; k < nz; k++) {
-    for (let j = 0; j < ny; j++) {
+    const cz = dt / lv.hw[k];
+    carryLayer(mask, dt, tmpW, w, nx, ny, nz + 1, k, px, py, 0, nx, 0, ny, (j, from, to) => {
       const at = nx * j + nxny * k;
       const uHi = (nx + 1) * (j + ny * k);
       const uLo = uHi - (nx + 1) * ny;
       const vHi = nx * (j + (ny + 1) * k);
       const vLo = vHi - nx * (ny + 1);
-      for (let i = 0; i < nx; i++) {
+      for (let i = from; i < to; i++) {
         const uc = 0.25 * (u[uLo + i] + u[uLo + i + 1] + u[uHi + i] + u[uHi + i + 1]);
         const vc = 0.25 * (v[vLo + i] + v[vLo + nx + i] + v[vHi + i] + v[vHi + nx + i]);
         mx[i] = uc * cx;
         my[i] = vc * cy;
         mz[i] = w[at + i] * cz;
       }
-      carryRow(tmpW, w, nx, ny, nz + 1, 0, nx, j, k, px, py);
-      if (openK) {
-        for (let i = 0; i < nx; i++) if (k < openK[i + j * nx]) tmpW[at + i] = 0;
-      }
+    }, k - 1, k);
+    if (openK) {
+      for (let ij = 0; ij < nxny; ij++) if (k < openK[ij]) tmpW[ij + nxny * k] = 0;
     }
   }
 
@@ -316,7 +411,7 @@ export function musclAdvectScalars(
   useEdgeSoundings = true,
 ): void {
   const g = grid;
-  const { nx, ny, nz, dx, dy, dz } = g;
+  const { nx, ny, nz, dx, dy, lv } = g;
   const nxny = nx * ny;
   const { u, v, w } = f;
   const fields = [f.theta, f.qv, f.qc, f.qr, f.qi, f.qs, f.qg, f.qh, f.ni];
@@ -361,6 +456,7 @@ export function musclAdvectScalars(
       const kU1 = k + 1 < nz ? k + 1 : nz - 1;
       const kU2 = k + 2 < nz ? k + 2 : nz - 1;
       const plane = k * nxny;
+      const dz = lv.h[k];
       /** The row whose north faces are in the second half of fy. */
       let southOf = -1;
       let lower = 0;
@@ -495,7 +591,7 @@ export function musclAdvectScalars(
           // the older base-state plus synoptic inflow.
           const syn = inflow
             ? { dTheta: 0, qScale: 1 }
-            : sampleSynoptic(i / Math.max(1, nx - 1), j / Math.max(1, ny - 1), (k + 0.5) * dz);
+            : sampleSynoptic(i / Math.max(1, nx - 1), j / Math.max(1, ny - 1), lv.zc[k]);
           const th = (inflow ? inflow.theta : f.theta0[k]) + syn.dTheta;
           const cap = qsat(TFromTheta(th, f.p0[k]), f.p0[k]) * Math.max(most, inflow && inflow.qc + inflow.qi > 0 ? 1 : 0);
           outs[0][id] = th;

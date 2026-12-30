@@ -1,3 +1,4 @@
+import type { Levels } from "../sim/levels";
 import * as THREE from "three";
 import {
   type OverlayField,
@@ -51,6 +52,7 @@ export class FieldView {
     spanZ: number,
     groundY: number,
     height: number,
+    lv?: Levels,
   ): void {
     this.disposeMeshes();
     this.nx = nx;
@@ -63,7 +65,7 @@ export class FieldView {
     this.boxMin.set(-spanX / 2, groundY, -spanZ / 2);
     this.boxMax.set(spanX / 2, groundY + height, spanZ / 2);
 
-    const d = volumeDisplaySize(nx, ny, nz);
+    const d = volumeDisplaySize(nx, ny, nz, lv);
     this.fieldData = new Uint8Array(d.nx * d.ny * d.nz * 4);
     // Same layout as cloud volume: width=nx (east), height=nz (up), depth=ny (N→S).
     this.fieldTex = new THREE.Data3DTexture(

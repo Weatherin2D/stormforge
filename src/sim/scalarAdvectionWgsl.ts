@@ -73,8 +73,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let crE = u[i + 1 + nu * (j + ny * k)] * par.dt * par.invDx;
   let crS = v[i + nx * (j + nv * k)] * par.dt * par.invDy;
   let crN = v[i + nx * (j + 1 + nv * k)] * par.dt * par.invDy;
-  let crD = w[ij + nxy * k] * par.dt * par.invDz;
-  let crU = w[ij + nxy * (k + 1)] * par.dt * par.invDz;
+  let crD = w[ij + nxy * k] * par.dt * par.lev[k].y;
+  let crU = w[ij + nxy * (k + 1)] * par.dt * par.lev[k].y;
   let q = src[c];
   let uu = crW + crE;
   let vv = crS + crN;

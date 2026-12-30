@@ -6,6 +6,7 @@
  * where the simulation knows nothing, slopes get some natural roughness that
  * averages to zero, so hills do not look like polished plastic.
  */
+import type { Levels } from "../../sim/levels";
 import * as THREE from "three";
 import { SURFACE_N, heightCap, resolveEditorCover, type NestRect, type SurfaceSpec } from "../../sim/surface";
 import { layeredNoise, ridgedNoise } from "../../sim/landShapes";
@@ -50,9 +51,7 @@ export function treeShare(veg: number, height: number, climate: LandClimate): nu
 export interface LandBox {
   spanX: number;
   spanZ: number;
-  zTop: number;
-  dz: number;
-  nz: number;
+  lv: Levels;
 }
 
 /** Smooth curve through four points. */
@@ -83,7 +82,7 @@ export class LandMap {
     const n = SURFACE_N;
     const cover = resolveEditorCover(spec);
     const raw = spec.terrain && spec.terrain.length >= n * n ? spec.terrain : null;
-    const cap = heightCap(box.zTop, box.dz, box.nz);
+    const cap = heightCap(box.lv);
     const { x0, y0, x1, y1 } = part ?? { x0: 0, y0: 0, x1: 1, y1: 1 };
     const data = new Float32Array(new ArrayBuffer(S * S * 16));
     const clip = (i: number) => (i < 0 ? 0 : i > n - 1 ? n - 1 : i);

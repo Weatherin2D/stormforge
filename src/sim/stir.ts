@@ -55,7 +55,7 @@ export function applyStir(
   ground?: Float32Array | null,
   centre?: { x: number; y: number },
 ): boolean {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const { kind, strength } = action;
   const R = stirRadius(grid, kind, action.radiusM);
   const cx = centre?.x ?? Math.min(1, Math.max(0, action.at.x)) * grid.xExtent;
@@ -96,7 +96,7 @@ export function applyStir(
           if (flat === 0) continue;
           const h = groundAt(Math.min(nx - 1, i), Math.min(ny - 1, j));
           for (let k = 0; k < nz; k++) {
-            const z = (k + 0.5) * dz - h;
+            const z = lv.zc[k] - h;
             if (z < 0) continue;
             const add = flat * height(z);
             if (add === 0) continue;
@@ -118,7 +118,7 @@ export function applyStir(
       if (a <= 0) continue;
       const h = groundAt(i, j);
       for (let k = 0; k < nz; k++) {
-        const z = (k + 0.5) * dz - h;
+        const z = lv.zc[k] - h;
         if (z < 0) continue;
         const id = grid.idx(i, j, k);
         const p = f.p0[k];
@@ -131,7 +131,7 @@ export function applyStir(
           // Start it sinking; what hits the ground spreads out as a gust front.
           if (k > 0) {
             const face = grid.wIdx(i, j, k);
-            const zf = k * dz - h;
+            const zf = lv.zf[k] - h;
             if (zf > 0 && zf < 3000) f.w[face] = Math.min(f.w[face], -0.6 * strength * a * Math.sin((Math.PI * zf) / 3000));
           }
           changed = true;

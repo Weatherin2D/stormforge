@@ -282,7 +282,7 @@ function distanceTo(marked: (c: number) => boolean, grid: Grid3D): Float32Array 
 
 /** One value per column, west to east, then south to north, in the units of `PLANNED_PRODUCT_META`. */
 export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, extras: PlannedExtras = {}): Float32Array {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const nxny = nx * ny;
   const out = new Float32Array(nxny);
 
@@ -297,14 +297,14 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
     }
     return out;
   };
-  const up = (k0: number, height: number): number => Math.min(nz - 1, k0 + Math.max(1, Math.round(height / dz)));
+  const up = (k0: number, height: number): number => Math.min(nz - 1, k0 + Math.max(1, Math.round(lv.climb(k0, height))));
   const temperature: Cell = (n, k) => TFromTheta(f.theta[n], f.p0[k]);
   const thetaV: Cell = (n) => f.theta[n] * (1 + 0.608 * f.qv[n]);
   const speed = (i: number, j: number, k: number): number => Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k));
   /** Water of any kind that falls, kg/kg. */
   const falling = (n: number): number => f.qr[n] + f.qs[n] + f.qg[n] + f.qh[n];
   const stability = (n: number, k: number, k1: number): number =>
-    ((G / thetaV(n, k)) * (thetaV(n + (k1 - k) * nxny, k1) - thetaV(n, k))) / Math.max(dz, (k1 - k) * dz);
+    ((G / thetaV(n, k)) * (thetaV(n + (k1 - k) * nxny, k1) - thetaV(n, k))) / Math.max(1, lv.zc[k1] - lv.zc[k]);
   /** Echo (dBZ) of every column about 1 km above the ground. */
   const lowEcho = (): Float32Array => {
     const hail = radarHail(grid, f);
@@ -327,7 +327,7 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
     case "density":
       return each((_i, _j, k, n) => f.p0[k] / (RD * temperature(n, k) * (1 + 0.608 * f.qv[n])));
     case "n2":
-      return each((_i, _j, k, n) => 1e4 * stability(n, k, up(k, dz)));
+      return each((_i, _j, k, n) => 1e4 * stability(n, k, up(k, 1)));
     case "staticstab":
       return each((_i, _j, k, n) => 1e4 * stability(n, k, up(k, 3000)));
     case "tempadv":
@@ -348,7 +348,7 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
       return each((i, j, k0, _n, c) => {
         const k = Math.min(nz - 2, Math.max(k500, k0 + 1));
         const s = windSlopes(grid, f, i, j, k);
-        const lapse = (f.theta[c + (k + 1) * nxny] - f.theta[c + (k - 1) * nxny]) / (2 * dz);
+        const lapse = (f.theta[c + (k + 1) * nxny] - f.theta[c + (k - 1) * nxny]) / (lv.zc[k + 1] - lv.zc[k - 1]);
         return (((s.vx - s.uy + spin) * lapse) / f.rho0[k]) * 1e6;
       });
     }
@@ -358,7 +358,7 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
         return (Math.hypot(
           grid.uCenter(f.u, i, j, k) - grid.uCenter(f.u, i, j, k0),
           grid.vCenter(f.v, i, j, k) - grid.vCenter(f.v, i, j, k0),
-        ) / Math.max(dz, (k - k0) * dz)) * 1000;
+        ) / Math.max(1, lv.zc[k] - lv.zc[k0])) * 1000;
       });
     case "stormmot":
     case "bunkers": {
@@ -392,7 +392,7 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
           const sink = (G * (around - thetaV(m, k))) / around;
           // The pool ends where the air is less than about half a degree colder.
           if (sink < 0.015) break;
-          push += sink * dz;
+          push += sink * lv.h[k];
         }
         return Math.sqrt(2 * push);
       });
@@ -466,8 +466,8 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
     case "anvil":
       return each((_i, _j, k0, _n, c) => {
         let path = 0;
-        for (let k = Math.max(k0, Math.round(7000 / dz)); k < nz; k++) {
-          path += f.rho0[k] * (f.qi[c + k * nxny] + f.qs[c + k * nxny]) * dz;
+        for (let k = Math.max(k0, Math.round(lv.faceOf(7000))); k < nz; k++) {
+          path += f.rho0[k] * (f.qi[c + k * nxny] + f.qs[c + k * nxny]) * lv.h[k];
         }
         return path * GRAMS;
       });
@@ -612,7 +612,7 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
           const rate =
             Math.abs(grid.uCenter(f.u, i, j, k)) / dx +
             Math.abs(grid.vCenter(f.v, i, j, k)) / dy +
-            Math.abs(grid.wCenter(f.w, i, j, k)) / dz;
+            Math.abs(grid.wCenter(f.w, i, j, k)) / lv.h[k];
           worst = Math.max(worst, rate);
         }
         most = Math.max(most, worst);
@@ -631,7 +631,7 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
           const gain =
             (f.u[grid.uIdx(i + 1, j, k)] - f.u[grid.uIdx(i, j, k)]) / dx +
             (f.v[grid.vIdx(i, j + 1, k)] - f.v[grid.vIdx(i, j, k)]) / dy +
-            (above * f.w[c + (k + 1) * nxny] - below * f.w[c + k * nxny]) / (rho * dz);
+            (above * f.w[c + (k + 1) * nxny] - below * f.w[c + k * nxny]) / (rho * lv.h[k]);
           worst = Math.max(worst, Math.abs(gain));
         }
         return worst * 1e4;

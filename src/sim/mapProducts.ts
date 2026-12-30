@@ -1537,12 +1537,12 @@ function irToRgba(tC: number, out: Uint8Array, o: number): void {
 
 /** Storm-relative radial velocity toward domain-center virtual radar, ~1.5 km. */
 function packDoppler(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const cx = (nx - 1) * 0.5;
   const cy = (ny - 1) * 0.5;
   const kRadar = Math.max(
     1,
-    Math.min(nz - 2, Math.round(1500 / Math.max(dz, 1))),
+    Math.min(nz - 2, Math.round(lv.faceOf(1500))),
   );
 
   // Domain-mean wind at that level for storm-relative (C-grid → cell center)
@@ -1606,7 +1606,7 @@ function topToRgba(heightM: number, out: Uint8Array, o: number): void {
 
 /** Height where the environment first reaches 0 °C, linearly interpolated. */
 function packFreezingLevel(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       let height = 0;
@@ -1616,7 +1616,7 @@ function packFreezingLevel(grid: Grid3D, f: SimFields, out: Uint8Array): void {
         const T = TFromTheta(f.theta[grid.idx(i, j, k)], f.p0[k]);
         if (prevT > 273.15 && T <= 273.15) {
           const frac = (prevT - 273.15) / Math.max(1e-6, prevT - T);
-          height = (k - 1 + frac + 0.5) * dz;
+          height = lv.heightAt(k - 1 + frac);
           break;
         }
         prevT = T;
@@ -1909,14 +1909,14 @@ function packLcl(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 /** Column water vapour: Σ ρ·qv·dz. 1 kg/m² = 1 mm of precipitable water. */
 function packPwat(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       let pw = 0;
       const k0 = Math.min(nz - 1, columnBaseK(nx, i, j));
       for (let k = k0; k < nz; k++) {
         const id = grid.idx(i, j, k);
-        pw += f.rho0[k] * Math.max(0, f.qv[id]) * dz;
+        pw += f.rho0[k] * Math.max(0, f.qv[id]) * lv.h[k];
       }
       lerpStops(clamp(pw, 0, 70), PWAT_STOPS, out, mapPix(i, j, nx, ny), 255);
     }
@@ -2033,8 +2033,8 @@ function packVerticalVelocityAt(
   out: Uint8Array,
   zM: number,
 ): void {
-  const { nx, ny, nz, dz } = grid;
-  const k = Math.min(nz - 2, Math.max(0, Math.round(zM / Math.max(dz, 1))));
+  const { nx, ny, nz, lv } = grid;
+  const k = Math.min(nz - 2, Math.max(0, Math.round(lv.faceOf(zM))));
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       divergingToRgba(
@@ -2165,21 +2165,22 @@ function packUpdraftHelicity(grid: Grid3D, f: SimFields, out: Uint8Array): void 
 }
 
 function packCloudTop(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, dz } = grid;
+  const { nx, ny, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      topToRgba((cloudTopIndex(f, grid, i, j) + 1) * dz, out, mapPix(i, j, nx, ny));
+      topToRgba(lv.zf[cloudTopIndex(f, grid, i, j) + 1], out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 /** Height above the ground. */
 function packCloudBase(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, dz } = grid;
+  const { nx, ny, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = cloudBaseIndex(f, grid, i, j);
-      topToRgba(k < 0 ? 0 : Math.max(0.5, k - columnBaseK(nx, i, j)) * dz, out, mapPix(i, j, nx, ny));
+      const k0 = columnBaseK(nx, i, j);
+      topToRgba(k < 0 ? 0 : Math.max(0.5 * lv.h[k0], lv.zf[k] - lv.zf[k0]), out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -2222,13 +2223,13 @@ function packLiquidWaterPath(
   f: SimFields,
   out: Uint8Array,
 ): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       let lwp = 0;
       for (let k = 0; k < nz; k++) {
         const id = grid.idx(i, j, k);
-        lwp += f.rho0[k] * Math.max(0, f.qc[id]) * dz * 1000;
+        lwp += f.rho0[k] * Math.max(0, f.qc[id]) * lv.h[k] * 1000;
       }
       lerpStops(
         clamp(lwp, 0, 6000),
@@ -2248,8 +2249,8 @@ function packReflectivityAt(
   out: Uint8Array,
   zM: number,
 ): void {
-  const { nx, ny, nz, dz } = grid;
-  const k = clamp(Math.round(zM / Math.max(dz, 1) - 0.5), 0, nz - 1);
+  const { nx, ny, nz, lv } = grid;
+  const k = clamp(Math.round(lv.levelOf(zM)), 0, nz - 1);
   const hail = radarHail(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
@@ -2434,7 +2435,7 @@ function packLowRotation(grid: Grid3D, f: SimFields, out: Uint8Array): void {
  * reduced to z = 0 and combined with the synoptic high/low pattern.
  */
 function packMslp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, dz } = grid;
+  const { nx, ny, lv } = grid;
   const gOverR = 9.80665 / 287.05;
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
@@ -2445,7 +2446,7 @@ function packMslp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
       const s = grid.idx(i, j, k);
       const p0 = f.p0[k];
       const rho0 = f.rho0[k];
-      const zSfc = (k + 0.5) * dz;
+      const zSfc = lv.zc[k];
       const pSfc = p0 + rho0 * f.p[s];
       const tV =
         TFromTheta(f.theta[s], p0) * (1 + 0.608 * Math.max(0, f.qv[s]));

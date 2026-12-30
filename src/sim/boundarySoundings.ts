@@ -28,6 +28,7 @@ import {
   type PatternColumn,
 } from "./synoptic";
 import { cloudFits, hasLargeScale, iceShare, largeScaleAir, largeScaleVersion, snowShare } from "./largeScale";
+import { Levels } from "./levels";
 
 export const DOMAIN_EDGES = ["west", "east", "south", "north"] as const;
 export type DomainEdge = (typeof DOMAIN_EDGES)[number];
@@ -78,12 +79,12 @@ function emptyProfile(nz: number): EdgeProfile {
 /** Same column the domain initializer builds from a sounding. */
 export function profileFromSounding(
   sounding: SoundingLevel[],
-  nz: number,
-  dz: number,
+  lv: Levels,
 ): EdgeProfile {
+  const { nz } = lv;
   const profile = emptyProfile(nz);
   for (let k = 0; k < nz; k++) {
-    const z = (k + 0.5) * dz;
+    const z = lv.zc[k];
     const lvl = interpolateProfile(sounding, z);
     profile.theta[k] = thetaFromT(lvl.T, lvl.p);
     profile.qv[k] = soundingVapour(lvl);
@@ -164,7 +165,7 @@ class ActiveBoundaries {
   tableStep = -1;
   tableModel = -1;
   nz = 0;
-  dz = 1;
+  lv = new Levels(1, 1);
   frameU = 0;
   frameV = 0;
   levels: Record<DomainEdge, SoundingLevel[]> = {
@@ -187,17 +188,17 @@ let active = new ActiveBoundaries();
 
 export function setActiveBoundarySoundings(
   setup: BoundarySoundingSetup | undefined,
-  nz: number,
-  dz: number,
+  lv: Levels,
   fallback: SoundingLevel[],
   /** Given when a running simulation gets new edge soundings. */
   upstream?: { restart(edge: DomainEdge): void } | null,
 ): void {
+  const { nz } = lv;
   const src = setup ?? defaultBoundarySoundings(fallback);
   const next = new ActiveBoundaries();
   next.synopticModel = !!src.synopticModel;
   next.nz = nz;
-  next.dz = dz;
+  next.lv = lv;
   next.frameU = active.frameU;
   next.frameV = active.frameV;
   next.initial = upstream ? active.initial : cloneLevels(fallback);
@@ -214,7 +215,7 @@ export function setActiveBoundarySoundings(
       changed.push(edge);
     }
     next.levels[edge] = cloneLevels(levels);
-    next.profiles[edge] = profileFromSounding(levels, nz, dz);
+    next.profiles[edge] = profileFromSounding(levels, lv);
   }
   next.humidity = new Float64Array(nz);
   for (const edge of DOMAIN_EDGES) {
@@ -278,7 +279,7 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
   const along = n / TABLE;
   const p = active.profiles[edge];
   const e = active.evolution[edge];
-  const { nz, dz } = active;
+  const { nz, lv } = active;
   const follows = active.synopticModel || active.untouched[edge];
   if (patternScratch.nz !== nz) {
     patternScratch.nz = nz;
@@ -287,7 +288,7 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
   const syn = patternScratch.column;
   const place = edgeCoord(edge, along);
   if (follows) {
-    samplePatternColumn(getActiveSynoptic(), place.xn, place.yn, nz, dz, syn);
+    samplePatternColumn(getActiveSynoptic(), place.xn, place.yn, lv, syn);
   }
   const outer = hasLargeScale(nz);
   const x = along * (EDGE_COLUMNS - 1);

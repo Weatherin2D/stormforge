@@ -9,9 +9,11 @@
  * ground that fits the current sun and air.
  */
 import type { Grid3D } from "./Grid3D";
+import { LEVEL_ROWS, levelTable } from "./levelsWgsl";
 import { THERMAL_MAX_DX, THERMAL_SPREAD } from "./thermals";
 import {
   OCEAN_MIX_DEPTH,
+  PBL_MAX_DEPTH,
   PBL_MAX_LEVELS,
   effectiveSoil,
   effectiveVeg,
@@ -31,8 +33,10 @@ export function packSurfaceUniforms(
   frameU: number,
   frameV: number,
   tick = 0,
+  lev = levelTable(g),
 ): Float32Array {
-  const u = new Float32Array(32);
+  const u = new Float32Array(32 + 4 * LEVEL_ROWS);
+  u.set(lev, 32);
   u.set([
     g.nx, g.ny, g.nz, g.dz,
     Math.min(g.dx, g.dy), dt, F.cosZ, F.swTop,
@@ -42,6 +46,9 @@ export function packSurfaceUniforms(
     F.mix, F.landWater ? 1 : 0, F.pace, frameU,
     frameV, effectiveSoil(0), effectiveVeg(0), clearSkyCooling / 86400,
     tick, g.wrap ? 1 : 0,
+    // Layers the ground mixes, and the first that cools as clear air (stepClearSkyRelaxation).
+    Math.min(g.nz, PBL_MAX_LEVELS, Math.ceil(g.lv.span(0, PBL_MAX_DEPTH)) + 1),
+    Math.max(2, Math.ceil(g.lv.span(0, 1500))),
   ]);
   return u;
 }
@@ -55,7 +62,8 @@ struct Surf {
   albLand: f32, albWater: f32, roughVeg: f32, drag: f32,
   mixAmt: f32, landWater: f32, pace: f32, frameU: f32,
   frameV: f32, soil0: f32, veg0: f32, clearRate: f32,
-  tick: f32, wrap: f32, _p2: f32, _p3: f32,
+  tick: f32, wrap: f32, mixed: f32, coolFrom: f32,
+  lev: array<vec4<f32>, ${LEVEL_ROWS}>,
 };
 @group(0) @binding(0) var<uniform> sp: Surf;
 `;
@@ -142,7 +150,7 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
     if (liq + ice < 1e-6) { continue; }
     hasCloud = true;
     let th = colThermo[k];
-    let m = th.z * sp.dz * 1000.0;
+    let m = th.z * sp.lev[k].x * 1000.0;
     tau = tau + (0.15 * liq + 0.055 * ice) * m;
     let e = 1.0 - exp(-(0.158 * liq + 0.05 * ice) * m);
     let T = ww.x * th.y;
@@ -170,12 +178,12 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
     let ice = cold[id].x + 0.5 * cold[id].y;
     if (liq + ice < 1e-6) { continue; }
     let th = colThermo[k];
-    let m = th.z * sp.dz * 1000.0;
+    let m = th.z * sp.lev[k].x * 1000.0;
     let e = 1.0 - exp(-(0.158 * liq + 0.05 * ice) * m);
     if (e < 1e-4) { continue; }
     let T = ww.x * th.y;
     let net = trTop * e * ((clearEps(ww.y, th.x, T) - 1.0) * SIGMA * p4(T) * sp.lwLand + swAbs);
-    ww.x = ww.x + clamp(net * dt / (th.z * CP * sp.dz * th.y), -1.5, 1.5);
+    ww.x = ww.x + clamp(net * dt / (th.z * CP * sp.lev[k].x * th.y), -1.5, 1.5);
     warm[id] = ww;
     trTop = trTop * (1.0 - e);
   }
@@ -187,7 +195,7 @@ fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
   let a = warm[ij];
   c.water = sp.landWater > 0.5 && landMask[ij] < 0.2;
   c.veg = select(sp.veg0, 0.0, c.water);
-  c.z1 = 0.5 * sp.dz;
+  c.z1 = sp.lev[0].w;
   c.ex1 = colThermo[0].y;
   c.exS = c.ex1 + G * c.z1 / (CP * a.x);
   c.ps = P0 * pow(c.exS, CP / RD);
@@ -279,8 +287,9 @@ fn energyStep(
 
 fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
   let nxny = i32(sp.nx) * i32(sp.ny);
-  let dz = sp.dz;
-  let N = min(min(i32(sp.nz), LEVELS), i32(ceil(4500.0 / dz)) + 1);
+  let N = i32(sp.mixed);
+  // Height over the ground of the middle of layer n is lev[n].w + lift.
+  let lift = c.z1 - sp.lev[0].w;
   if (N < 2) { return c.z1; }
   let wth = fx.h / (c.rho * CP) + 0.608 * warm[ij].x * fx.e / c.rho;
   let ust3 = pow(fx.cdU * sqrt(c.wind2), 1.5);
@@ -290,12 +299,12 @@ fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
     excess = clamp(6.5 * wth / max(cbrt(ust3 + 0.6 * G / thv1 * wth * 1000.0), 0.1), 0.05, 2.0);
   }
   let thvP = thv1 + excess;
-  var zi = c.z1 + f32(N - 1) * dz;
+  var zi = lift + sp.lev[N - 1].w;
   var prev = thv1;
   for (var n = 1; n < N; n = n + 1) {
     let cur = thv(ij, n);
     if (cur > thvP) {
-      zi = c.z1 + (f32(n - 1) + clamp((thvP - prev) / max(1e-6, cur - prev), 0.0, 1.0)) * dz;
+      zi = lift + mix(sp.lev[n - 1].w, sp.lev[n].w, clamp((thvP - prev) / max(1e-6, cur - prev), 0.0, 1.0));
       break;
     }
     prev = cur;
@@ -316,17 +325,18 @@ fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
     // Solve for the change from the lowest cell, so f32 keeps its digits.
     x[n] = warm[ij + n * nxny].xy - warm[ij].xy;
     if (n == N - 1) { cc[n] = 0.0; break; }
-    let zf = c.z1 + (f32(n) + 0.5) * dz;
+    let zf = lift + sp.lev[n].w + 0.5 * sp.lev[n].x;
+    let perGap = sp.lev[n + 1].z;
     var K = 0.0;
     if (zf < zi) {
       let ws = cbrt(ust3 + 8.0 * KAPPA * wst3 * (zf / zi));
       let q = 1.0 - zf / zi;
       K = KAPPA * ws * zf * q * q * share;
     }
-    let du = (uC(i, j, n + 1) - uC(i, j, n)) / dz;
-    let dv = (vC(i, j, n + 1) - vC(i, j, n)) / dz;
+    let du = (uC(i, j, n + 1) - uC(i, j, n)) * perGap;
+    let dv = (vC(i, j, n + 1) - vC(i, j, n)) * perGap;
     let S2 = du * du + dv * dv;
-    let N2 = G / thv1 * (thv(ij, n + 1) - thv(ij, n)) / dz;
+    let N2 = G / thv1 * (thv(ij, n + 1) - thv(ij, n)) * perGap;
     let l = KAPPA * zf / (1.0 + KAPPA * zf / 100.0);
     var loc = 0.0;
     if (N2 < 0.0) {
@@ -337,9 +347,9 @@ fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
     }
     K = min(1000.0, max(K, loc) * sp.mixAmt) + 0.1;
     ground[nxny * ${GROUND_STRIDE} + ij + n * nxny] = K;
-    let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * dt / (dz * dz);
-    cc[n] = m / colThermo[n].z;
-    a[n + 1] = m / colThermo[n + 1].z;
+    let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * dt * perGap;
+    cc[n] = m * sp.lev[n].y / colThermo[n].z;
+    a[n + 1] = m * sp.lev[n + 1].y / colThermo[n + 1].z;
   }
   for (var n = 0; n < N; n = n + 1) {
     b[n] = 1.0 + a[n] + cc[n];
@@ -400,7 +410,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = fillColumn(i, j, ij, soil, sky);
     let fx = energyStep(
       c, ground[o], ground[o + 1], soil, warm[ij].x, warm[ij].y,
-      ground[o + 4], ground[o + 5], h, h / sp.dz,
+      ground[o + 4], ground[o + 5], h, h * sp.lev[0].y,
     );
     if (!c.water) {
       ground[o + 1] = ground[o + 1] + (ground[o] - ground[o + 1]) * h * sp.pace / 86400.0;
@@ -412,7 +422,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     ground[o + 4] = fx.h;
     ground[o + 6] = fx.cdU * sp.drag;
     ground[o + 7] = LV * fx.e;
-    let mass = colThermo[0].z * sp.dz;
+    let mass = colThermo[0].z * sp.lev[0].x;
     var ww = warm[ij];
     ww.x = ww.x + fx.h * h / (CP * mass * c.ex1);
     ww.y = max(0.0, ww.y + fx.e * h / mass);
@@ -430,15 +440,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     r = (r ^ (r >> 16u)) * 0x45d9f3bu;
     r = r ^ (r >> 16u);
     let d = kick * (f32(r & 0xffffu) / 32768.0 - 1.0);
-    let top = max(1, i32(floor(0.5 * zi / sp.dz + 0.5)));
-    for (var k = 0; k < min(nz, top); k = k + 1) {
+    for (var k = 0; k < nz; k = k + 1) {
+      if (k > 0 && sp.lev[k].w > 0.5 * zi) { break; }
       let id = ij + k * nx * ny;
       warm[id] = warm[id] + vec4<f32>(d, 0.0, 0.0, 0.0);
     }
   }
   let rate = sp.clearRate * sp.dt;
   if (rate > 0.0) {
-    for (var k = max(2, i32(ceil(1500.0 / sp.dz))); k < nz; k = k + 1) {
+    for (var k = i32(sp.coolFrom); k < nz; k = k + 1) {
       let id = ij + k * nx * ny;
       var ww = warm[id];
       if (ww.z + cold[id].x > 5e-5) { continue; }
@@ -475,7 +485,7 @@ fn cell(i: i32, j: i32) -> i32 {
 fn mixColumn(N: i32, a: i32, b: i32, frame: f32) {
   let nxny = i32(sp.nx) * i32(sp.ny);
   let kBase = nxny * ${GROUND_STRIDE};
-  let drag = 0.5 * (ground[a * ${GROUND_STRIDE} + 6] + ground[b * ${GROUND_STRIDE} + 6]) * sp.dt / sp.dz;
+  let drag = 0.5 * (ground[a * ${GROUND_STRIDE} + 6] + ground[b * ${GROUND_STRIDE} + 6]) * sp.dt * sp.lev[0].y;
   var diag: array<f32, LEVELS>;
   var up: array<f32, LEVELS>;
   var lo = 0.0;
@@ -485,9 +495,9 @@ fn mixColumn(N: i32, a: i32, b: i32, frame: f32) {
     var next = 0.0;
     if (n < N - 1) {
       let K = 0.5 * (ground[kBase + a + n * nxny] + ground[kBase + b + n * nxny]);
-      let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * sp.dt / (sp.dz * sp.dz);
-      c = m / colThermo[n].z;
-      next = m / colThermo[n + 1].z;
+      let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * sp.dt * sp.lev[n + 1].z;
+      c = m * sp.lev[n].y / colThermo[n].z;
+      next = m * sp.lev[n + 1].y / colThermo[n + 1].z;
     }
     up[n] = c;
     diag[n] = 1.0 + lo + c + select(0.0, drag, n == 0);
@@ -510,7 +520,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let j = i32(gid.y);
   let nx = i32(sp.nx);
   let ny = i32(sp.ny);
-  let N = min(min(i32(sp.nz), LEVELS), i32(ceil(4500.0 / sp.dz)) + 1);
+  let N = i32(sp.mixed);
   if (i <= nx && j < ny) {
     let id = i + (nx + 1) * j;
     let layer = (nx + 1) * ny;

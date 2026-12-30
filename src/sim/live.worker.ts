@@ -1,4 +1,6 @@
 import { Grid3D, volumeDisplaySize, setVolumeDisplayCaps } from "./Grid3D";
+import type { LayerPlan } from "./levels";
+import type { ClearAirPlan } from "./clearAir";
 import { FluidSolver, type LightningStrike } from "./FluidSolver";
 import type { AirPack, HydrostaticMode, SimBackend } from "./SimBackend";
 import { SoundingLevel } from "./thermo";
@@ -536,6 +538,8 @@ async function handleMessage(msg: unknown): Promise<void> {
           xExtent?: number;
           yExtent?: number;
           wrap?: boolean;
+          layers?: LayerPlan | null;
+          clearAir?: ClearAirPlan | null;
         };
         sounding: SoundingLevel[];
         opts: InitOptions;
@@ -825,7 +829,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     let volume: Uint8Array | null = null;
     let air: AirPack | null = null;
     if (data.wantVolume) {
-      const d = volumeDisplaySize(shown.nx, shown.ny, shown.nz);
+      const d = volumeDisplaySize(shown.nx, shown.ny, shown.nz, shown.lv);
       volume = new Uint8Array(d.nx * d.ny * d.nz * 4);
       solver.packVolumeRGBA(volume);
       const p = solver.packAir?.();
@@ -876,7 +880,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     let field: Uint8Array | null = null;
     const fieldMode = data.fieldMode && data.fieldMode !== "off" ? data.fieldMode : null;
     if (fieldMode && (fieldsFresh || !syncable.syncFields)) {
-      const d = volumeDisplaySize(shown.nx, shown.ny, shown.nz);
+      const d = volumeDisplaySize(shown.nx, shown.ny, shown.nz, shown.lv);
       field = new Uint8Array(d.nx * d.ny * d.nz * 4);
       packFieldVolume(fieldMode, shown, shownFields, field);
     }

@@ -1,3 +1,4 @@
+import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
@@ -269,8 +270,7 @@ export class CloudRainRenderer {
   private boltWidthScale = 1;
   /** Painted hills, water and plants of the run; null for the plain farmland. */
   private land: LandMap | null = null;
-  private gridDz = 250;
-  private gridNz = 1;
+  private gridLv = new Levels(1, 250);
 
   private draggingLook = false;
   private lookX = 0;
@@ -960,7 +960,7 @@ export class CloudRainRenderer {
     const agl = p.y - this.surfaceYAt(p.x, p.z);
     this.land?.dispose();
     this.land = hasLand(spec)
-      ? new LandMap(spec, { spanX: this.spanX, spanZ: this.spanZ, zTop: this.spanY, dz: this.gridDz, nz: this.gridNz }, part, climate)
+      ? new LandMap(spec, { spanX: this.spanX, spanZ: this.spanZ, lv: this.gridLv }, part, climate)
       : null;
     const m = this.land;
     const u = this.presentMat.uniforms;
@@ -1023,7 +1023,7 @@ export class CloudRainRenderer {
     if (!this.sea.on) return;
     const sim = Number.isFinite(this.simTime) ? this.simOwed : t;
     this.simOwed = 0;
-    this.sea.update(sim, t, this.seaWind, Math.max(10, this.gridDz * 0.5), c.x, c.z);
+    this.sea.update(sim, t, this.seaWind, Math.max(10, this.gridLv.zc[0]), c.x, c.z);
     this.sea.draw(this.renderer);
     const u = this.presentMat.uniforms;
     u.uSea.value = this.sea.texture;
@@ -1406,8 +1406,7 @@ export class CloudRainRenderer {
     this.spanY = height;
     this.gridNx = Math.max(1, grid.nx);
     this.gridNy = Math.max(1, grid.ny);
-    this.gridNz = Math.max(1, grid.nz);
-    this.gridDz = grid.dz;
+    this.gridLv = grid.lv;
     this.setLand(null, null);
     this.coverTex?.dispose();
     this.coverTex = null;
@@ -1444,7 +1443,7 @@ export class CloudRainRenderer {
     this.wrapNext = null;
     this.presentMat.uniforms.uWrapN.value = 0;
 
-    const disp = volumeDisplaySize(grid.nx, grid.ny, grid.nz);
+    const disp = volumeDisplaySize(grid.nx, grid.ny, grid.nz, grid.lv);
     const bytes = disp.nx * disp.ny * disp.nz * 4;
     this.volumeData = new Uint8Array(new ArrayBuffer(bytes));
     this.volumeDataPrev = new Uint8Array(new ArrayBuffer(bytes));

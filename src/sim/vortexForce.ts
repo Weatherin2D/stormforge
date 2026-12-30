@@ -70,7 +70,7 @@ export function prepareVortices(
   east = 0,
   north = 0,
 ): VortexDrive | null {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const cell = Math.max(dx, dy);
   if (!list.length || cell > MAX_CELL) return null;
   const R = reach(grid);
@@ -86,7 +86,7 @@ export function prepareVortices(
     const ri = Math.ceil((2 * R) / dx);
     const rj = Math.ceil((2 * R) / dy);
     for (let k = 0; k < nz; k++) {
-      const z = (k + 0.5) * dz;
+      const z = lv.zc[k];
       const deep = 1 - smooth(roof, roof + FADE_DEPTH, z);
       if (deep <= 0) break;
       const lean = Math.min(1, z / Math.max(300, s.base));

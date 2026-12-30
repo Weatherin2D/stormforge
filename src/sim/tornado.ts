@@ -238,16 +238,16 @@ interface Vortex extends TornadoState {
 
 /** Updraft helicity of a layer in every column, m²/s². Negative turns clockwise. */
 export function updraftHelicity(grid: Grid3D, f: SimFields, from = 2000, to = 5000): Float32Array {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const out = new Float32Array(nx * ny);
-  const k0 = Math.max(0, Math.floor(from / dz));
-  const k1 = Math.min(nz - 2, Math.ceil(to / dz));
+  const k0 = Math.max(0, Math.floor(lv.faceOf(from)));
+  const k1 = Math.min(nz - 2, Math.ceil(lv.faceOf(to)));
   const rim = grid.wrap ? 0 : 1;
   for (let k = k0; k <= k1; k++) {
     for (let j = rim; j < ny - rim; j++) {
       for (let i = rim; i < nx - rim; i++) {
         const w = grid.wCenter(f.w, i, j, k);
-        if (w > 0) out[i + nx * j] += w * vorticity(grid, f, i, j, k) * dz;
+        if (w > 0) out[i + nx * j] += w * vorticity(grid, f, i, j, k) * lv.h[k];
       }
     }
   }
@@ -263,17 +263,16 @@ function vorticity(g: Grid3D, f: SimFields, i: number, j: number, k: number): nu
 
 /** Mean vertical vorticity of the lowest kilometre, 1/s. */
 export function lowLevelRotation(grid: Grid3D, f: SimFields): Float32Array {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const out = new Float32Array(nx * ny);
-  const levels = Math.max(1, Math.round(1000 / dz));
   const rim = grid.wrap ? 0 : 1;
   for (let j = rim; j < ny - rim; j++) {
     for (let i = rim; i < nx - rim; i++) {
       const k0 = columnBaseK(nx, i, j);
-      const k1 = Math.min(nz - 1, k0 + levels);
+      const k1 = Math.min(nz - 1, k0 + Math.max(1, Math.round(lv.span(k0, 1000))));
       let sum = 0;
-      for (let k = k0; k < k1; k++) sum += vorticity(grid, f, i, j, k);
-      out[i + nx * j] = k1 > k0 ? sum / (k1 - k0) : 0;
+      for (let k = k0; k < k1; k++) sum += vorticity(grid, f, i, j, k) * lv.h[k];
+      out[i + nx * j] = k1 > k0 ? sum / (lv.zf[k1] - lv.zf[k0]) : 0;
     }
   }
   return out;
@@ -286,7 +285,7 @@ export function findSwirls(
   helicity = updraftHelicity(grid, f),
   clouds = lowClouds(grid, f),
 ): Swirl[] {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const cell = Math.max(dx, dy);
   if (cell > MAX_CELL) return [];
   const spinLow = lowLevelRotation(grid, f);
@@ -338,14 +337,14 @@ export function findSwirls(
       const fi = i + sx / sw;
       const fj = j + sy / sw;
       const kg = columnBaseK(nx, i, j);
-      const kr = Math.min(nz - 2, kg + Math.floor(400 / dz));
+      const kr = Math.min(nz - 2, kg + Math.floor(lv.span(kg, 400)));
       const inner = ring(grid, f, fi, fj, kr, radius);
       const outer = ring(grid, f, fi, fj, kr, radius * 1.5);
       const momentum = Math.max(inner.swirl * spin * radius, outer.swirl * spin * radius * 1.5);
       if (momentum <= 0) continue;
 
       // The updraft just above it.
-      const k1 = Math.min(nz - 1, kg + Math.max(1, Math.round(1000 / dz)));
+      const k1 = Math.min(nz - 1, kg + Math.max(1, Math.round(lv.span(kg, 1000))));
       const reach = Math.max(1, Math.round(1500 / cell));
       let lift = 0;
       for (let b = -reach; b <= reach; b++) {
@@ -358,10 +357,11 @@ export function findSwirls(
 
       let meanU = 0;
       let meanV = 0;
-      const k6 = Math.min(nz - 1, kg + Math.round(6000 / dz));
+      const k6 = Math.min(nz - 1, kg + Math.round(lv.span(kg, 6000)));
       for (let q = kg; q <= k6; q++) {
-        meanU += grid.uCenter(f.u, i, j, q) / (k6 - kg + 1);
-        meanV += grid.vCenter(f.v, i, j, q) / (k6 - kg + 1);
+        const share = lv.h[q] / (lv.zf[k6 + 1] - lv.zf[kg]);
+        meanU += grid.uCenter(f.u, i, j, q) * share;
+        meanV += grid.vCenter(f.v, i, j, q) * share;
       }
       const x = (fi + 0.5) * dx;
       const y = (fj + 0.5) * dy;
@@ -440,18 +440,19 @@ function ring(
 
 /** Base of the lowest cloud at least 500 m deep in every column, m above the ground, or -1. */
 export function lowClouds(g: Grid3D, f: SimFields): RoofMap {
-  const { nx, ny, nz, dx, dy, dz } = g;
+  const { nx, ny, nz, dx, dy, lv } = g;
   const base = new Float32Array(nx * ny).fill(-1);
-  const deep = Math.max(1, Math.ceil(500 / dz));
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const kg = columnBaseK(nx, i, j);
-      const top = Math.min(nz - 1, kg + Math.ceil(MAX_ROOF / dz) + deep);
-      let run = 0;
+      const roof = kg + Math.ceil(lv.span(kg, MAX_ROOF));
+      const top = Math.min(nz - 1, roof + Math.ceil(lv.span(Math.min(nz - 1, roof), 500)));
+      let foot = -1;
       for (let k = kg; k <= top; k++) {
-        run = f.qc[i + nx * (j + ny * k)] > 1.5e-4 ? run + 1 : 0;
-        if (run < deep) continue;
-        base[i + nx * j] = Math.max(250, (k + 1 - run - kg) * dz);
+        if (!(f.qc[i + nx * (j + ny * k)] > 1.5e-4)) foot = -1;
+        else if (foot < 0) foot = k;
+        if (foot < 0 || lv.zf[k + 1] - lv.zf[foot] < 499.99) continue;
+        base[i + nx * j] = Math.max(250, lv.zf[foot] - lv.zf[kg]);
         break;
       }
     }
@@ -703,9 +704,9 @@ export class TornadoSystem {
     /** Only look this close to a chosen place (metres on this grid). */
     near?: { x: number; y: number; reach: number },
   ): boolean {
-    const { nx, ny, nz, dx, dy, dz } = grid;
+    const { nx, ny, nz, dx, dy, lv } = grid;
     const clouds = lowClouds(grid, f);
-    const k3 = Math.min(nz - 1, Math.round(3000 / dz));
+    const k3 = Math.min(nz - 1, Math.round(lv.faceOf(3000)));
     let i = nx >> 1;
     let j = ny >> 1;
     let best = 0;
@@ -729,12 +730,13 @@ export class TornadoSystem {
     const roof = best > 0 ? cloudRoof(clouds, (i + 0.5) * dx, (j + 0.5) * dy) : null;
     if (!roof) return false;
     const kg = columnBaseK(nx, i, j);
-    const k6 = Math.min(nz - 1, kg + Math.round(6000 / dz));
+    const k6 = Math.min(nz - 1, kg + Math.round(lv.span(kg, 6000)));
     let meanU = 0;
     let meanV = 0;
     for (let k = kg; k <= k6; k++) {
-      meanU += grid.uCenter(f.u, i, j, k) / (k6 - kg + 1);
-      meanV += grid.vCenter(f.v, i, j, k) / (k6 - kg + 1);
+      const share = lv.h[k] / (lv.zf[k6 + 1] - lv.zf[kg]);
+      meanU += grid.uCenter(f.u, i, j, k) * share;
+      meanV += grid.vCenter(f.v, i, j, k) * share;
     }
     // A little off to the side, as if the inflow held its foot back.
     const foot = footUnder(roof, roof.x - 250, roof.y - 150);

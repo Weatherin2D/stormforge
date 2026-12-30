@@ -42,7 +42,7 @@ export class UpstreamAir {
   constructor(private map: Grid3D, private base: SimFields) {
     this.grid = new Grid3D({
       nx: N, ny: N, nz: map.nz, zTop: map.zTop,
-      xExtent: N * map.dx, yExtent: N * map.dy,
+      xExtent: N * map.dx, yExtent: N * map.dy, layers: map.lv.plan,
     });
     for (const edge of DOMAIN_EDGES) this.restart(edge);
   }

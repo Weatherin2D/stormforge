@@ -25,16 +25,16 @@ export function visibleDepth(f: SimFields, id: number, grams: number): number {
 
 /** Visible optical depth of every column, and the height (m) one optical depth into the cloud from above. */
 export function cloudDepth(grid: Grid3D, f: SimFields): { depth: Float32Array; top: Float32Array } {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
   const depth = new Float32Array(nxny);
   const top = new Float32Array(nxny);
   for (let k = nz - 1; k >= 0; k--) {
-    const grams = f.rho0[k] * dz * 1000;
+    const grams = f.rho0[k] * lv.h[k] * 1000;
     for (let c = 0; c < nxny; c++) {
       const tau = depthOf(f, c + k * nxny, grams, VISIBLE);
       if (!(tau > 0)) continue;
-      if (depth[c] < 1) top[c] = (k + (depth[c] + tau >= 1 ? Math.min(1, 1 - (1 - depth[c]) / tau) : 0)) * dz;
+      if (depth[c] < 1) top[c] = lv.faceHeight(k + (depth[c] + tau >= 1 ? Math.min(1, 1 - (1 - depth[c]) / tau) : 0));
       depth[c] += tau;
     }
   }
@@ -48,7 +48,7 @@ export function cloudAlbedo(depth: number): number {
 
 /** Temperature (°C) an infrared satellite sees: the cloud top where it is thick, the ground through thin cloud. */
 export function brightnessTemperature(grid: Grid3D, f: SimFields): Float32Array {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
   const out = new Float32Array(nxny);
   for (let c = 0; c < nxny; c++) {
@@ -56,7 +56,7 @@ export function brightnessTemperature(grid: Grid3D, f: SimFields): Float32Array 
     let sum = 0;
     for (let k = nz - 1; k >= 0 && through > 0.01; k--) {
       const id = c + k * nxny;
-      const tau = depthOf(f, id, f.rho0[k] * dz * 1000, INFRARED);
+      const tau = depthOf(f, id, f.rho0[k] * lv.h[k] * 1000, INFRARED);
       if (tau <= 1e-5) continue;
       const kept = Math.exp(-tau);
       sum += through * (1 - kept) * (TFromTheta(f.theta[id], f.p0[k]) - 273.15);

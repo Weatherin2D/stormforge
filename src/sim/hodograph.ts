@@ -10,7 +10,7 @@ export function favouredTurn(): 1 | -1 {
 
 /** Level index (with a fraction) of a height above the ground. */
 function levelAt(grid: Grid3D, k0: number, height: number): number {
-  return Math.min(grid.nz - 1, Math.max(k0, k0 + height / grid.dz - 0.5));
+  return Math.min(grid.nz - 1, Math.max(k0, grid.lv.levelOf(grid.lv.zf[k0] + height)));
 }
 
 /**
@@ -21,15 +21,18 @@ export function stormMotion(grid: Grid3D, f: SimFields): { u: number; v: number 
   const k6 = Math.max(1, Math.round(levelAt(grid, 0, 6000)));
   let u = 0;
   let v = 0;
+  let sum = 0;
   for (let k = 0; k <= k6; k++) {
-    u += f.u0[k];
-    v += f.v0[k];
+    const part = grid.lv.h[k] / grid.dz;
+    u += part * f.u0[k];
+    v += part * f.v0[k];
+    sum += part;
   }
   const su = f.u0[k6] - f.u0[0];
   const sv = f.v0[k6] - f.v0[0];
   const mag = Math.hypot(su, sv);
   const side = mag > 0.1 ? (favouredTurn() * 7.5) / mag : 0;
-  return { u: u / (k6 + 1) + side * sv, v: v / (k6 + 1) - side * su };
+  return { u: u / sum + side * sv, v: v / sum - side * su };
 }
 
 /** Wind difference between the lowest level and `height` above the ground, m/s. */

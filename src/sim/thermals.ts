@@ -41,7 +41,7 @@ export function stirThermals(
   tick: number,
   openK?: Uint16Array | null,
 ): void {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   if (Math.min(dx, dy) > THERMAL_MAX_DX) return;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
@@ -51,7 +51,7 @@ export function stirThermals(
       const kick = thermalKick(sh[s], zi[s], f.rho0[k0], f.theta[id], dt);
       if (kick <= 0) continue;
       const d = kick * thermalNoise(i, j, tick);
-      const top = Math.max(1, Math.round((0.5 * zi[s]) / dz));
+      const top = Math.max(1, Math.round(lv.span(k0, 0.5 * zi[s])));
       for (let k = k0; k < Math.min(nz, k0 + top); k++) f.theta[s + k * nx * ny] += d;
     }
   }

@@ -25,11 +25,11 @@ export function stepClearSkyRelaxation(
 ): void {
   const rate = (Math.max(0, getAdvanced().clearSkyCooling) / 86400) * dt;
   if (!(rate > 0)) return;
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
-  const depth = Math.max(2, Math.ceil(1500 / Math.max(dz, 1)));
   for (let ij = 0; ij < nxny; ij++) {
-    for (let k = (openK ? openK[ij] : 0) + depth; k < nz; k++) {
+    const k0 = openK ? openK[ij] : 0;
+    for (let k = k0 + Math.max(2, Math.ceil(lv.span(k0, 1500))); k < nz; k++) {
       const id = ij + k * nxny;
       if (f.qc[id] + f.qi[id] > 5e-5) continue;
       const d = f.theta0[k] - f.theta[id];

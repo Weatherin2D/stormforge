@@ -13,6 +13,7 @@
  * takes the same amount off every wind, so the storm itself does not feel it.
  */
 import type { Grid3D } from "./Grid3D";
+import type { Levels } from "./levels";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
 import { domainMotionFromProfile } from "./sounding";
 
@@ -85,14 +86,14 @@ const MAX_SPEED = 40;
  * Speed the map starts with: the mean wind, moved to the side that the turn of the
  * wind with height favours. Straight shear favours neither.
  */
-export function startingFrame(u0: Float32Array, v0: Float32Array, dz: number): Vec {
-  const right = domainMotionFromProfile(u0, v0, dz);
+export function startingFrame(u0: Float32Array, v0: Float32Array, lv: Levels): Vec {
+  const right = domainMotionFromProfile(u0, v0, lv);
   // The same profile in a mirror gives the storm that moves to the left.
-  const mirror = domainMotionFromProfile(u0, v0.map((v) => -v), dz);
+  const mirror = domainMotionFromProfile(u0, v0.map((v) => -v), lv);
   const left = { u: mirror.u, v: -mirror.v };
   const mid = { u: (right.u + left.u) / 2, v: (right.v + left.v) / 2 };
   let turn = 0;
-  for (let k = 0; k + 1 < u0.length && (k + 1.5) * dz <= 3000; k++) {
+  for (let k = 0; k + 1 < u0.length && lv.zc[k + 1] <= 3000; k++) {
     turn += (u0[k + 1] - mid.u) * (v0[k] - mid.v) - (u0[k] - mid.u) * (v0[k + 1] - mid.v);
   }
   const side = Math.max(-1, Math.min(1, turn / 100));

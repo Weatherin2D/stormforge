@@ -83,7 +83,7 @@ function heldPattern(): boolean {
 }
 
 function environmentStamp(g: Grid3D, f: SimFields, setup: SynopticSetup | null): number[] {
-  const s = [g.nx, g.ny, g.nz, g.dz];
+  const s = [g.nx, g.ny, g.nz, g.dz, g.lv.h[0]];
   for (let k = 0; k < g.nz; k++) s.push(f.theta0[k], f.qv0[k], f.p0[k]);
   if (!setup) return s;
   if (setup.enabled === false) {

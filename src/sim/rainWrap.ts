@@ -114,7 +114,7 @@ class Patch {
     const at = (n: number, size: number, joined: boolean) =>
       joined ? n : Math.min(size - 1, Math.max(0, n));
     for (let k = 0; k < PATCH_NZ; k++) {
-      const zc = ((k + 0.5) * PATCH_DZ) / g.dz - 0.5;
+      const zc = g.lv.levelOf((k + 0.5) * PATCH_DZ);
       const k0 = Math.min(nz - 2, Math.max(0, Math.floor(zc)));
       const fz = Math.min(1, Math.max(0, zc - k0));
       const kn = fz > 0.5 ? k0 + 1 : k0;

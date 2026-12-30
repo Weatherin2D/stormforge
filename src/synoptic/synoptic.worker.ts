@@ -1,4 +1,5 @@
 /** Runs the synoptic model beside the storm simulation and the screen. */
+import { Levels, type LayerPlan } from "../sim/levels";
 import type { LargeScaleFrame } from "../sim/largeScale";
 import type { SoundingLevel } from "../sim/thermo";
 import { areaFrame, soundingAt, type Area } from "./area";
@@ -23,7 +24,7 @@ export type ToModel =
   | { type: "watch"; on: boolean }
   | { type: "sounding"; ask: number; lon: number; lat: number; zTop: number }
   /** Give the air over an area from now on, or once more from where it last began. */
-  | { type: "follow"; ask: number; area: Area; nz: number; dz: number; time: number; again: boolean }
+  | { type: "follow"; ask: number; area: Area; nz: number; zTop: number; plan: LayerPlan | null; time: number; again: boolean }
   | { type: "reach"; time: number; area: Area }
   /** Weather made by hand. Until time moves on, each one replaces the one before. */
   | { type: "shape"; rev: number; shape: Shape }
@@ -87,8 +88,7 @@ let waiting: ToModel[] = [];
 
 interface Follow {
   area: Area;
-  nz: number;
-  dz: number;
+  lv: Levels;
   /** Weather time that belongs to storm time 0. */
   zero: number;
   target: number;
@@ -235,7 +235,7 @@ function work(): void {
       model.step();
       const at = model.time - follow.zero;
       if (at >= follow.next) {
-        const frame = areaFrame(model, follow.area, follow.nz, follow.dz, at);
+        const frame = areaFrame(model, follow.area, follow.lv, at);
         follow.next = at + FRAME_EVERY;
         post({ type: "frame", frame }, [frame.data.buffer]);
       }
@@ -301,8 +301,8 @@ function handle(m: ToModel): void {
       mapTime = -1;
       sendShape();
     } else origin = { snap: model.snapshot(), script: script.length };
-    follow = { area: m.area, nz: m.nz, dz: m.dz, zero: model.time - m.time, target: m.time, next: m.time + FRAME_EVERY };
-    const frame = areaFrame(model, m.area, m.nz, m.dz, m.time);
+    follow = { area: m.area, lv: new Levels(m.nz, m.zTop, m.plan), zero: model.time - m.time, target: m.time, next: m.time + FRAME_EVERY };
+    const frame = areaFrame(model, m.area, follow.lv, m.time);
     post({ type: "first", ask: m.ask, frame }, [frame.data.buffer]);
   } else if (m.type === "reach" && follow) {
     follow.target = Math.max(follow.target, m.time);

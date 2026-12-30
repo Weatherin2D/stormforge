@@ -11,6 +11,7 @@
 import { REFL_STOPS } from "./mapProducts";
 import { reflectivityWgsl } from "./reflectivity";
 import { calmEdgeWgsl } from "./edgeCalm";
+import { LEVEL_ROWS } from "./levelsWgsl";
 import { NU_CAP_FRAC, PR } from "./turbulence";
 
 export const packedParams = /* wgsl */ `
@@ -33,6 +34,16 @@ struct Params {
   wrap: f32,
   // Width in cells of the calm strip along open edges, 0 without one.
   calm: f32,
+  // 1 when all layers are equally thick, first layer of the calming under the lid, height of the lid.
+  even: f32, sponge0: f32, zTop: f32,
+  // Coarser clear air, see clearAirParams().
+  block: f32, settle: f32, coarseFrom: f32,
+  seeCloud: f32, seeLift: f32, seeHeat: f32, underCloud: f32, margin: f32, depth: f32,
+  _e0: f32, _e1: f32, _e2: f32, _e3: f32,
+  // Per layer: thickness, 1 / thickness, 1 / distance to the layer below, height of the middle.
+  lev: array<vec4<f32>, ${LEVEL_ROWS}>,
+  // Column solve of the pressure, see pressureTable().
+  line: array<vec4<f32>, ${LEVEL_ROWS}>,
 };
 @group(0) @binding(0) var<uniform> par: Params;
 
@@ -190,18 +201,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 `;
 
 export const warmKesslerWgsl = /* wgsl */ `
-struct Params {
-  nx: f32, ny: f32, nz: f32,
-  dx: f32, dy: f32, dz: f32,
-  invDx: f32, invDy: f32, invDz: f32,
-  dt: f32, invDt: f32, g: f32,
-  nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
-  nxny: f32,
-  _a: vec4<f32>, _b: vec4<f32>, _c: vec4<f32>, _d: vec4<f32>,
-  // User settings, as on the CPU.
-  autoc: f32, qcrit: f32, accr: f32, evapRain: f32, rainFall: f32,
-};
-@group(0) @binding(0) var<uniform> par: Params;
+${packedParams}
 @group(1) @binding(0) var<storage, read> p0: array<f32>;
 @group(1) @binding(1) var<storage, read> exner: array<f32>;
 @group(1) @binding(2) var<storage, read> rho0: array<f32>;
@@ -276,6 +276,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     qr[idc] = max(0.0, r);
     theta[idc] = th;
   }
+  if (par.even < 0.5) {
+    // Layer by layer from the top, as fallThrough() on the CPU. What leaves the lowest is what precipGround lands.
+    var coming = 0.0;
+    var above = 0.0;
+    for (var k: i32 = nz - 1; k >= 0; k = k - 1) {
+      let idc = i + nx * (j + ny * k);
+      let r = max(0.0, qr[idc]);
+      if (r <= 0.0 && coming <= 0.0) { continue; }
+      let rho = rho0[k];
+      let vt = 36.34 * par.rainFall * pow(1e-3 * max(rho * r, above) + 1e-15, 0.1364) * sqrt(1.2 / rho);
+      let all = r * rho * par.lev[k].x + coming;
+      let left = all / (1.0 + vt * dt * par.lev[k].y);
+      above = left * par.lev[k].y;
+      qr[idc] = above / rho;
+      coming = max(0.0, all - left);
+    }
+    return;
+  }
   // Bottom-up multi-cell fall: flux lands in lower cells that were already
   // processed, so a parcel falls once per step (top-down made it fall again in
   // each cell it reached). No minimum fall: a slow shaft still has to move.
@@ -319,6 +337,8 @@ struct PackParams {
   sx: f32, sy: f32, sz: f32,
   _pad0: f32, _pad1: f32, _pad2: f32,
   _pad3: f32, _pad4: f32, _pad5: f32, _pad6: f32,
+  // What each slice shows, see sliceTable().
+  rows: array<vec4<f32>, ${LEVEL_ROWS}>,
 };
 @group(0) @binding(0) var<uniform> par: PackParams;
 @group(1) @binding(0) var<storage, read> qc: array<f32>;
@@ -340,17 +360,21 @@ fn byte01(v: f32) -> u32 {
   if (x >= 255.0) { return 255u; }
   return u32(x);
 }
-fn rainByte(qr: f32) -> u32 {
-  if (qr <= 0.0) { return 0u; }
-  let x = pow(qr / 0.0015, 0.65) * 255.0;
-  if (x >= 255.0) { return 255u; }
-  return u32(x);
-}
-fn hailByte(qh: f32) -> u32 {
-  if (qh <= 1e-7) { return 0u; }
-  let x = pow(qh / 0.0008, 0.65) * 255.0;
-  if (x >= 255.0) { return 255u; }
-  return u32(x);
+/** Strongest of a patch of one layer, each channel 0..1 as it is drawn. */
+fn patchOf(k: i32, i0: i32, i1: i32, j0: i32, j1: i32) -> vec4<f32> {
+  var best = vec4<f32>(0.0);
+  for (var jj = j0; jj < j1; jj = jj + 1) {
+    let base = i32(par.nx) * (jj + i32(par.ny) * k);
+    for (var ii = i0; ii < i1; ii = ii + 1) {
+      let cid = ii + base;
+      var snow = 0.0;
+      if (qs[cid] > 1e-8) { snow = min(1.0, pow(qs[cid] / 0.00015, 0.55)); }
+      let cold = min(1.0, cloudOp(0.25 * qi[cid]) + snow * 0.85 + cloudOp(0.2 * qg[cid]));
+      best = max(best, vec4<f32>(cloudOp(qc[cid]), cold, qr[cid], qh[cid]));
+    }
+  }
+  let fall = pow(max(best.zw, vec2<f32>(1e-12)) / vec2<f32>(0.0015, 0.0008), vec2<f32>(0.65));
+  return min(vec4<f32>(best.xy, fall), vec4<f32>(1.0));
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -369,41 +393,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nz = i32(par.nz);
   let sx = max(i32(par.sx), 1);
   let sy = max(i32(par.sy), 1);
-  let sz = max(i32(par.sz), 1);
   let i0 = min(nx - 1, di * sx);
   let i1 = min(nx, i0 + sx);
   let j0 = min(ny - 1, dj * sy);
   let j1 = min(ny, j0 + sy);
-  let k0 = min(nz - 1, dk * sz);
-  let k1 = min(nz, k0 + sz);
-  var bestQc = 0.0;
-  var bestCold = 0.0;
-  var bestQr = 0.0;
-  var bestQh = 0.0;
-  for (var kk = k0; kk < k1; kk = kk + 1) {
-    for (var jj = j0; jj < j1; jj = jj + 1) {
-      let base = nx * (jj + ny * kk);
-      for (var ii = i0; ii < i1; ii = ii + 1) {
-        let cid = ii + base;
-        let liq = cloudOp(qc[cid]);
-        if (liq > bestQc) { bestQc = liq; }
-        let ice = cloudOp(0.25 * qi[cid]);
-        var snow = 0.0;
-        if (qs[cid] > 1e-8) { snow = min(1.0, pow(qs[cid] / 0.00015, 0.55)); }
-        let graupel = cloudOp(0.2 * qg[cid]);
-        let cold = min(1.0, ice + snow * 0.85 + graupel);
-        if (cold > bestCold) { bestCold = cold; }
-        if (qr[cid] > bestQr) { bestQr = qr[cid]; }
-        if (qh[cid] > bestQh) { bestQh = qh[cid]; }
-      }
-    }
+  let slice = par.rows[dk];
+  var best = vec4<f32>(0.0);
+  if (slice.y > 0.0) {
+    let lo = i32(slice.x);
+    best = mix(patchOf(lo, i0, i1, j0, j1), patchOf(min(lo + 1, nz - 1), i0, i1, j0, j1), slice.y);
+  }
+  for (var kk = i32(slice.z); kk < i32(slice.w); kk = kk + 1) {
+    best = max(best, patchOf(kk, i0, i1, j0, j1));
   }
   let row = dk + dnz * (dny - 1 - dj);
   let o = di + dnx * row;
-  let r = byte01(bestQc);
-  let g = byte01(bestCold);
-  let b = rainByte(bestQr);
-  let a = hailByte(bestQh);
+  let r = byte01(best.x);
+  let g = byte01(best.y);
+  let b = byte01(best.z);
+  let a = byte01(best.w);
   outPack[o] = r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 `;
@@ -494,8 +502,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     mu = max(mu, abs(u[(i + 1) + nu * (j + ny * k)]));
     mv = max(mv, abs(v[i + nx * (j + nv * k)]));
     mv = max(mv, abs(v[i + nx * ((j + 1) + nv * k)]));
-    mw = max(mw, abs(w[i + nx * (j + ny * k)]));
-    mw = max(mw, abs(w[i + nx * (j + ny * (k + 1))]));
+    // m/s, or with unequal layers how many layers the air crosses in a second.
+    let per = select(min(par.lev[k].x, par.lev[max(k - 1, 0)].x), 1.0, par.even > 0.5);
+    mw = max(mw, min(abs(w[i + nx * (j + ny * k)]), 120.0) / per);
   }
   colWind[i + j * nx] = vec4<f32>(mu, mv, mw, up);
 }
@@ -625,9 +634,9 @@ ${packedParams}
 ${calmEdgeWgsl}
 /** Share the layer under the lid takes out of level k in one step. */
 fn lidDamp(k: i32) -> f32 {
-  let nz = i32(par.nz);
-  let kSponge = i32(floor(f32(nz) * 0.75));
-  let t = f32(k - kSponge) / max(1.0, f32(nz - 1 - kSponge));
+  let kSponge = i32(par.sponge0);
+  let base = par.lev[kSponge].w;
+  let t = (par.lev[max(k, 0)].w - base) / max(1.0, par.lev[i32(par.nz) - 1].w - base);
   let damp = 1.0 - exp(-0.05 * t * t * par.dt * max(par.sponge, 0.0));
   return select(0.0, damp, k >= kSponge);
 }
@@ -645,7 +654,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let dt = par.dt;
   let nu = i32(par.nxPlus1);
   let nv = i32(par.nyPlus1);
-  let kSponge = i32(floor(f32(nz) * 0.75));
+  let kSponge = i32(par.sponge0);
   if (k >= kSponge) {
     let damp = lidDamp(k);
     let cid = i + nx * (j + ny * k);
@@ -753,8 +762,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (hydro > 1e-5) { return; }
   let wAbs = abs(w[i + nx * (j + ny * k)]);
   if (wAbs > 1.0) { return; }
-  let z = (f32(k) + 0.5) * par.dz;
-  let zFrac = (f32(k) + 0.5) / f32(nz);
+  let z = par.lev[k].w;
+  let zFrac = z / par.zTop;
   var rate = par.profileRate * (0.35 + 1.1 * zFrac * zFrac);
   if (z < 2500.0) { rate = rate * 0.2; }
   if (rate < 1e-9) { return; }
@@ -801,12 +810,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let vid = i + nx * (j + (ny + 1) * k);
   let du = (u[uid + 1] - u[uid]) * par.invDx;
   let dv = (v[vid + nx] - v[vid]) * par.invDy;
-  let dw = (w[cid + nxy] - w[cid]) * par.invDz;
+  let dw = (w[cid + nxy] - w[cid]) * par.lev[k].y;
   let strain = sqrt(2.0 * (du * du + dv * dv + dw * dw) + 1e-12);
   let dMin = min(par.dx, par.dy);
   let cap = ${NU_CAP_FRAC} * dMin * dMin / max(par.dt, 1e-3);
   let kh = min(cap, par.nuH * strain) / ${PR.toFixed(1)};
-  let kv = min(cap, par.nuV * strain) / ${PR.toFixed(1)};
+  // Thin layers hold smaller eddies.
+  let thin = min(1.0, par.lev[k].x * par.invDz);
+  let kv = thin * thin * min(cap, par.nuV * strain) / ${PR.toFixed(1)};
   let c = warm[cid];
   let west = warm[cid - i + nearCell(i - 1, nx)].xy;
   let east = warm[cid - i + nearCell(i + 1, nx)].xy;
@@ -818,7 +829,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let flux =
     kh * par.invDx * par.invDx * ((east - c.xy) - (c.xy - west)) +
     kh * par.invDy * par.invDy * ((north - c.xy) - (c.xy - south)) +
-    kv * par.invDz * par.invDz * ((above - c.xy) - (c.xy - below));
+    kv * par.lev[k].y * ((above - c.xy) * par.lev[k + 1].z - (c.xy - below) * par.lev[k].z);
   let mixed = c.xy + flux * par.dt;
   warmOut[cid] = vec4<f32>(mixed.x, max(0.0, mixed.y), c.z, c.w);
 }
@@ -975,6 +986,55 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
+/**
+ * Pressure on unequal layers. Thin layers tie the pressure together up and down far more tightly than sideways,
+ * which passes over single cells need hundreds of rounds for. So each column is solved in one go from the last
+ * values of its neighbours (the tables are in pressureTable), and moves only part of the way so that the
+ * columns do not overshoot each other.
+ */
+const pressureColumnsWgsl = (coarse: boolean): string => /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> p: array<f32>;
+@group(1) @binding(1) var<storage, read> rhs: array<f32>;
+@group(1) @binding(2) var<storage, read> rho0: array<f32>;
+@group(1) @binding(3) var<storage, read> rho0w: array<f32>;
+@group(1) @binding(4) var<storage, read_write> pNext: array<f32>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(${coarse ? "par._pad0" : "par.nx"});
+  let ny = i32(${coarse ? "par._pad1" : "par.ny"});
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny) { return; }
+  let dx = ${coarse ? "par._pad2" : "par.dx"};
+  let dy = ${coarse ? "par._pad3" : "par.dy"};
+  let nxy = nx * ny;
+  let c = i + nx * j;
+  let e = nearCell(i + 1, nx) + nx * j;
+  let w = nearCell(i - 1, nx) + nx * j;
+  let n = i + nx * nearCell(j + 1, ny);
+  let s = i + nx * nearCell(j - 1, ny);
+  var last = 0.0;
+  for (var k: i32 = 0; k < nz; k = k + 1) {
+    let o = nxy * k;
+    let below = select(0.0, rho0w[k] * par.lev[k].y * par.lev[k].z, k > 0);
+    let sum = rho0[k] * ((p[e + o] + p[w + o]) / (dx * dx) + (p[n + o] + p[s + o]) / (dy * dy)) - rhs[c + o];
+    last = (sum + below * last) * par.line[k].${coarse ? "z" : "x"};
+    pNext[c + o] = last;
+  }
+  var x = 0.0;
+  for (var k: i32 = nz - 1; k >= 0; k = k - 1) {
+    let at = c + nxy * k;
+    x = pNext[at] + par.line[k].${coarse ? "w" : "y"} * x;
+    pNext[at] = mix(p[at], x, 0.85);
+  }
+}
+`;
+export const columnPressureWgsl = pressureColumnsWgsl(false);
+export const coarseColumnPressureWgsl = pressureColumnsWgsl(true);
+
 export const restrictPWgsl = /* wgsl */ `
 ${packedParams}
 @group(1) @binding(0) var<storage, read> fine: array<f32>;
@@ -1048,12 +1108,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let rhowT = rho0w[k + 1];
   let dx2 = par.dx * par.dx;
   let dy2 = par.dy * par.dy;
-  let dz2 = par.dz * par.dz;
-  let diag = (2.0 * rho) / dx2 + (2.0 * rho) / dy2 + rhowT / dz2 + rhowB / dz2;
+  let rT = rhowT * par.lev[k].y * par.lev[k + 1].z;
+  let rB = rhowB * par.lev[k].y * par.lev[k].z;
+  let diag = (2.0 * rho) / dx2 + (2.0 * rho) / dy2 + rT + rB;
   let rhoDx = rho / dx2;
   let rhoDy = rho / dy2;
-  let rT = rhowT / dz2;
-  let rB = rhowB / dz2;
   let ip = nearCell(i + 1, nx);
   let im = nearCell(i - 1, nx);
   let jp = nearCell(j + 1, ny);

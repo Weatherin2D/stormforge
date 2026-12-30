@@ -32,8 +32,7 @@ export function diagnoseDynamics(
   grid: Grid3D,
   fields: SimFields,
 ): DynamicsDiagnostics {
-  const { nx, ny, nz, dx, dy, dz } = grid;
-  const cellVolume = dx * dy * dz;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   let maxAbsMassDivergence = 0;
   let sumDivergenceSquared = 0;
   let divergenceCount = 0;
@@ -44,6 +43,7 @@ export function diagnoseDynamics(
   let minimumBaseDensity = Number.POSITIVE_INFINITY;
 
   for (let k = 0; k < nz; k++) {
+    const cellVolume = dx * dy * lv.h[k];
     const rho = Math.max(1e-8, fields.rho0[k] || 1e-8);
     const rhoWBottom = Math.max(1e-8, fields.rho0w[k] || rho);
     const rhoWTop = Math.max(1e-8, fields.rho0w[k + 1] || rho);
@@ -56,7 +56,7 @@ export function diagnoseDynamics(
         const dw = (
           rhoWTop * fields.w[grid.wIdx(i, j, k + 1)] -
           rhoWBottom * fields.w[grid.wIdx(i, j, k)]
-        ) / dz;
+        ) / lv.h[k];
         const massDivergence = rho * (du + dv) + dw;
         const absDivergence = Math.abs(massDivergence);
         if (Number.isFinite(massDivergence)) {

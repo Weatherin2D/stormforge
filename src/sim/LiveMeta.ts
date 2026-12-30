@@ -130,9 +130,9 @@ function createMetaFields(grid: Grid3D): SimFields {
 }
 
 function fillProfiles(grid: Grid3D, sounding: SoundingLevel[], fields: SimFields): void {
-  const { nz, dz } = grid;
+  const { nz, lv } = grid;
   for (let k = 0; k < nz; k++) {
-    const z = (k + 0.5) * dz;
+    const z = lv.zc[k];
     const lvl = interpolateProfile(sounding, z);
     fields.theta0[k] = thetaFromT(lvl.T, lvl.p);
     fields.qv0[k] = soundingVapour(lvl);

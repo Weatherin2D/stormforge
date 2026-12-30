@@ -21,7 +21,7 @@ export function openEdges(
   dt: number,
   openK?: Uint16Array | null,
 ): void {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   ensureBalancedWind(f);
   const pull = dt / (dt + EDGE_RELAX);
   let net = 0;
@@ -32,19 +32,19 @@ export function openEdges(
         const yn = j / Math.max(1, ny - 1);
         const row = j * nx;
         if (!openK || k >= openK[row]) {
-          fn(f.u, grid.uIdx(0, j, k), grid.uIdx(1, j, k), -1, k, edgeFaceWind("west", yn, k).u, dt / dx, dy * dz);
+          fn(f.u, grid.uIdx(0, j, k), grid.uIdx(1, j, k), -1, k, edgeFaceWind("west", yn, k).u, dt / dx, dy * lv.h[k]);
         }
         if (!openK || k >= openK[row + nx - 1]) {
-          fn(f.u, grid.uIdx(nx, j, k), grid.uIdx(nx - 1, j, k), 1, k, edgeFaceWind("east", yn, k).u, dt / dx, dy * dz);
+          fn(f.u, grid.uIdx(nx, j, k), grid.uIdx(nx - 1, j, k), 1, k, edgeFaceWind("east", yn, k).u, dt / dx, dy * lv.h[k]);
         }
       }
       for (let i = 0; i < nx; i++) {
         const xn = i / Math.max(1, nx - 1);
         if (!openK || k >= openK[i]) {
-          fn(f.v, grid.vIdx(i, 0, k), grid.vIdx(i, 1, k), -1, k, edgeFaceWind("south", xn, k).v, dt / dy, dx * dz);
+          fn(f.v, grid.vIdx(i, 0, k), grid.vIdx(i, 1, k), -1, k, edgeFaceWind("south", xn, k).v, dt / dy, dx * lv.h[k]);
         }
         if (!openK || k >= openK[i + (ny - 1) * nx]) {
-          fn(f.v, grid.vIdx(i, ny, k), grid.vIdx(i, ny - 1, k), 1, k, edgeFaceWind("north", xn, k).v, dt / dy, dx * dz);
+          fn(f.v, grid.vIdx(i, ny, k), grid.vIdx(i, ny - 1, k), 1, k, edgeFaceWind("north", xn, k).v, dt / dy, dx * lv.h[k]);
         }
       }
     }
@@ -83,8 +83,8 @@ export function inflowThermals(
   openK?: Uint16Array | null,
 ): void {
   if (!(swing > 0)) return;
-  const { nx, ny, nz, dz } = grid;
-  const top = Math.min(nz, Math.ceil(THERMAL_TOP / dz));
+  const { nx, ny, nz, lv } = grid;
+  const top = Math.min(nz, Math.ceil(lv.faceOf(THERMAL_TOP)));
   const cap = (x: number, lim: number) => Math.max(-lim, Math.min(lim, x));
   for (let k = 0; k < top; k++) {
     for (const [onX, high] of [[true, false], [true, true], [false, false], [false, true]] as const) {
@@ -143,7 +143,7 @@ fn face(c: i32, k: i32) -> Face {
     r.side = select(-1.0, 1.0, east);
     r.aim = edgeUV[select(0, ny * nz, east) + j + ny * k];
     r.cr = par.dt * par.invDx;
-    r.area = par.dy * par.dz;
+    r.area = par.dy * par.lev[k].x;
   } else {
     let q = c - 2 * ny;
     let north = q >= nx;
@@ -155,7 +155,7 @@ fn face(c: i32, k: i32) -> Face {
     r.side = select(-1.0, 1.0, north);
     r.aim = edgeUV[2 * ny * nz + select(0, nx * nz, north) + i + nx * k];
     r.cr = par.dt * par.invDy;
-    r.area = par.dx * par.dz;
+    r.area = par.dx * par.lev[k].x;
   }
   return r;
 }
@@ -243,7 +243,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let j = select(select(0, ny - 1, q >= nx), select(c, c - ny, c >= ny), onX);
   if (!onX && (i == 0 || i == nx - 1)) { return; }
   let swing = par.swing;
-  let top = i32(ceil(${THERMAL_TOP}.0 / par.dz));
   let n = select(nx, ny, onX);
   let across = select(ny, nx, onX);
   let a = select(i, j, onX);
@@ -266,7 +265,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let air = (airX * select(0.0, 1.0, inX) + airY * select(0.0, 1.0, inY)) / hits;
     let water = (waterAt(atX, faces) * select(0.0, 1.0, inX) + waterAt(atY, faces) * select(0.0, 1.0, inY)) / hits;
     var gust = vec2<f32>(0.0);
-    if (swing > 0.0 && k < top && !corner) {
+    if (swing > 0.0 && par.lev[k].w - 0.5 * par.lev[k].x < ${THERMAL_TOP}.0 && !corner) {
       let base = row + nx * ny * k;
       var mean = vec2<f32>(0.0);
       for (var m: i32 = 1; m < n - 1; m = m + 1) { mean = mean + warm[base + step * m].xy; }

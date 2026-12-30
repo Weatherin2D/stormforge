@@ -396,9 +396,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   if (!anyIce) { return; }
 
-  // Fall, from the bottom up, so nothing falls twice in one step.
   var landed = vec4<f32>(0.0);
-  for (var k: i32 = 0; k < nz; k = k + 1) {
+  if (par.even < 0.5) {
+    // Layer by layer from the top, as fallThrough() on the CPU.
+    var above = vec4<f32>(0.0);
+    for (var k: i32 = nz - 1; k >= 0; k = k - 1) {
+      let idc = ij + nxy * k;
+      let q = cold[idc];
+      if (q.x + q.y + q.z + q.w + landed.x + landed.y + landed.z + landed.w <= 0.0) { continue; }
+      let rho = max(0.05, colThermo[k].z);
+      let all = q * rho * par.lev[k].x + landed;
+      let left = all / (1.0 + speeds(max(q, above / rho), rho, rhoG) * dt * par.lev[k].y);
+      above = left * par.lev[k].y;
+      cold[idc] = above / rho;
+      landed = max(vec4<f32>(0.0), all - left);
+    }
+  }
+  // Fall, from the bottom up, so nothing falls twice in one step.
+  for (var k: i32 = 0; k < nz && par.even > 0.5; k = k + 1) {
     let idc = ij + nxy * k;
     let q = cold[idc];
     if (q.x + q.y + q.z + q.w <= 0.0) { continue; }

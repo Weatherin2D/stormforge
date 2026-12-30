@@ -34,7 +34,7 @@ export function sampleProxyLightning(
     };
   }
 
-  const { nx, ny, nz, dz, dx, dy } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const nxny = nx * ny;
   const hits: LightningCandidate[] = [];
   const flashRate = thunderstormFlashRates(grid, fields);
@@ -76,8 +76,8 @@ export function sampleProxyLightning(
       if (rate < 0.4) continue;
       let shaft = 0;
       let topK = 1;
-      let kMid = Math.max(1, Math.floor(nz * 0.4));
-      let kTop = Math.max(kMid + 2, Math.floor(nz * 0.7));
+      let kMid = Math.max(1, lv.rung(0.4));
+      let kTop = Math.max(kMid + 2, lv.rung(0.7));
       let wMax = 0;
       for (let k = 1; k < nz - 1; k++) {
         const id = ij + k * nxny;

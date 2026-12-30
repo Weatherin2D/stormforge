@@ -47,7 +47,7 @@ export function stepCumulusMassFlux(
   liftK?: Float32Array | null,
 ): void {
   if (dt <= 0) return;
-  const { nx, ny, nz, dz, dx, dy } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const z = new Float32Array(nz);
   const p = new Float32Array(nz);
   const T = new Float32Array(nz);
@@ -99,7 +99,7 @@ export function stepCumulusMassFlux(
       if (trig < TRIGGER_MIN) continue;
       for (let k = 0; k < nz; k++) {
         const id = grid.idx(i, j, k);
-        z[k] = (k + 0.5) * dz;
+        z[k] = lv.zc[k];
         p[k] = f.p0[k];
         T[k] = TFromTheta(f.theta[id], f.p0[k]);
         const qv = Math.max(0, f.qv[id]);
@@ -123,11 +123,11 @@ export function stepCumulusMassFlux(
 
       const kLcl = Math.max(
         k0,
-        Math.min(nz - 2, Math.floor(idx.lclM / dz)),
+        Math.min(nz - 2, Math.floor(lv.faceOf(idx.lclM))),
       );
       const kEl = Math.max(
         kLcl + 1,
-        Math.min(nz - 1, Math.floor(idx.elM / dz)),
+        Math.min(nz - 1, Math.floor(lv.faceOf(idx.elM))),
       );
 
       let thP = f.theta[grid.idx(i, j, kLcl)];
@@ -136,7 +136,7 @@ export function stepCumulusMassFlux(
 
       for (let k = kLcl; k <= kEl; k++) {
         const id = grid.idx(i, j, k);
-        const ent = ENTRAIN * dz;
+        const ent = ENTRAIN * lv.h[k];
         thP = (thP + ent * f.theta[id]) / (1 + ent);
         qP = (qP + ent * f.qv[id]) / (1 + ent);
         const Tparc = TFromTheta(thP, f.p0[k]);
@@ -151,8 +151,8 @@ export function stepCumulusMassFlux(
           const idUp = grid.idx(i, j, k + 1);
           const wSub =
             (M / Math.max(f.rho0[k], 0.1)) *
-            (1 - DETRAIN * (k - kLcl) * dz);
-          const fac = Math.min(0.2, (wSub * dt) / dz);
+            (1 - DETRAIN * (lv.zc[k] - lv.zc[kLcl]));
+          const fac = Math.min(0.2, (wSub * dt) / lv.h[k]);
           f.theta[id] += (f.theta[idUp] - f.theta[id]) * fac;
           f.qv[id] = Math.max(
             0,
@@ -166,7 +166,7 @@ export function stepCumulusMassFlux(
       const cloud = condensed - rain;
       const mixIn = Math.min(
         0.06,
-        (M * Math.max(dt, 1)) / Math.max(f.rho0[kEl] * dz, 0.05),
+        (M * Math.max(dt, 1)) / Math.max(f.rho0[kEl] * lv.h[kEl], 0.05),
       );
       const idEl = grid.idx(i, j, kEl);
       f.qc[idEl] += cloud * 0.6 * mixIn;
@@ -175,7 +175,7 @@ export function stepCumulusMassFlux(
         f.qc[grid.idx(i, j, kEl - 1)] += cloud * 0.4 * mixIn;
         f.qr[grid.idx(i, j, kEl - 1)] += rain * 0.3 * mixIn;
       }
-      const mm = rain * 0.3 * mixIn * f.rho0[kLcl] * dz;
+      const mm = rain * 0.3 * mixIn * f.rho0[kLcl] * lv.h[kLcl];
       const col = ij;
       f.rainAccum[col] += mm;
       if (dt > 0) f.precipRate[col] += (mm / dt) * 3600;

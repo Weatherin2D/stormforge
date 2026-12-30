@@ -32,7 +32,7 @@ const CHARGING_GRAUPEL = 5e-4;
  * the others are scaled to it.
  */
 export function thunderstormFlashRates(grid: Grid3D, f: SimFields): Float32Array {
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const nxny = nx * ny;
   const threat = new Float32Array(nxny);
   const graupel = new Float32Array(nxny);
@@ -43,7 +43,7 @@ export function thunderstormFlashRates(grid: Grid3D, f: SimFields): Float32Array
       const id = ij + k * nxny;
       const rimer = f.qg[id] + f.qh[id];
       const crystals = f.qi[id] + f.qs[id];
-      ice += f.rho0[k] * (rimer + crystals) * dz;
+      ice += f.rho0[k] * (rimer + crystals) * lv.h[k];
       const tc = TFromTheta(f.theta[id], f.p0[k]) - 273.15;
       if (flux < 0 && tc <= -15) {
         flux = Math.max(0, 0.5 * (f.w[id] + f.w[id + nxny])) * rimer * 1000;

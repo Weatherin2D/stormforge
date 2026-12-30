@@ -1,3 +1,5 @@
+import type { LayerPlan } from "./levels";
+import type { ClearAirPlan } from "./clearAir";
 import { SoundingLevel } from "./thermo";
 import { InitOptions, type MapSpot } from "./InitFromSounding";
 import { RadiationOptions } from "./SurfaceRadiation";
@@ -246,6 +248,8 @@ export class LiveBridge {
       xExtent?: number;
       yExtent?: number;
       wrap?: boolean;
+      layers?: LayerPlan | null;
+      clearAir?: ClearAirPlan | null;
     };
     sounding: SoundingLevel[];
     opts: InitOptions;

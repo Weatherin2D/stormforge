@@ -11,15 +11,15 @@ import { exnerFromP, qsat } from "./thermo";
  */
 export function restoreProfile(g: Grid3D, f: SimFields, dt: number): void {
   if (dt <= 0) return;
-  const { nx, ny, nz, dz } = g;
+  const { nx, ny, nz, lv } = g;
   const tauH = Math.max(2, getAdvanced().profileNudgeTau);
   const tau = tauH * 3600;
   const base = 1 - Math.exp(-dt / tau);
   if (base < 1e-8) return;
 
   for (let k = 0; k < nz; k++) {
-    const z = (k + 0.5) * dz;
-    const zFrac = (k + 0.5) / nz;
+    const z = lv.zc[k];
+    const zFrac = z / g.zTop;
     // Stronger aloft; very weak in the BL so diurnal heating can build.
     let rate = base * (0.35 + 1.1 * zFrac * zFrac);
     if (z < 2500) rate *= 0.2;

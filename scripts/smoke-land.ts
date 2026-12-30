@@ -23,7 +23,7 @@ for (const id of picked.length ? picked : ALL) {
     terrain: new Float32Array(n), water: new Float32Array(n), kind: new Float32Array(n),
     waterTemp: new Float32Array(n), soil: new Float32Array(n), veg: new Float32Array(n),
   };
-  drawLandscape(id, f, { seed: 1, ceiling: heightCap(g.zTop, g.dz, g.nz), cellM: g.xExtent / SURFACE_N, waterC: 20 });
+  drawLandscape(id, f, { seed: 1, ceiling: heightCap(g.lv), cellM: g.xExtent / SURFACE_N, waterC: 20 });
   const s = new FluidSolver(g);
   s.setRadiation({ enabled: true, latitudeDeg: 35, month: 6, solarHour: 12, diurnalSpeed: 1 });
   s.rebuild(g, dry(g.zTop, g.nz + 1), {
@@ -54,7 +54,7 @@ for (const id of picked.length ? picked : ALL) {
   s.fields.qr.fill(0);
   let deep = 0;
   for (let c = 0; c < h.length; c++) if (h[c] > h[deep]) deep = c;
-  const k0 = openLevel(h[deep], g.dz, g.nz);
+  const k0 = openLevel(h[deep], g.lv);
   s.fields.qr[deep + g.nx * g.ny * k0] = 0.001;
   const px = new Uint8Array(g.nx * g.ny * g.nz * 4);
   s.packVolumeRGBA(px);

@@ -60,7 +60,7 @@ export async function runBatch(
   const every = Math.max(0.5, cfg.outputIntervalSec);
   const fixedDt = batchStepDt(solver, every, cfg.fixedDt);
   const shown = solver.displayGrid;
-  const disp = volumeDisplaySize(shown.nx, shown.ny, shown.nz);
+  const disp = volumeDisplaySize(shown.nx, shown.ny, shown.nz, shown.lv);
   solver.setMapDomain?.(shown === solver.grid ? "parent" : "nest");
   const store = new FrameStore(disp.nx, disp.ny, disp.nz);
   const gpu = solver as SimBackend & {

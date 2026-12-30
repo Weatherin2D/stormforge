@@ -116,7 +116,7 @@ export function applySmagorinsky(
 ): void {
   if (dt <= 0) return;
   if (!getToggles().enableBuoyancy && getAdvanced().viscosityScale <= 0) return;
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, dz, lv } = grid;
   const S = getAdvanced();
   const mixH = Math.max(0.05, S.horizMixing) * Math.max(0.05, S.viscosityScale);
   const mixV = Math.max(0.05, S.vertMixing) * Math.max(0.05, S.viscosityScale);
@@ -135,10 +135,14 @@ export function applySmagorinsky(
   const { theta, qv, u, v, w } = f;
   const dx2 = dx * dx;
   const dy2 = dy * dy;
-  const dz2 = dz * dz;
 
   for (let k = 0; k < nz; k++) {
     const plane = k * nxny;
+    const h = lv.h[k];
+    // Thin layers hold smaller eddies.
+    const thin = Math.min(1, h / dz) ** 2;
+    const hUp = lv.hw[k + 1];
+    const hDown = lv.hw[k];
     const up = k < nz - 1 ? nxny : 0;
     const down = k > 0 ? nxny : 0;
     for (let j = 0; j < ny; j++) {
@@ -161,21 +165,21 @@ export function applySmagorinsky(
         const east = i < nx - 1 ? c + 1 : plane + row + grid.nearI(nx);
         const du = (u[uRow + i + 1] - u[uRow + i]) / dx;
         const dv = (v[vRow + nx + i] - v[vRow + i]) / dy;
-        const dw = (w[c + nxny] - w[c]) / dz;
+        const dw = (w[c + nxny] - w[c]) / h;
         const strain = Math.sqrt(2 * (du * du + dv * dv + dw * dw) + 1e-12);
         const kh = Math.min(nuCap, nu0 * strain) / PR;
-        const kv = Math.min(nuCap, nuV * strain) / PR;
+        const kv = (Math.min(nuCap, nuV * strain) / PR) * thin;
         const ax = kh / dx2;
         const ay = kh / dy2;
-        const az = kv / dz2;
+        const az = kv / h;
         const fx = ax * (theta[east] - 2 * th + theta[west]);
         const fy = ay * (theta[north + i] - 2 * th + theta[south + i]);
-        const fz = az * (theta[c + up] - 2 * th + theta[c - down]);
+        const fz = az * ((theta[c + up] - th) / hUp - (th - theta[c - down]) / hDown);
         thTmp[id] = th + (fx + fy + fz) * dt;
 
         const qx = ax * (qv[east] - 2 * q + qv[west]);
         const qy = ay * (qv[north + i] - 2 * q + qv[south + i]);
-        const qz = az * (qv[c + up] - 2 * q + qv[c - down]);
+        const qz = az * ((qv[c + up] - q) / hUp - (q - qv[c - down]) / hDown);
         qvTmp[id] = Math.max(0, q + (qx + qy + qz) * dt);
       }
     }

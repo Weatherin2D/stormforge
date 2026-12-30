@@ -10,6 +10,7 @@
  * A = hail core ((qh/0.8 g/kg)^0.65).
  * A byte is full at those amounts. Where it is, the simulation's own water (PrecipLoad) says how much more there is.
  */
+import { Levels } from "../../sim/levels";
 import { HAIL_FULL, lowLevels, lowWeight, PACK_POW, RAIN_FULL, type PrecipLoad } from "../../sim/precipLoad";
 import { hailZ, rainZ, zToDbz } from "../../sim/reflectivity";
 
@@ -156,9 +157,12 @@ export class LocalWeather {
     return a * (1 - v) + b * v;
   }
 
+  private slices = new Levels(1, 1);
+
   /** How many of the lowest slices count as "the air you stand in" (about the lowest LOW_M metres). */
   private lowSlices(): number {
-    return lowLevels(this.height / Math.max(1, this.nUp), this.nUp);
+    if (this.slices.nz !== this.nUp || this.slices.zTop !== this.height) this.slices = new Levels(Math.max(1, this.nUp), this.height);
+    return lowLevels(this.slices);
   }
 
   /**

@@ -182,7 +182,7 @@ export function bubbleGeometry(
     bubbleH: bubbleR * 0.65,
     cx: at ? clip(at.x) * grid.xExtent : grid.xExtent / 2,
     cy: at ? clip(at.y) * grid.yExtent : grid.yExtent / 2,
-    cz: Math.min(1400, Math.max(grid.dz * 2.5, grid.zTop * 0.1)),
+    cz: Math.min(1400, Math.max(grid.lv.even ? grid.dz * 2.5 : 0, grid.zTop * 0.1)),
   };
 }
 
@@ -197,14 +197,14 @@ export function spawnInitBubble(
   shape: BubbleShape = bubbleGeometry(grid, opts.bubbleRadiusFrac, opts.bubbleAt),
 ): void {
   if (opts.bubbleStrength <= 0) return;
-  const { nx, ny, nz, dx, dy, dz } = grid;
+  const { nx, ny, nz, dx, dy, lv } = grid;
   const { bubbleR, bubbleH, cx, cy, cz } = shape;
   /** Shortest way to the centre, which on a wrapped map can lead over the edge. */
   const across = (d: number, span: number) =>
     grid.wrap ? d - span * Math.round(d / span) : d;
 
   for (let k = 0; k < nz; k++) {
-    const z = (k + 0.5) * dz;
+    const z = lv.zc[k];
     for (let j = 0; j < ny; j++) {
       const y = (j + 0.5) * dy;
       for (let i = 0; i < nx; i++) {
@@ -257,7 +257,7 @@ export function initFromSounding(
   const { nx, ny, nz } = grid;
 
   for (let k = 0; k < nz; k++) {
-    const z = (k + 0.5) * grid.dz;
+    const z = grid.lv.zc[k];
     const lvl = interpolateProfile(sounding, z);
     const qv = soundingVapour(lvl);
     const th = thetaFromT(lvl.T, lvl.p);

@@ -44,7 +44,8 @@ import {
   type StormLightningMemory,
 } from "./lightningStorms";
 import { holdBoltInCloud, stepBoltAway } from "./boltScale";
-import { volumeDisplaySize } from "./Grid3D";
+import { restack, volumeDisplaySize } from "./Grid3D";
+import { pressureColumn, pressureRounds } from "./levels";
 import {
   RadiationOptions,
   DEFAULT_RADIATION,
@@ -78,6 +79,7 @@ import { musclFace, clampIdx } from "./advection";
 import { stepSaturationAdjustment } from "./saturation";
 import { applyCoriolis, applySmagorinsky } from "./turbulence";
 import { stepSlowColumnPhysics } from "./boundaryLayer";
+import { ClearAirMask } from "./clearAir";
 import { calmCells, calmEdges } from "./edgeCalm";
 import { inflowThermals, openEdges } from "./openEdges";
 import { restoreProfile } from "./profileRestore";
@@ -159,7 +161,6 @@ interface MgLevel {
   nz: number;
   dx: number;
   dy: number;
-  dz: number;
   n: number;
   /** Coarse correction. Fine level uses fields.p. */
   p: Float32Array | null;
@@ -226,6 +227,7 @@ export class FluidSolver implements SimBackend {
   private vortScratch: Float32Array = new Float32Array(0);
   private iceScratch: Float32Array = new Float32Array(0);
   private mgLevels: MgLevel[] = [];
+  private lineTmp = new Float64Array(0);
   private lastBubbleOpts: InitOptions = { bubbleStrength: 3 };
   /** Domain follows the storm (Galilean frame). */
   private followStorm = false;
@@ -275,6 +277,7 @@ export class FluidSolver implements SimBackend {
 
   constructor(grid: Grid3D) {
     this.grid = grid;
+    this.detail = null;
     this.fields = createFields(grid);
     this.tmp = new Float32Array(0);
     this.tmpQv = this.tmp;
@@ -394,6 +397,7 @@ export class FluidSolver implements SimBackend {
 
   rebuild(grid: Grid3D, sounding: SoundingLevel[], opts: InitOptions): void {
     this.grid = grid;
+    this.detail = null;
     this.fields = createFields(grid);
     this.time = 0;
     this.stepCount = 0;
@@ -473,7 +477,7 @@ export class FluidSolver implements SimBackend {
 
   /** Set the map moving at the speed the wind profile suggests. */
   private enterFrame(): void {
-    const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.dz);
+    const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.lv);
     this.frameU = m.u;
     this.frameV = m.v;
     this.follower.reset(m);
@@ -575,8 +579,7 @@ export class FluidSolver implements SimBackend {
     if (this.nestChild) return;
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
-      this.grid.nz,
-      this.grid.dz,
+      this.grid.lv,
       sounding,
     );
     if (this.followStorm) {
@@ -599,8 +602,7 @@ export class FluidSolver implements SimBackend {
       defaultBoundarySoundings([]).west;
     setActiveBoundarySoundings(
       setup,
-      this.grid.nz,
-      this.grid.dz,
+      this.grid.lv,
       fallback.length ? fallback : setup.west,
       this.upstream,
     );
@@ -715,7 +717,7 @@ export class FluidSolver implements SimBackend {
   /** Advance simulation by dt seconds (CFL-split, never capped). */
   step(dt: number): void {
     if (dt <= 0) return;
-    const { dx, dy, dz } = this.grid;
+    const { dx, dy, dz, lv } = this.grid;
     const f = this.fields;
     const horiz = Math.min(dx, dy);
     // Synoptic / hydrostatic regime at ≥ 4 km (or forced on).
@@ -738,7 +740,9 @@ export class FluidSolver implements SimBackend {
       120,
       isHydrostatic ? Math.max(maxHorz, 1) : Math.max(maxHorz, maxVert, 1),
     );
-    const hMax = Math.max(1e-3, (cflSafe * cflLen) / wind);
+    let hMax = Math.max(1e-3, (cflSafe * cflLen) / wind);
+    // In thin layers the air may not skip a layer either.
+    if (!lv.even && !isHydrostatic) hMax = Math.max(1e-3, Math.min(hMax, cflSafe / peakClimb(this.grid, f.w)));
     let sub = Math.max(1, Math.ceil(dt / hMax));
     // Soft budget: never take an unstable step; may advance less than dt.
     if (sub > 400) sub = 400;
@@ -1265,6 +1269,17 @@ export class FluidSolver implements SimBackend {
     return c0 * (1 - fz) + c1 * fz;
   }
 
+  private detail: ClearAirMask | null = null;
+
+  /** Where the air needs full detail, when clear air is to have less. */
+  private clearMask(): ClearAirMask | null {
+    const plan = this.grid.clearAir;
+    if (!plan) return null;
+    this.detail ??= new ClearAirMask(this.grid, plan);
+    this.detail.follow(this.fields, this.openK);
+    return this.detail;
+  }
+
   /** MUSCL velocity advection on the staggered C-grid. */
   private advectVelocity(dt: number): void {
     musclAdvectVelocity(
@@ -1276,6 +1291,7 @@ export class FluidSolver implements SimBackend {
       this.tmpW,
       this.openK,
       !this.nestChild,
+      this.clearMask(),
     );
     if (!this.nestChild && !this.grid.wrap) openEdges(this.grid, this.fields, dt, this.openK);
     // No interior wind nudging is applied here. Relaxing quiet cells toward
@@ -1320,7 +1336,6 @@ export class FluidSolver implements SimBackend {
     const yExtent = this.grid.yExtent;
     let dx = this.grid.dx;
     let dy = this.grid.dy;
-    const dz = this.grid.dz;
     while (true) {
       const n = nx * ny * nz;
       const fine = levels.length === 0;
@@ -1330,7 +1345,6 @@ export class FluidSolver implements SimBackend {
         nz,
         dx,
         dy,
-        dz,
         n,
         p: fine ? null : new Float32Array(n),
         rhs: fine ? null : new Float32Array(n),
@@ -1371,7 +1385,7 @@ export class FluidSolver implements SimBackend {
   /** Write ∇·(ρ₀ u)/Δt into div. Returns max |∇·u| in 1/s. */
   private fillDivergence(invDt: number): number {
     const g = this.grid;
-    const { nx, ny, nz, dx, dy, dz } = g;
+    const { nx, ny, nz, dx, dy, lv } = g;
     const f = this.fields;
     const div = this.div;
     const open = this.openK;
@@ -1380,9 +1394,9 @@ export class FluidSolver implements SimBackend {
     const nv = ny + 1;
     const invDx = 1 / dx;
     const invDy = 1 / dy;
-    const invDz = 1 / dz;
     let maxKin = 0;
     for (let k = 0; k < nz; k++) {
+      const invDz = 1 / lv.h[k];
       const rho = f.rho0[k];
       const rhowB = f.rho0w[k];
       const rhowT = f.rho0w[k + 1];
@@ -1422,11 +1436,15 @@ export class FluidSolver implements SimBackend {
     rhs: Float32Array,
     iters: number,
   ): void {
-    const { nx, ny, nz, dx, dy, dz } = level;
+    if (!this.grid.lv.even) {
+      this.smoothColumns(level, p, rhs, iters);
+      return;
+    }
+    const { nx, ny, nz, dx, dy } = level;
     const wrap = this.grid.wrap;
     const dx2 = dx * dx;
     const dy2 = dy * dy;
-    const dz2 = dz * dz;
+    const dz2 = this.grid.dz * this.grid.dz;
     const rho0 = this.fields.rho0;
     const rho0w = this.fields.rho0w;
     const nxny = nx * ny;
@@ -1491,17 +1509,59 @@ export class FluidSolver implements SimBackend {
     }
   }
 
+  /**
+   * The same for layers of unequal thickness. Where layers are thin next to the cells' width the pressure is
+   * tied together up and down far more tightly than sideways, and passes over single cells would take
+   * hundreds of rounds. So every column is solved in one go, every other column first, then the rest.
+   */
+  private smoothColumns(level: MgLevel, p: Float32Array, rhs: Float32Array, iters: number): void {
+    const { nx, ny, nz, dx, dy } = level;
+    const wrap = this.grid.wrap;
+    const nxny = nx * ny;
+    const c = pressureColumn(this.grid.lv, this.fields.rho0, this.fields.rho0w, dx, dy);
+    if (this.lineTmp.length < nx * nz) this.lineTmp = new Float64Array(nx * nz);
+    const d = this.lineTmp;
+    for (let it = 0; it < iters; it++) {
+      for (let j = 0; j < ny; j++) {
+        const row = j * nx;
+        const north = nearIdx(j + 1, ny, wrap) * nx;
+        const south = nearIdx(j - 1, ny, wrap) * nx;
+        for (let turn = 0; turn < 2; turn++) {
+          for (let k = 0; k < nz; k++) {
+            const at = k * nxny + row;
+            const kn = k * nxny + north;
+            const ks = k * nxny + south;
+            const { ax, ay, below, inv } = c;
+            const line = k * nx;
+            for (let i = (j + turn) & 1; i < nx; i += 2) {
+              const e = i + 1 < nx ? i + 1 : wrap ? 0 : i;
+              const w = i > 0 ? i - 1 : wrap ? nx - 1 : i;
+              const s = ax[k] * (p[at + e] + p[at + w]) + ay[k] * (p[kn + i] + p[ks + i]) - rhs[at + i];
+              d[line + i] = (k > 0 ? s + below[k] * d[line - nx + i] : s) * inv[k];
+            }
+          }
+          for (let k = nz - 1; k >= 0; k--) {
+            const at = k * nxny + row;
+            const pull = c.up[k];
+            for (let i = (j + turn) & 1; i < nx; i += 2) {
+              p[at + i] = k < nz - 1 ? d[k * nx + i] + pull * p[at + nxny + i] : d[k * nx + i];
+            }
+          }
+        }
+      }
+    }
+  }
+
   private residualLevel(
     level: MgLevel,
     p: Float32Array,
     rhs: Float32Array,
     resid: Float32Array,
   ): void {
-    const { nx, ny, nz, dx, dy, dz } = level;
-    const wrap = this.grid.wrap;
+    const { nx, ny, nz, dx, dy } = level;
+    const { wrap, lv } = this.grid;
     const dx2 = dx * dx;
     const dy2 = dy * dy;
-    const dz2 = dz * dz;
     const rho0 = this.fields.rho0;
     const rho0w = this.fields.rho0w;
     const nxny = nx * ny;
@@ -1509,12 +1569,11 @@ export class FluidSolver implements SimBackend {
       const rho = rho0[k];
       const rhowB = rho0w[k];
       const rhowT = rho0w[k + 1];
-      const diag =
-        (2 * rho) / dx2 + (2 * rho) / dy2 + rhowT / dz2 + rhowB / dz2;
+      const rT = rhowT / (lv.h[k] * lv.hw[k + 1]);
+      const rB = rhowB / (lv.h[k] * lv.hw[k]);
+      const diag = (2 * rho) / dx2 + (2 * rho) / dy2 + rT + rB;
       const rhoDx = rho / dx2;
       const rhoDy = rho / dy2;
-      const rT = rhowT / dz2;
-      const rB = rhowB / dz2;
       const kOff = k * nxny;
       const kpOff = k < nz - 1 ? (k + 1) * nxny : kOff;
       const kmOff = k > 0 ? (k - 1) * nxny : kOff;
@@ -1622,19 +1681,21 @@ export class FluidSolver implements SimBackend {
       this.smoothLevel(level, p, rhs, 8);
       return;
     }
-    this.smoothLevel(level, p, rhs, 2);
+    // Two is what 8 rounds on the graphics card are worth here.
+    const rounds = Math.max(1, Math.round(pressureRounds(this.grid.lv.plan) / 4));
+    this.smoothLevel(level, p, rhs, rounds);
     this.residualLevel(level, p, rhs, level.resid);
     const coarse = this.mgLevels[levelIndex + 1];
     this.restrictResidual(level, coarse);
     coarse.p!.fill(0);
     this.vcycle(levelIndex + 1);
     this.prolongAdd(coarse, p, level);
-    this.smoothLevel(level, p, rhs, 2);
+    this.smoothLevel(level, p, rhs, rounds);
   }
 
   private correctVelocity(dt: number): void {
     const g = this.grid;
-    const { nx, ny, nz, dx, dy, dz } = g;
+    const { nx, ny, nz, dx, dy, lv } = g;
     const f = this.fields;
     const p = f.p;
     const open = this.openK;
@@ -1643,7 +1704,6 @@ export class FluidSolver implements SimBackend {
     const nv = ny + 1;
     const invDx = dt / dx;
     const invDy = dt / dy;
-    const invDz = dt / dz;
     for (let k = 0; k < nz; k++) {
       const kBase = k * nxny;
       const ku = k * nu * ny;
@@ -1675,6 +1735,7 @@ export class FluidSolver implements SimBackend {
       }
     }
     for (let k = 1; k < nz; k++) {
+      const invDz = dt / lv.hw[k];
       const rowK = k * nxny;
       const rowB = (k - 1) * nxny;
       const kw = k * nxny;
@@ -1706,7 +1767,7 @@ export class FluidSolver implements SimBackend {
     const f = this.fields;
     const fineNx = this.grid.nx;
     const fineNy = this.grid.ny;
-    const { nx, ny, nz, dx, dy, dz } = coarse;
+    const { nx, ny, nz, dx, dy } = coarse;
     const rhs = coarse.rhs!;
     const nu = fineNx + 1;
     const nv = fineNy + 1;
@@ -1716,11 +1777,11 @@ export class FluidSolver implements SimBackend {
     const w = f.w;
     const invDx = 1 / dx;
     const invDy = 1 / dy;
-    const invDz = 1 / dz;
     const uSj = nu;
     const vSj = fineNx;
     const vSk = fineNx * nv;
     for (let k = 0; k < nz; k++) {
+      const invDz = 1 / this.grid.lv.h[k];
       const rho = f.rho0[k];
       const rhowB = f.rho0w[k];
       const rhowT = f.rho0w[k + 1];
@@ -1810,9 +1871,9 @@ export class FluidSolver implements SimBackend {
   private enforceMoistureBounds(): void {
     const g = this.grid;
     const f = this.fields;
-    const { nx, ny, nz, dz } = g;
+    const { nx, ny, nz, lv } = g;
     const floorFrac = Math.max(0.05, Math.min(0.6, getAdvanced().qvFloorFrac));
-    const kFloorMax = Math.min(nz - 1, Math.ceil(3500 / Math.max(dz, 1)));
+    const kFloorMax = Math.min(nz - 1, Math.ceil(lv.faceOf(3500)));
     const ceiling = vapourCeiling(f);
     for (let k = 0; k < nz; k++) {
       const qFloor =
@@ -1844,9 +1905,9 @@ export class FluidSolver implements SimBackend {
 
     const sponge = getAdvanced().spongeStrength;
     // Upper lid sponge (cell centers for θ/qv; faces for wind)
-    const kSponge = Math.floor(nz * 0.75);
+    const kSponge = g.lv.rung(0.75);
     for (let k = kSponge; k < nz; k++) {
-      const t = (k - kSponge) / Math.max(1, nz - 1 - kSponge);
+      const t = g.lv.underLid(k);
       // A long coarse-grid step must relax toward the base state. The old
       // rate*dt form goes past 1 and flips the wind.
       const damp = 1 - Math.exp(-0.05 * t * t * dt * sponge);
@@ -1939,7 +2000,7 @@ export class FluidSolver implements SimBackend {
       return;
     }
     const f = this.fields;
-    const { nx, ny, nz, n } = this.grid;
+    const { nx, ny, nz, n, lv } = this.grid;
     // Between stock MeteoLAB (too binary) and over-soft (invisible thin decks).
     const cloudOpacity = (c: number): number =>
       c > 2.5e-5 ? 1 - Math.exp(-(c - 2.5e-5) / 6e-4) : 0;
@@ -1978,7 +2039,7 @@ export class FluidSolver implements SimBackend {
     };
     // Cells inside a hill repeat the lowest open one, so the picture does not fade out at the slope.
     const open = this.openK;
-    if (out.length >= n * 4) {
+    if (lv.even && out.length >= n * 4) {
       for (let k = 0; k < nz; k++) {
         for (let j = 0; j < ny; j++) {
           const row = k + nz * (ny - 1 - j);
@@ -1990,7 +2051,15 @@ export class FluidSolver implements SimBackend {
       }
       return;
     }
-    const d = volumeDisplaySize(nx, ny, nz);
+    const d = volumeDisplaySize(nx, ny, nz, lv);
+    if (!lv.even) {
+      restack(lv, d, out, (o, i, j, k) => {
+        const is = Math.min(nx - 1, i * d.sx);
+        const js = Math.min(ny - 1, j * d.sy);
+        write(is + nx * (js + ny * (open ? Math.max(k, open[is + nx * js]) : k)), k, o);
+      }, (tmp) => (out = tmp));
+      return;
+    }
     for (let k = 0; k < d.nz; k++) {
       const ks = Math.min(nz - 1, k * d.sz);
       for (let j = 0; j < d.ny; j++) {
@@ -2012,7 +2081,7 @@ export class FluidSolver implements SimBackend {
    */
   private updateCharge(dt: number): void {
     if (dt <= 0) return;
-    const { nx, ny, nz, dx, dy, dz } = this.grid;
+    const { nx, ny, nz, dx, dy, lv } = this.grid;
     const f = this.fields;
     const nxny = nx * ny;
     const q = this.charge;
@@ -2077,10 +2146,10 @@ export class FluidSolver implements SimBackend {
     const nv = ny + 1;
     const invDx = dt / dx;
     const invDy = dt / dy;
-    const invDz = dt / dz;
     const xMax = nx - 1;
     const yMax = ny - 1;
     for (let k = 0; k < nz; k++) {
+      const invDz = dt / lv.h[k];
       const kBase = k * nxny;
       const ku = k * nu * ny;
       const kv = k * nx * nv;
@@ -2123,7 +2192,7 @@ export class FluidSolver implements SimBackend {
           if (vt <= 0) continue;
           const ice = f.qi[id] + f.qs[id];
           const fracG = rimer / (rimer + ice + 1e-9);
-          const moved = q[id] * Math.min(0.9, (vt * dt) / dz) * fracG;
+          const moved = q[id] * Math.min(0.9, (vt * dt) / lv.h[k]) * fracG;
           dest[id] -= moved;
           dest[down + i] += moved;
         }
@@ -2187,7 +2256,7 @@ export class FluidSolver implements SimBackend {
   private collectLightningCandidates(): LightningCandidate[] {
     const lightningTog = getToggles();
     if (!lightningTog.enableLightning) return [];
-    const { nx, ny, nz, dz, dx, dy } = this.grid;
+    const { nx, ny, nz, dx, dy, lv } = this.grid;
     const f = this.fields;
     const nxny = nx * ny;
     const q = this.charge;
@@ -2243,9 +2312,9 @@ export class FluidSolver implements SimBackend {
             }
           }
         }
-        if (!kNeg) kNeg = Math.max(1, Math.floor(nz * 0.4));
+        if (!kNeg) kNeg = Math.max(1, lv.rung(0.4));
         if (!kPosU) kPosU = Math.max(kNeg + 1, Math.min(nz - 2, topK));
-        if (!kPosL) kPosL = Math.max(1, Math.floor(kNeg * 0.45));
+        if (!kPosL) kPosL = Math.max(1, lv.even ? Math.floor(kNeg * 0.45) : Math.floor(lv.faceOf(0.45 * lv.zc[kNeg])));
 
         let anvil = 0;
         const anvilGate = lightningTog.enableAnvilLightning
@@ -2261,9 +2330,9 @@ export class FluidSolver implements SimBackend {
           }
         }
 
-        const H = Math.max(800, Math.abs(kPosU - kNeg) * dz);
-        const zMid = Math.max(800, (kNeg + 0.5) * dz);
-        const zAnvil = Math.max(1200, (kPosU + 0.5) * dz);
+        const H = Math.max(800, Math.abs(lv.zc[kPosU] - lv.zc[kNeg]));
+        const zMid = Math.max(800, lv.zc[kNeg]);
+        const zAnvil = Math.max(1200, lv.zc[kPosU]);
         const eIc = (Math.abs(qUpper - qMid) / (H * H)) * 4e6;
         const eNeg =
           minQ < -1 && shaft > 2e-4
@@ -3240,6 +3309,22 @@ export function stableOuterDt(
   const cap = horiz > 2000 ? 30 : 12;
   const dt = Math.min(advective, rain, cap);
   return dt < 1 ? 1 : dt;
+}
+
+/** Fastest the air moves up or down, in layers per second. */
+function peakClimb(grid: Grid3D, w: Float32Array): number {
+  const { nx, ny, nz, lv } = grid;
+  const nxny = nx * ny;
+  let most = 1e-6;
+  for (let k = 1; k < nz; k++) {
+    let peak = 0;
+    for (let id = k * nxny, end = id + nxny; id < end; id++) {
+      const a = Math.abs(w[id]);
+      if (a > peak) peak = a;
+    }
+    most = Math.max(most, Math.min(120, peak) / Math.min(lv.h[k - 1], lv.h[k]));
+  }
+  return most;
 }
 
 /**

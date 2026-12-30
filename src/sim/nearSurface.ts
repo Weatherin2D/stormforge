@@ -39,11 +39,11 @@ export function updateNearSurface(
   if (f.wind10?.length !== n) f.wind10 = new Float32Array(n);
   if (f.shf?.length !== n) f.shf = new Float32Array(n);
   if (f.lhf?.length !== n) f.lhf = new Float32Array(n);
-  const z1 = 0.5 * grid.dz;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const s = i + j * nx;
       const k = openK ? Math.min(nz - 1, openK[s]) : 0;
+      const z1 = 0.5 * grid.lv.h[k];
       const th = f.theta[s + k * n];
       const ps = f.p0[k] + f.rho0[k] * G * z1;
       const exS = exnerFromP(ps);

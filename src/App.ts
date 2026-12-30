@@ -1,5 +1,6 @@
 import { HomeScreen } from "./home/HomeScreen";
-import { SetupScreen, SetupValues } from "./setup/SetupScreen";
+import type { Levels } from "./sim/levels";
+import { SetupScreen, SetupValues, runGrid } from "./setup/SetupScreen";
 import { SynopticSetup, defaultSynoptic, cloneSynoptic } from "./sim/synoptic";
 import type { DrawnFront, MapPoint } from "./sim/synoptic";
 import {
@@ -224,7 +225,7 @@ export class App {
     xExtent: number;
     yExtent: number;
     zTop: number;
-    dz: number;
+    lv: Levels;
   } | null = null;
   private outputIntervalSec = 5;
   private batchCancel = false;
@@ -777,7 +778,7 @@ export class App {
     };
     try {
       const { grid, time } = this.solver;
-      const frame = await this.model.follow(this.worldArea(frameEast, frameNorth), grid.nz, grid.dz, time);
+      const frame = await this.model.follow(this.worldArea(frameEast, frameNorth), grid.lv, time);
       if (ask !== this.worldAsk || !this.solver) return;
       this.worldOn = true;
       this.worldReach = time;
@@ -854,7 +855,7 @@ export class App {
         xExtent: (values.extentXKm ?? 64) * 1000, yExtent: (values.extentYKm ?? 64) * 1000,
       };
       model.play(false);
-      const frame = await model.follow(area, values.nz, values.zTop / values.nz, 0);
+      const frame = await model.follow(area, runGrid(values).lv, 0);
       return { frame, sounding: world.air ? await model.sounding(area.lon, area.lat, values.zTop) : null };
     } catch (err) {
       console.warn("The run starts without the synoptic model:", err);
@@ -1150,7 +1151,7 @@ export class App {
         const { grid } = this.solver;
         const ask = this.worldAsk;
         // Back to the weather this run began with.
-        largeScale = await this.model.follow(this.worldArea(), grid.nz, grid.dz, 0, true).catch(() => null);
+        largeScale = await this.model.follow(this.worldArea(), grid.lv, 0, true).catch(() => null);
         if (ask !== this.worldAsk || !this.solver) return;
         this.worldReach = 0;
       }
@@ -1821,7 +1822,7 @@ export class App {
     const g = this.solver.grid;
     const anvilK = Math.min(
       g.nz - 1,
-      Math.max(0, Math.round(8000 / Math.max(g.dz, 1))),
+      Math.max(0, Math.round(g.lv.faceOf(8000))),
     );
     this.renderer?.setEnvironmentWind(
       this.solver.fields.u0[anvilK],
@@ -1906,15 +1907,7 @@ export class App {
     (this.simScreen.querySelector("#sim-run") as HTMLElement).textContent =
       this.runName;
 
-    const grid = gridFromExtentAndResolution(
-      values.nx,
-      values.ny,
-      values.nz,
-      values.zTop,
-      (values.extentXKm ?? 64) * 1000,
-      (values.extentYKm ?? 64) * 1000,
-      values.wrapEdges === true,
-    );
+    const grid = runGrid(values);
     const fixed = this.landIsPainted();
     this.followStorm = values.followStorm === true && !fixed;
     const follow = this.simScreen.querySelector("#btn-follow-storm") as HTMLButtonElement | null;
@@ -1973,6 +1966,8 @@ export class App {
         xExtent: grid.xExtent,
         yExtent: grid.yExtent,
         wrap: grid.wrap,
+        layers: grid.lv.plan,
+        clearAir: grid.clearAir,
       },
       sounding: this.sounding,
       opts: {
@@ -2753,7 +2748,7 @@ export class App {
           out.set(frame.volume);
             } else if (this.solver) {
               const g = this.solver.grid;
-              copyFullVolumeToDisplay(frame.volume, g.nx, g.ny, g.nz, out);
+              copyFullVolumeToDisplay(frame.volume, g.nx, g.ny, g.nz, out, g.lv);
             }
           },
           1,
@@ -2937,7 +2932,7 @@ export class App {
     const world = (i: number, j: number, k: number) => ({
       x: ((i + 0.5) / g.nx - 0.5) * g.xExtent,
       z: -((j + 0.5) / g.ny - 0.5) * g.yExtent,
-      y: -g.zTop / 2 + (k + 0.5) * g.dz,
+      y: -g.zTop / 2 + g.lv.heightAt(k),
     });
     const start = world(hit.i, hit.j, hit.k);
     const end = world(hit.endI, hit.endJ, hit.endK);
@@ -2988,7 +2983,7 @@ export class App {
           xExtent: st.nest.xExtent,
           yExtent: st.nest.yExtent,
           zTop: parent.zTop,
-          dz: parent.dz,
+          lv: parent.lv,
         }
       : parent;
     if (st.nest) {
@@ -3021,6 +3016,8 @@ export class App {
           parent.zTop,
           st.nest.xExtent,
           st.nest.yExtent,
+          false,
+          parent.lv.plan,
         );
         this.renderer.setGrid(shown);
         this.renderer.resize();
@@ -3047,7 +3044,7 @@ export class App {
           if (out.length === vol.length) out.set(vol);
           else if (this.solver) {
             const g = this.solver.grid;
-            copyFullVolumeToDisplay(vol, g.nx, g.ny, g.nz, out);
+            copyFullVolumeToDisplay(vol, g.nx, g.ny, g.nz, out, g.lv);
           }
         },
         st.cloudMax,

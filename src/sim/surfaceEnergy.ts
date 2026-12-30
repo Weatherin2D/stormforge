@@ -45,8 +45,8 @@ const SOIL_BUCKET_MM = 40;
 /** Longest single energy-balance step (s). */
 const MAX_SUBSTEP = 300;
 /** Levels the boundary-layer solve can span. The GPU arrays share this. */
-export const PBL_MAX_LEVELS = 48;
-const PBL_MAX_DEPTH = 4500;
+export const PBL_MAX_LEVELS = 64;
+export const PBL_MAX_DEPTH = 4500;
 const LF = 3.34e5;
 const RHO_SNOW = 100;
 
@@ -351,7 +351,7 @@ function cloudColumn(
   k0: number,
   nz: number,
   nxny: number,
-  dz: number,
+  thick: Float64Array,
   F: SurfaceForcing,
   tGround: number,
   dt: number,
@@ -367,7 +367,7 @@ function cloudColumn(
     const ice = f.qi[id] + 0.5 * f.qs[id];
     if (liq + ice < 1e-6) continue;
     any = true;
-    const m = f.rho0[k] * dz * 1000;
+    const m = f.rho0[k] * thick[k] * 1000;
     tau += (0.15 * liq + 0.055 * ice) * m;
     const e = 1 - Math.exp(-(0.158 * liq + 0.05 * ice) * m);
     const T = f.theta[id] * exnerFromP(f.p0[k]);
@@ -395,7 +395,7 @@ function cloudColumn(
     const liq = f.qc[id];
     const ice = f.qi[id] + 0.5 * f.qs[id];
     if (liq + ice < 1e-6) continue;
-    const m = f.rho0[k] * dz * 1000;
+    const m = f.rho0[k] * thick[k] * 1000;
     const e = 1 - Math.exp(-(0.158 * liq + 0.05 * ice) * m);
     if (e < 1e-4) continue;
     const ex = exnerFromP(f.p0[k]);
@@ -403,7 +403,7 @@ function cloudColumn(
     const eps = clearEmissivity(f.qv[id], f.p0[k], T);
     const em = SIGMA * T * T * T * T;
     const net = trTop * e * ((eps - 1) * em * F.lwLand + swAbs);
-    f.theta[id] += clamp((net * dt) / (f.rho0[k] * CP * dz * ex), -1.5, 1.5);
+    f.theta[id] += clamp((net * dt) / (f.rho0[k] * CP * thick[k] * ex), -1.5, 1.5);
     trTop *= 1 - e;
   }
 }
@@ -433,14 +433,14 @@ function fillColumn(
   k0: number,
   soil: number,
 ): void {
-  const { nx, ny, dx, dy, dz } = grid;
+  const { nx, ny, dx, dy, lv } = grid;
   const c = col;
   const id = grid.idx(i, j, k0);
   const kind = ctx.kind ? ctx.kind[s] : 2;
   c.water = isWaterAt(ctx, s, F);
   c.veg = c.water ? 0 : effectiveVeg(ctx.veg ? ctx.veg[s] : 0);
   const h = ctx.height ? ctx.height[s] : 0;
-  c.z1 = Math.max(0.25 * dz, (k0 + 0.5) * dz - h);
+  c.z1 = Math.max(0.25 * lv.h[k0], lv.zc[k0] - h);
   c.ex1 = exnerFromP(f.p0[k0]);
   c.exS = c.ex1 + (G * c.z1) / (CP * f.theta[id]);
   c.ps = P0 * Math.pow(c.exS, CP / RD);
@@ -512,7 +512,7 @@ export function initSurfaceState(
   f: SimFields,
   ctx: SurfaceContext,
 ): SurfaceState {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const st = createSurfaceState(nx * ny, grid.nz);
   const F = surfaceForcing(ctx.radiation);
   st.rain.set(f.rainAccum);
@@ -522,7 +522,7 @@ export function initSurfaceState(
       const k0 = ctx.openK ? Math.min(nz - 1, ctx.openK[s]) : 0;
       st.soil[s] = effectiveSoil(ctx.soil ? ctx.soil[s] : 0);
       st.zi[s] = 500;
-      cloudColumn(f, s, k0, nz, nx * ny, dz, F, 290, 0, sky);
+      cloudColumn(f, s, k0, nz, nx * ny, lv.h, F, 290, 0, sky);
       fillColumn(grid, f, ctx, F, s, i, j, k0, st.soil[s]);
       const id = grid.idx(i, j, k0);
       const tAir = f.theta[id] * col.exS;
@@ -584,8 +584,8 @@ function mixColumn(
   mix: number,
   km: Float32Array,
 ): number {
-  const { nx, ny, nz, dz } = grid;
-  const N = Math.min(nz - k0, PBL_MAX_LEVELS, Math.ceil(PBL_MAX_DEPTH / dz) + 1);
+  const { nx, ny, nz, lv } = grid;
+  const N = Math.min(nz - k0, PBL_MAX_LEVELS, Math.ceil(lv.span(k0, PBL_MAX_DEPTH)) + 1);
   if (N < 2) return z1;
   const ij = i + j * nx;
   const nxny = nx * ny;
@@ -593,7 +593,7 @@ function mixColumn(
     const id = ij + (k0 + n) * nxny;
     return f.theta[id] * (1 + 0.608 * f.qv[id]);
   };
-  const z = (n: number) => z1 + n * dz;
+  const z = (n: number) => z1 + lv.zc[k0 + n] - lv.zc[k0];
   const th0 = f.theta[ij + k0 * nxny];
   const wth = h / (rho * CP) + (0.608 * th0 * e) / rho;
   const ust3 = Math.pow(cdU * U, 1.5);
@@ -611,7 +611,7 @@ function mixColumn(
     const cur = thv(n);
     if (cur > thvP) {
       const fr = clamp((thvP - prev) / Math.max(1e-6, cur - prev), 0, 1);
-      zi = z(n - 1) + fr * dz;
+      zi = z(n - 1) + fr * lv.hw[k0 + n];
       break;
     }
     prev = cur;
@@ -630,7 +630,8 @@ function mixColumn(
       break;
     }
     const k = k0 + n;
-    const zf = z(n) + 0.5 * dz;
+    const zf = z(n) + 0.5 * lv.h[k];
+    const gap = lv.hw[k + 1];
     let K = 0;
     if (zf < zi) {
       const ws = Math.cbrt(ust3 + 8 * KAPPA * wst3 * (zf / zi));
@@ -639,12 +640,12 @@ function mixColumn(
     }
     const du =
       0.5 * (f.u[grid.uIdx(i, j, k + 1)] + f.u[grid.uIdx(i + 1, j, k + 1)] -
-        f.u[grid.uIdx(i, j, k)] - f.u[grid.uIdx(i + 1, j, k)]) / dz;
+        f.u[grid.uIdx(i, j, k)] - f.u[grid.uIdx(i + 1, j, k)]) / gap;
     const dv =
       0.5 * (f.v[grid.vIdx(i, j, k + 1)] + f.v[grid.vIdx(i, j + 1, k + 1)] -
-        f.v[grid.vIdx(i, j, k)] - f.v[grid.vIdx(i, j + 1, k)]) / dz;
+        f.v[grid.vIdx(i, j, k)] - f.v[grid.vIdx(i, j + 1, k)]) / gap;
     const S2 = du * du + dv * dv;
-    const N2 = ((G / thv1) * (thv(n + 1) - thv(n))) / dz;
+    const N2 = ((G / thv1) * (thv(n + 1) - thv(n))) / gap;
     const l = (KAPPA * zf) / (1 + (KAPPA * zf) / 100);
     let loc = 0;
     if (N2 < 0) loc = l * l * Math.sqrt(S2 - 16 * N2) * share;
@@ -654,9 +655,9 @@ function mixColumn(
     }
     K = Math.min(1000, Math.max(K, loc) * mix) + 0.1;
     km[id] = K;
-    const m = (f.rho0w[k + 1] * K * dt) / (dz * dz);
-    pblC[n] = m / f.rho0[k];
-    pblA[n + 1] = m / f.rho0[k + 1];
+    const m = (f.rho0w[k + 1] * K * dt) / gap;
+    pblC[n] = m / (f.rho0[k] * lv.h[k]);
+    pblA[n + 1] = m / (f.rho0[k + 1] * lv.h[k + 1]);
   }
   // Thomas solve of (1 + a + c) x_n − a x_{n−1} − c x_{n+1} = x_n(old).
   for (let n = 0; n < N; n++) {
@@ -691,7 +692,7 @@ export function stepSurfaceEnergy(
   st: SurfaceState,
 ): void {
   if (dt <= 0) return;
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const F = surfaceForcing(ctx.radiation);
   const n = Math.max(1, Math.ceil(dt / MAX_SUBSTEP));
   const h = dt / n;
@@ -701,12 +702,12 @@ export function stepSurfaceEnergy(
         const s = i + j * nx;
         const k0 = ctx.openK ? Math.min(nz - 1, ctx.openK[s]) : 0;
         const id = grid.idx(i, j, k0);
-        cloudColumn(f, s, k0, nz, nx * ny, dz, F, st.ts[s], h, sky);
+        cloudColumn(f, s, k0, nz, nx * ny, lv.h, F, st.ts[s], h, sky);
         const soil = st.soil[s];
         fillColumn(grid, f, ctx, F, s, i, j, k0, soil);
         energyStep(
           col, F, st.ts[s], st.t2[s], soil,
-          f.theta[id], f.qv[id], st.sh[s], st.zi[s], h, h / dz, flux,
+          f.theta[id], f.qv[id], st.sh[s], st.zi[s], h, h / lv.h[k0], flux,
         );
         if (!col.water) {
           st.t2[s] += ((st.ts[s] - st.t2[s]) * h * F.pace) / 86400;
@@ -723,7 +724,7 @@ export function stepSurfaceEnergy(
         st.rnet[s] = flux.rnet;
         st.swDown[s] = col.sw;
         st.cdU[s] = flux.cdU * F.drag;
-        const mass = f.rho0[k0] * dz;
+        const mass = f.rho0[k0] * lv.h[k0];
         f.theta[id] += (flux.h * h) / (CP * mass * col.ex1);
         f.qv[id] = Math.max(0, f.qv[id] + (flux.e * h) / mass);
         st.zi[s] = mixColumn(
@@ -787,12 +788,12 @@ function mixWindColumn(
   st: SurfaceState,
   frame: number,
 ): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
   const open = (s: number) => (ctx.openK ? Math.min(nz - 1, ctx.openK[s]) : 0);
   const k0 = Math.max(open(a), open(b));
-  const N = Math.min(nz - k0, PBL_MAX_LEVELS, Math.ceil(PBL_MAX_DEPTH / dz) + 1);
-  const drag = (0.5 * (st.cdU[a] + st.cdU[b]) * dt) / dz;
+  const N = Math.min(nz - k0, PBL_MAX_LEVELS, Math.ceil(lv.span(k0, PBL_MAX_DEPTH)) + 1);
+  const drag = (0.5 * (st.cdU[a] + st.cdU[b]) * dt) / lv.h[k0];
   pblA[0] = 0;
   for (let n = 0; n < N; n++) {
     const k = k0 + n;
@@ -800,9 +801,9 @@ function mixWindColumn(
     pblC[n] = 0;
     if (n === N - 1) break;
     const K = 0.5 * (st.km[a + k * nxny] + st.km[b + k * nxny]);
-    const m = (f.rho0w[k + 1] * K * dt) / (dz * dz);
-    pblC[n] = m / f.rho0[k];
-    pblA[n + 1] = m / f.rho0[k + 1];
+    const m = (f.rho0w[k + 1] * K * dt) / lv.hw[k + 1];
+    pblC[n] = m / (f.rho0[k] * lv.h[k]);
+    pblA[n + 1] = m / (f.rho0[k + 1] * lv.h[k + 1]);
   }
   // Still ground moves at −frame when the grid follows a storm.
   pblTh[0] -= drag * frame;

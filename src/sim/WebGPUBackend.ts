@@ -44,6 +44,7 @@ import { TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { advectColdWgsl, advectWarmWgsl } from "./scalarAdvectionWgsl";
 import { coldMicroWgsl } from "./coldMicroWgsl";
 import { calmCells } from "./edgeCalm";
+import { anchorWgsl, anchorsAlong, betweenAnchorsWgsl, blocksAlong, clearAirParams, seekDetailWgsl, spreadDetailWgsl } from "./clearAir";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
 import { UpstreamAir } from "./upstreamAir";
 import { clearLargeScale, LATTICE, LargeScaleFollower, startLargeScale, updateLargeScale, warmInsideWgsl } from "./largeScale";
@@ -76,7 +77,9 @@ import { getAdvanced, getToggles } from "./AdvancedSettings";
 import { coriolisF } from "./turbulence";
 import { rollProxyLightning, sampleProxyLightning } from "./proxyLightning";
 import type { StormLightningMemory } from "./lightningStorms";
-import { volumeDisplaySize } from "./Grid3D";
+import { sliceSource, volumeDisplaySize } from "./Grid3D";
+import { pressureRounds } from "./levels";
+import { LEVEL_ROWS, levelTable, pressureTable, sliceTable } from "./levelsWgsl";
 import { bindColumnFloor, bindSurfaceDraw } from "./surface";
 import {
   MapProductId,
@@ -89,6 +92,8 @@ import {
   warmSatWgsl,
   warmKesslerWgsl,
   packVolumeWgsl,
+  coarseColumnPressureWgsl,
+  columnPressureWgsl,
   columnStatsWgsl,
   packWarmWgsl,
   unpackWarmWgsl,
@@ -137,8 +142,10 @@ const TILE_X = 16;
 const TILE_Y = 16;
 const G = 9.81;
 
-/** Uniform block: 32 f32s = 128 bytes (16-aligned). */
-const UNIFORM_COUNT = 48;
+/** Numbers of the main uniform block that change from step to step. The tables of the layers follow them. */
+const PARAM_COUNT = 64;
+/** Longest uniform block: the numbers and two tables. */
+const UNIFORM_COUNT = PARAM_COUNT + 8 * LEVEL_ROWS;
 /** Cells per group in the one-dimensional kernels: a card runs at most 65535 groups. */
 const COPY_TILE = 256;
 
@@ -187,99 +194,135 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
-const advectUWgsl = /* wgsl */ `
+const advectUWgsl = (anchors: boolean) => /* wgsl */ `
 ${paramsDecl}
 @group(1) @binding(0) var<storage, read> u: array<f32>;
 @group(1) @binding(1) var<storage, read> v: array<f32>;
 @group(1) @binding(2) var<storage, read> w: array<f32>;
 @group(1) @binding(3) var<storage, read_write> uOut: array<f32>;
-
+@group(1) @binding(4) var<storage, read> mask: array<f32>;
+${anchors ? anchorWgsl : `@group(1) @binding(5) var<storage, read> coarse: array<f32>;
+${betweenAnchorsWgsl("u")}`}
 ${sampleWindWgsl("u")}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
+  var i = i32(id.x);
+  var j = i32(id.y);
   let k = i32(id.z);
   let nx = i32(par.nx);
   let ny = i32(par.ny);
   let nz = i32(par.nz);
   let nxu = i32(par.nxPlus1);
   let nyv = i32(par.nyPlus1);
-  if (i >= nxu || j >= ny || k >= nz) { return; }
+${anchors ? `  let across = anchors(nxu);
+  let deep = anchors(ny);
+  if (i >= across || j >= deep || k >= nz) { return; }
+  if (!anchorUsed(i, j, k)) { return; }
+  let at = i + across * (j + deep * k);
+  i = min(i * i32(par.block), nxu - 1);
+  j = min(j * i32(par.block), ny - 1);` : `  if (i >= nxu || j >= ny || k >= nz) { return; }`}
   let fid = i + nxu * (j + ny * k);
   let uc = u[fid];
   let iL = nearCell(i - 1, nx);
   let iR = nearCell(i, nx);
+${anchors ? "" : `  if (par.block > 1.5 && max(detailAt(iL, j, k), detailAt(iR, j, k)) < 0.5) {
+    uOut[fid] = betweenAnchors(vec3<i32>(nxu, ny, nz), i, j, k);
+    return;
+  }`}
   let vc = 0.25 * (v[iL + nx * (j + nyv * k)] + v[iR + nx * (j + nyv * k)] +
                    v[iL + nx * (j + 1 + nyv * k)] + v[iR + nx * (j + 1 + nyv * k)]);
   let wc = 0.25 * (w[iL + nx * (j + ny * k)] + w[iR + nx * (j + ny * k)] +
                    w[iL + nx * (j + ny * (k + 1))] + w[iR + nx * (j + ny * (k + 1))]);
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
-  let z = f32(k) - (wc * par.dt) / par.dz;
+  let z = f32(k) - (wc * par.dt) * par.lev[k].y;
   // Outflow leaves the domain. Keep the face wind, matching the CPU clamp,
   // instead of writing a zero wall that the corner then turns into lift.
-  uOut[fid] = sampleWind(vec3<i32>(nxu, ny, nz), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
+  uOut[${anchors ? "at" : "fid"}] = sampleWind(vec3<i32>(nxu, ny, nz), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
 }
 `;
 
-const advectVWgsl = /* wgsl */ `
+const advectVWgsl = (anchors: boolean) => /* wgsl */ `
 ${paramsDecl}
 @group(1) @binding(0) var<storage, read> u: array<f32>;
 @group(1) @binding(1) var<storage, read> v: array<f32>;
 @group(1) @binding(2) var<storage, read> w: array<f32>;
 @group(1) @binding(3) var<storage, read_write> vOut: array<f32>;
-
+@group(1) @binding(4) var<storage, read> mask: array<f32>;
+${anchors ? anchorWgsl : `@group(1) @binding(5) var<storage, read> coarse: array<f32>;
+${betweenAnchorsWgsl("v")}`}
 ${sampleWindWgsl("v")}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
+  var i = i32(id.x);
+  var j = i32(id.y);
   let k = i32(id.z);
   let nx = i32(par.nx);
   let ny = i32(par.ny);
   let nz = i32(par.nz);
   let nyv = i32(par.nyPlus1);
-  if (i >= nx || j >= nyv || k >= nz) { return; }
+${anchors ? `  let across = anchors(nx);
+  let deep = anchors(nyv);
+  if (i >= across || j >= deep || k >= nz) { return; }
+  if (!anchorUsed(i, j, k)) { return; }
+  let at = i + across * (j + deep * k);
+  i = min(i * i32(par.block), nx - 1);
+  j = min(j * i32(par.block), nyv - 1);` : `  if (i >= nx || j >= nyv || k >= nz) { return; }`}
   let fid = i + nx * (j + nyv * k);
   let vc = v[fid];
   let nu = i32(par.nxPlus1);
   let jB = nearCell(j - 1, ny);
   let jT = nearCell(j, ny);
+${anchors ? "" : `  if (par.block > 1.5 && max(detailAt(i, jB, k), detailAt(i, jT, k)) < 0.5) {
+    vOut[fid] = betweenAnchors(vec3<i32>(nx, nyv, nz), i, j, k);
+    return;
+  }`}
   let uc = 0.25 * (u[i + nu * (jB + ny * k)] + u[(i + 1) + nu * (jB + ny * k)] +
                    u[i + nu * (jT + ny * k)] + u[(i + 1) + nu * (jT + ny * k)]);
   let wc = 0.25 * (w[i + nx * (jB + ny * k)] + w[i + nx * (jT + ny * k)] +
                    w[i + nx * (jB + ny * (k + 1))] + w[i + nx * (jT + ny * (k + 1))]);
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
-  let z = f32(k) - (wc * par.dt) / par.dz;
-  vOut[fid] = sampleWind(vec3<i32>(nx, nyv, nz), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
+  let z = f32(k) - (wc * par.dt) * par.lev[k].y;
+  vOut[${anchors ? "at" : "fid"}] = sampleWind(vec3<i32>(nx, nyv, nz), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
 }
 `;
 
-const advectWWgsl = /* wgsl */ `
+const advectWWgsl = (anchors: boolean) => /* wgsl */ `
 ${paramsDecl}
 @group(1) @binding(0) var<storage, read> u: array<f32>;
 @group(1) @binding(1) var<storage, read> v: array<f32>;
 @group(1) @binding(2) var<storage, read> w: array<f32>;
 @group(1) @binding(3) var<storage, read_write> wOut: array<f32>;
-
+@group(1) @binding(4) var<storage, read> mask: array<f32>;
+${anchors ? anchorWgsl : `@group(1) @binding(5) var<storage, read> coarse: array<f32>;
+${betweenAnchorsWgsl("w")}`}
 ${sampleWindWgsl("w")}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
-  let j = i32(id.y);
+  var i = i32(id.x);
+  var j = i32(id.y);
   let k = i32(id.z);
   let nx = i32(par.nx);
   let ny = i32(par.ny);
   let nz = i32(par.nz);
   let nzw = i32(par.nzPlus1);
-  if (i >= nx || j >= ny || k >= nzw) { return; }
+${anchors ? `  let across = anchors(nx);
+  let deep = anchors(ny);
+  if (i >= across || j >= deep || k >= nz) { return; }
+  if (!anchorUsed(i, j, k)) { return; }
+  let at = i + across * (j + deep * k);
+  i = min(i * i32(par.block), nx - 1);
+  j = min(j * i32(par.block), ny - 1);` : `  if (i >= nx || j >= ny || k >= nzw) { return; }`}
   let fid = i + nx * (j + ny * k);
   if (k == 0 || k == nz) {
-    wOut[fid] = 0.0;
+    wOut[${anchors ? "at" : "fid"}] = 0.0;
     return;
   }
+${anchors ? "" : `  if (par.block > 1.5 && max(detailAt(i, j, k - 1), detailAt(i, j, k)) < 0.5) {
+    wOut[fid] = betweenAnchors(vec3<i32>(nx, ny, nzw), i, j, k);
+    return;
+  }`}
   let wc = w[fid];
   let uc = 0.25 * (u[i + i32(par.nxPlus1) * (j + ny * (k - 1))] +
                    u[(i + 1) + i32(par.nxPlus1) * (j + ny * (k - 1))] +
@@ -291,8 +334,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                    v[i + nx * (j + 1 + i32(par.nyPlus1) * k)]);
   let x = f32(i) - (uc * par.dt) / par.dx;
   let y = f32(j) - (vc * par.dt) / par.dy;
-  let z = f32(k) - (wc * par.dt) / par.dz;
-  wOut[fid] = sampleWind(vec3<i32>(nx, ny, nzw), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
+  let z = f32(k) - (wc * par.dt) * par.lev[k].z;
+  wOut[${anchors ? "at" : "fid"}] = sampleWind(vec3<i32>(nx, ny, nzw), vec2<i32>(nx, ny), vec3<f32>(x, y, z));
 }
 `;
 
@@ -320,7 +363,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let rhowT = rho0w[k + 1];
   let invDx = par.invDx;
   let invDy = par.invDy;
-  let invDz = par.invDz;
+  let invDz = par.lev[k].y;
   let nu = i32(par.nxPlus1);
   let nv = i32(par.nyPlus1);
   let du = rho * (u[(i + 1) + nu * (j + ny * k)] - u[i + nu * (j + ny * k)]) * invDx;
@@ -397,7 +440,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let rho = rho0[k];
   let invDx = par.invDx;
   let invDy = par.invDy;
-  let invDz = par.invDz;
+  let invDz = par.lev[k].z;
   let dt = par.dt;
   let nu = i32(par.nxPlus1);
   let nv = i32(par.nyPlus1);
@@ -511,25 +554,48 @@ interface KernelSpec {
 }
 
 const KERNELS: Record<string, KernelSpec> = {
+  seekDetail: { wgsl: seekDetailWgsl(packedParams), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false },
+  ]},
+  spreadDetail: { wgsl: spreadDetailWgsl(packedParams), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: false },
+  ]},
   buoyancy: { wgsl: buoyancyWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
     { binding: 6, readonly: false }, { binding: 7, readonly: true },
   ]},
-  advectU: { wgsl: advectUWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false },
+  advectU: { wgsl: advectUWgsl(false), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
   ]},
-  advectV: { wgsl: advectVWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false },
+  anchorU: { wgsl: advectUWgsl(true), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false }, { binding: 4, readonly: true },
   ]},
-  advectW: { wgsl: advectWWgsl, entry: "main", storage: [
-    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false },
+  advectV: { wgsl: advectVWgsl(false), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
+  ]},
+  anchorV: { wgsl: advectVWgsl(true), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false }, { binding: 4, readonly: true },
+  ]},
+  advectW: { wgsl: advectWWgsl(false), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false }, { binding: 4, readonly: true }, { binding: 5, readonly: true },
+  ]},
+  anchorW: { wgsl: advectWWgsl(true), entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true }, { binding: 3, readonly: false }, { binding: 4, readonly: true },
   ]},
   fillDiv: { wgsl: fillDivWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: true }, { binding: 5, readonly: false },
   ]},
   jacobi: { wgsl: pressureJacobiWgsl, entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: false },
+  ]},
+  columnPressure: { wgsl: columnPressureWgsl, entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: false },
+  ]},
+  coarseColumnPressure: { wgsl: coarseColumnPressureWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: false },
   ]},
@@ -685,6 +751,7 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: true },
     { binding: 5, readonly: false }, { binding: 6, readonly: false },
+    { binding: 7, readonly: true },
   ]},
   packTrace: { wgsl: packTraceWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: false },
@@ -774,6 +841,8 @@ export class WebGPUBackend implements SimBackend {
     uBal: GPUBuffer; vBal: GPUBuffer;
     uNext: GPUBuffer; vNext: GPUBuffer; wNext: GPUBuffer;
     div: GPUBuffer; pNext: GPUBuffer;
+    /** Which blocks of air need full detail, and the wind worked out for the others (clearAir.ts). */
+    seen: GPUBuffer; mask: GPUBuffer; coarseWind: GPUBuffer;
     theta0: GPUBuffer; qv0: GPUBuffer; thetaEnv: GPUBuffer; qvEnv: GPUBuffer;
     p0: GPUBuffer; rho0: GPUBuffer; rho0w: GPUBuffer;
     u0: GPUBuffer; v0: GPUBuffer; exner: GPUBuffer;
@@ -807,12 +876,16 @@ export class WebGPUBackend implements SimBackend {
   } | null = null;
   private bgCache = new Map<string, GPUBindGroup>();
   private peakWind = 25;
+  /** On unequal layers: most layers the air rises or sinks through in a second. */
+  private peakClimb = 0;
   /** peakWind was measured on the winds the graphics card holds now. */
   private peakWindFresh = false;
   private balanced = new BalancedEnvironment();
   /** Version of the balanced air the buffers hold. */
   private balancedOnGpu = -1;
   private slowClock = 0;
+  /** Steps since the start, for how often to look where the clouds are. */
+  private maskAge = 0;
   /** The largest kernels have been seen to work, see settleKernels(). */
   private kernelsSettled = false;
   private gpuStepped = false;
@@ -934,6 +1007,11 @@ export class WebGPUBackend implements SimBackend {
   private n(): number { return this.grid.n; }
   private byteLen(count: number): number { return count * 4; }
 
+  /** Slices of the packed air history: the layers of the grid, or the evenly spaced slices of the picture. */
+  private airRows(g: Grid3D): number {
+    return g.lv.even ? g.nz : volumeDisplaySize(g.nx, g.ny, g.nz, g.lv).nz;
+  }
+
   private allocBuffers(g: Grid3D) {
     const d = this.dev();
     const maxBuf = Math.min(d.limits.maxBufferSize, d.limits.maxStorageBufferBindingSize);
@@ -945,7 +1023,7 @@ export class WebGPUBackend implements SimBackend {
       }
       return d.createBuffer(bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     };
-    const disp = volumeDisplaySize(g.nx, g.ny, g.nz);
+    const disp = volumeDisplaySize(g.nx, g.ny, g.nz, g.lv);
     const packCount = disp.nx * disp.ny * disp.nz; // u32 RGBA
     const colCount = g.nx * g.ny; // vec4 per column → 4 f32
     const packReadback = d.createReadbackBuffer(packCount * 4);
@@ -955,9 +1033,12 @@ export class WebGPUBackend implements SimBackend {
     const windReadback = d.createReadbackBuffer(this.byteLen(colCount * 4));
     const theta = mk(g.n, "theta");
     if (!theta) return null;
+    const block = g.clearAir?.block ?? 0;
+    const blocks = block ? blocksAlong(g.nx, block) * blocksAlong(g.ny, block) * g.nz : 4;
+    const points = block ? anchorsAlong(g.nx + 1, block) * anchorsAlong(g.ny + 1, block) * g.nz : 4;
     const edgeCount = 2 * g.ny * g.nz + 2 * g.nx * g.nz;
     const stride = traceStride(g.nx, g.ny);
-    const airCells = Math.floor(g.nx / stride) * Math.floor(g.ny / stride) * g.nz;
+    const airCells = Math.floor(g.nx / stride) * Math.floor(g.ny / stride) * this.airRows(g);
     return {
       theta, qv: mk(g.n, "qv")!, qc: mk(g.n, "qc")!, qr: mk(g.n, "qr")!, p: mk(g.n, "p")!,
       qi: mk(g.n, "qi")!, qs: mk(g.n, "qs")!, qg: mk(g.n, "qg")!, qh: mk(g.n, "qh")!, ni: mk(g.n, "ni")!,
@@ -965,6 +1046,7 @@ export class WebGPUBackend implements SimBackend {
       uBal: mk(g.nu, "uBal")!, vBal: mk(g.nv, "vBal")!,
       uNext: mk(g.nu, "uNext")!, vNext: mk(g.nv, "vNext")!, wNext: mk(g.nw, "wNext")!,
       div: mk(g.n, "div")!, pNext: mk(g.n, "pNext")!,
+      seen: mk(blocks, "seen")!, mask: mk(blocks, "mask")!, coarseWind: mk(points, "coarseWind")!,
       theta0: mk(g.nz, "theta0")!, qv0: mk(g.nz, "qv0")!, thetaEnv: mk(g.n, "thetaEnv")!, qvEnv: mk(g.n, "qvEnv")!,
       p0: mk(g.nz, "p0")!, rho0: mk(g.nz, "rho0")!, rho0w: mk(g.nz + 1, "rho0w")!,
       u0: mk(g.nz, "u0")!, v0: mk(g.nz, "v0")!, exner: mk(g.nz, "exner")!,
@@ -1164,6 +1246,8 @@ export class WebGPUBackend implements SimBackend {
     const exner = new Float32Array(g.nz);
     for (let k = 0; k < g.nz; k++) exner[k] = exnerFromP(fields.p0[k]);
     this.writeBuffer(b.exner, exner);
+    this.uploadTables(g, fields, b);
+    this.maskAge = 0;
     this.uploadColThermo(fields, g, b);
     this.uploadEdgeWinds(b);
     const land = buildLandMask(g.nx, g.ny, getActiveSynoptic().marine);
@@ -1174,11 +1258,12 @@ export class WebGPUBackend implements SimBackend {
   }
 
   private setPackUniforms(g: Grid3D): void {
-    const d = volumeDisplaySize(g.nx, g.ny, g.nz);
+    const d = volumeDisplaySize(g.nx, g.ny, g.nz, g.lv);
     const u = new Float32Array(UNIFORM_COUNT);
     u[0] = g.nx; u[1] = g.ny; u[2] = g.nz;
     u[3] = d.nx; u[4] = d.ny; u[5] = d.nz;
     u[6] = d.sx; u[7] = d.sy; u[8] = d.sz;
+    u.set(this.tables.rows, 16);
     this.dev().queue.writeBuffer(this.b!.packUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
 
@@ -1190,7 +1275,7 @@ export class WebGPUBackend implements SimBackend {
         ? syn.latitudeDeg
         : this.radiation.latitudeDeg;
     const ff = coriolisF(lat, adv.coriolisScale);
-    const u = new Float32Array(UNIFORM_COUNT);
+    const u = new Float32Array(PARAM_COUNT);
     u[0] = g.nx; u[1] = g.ny; u[2] = g.nz;
     u[3] = g.dx; u[4] = g.dy; u[5] = g.dz;
     u[6] = 1 / g.dx; u[7] = 1 / g.dy; u[8] = 1 / g.dz;
@@ -1211,7 +1296,7 @@ export class WebGPUBackend implements SimBackend {
     const nuCap = (NU_CAP_FRAC * Math.min(g.dx, g.dy) ** 2) / Math.max(dt, 1e-3);
     u[22] = Math.min(nuCap, nuH * 0.02);
     u[23] = Math.min(2, Math.max(1, Math.floor(Math.min(g.nx, g.ny) / 32)));
-    u[24] = Math.min(g.nz - 1, Math.ceil(3500 / Math.max(g.dz, 1)));
+    u[24] = Math.min(g.nz - 1, Math.ceil(g.lv.faceOf(3500)));
     u[25] = getToggles().enableColdPool ? adv.coldPoolStrength : 0;
     u[26] = nuH;
     u[27] = cs2 * Math.max(0.05, adv.vertMixing) * visc;
@@ -1239,11 +1324,31 @@ export class WebGPUBackend implements SimBackend {
     u[45] = tog.enableMelting ? adv.meltingRate : 0;
     u[46] = g.wrap ? 1 : 0;
     u[47] = calmCells(g, this.hydrostatic === "on");
+    u[48] = g.lv.even ? 1 : 0;
+    u[49] = this.tables.sponge0;
+    u[50] = g.zTop;
+    u.set(clearAirParams(g, dt), 51);
     this.dev().queue.writeBuffer(this.b!.uniforms, 0, u.buffer, u.byteOffset, u.byteLength);
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
 
   private vortices: TornadoState[] = [];
+
+  /** Heights of the layers for the kernels (levelsWgsl.ts). */
+  private tables: { lev: Float32Array; rows: Float32Array; sponge0: number } = { lev: new Float32Array(0), rows: new Float32Array(0), sponge0: 0 };
+
+  private uploadTables(g: Grid3D, fields: SimFields, b: NonNullable<typeof this.b>): void {
+    let sponge0 = 0;
+    while (sponge0 < g.nz - 1 && g.lv.underLid(sponge0) < 0) sponge0++;
+    this.tables = { lev: levelTable(g), rows: sliceTable(g), sponge0 };
+    const line = pressureTable(g, fields.rho0, fields.rho0w);
+    const both = new Float32Array(2 * line.length);
+    both.set(this.tables.lev);
+    both.set(line, line.length);
+    for (const buf of [b.uniforms, b.microUniforms]) {
+      this.dev().queue.writeBuffer(buf, 4 * PARAM_COUNT, both.buffer, both.byteOffset, both.byteLength);
+    }
+  }
 
   private setMicroDt(dt: number): void {
     const u = new Float32Array(2);
@@ -1324,8 +1429,7 @@ export class WebGPUBackend implements SimBackend {
     this.meetLargeScale(opts);
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
-      grid.nz,
-      grid.dz,
+      grid.lv,
       sounding,
     );
     this.startUpstream();
@@ -1392,8 +1496,7 @@ export class WebGPUBackend implements SimBackend {
     this.meetLargeScale(opts);
     setActiveBoundarySoundings(
       opts.boundaries ?? defaultBoundarySoundings(sounding),
-      this.grid.nz,
-      this.grid.dz,
+      this.grid.lv,
       sounding,
     );
     this.startUpstream();
@@ -1416,14 +1519,18 @@ export class WebGPUBackend implements SimBackend {
   }
 
   private setTraceUniforms(g: Grid3D, dt: number, resetA = false, resetB = false): void {
-    const disp = volumeDisplaySize(g.nx, g.ny, g.nz);
-    this.writeBuffer(this.b!.traceUniforms, new Float32Array([
+    const disp = volumeDisplaySize(g.nx, g.ny, g.nz, g.lv);
+    const u = new Float32Array(20 + 8 * LEVEL_ROWS);
+    u.set([
       g.nx, g.ny, g.nz, dt,
       g.dx, g.dy, g.dz, traceStride(g.nx, g.ny),
       resetA ? 1 : 0, resetB ? 1 : 0, EDGE_DRY, EDGE_WET,
       disp.nx, disp.ny, disp.nz, traceShare(this.time),
-      g.wrap ? 1 : 0, 0, 0, 0,
-    ]));
+      g.wrap ? 1 : 0, this.airRows(g), g.lv.even ? 1 : 0, g.clearAir?.block ?? 0,
+    ]);
+    u.set(this.tables.lev, 20);
+    u.set(this.tables.rows, 20 + 4 * LEVEL_ROWS);
+    this.writeBuffer(this.b!.traceUniforms, u);
   }
 
   /** Carry the distances the air has travelled over the stretch just simulated. */
@@ -1438,8 +1545,8 @@ export class WebGPUBackend implements SimBackend {
       pass.setPipeline(this.pipe.get("airTrace")!);
       pass.setBindGroup(0, this.traceUnifBG!);
       pass.setBindGroup(1, this.traceFlip
-        ? this.cachedBG("airTrace:1", "airTrace", [b.u, b.v, b.w, b.traceANext, b.traceBNext, b.traceA, b.traceB])
-        : this.cachedBG("airTrace:0", "airTrace", [b.u, b.v, b.w, b.traceA, b.traceB, b.traceANext, b.traceBNext]));
+        ? this.cachedBG("airTrace:1", "airTrace", [b.u, b.v, b.w, b.traceANext, b.traceBNext, b.traceA, b.traceB, b.mask])
+        : this.cachedBG("airTrace:0", "airTrace", [b.u, b.v, b.w, b.traceA, b.traceB, b.traceANext, b.traceBNext, b.mask]));
       pass.dispatchWorkgroups(Math.ceil(g.nx / 8), Math.ceil(g.ny / 8), Math.ceil(g.nz / 4));
       pass.end();
       d.queue.submit([enc.finish()]);
@@ -1463,8 +1570,7 @@ export class WebGPUBackend implements SimBackend {
   setBoundarySoundings(setup: BoundarySoundingSetup): void {
     setActiveBoundarySoundings(
       setup,
-      this.grid.nz,
-      this.grid.dz,
+      this.grid.lv,
       setup.west,
       this.upstream,
     );
@@ -1511,7 +1617,7 @@ export class WebGPUBackend implements SimBackend {
 
   /** Set the map moving at the speed the wind profile suggests. */
   private enterFrame(): void {
-    const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.dz);
+    const m = startingFrame(this.fields.u0, this.fields.v0, this.grid.lv);
     this.frameU = m.u;
     this.frameV = m.v;
     this.follower.reset(m);
@@ -1714,15 +1820,16 @@ export class WebGPUBackend implements SimBackend {
       ? Math.min(g.dx, g.dy)
       : Math.min(g.dx, g.dy, g.dz);
     const wind = Math.min(120, Math.max(this.peakWind, 1));
-    const hMax = Math.max(1e-3, (cflSafe * cflLen) / wind);
+    const hMax = Math.max(1e-3, Math.min((cflSafe * cflLen) / wind, g.lv.even ? Infinity : cflSafe / Math.max(1e-6, this.peakClimb)));
     let sub = Math.max(1, Math.ceil(dt / hMax));
     if (sub > 400) sub = 400;
     const h = Math.min(hMax, dt / sub);
 
     const MICRO_MAX = 8;
     const useMg = g.nx >= 8 && g.ny >= 8;
-    const preIters = useMg ? 8 : 24;
-    const postIters = useMg ? 8 : 24;
+    const rounds = pressureRounds(g.lv.plan);
+    const preIters = useMg ? rounds : 3 * rounds;
+    const postIters = preIters;
     const coarseIters = 12;
 
     const vortices = isHydrostatic ? null : prepareVortices(g, this.fields, this.vortices);
@@ -1783,13 +1890,17 @@ export class WebGPUBackend implements SimBackend {
       dispatch("copy", count, 1, 1, `copy:${tag}`, [src, dst]);
     };
 
+    // Unequal layers: whole columns at once, one group for each patch of columns.
+    const columns = !g.lv.even;
+    const levels = columns ? 1 : g.nz;
     const jacobiFine = (iters: number) => {
       let srcIsP = true;
+      const key = columns ? "columnPressure" : "jacobi";
       for (let it = 0; it < iters; it++) {
         if (srcIsP) {
-          dispatch("jacobi", g.nx, g.ny, g.nz, "jacobi:p", [b.p, b.div, b.rho0, b.rho0w, b.pNext]);
+          dispatch(key, g.nx, g.ny, levels, "jacobi:p", [b.p, b.div, b.rho0, b.rho0w, b.pNext]);
         } else {
-          dispatch("jacobi", g.nx, g.ny, g.nz, "jacobi:pn", [b.pNext, b.div, b.rho0, b.rho0w, b.p]);
+          dispatch(key, g.nx, g.ny, levels, "jacobi:pn", [b.pNext, b.div, b.rho0, b.rho0w, b.p]);
         }
         srcIsP = !srcIsP;
       }
@@ -1798,13 +1909,14 @@ export class WebGPUBackend implements SimBackend {
 
     const jacobiCoarse = (iters: number) => {
       let srcIsP = true;
+      const key = columns ? "coarseColumnPressure" : "coarseJacobi";
       for (let it = 0; it < iters; it++) {
         if (srcIsP) {
-          dispatch("coarseJacobi", this.coarseNx, this.coarseNy, g.nz, "cjacobi:p", [
+          dispatch(key, this.coarseNx, this.coarseNy, levels, "cjacobi:p", [
             b.coarseP, b.coarseRhs, b.rho0, b.rho0w, b.coarsePNext,
           ]);
         } else {
-          dispatch("coarseJacobi", this.coarseNx, this.coarseNy, g.nz, "cjacobi:pn", [
+          dispatch(key, this.coarseNx, this.coarseNy, levels, "cjacobi:pn", [
             b.coarsePNext, b.coarseRhs, b.rho0, b.rho0w, b.coarseP,
           ]);
         }
@@ -1813,9 +1925,18 @@ export class WebGPUBackend implements SimBackend {
       if (!srcIsP) copy1d(b.coarsePNext, b.coarseP, this.coarseNx * this.coarseNy * g.nz, "cPNext-cP");
     };
 
+    const clear = g.clearAir;
     for (let s = 0; s < sub; s++) {
       dispatch("packWarm", g.n, 1, 1, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack]);
       dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
+
+      if (clear && this.maskAge++ % clear.every === 0) {
+        const bx = blocksAlong(g.nx, clear.block);
+        const by = blocksAlong(g.ny, clear.block);
+        // Twice the count: these groups are half as wide as the others.
+        dispatch("seekDetail", 2 * bx, 2 * by, 1, "seekDetail", [b.warmPack, b.coldPack, b.w, b.seen]);
+        dispatch("spreadDetail", bx, by, g.nz, "spreadDetail", [b.seen, b.mask]);
+      }
 
       if (!isHydrostatic && tog.enableBuoyancy) {
         dispatch("buoyancy", g.nx, g.ny, 1, "buoyancy", [
@@ -1833,9 +1954,16 @@ export class WebGPUBackend implements SimBackend {
         dispatch("vortexForce", g.nx + 1, g.ny + 1, g.nz, "vortexForce", [b.uNext, b.vNext, b.vortices, b.u, b.v]);
       }
 
-      dispatch("advectU", g.nx + 1, g.ny, g.nz, "advectU", [b.u, b.v, b.w, b.uNext]);
-      dispatch("advectV", g.nx, g.ny + 1, g.nz, "advectV", [b.u, b.v, b.w, b.vNext]);
-      dispatch("advectW", g.nx, g.ny, g.nz + 1, "advectW", [b.u, b.v, b.w, b.wNext]);
+      for (const [part, nx, ny, nz, out] of [
+        ["U", g.nx + 1, g.ny, g.nz, b.uNext], ["V", g.nx, g.ny + 1, g.nz, b.vNext], ["W", g.nx, g.ny, g.nz + 1, b.wNext],
+      ] as const) {
+        if (clear) {
+          const key = `anchor${part}`;
+          dispatch(key, anchorsAlong(nx, clear.block), anchorsAlong(ny, clear.block), g.nz, key, [b.u, b.v, b.w, b.coarseWind, b.mask]);
+        }
+        const key = `advect${part}`;
+        dispatch(key, nx, ny, nz, key, [b.u, b.v, b.w, out, b.mask, b.coarseWind]);
+      }
       copy1d(b.uNext, b.u, g.nu, "u");
       copy1d(b.vNext, b.v, g.nv, "v");
       copy1d(b.wNext, b.w, g.nw, "w");
@@ -1968,7 +2096,7 @@ export class WebGPUBackend implements SimBackend {
         packSurfaceUniforms(
           g, surfaceForcing(this.radiation), slowDt,
           Math.max(0, adv.clearSkyCooling), this.frameU, this.frameV,
-          this.thermalTick++,
+          this.thermalTick++, this.tables.lev,
         ),
       );
       reopenPass();
@@ -2090,15 +2218,19 @@ export class WebGPUBackend implements SimBackend {
     await b.windReadback.mapAsync(GPUMapMode.READ);
     const cols = new Float32Array(b.windReadback.getMappedRange());
     let peak = 1;
+    let climb = 0;
+    const even = g.lv.even;
     const nCol = g.nx * g.ny;
     if (this.colLift.length !== nCol) this.colLift = new Float32Array(nCol);
     for (let i = 0; i < nCol; i++) {
       const o = i * 4;
       this.colLift[i] = cols[o + 3];
-      peak = Math.max(peak, cols[o], cols[o + 1], cols[o + 2]);
+      peak = Math.max(peak, cols[o], cols[o + 1], even ? cols[o + 2] : 0);
+      if (!even) climb = Math.max(climb, cols[o + 2]);
     }
     b.windReadback.unmap();
     this.peakWind = peak;
+    this.peakClimb = climb;
     this.peakWindFresh = true;
   }
 
@@ -2112,7 +2244,7 @@ export class WebGPUBackend implements SimBackend {
     const g = this.grid;
     const b = this.b;
     const d = this.dev();
-    const disp = volumeDisplaySize(g.nx, g.ny, g.nz);
+    const disp = volumeDisplaySize(g.nx, g.ny, g.nz, g.lv);
     this.setPackUniforms(g);
     this.setUniforms(g, 1);
 
@@ -2141,7 +2273,8 @@ export class WebGPUBackend implements SimBackend {
     const stride = traceStride(g.nx, g.ny);
     const airNx = Math.floor(g.nx / stride);
     const airNy = Math.floor(g.ny / stride);
-    const airCells = airNx * airNy * g.nz;
+    const airNz = this.airRows(g);
+    const airCells = airNx * airNy * airNz;
     line("packTrace", this.traceUnifBG!, `packTrace:${this.traceFlip}`,
       this.traceFlip ? [b.traceANext, b.traceBNext, b.airBuf] : [b.traceA, b.traceB, b.airBuf], airCells);
     line("packEdge", this.traceUnifBG!, "packEdge",
@@ -2191,7 +2324,7 @@ export class WebGPUBackend implements SimBackend {
     b.packReadback.unmap();
     const air = new Uint16Array(b.airReadback.getMappedRange());
     this.airCache = {
-      nx: airNx, ny: airNy, nz: g.nz, time: packedAt,
+      nx: airNx, ny: airNy, nz: airNz, time: packedAt,
       air: air.slice(0, airCells * 8),
       edge: new Uint8Array(b.edgeReadback.getMappedRange()).slice(0, packBytes),
     };
@@ -2419,7 +2552,7 @@ export class WebGPUBackend implements SimBackend {
     // Fallback: CPU pack from last mirrored fields (may be stale without sync).
     const f = this.fields;
     const { nx, ny, nz } = this.grid;
-    const d = volumeDisplaySize(nx, ny, nz);
+    const d = volumeDisplaySize(nx, ny, nz, this.grid.lv);
     const cloudOpacity = (c: number): number =>
       c > 2.5e-5 ? 1 - Math.exp(-(c - 2.5e-5) / 6e-4) : 0;
     const coldOpacity = (id: number): number => {
@@ -2445,7 +2578,7 @@ export class WebGPUBackend implements SimBackend {
       return x >= 255 ? 255 : x | 0;
     };
     for (let k = 0; k < d.nz; k++) {
-      const ks = Math.min(nz - 1, k * d.sz);
+      const ks = this.grid.lv.even ? Math.min(nz - 1, k * d.sz) : sliceSource(this.grid.lv, d.nz, k).lo;
       for (let j = 0; j < d.ny; j++) {
         const js = Math.min(ny - 1, j * d.sy);
         const row = k + d.nz * (d.ny - 1 - j);

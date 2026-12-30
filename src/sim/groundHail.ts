@@ -108,7 +108,7 @@ export class GroundHail {
     north = 0,
     openK: ArrayLike<number> | null = null,
   ): void {
-    const { nx, ny, nz, dz } = grid;
+    const { nx, ny, nz, lv } = grid;
     const nxy = nx * ny;
     if (this.nx !== nx || this.ny !== ny || time < this.time) {
       this.nx = nx;
@@ -140,16 +140,16 @@ export class GroundHail {
           let path = 0;
           if (sun > 0) {
             // Nothing gets through more than a kilogram of cloud per square metre.
-            for (let k = k0; k < nz && path * dz < 1; k++) {
+            for (let k = k0; k < nz && path < 1; k++) {
               const c = ij + nxy * k;
-              path += (f.qc[c] + f.qi[c] + 0.5 * (f.qs[c] + f.qg[c])) * f.rho0[k];
+              path += (f.qc[c] + f.qi[c] + 0.5 * (f.qs[c] + f.qg[c])) * f.rho0[k] * lv.h[k];
             }
           }
           const p = f.p0[k0];
           const heat = meltHeat(
             TFromTheta(f.theta[id], p) - 273.15,
             (f.qv[id] * p) / (0.622 + f.qv[id]),
-            sun * Math.exp((-path * dz) / 0.2),
+            sun * Math.exp(-path / 0.2),
             f.qr[id] * rho * RAIN_FALL,
             typical[ij],
           );

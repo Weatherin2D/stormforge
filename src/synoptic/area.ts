@@ -1,6 +1,7 @@
 /** What the storm simulation needs of the synoptic model: a sounding, and the air over its area. */
 import { FIELDS, LATTICE, type LargeScaleFrame } from "../sim/largeScale";
 import { dewpointFromE, exnerFromP, qsat, type SoundingLevel } from "../sim/thermo";
+import type { Levels } from "../sim/levels";
 import { CHANNEL_LAT, type ChannelModel, type ModelColumn } from "./ChannelModel";
 
 export interface Area {
@@ -45,7 +46,8 @@ function atHeight(c: ModelColumn, a: Float64Array, z: number): number {
 }
 
 /** The air over the area now, at the levels of the storm simulation. */
-export function areaFrame(m: ChannelModel, area: Area, nz: number, dz: number, time: number): LargeScaleFrame {
+export function areaFrame(m: ChannelModel, area: Area, lv: Levels, time: number): LargeScaleFrame {
+  const { nz } = lv;
   const n = LATTICE;
   const data = new Float32Array(FIELDS * nz * n * n);
   m.prepareColumns();
@@ -57,7 +59,7 @@ export function areaFrame(m: ChannelModel, area: Area, nz: number, dz: number, t
       const c = m.column(lon, lat);
       const fields = [c.theta, c.q, c.u, c.v, c.ug, c.vg, c.cloud, c.fall, c.made];
       for (let k = 0; k < nz; k++) {
-        const z = (k + 0.5) * dz;
+        const z = lv.zc[k];
         for (let f = 0; f < FIELDS; f++) data[(f * nz + k) * n * n + j * n + i] = atHeight(c, fields[f], z);
       }
     }

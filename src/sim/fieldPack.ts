@@ -1,4 +1,4 @@
-import { Grid3D, volumeDisplaySize } from "./Grid3D";
+import { Grid3D, restack, volumeDisplaySize } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import { qsat, TFromTheta } from "./thermo";
 import { columnBaseK } from "./surface";
@@ -169,7 +169,7 @@ export function packFieldVolume(
 ): void {
   const info = FIELD_INFO[mode];
   const span = info.max - info.min || 1;
-  const d = volumeDisplaySize(grid.nx, grid.ny, grid.nz);
+  const d = volumeDisplaySize(grid.nx, grid.ny, grid.nz, grid.lv);
   const need = d.nx * d.ny * d.nz * 4;
   if (out.length < need) return;
 
@@ -183,6 +183,10 @@ export function packFieldVolume(
     out[o + 3] = 255;
   };
 
+  if (!grid.lv.even) {
+    restack(grid.lv, d, out, (o, i, j, k) => write(Math.min(grid.nx - 1, i * d.sx), Math.min(grid.ny - 1, j * d.sy), k, o), (tmp) => (out = tmp));
+    return;
+  }
   for (let k = 0; k < d.nz; k++) {
     const ks = Math.min(grid.nz - 1, k * d.sz);
     for (let j = 0; j < d.ny; j++) {
@@ -213,9 +217,9 @@ export function findVortexColumn(
   grid: Grid3D,
   f: SimFields,
 ): VortexLevel[] {
-  const { nx, ny, nz, dx, dy, dz } = grid;
-  const kLo = Math.max(1, Math.floor(2000 / dz));
-  const kHi = Math.min(nz - 2, Math.ceil(5000 / dz));
+  const { nx, ny, nz, dx, dy, lv } = grid;
+  const kLo = Math.max(1, Math.floor(lv.faceOf(2000)));
+  const kHi = Math.min(nz - 2, Math.ceil(lv.faceOf(5000)));
   let bestI = -1;
   let bestJ = -1;
   let bestUh = 0;
@@ -226,7 +230,7 @@ export function findVortexColumn(
         const w = sampleW(f, grid, i, j, k);
         if (w < 5) continue;
         const z = sampleZeta(f, grid, i, j, k);
-        uh += w * z * dz;
+        uh += w * z * lv.h[k];
       }
       if (uh > bestUh) {
         bestUh = uh;
@@ -262,7 +266,7 @@ export function findVortexColumn(
     levels.push({
       x: (bestI + 0.5) * dx,
       y: (bestJ + 0.5) * dy,
-      z: (k + 0.5) * dz,
+      z: lv.zc[k],
       radius,
       zeta,
     });

@@ -125,7 +125,7 @@ export function sampleColumn(
     const v = blocked ? openV : grid.vCenter(f.v, i, j, k);
     const w = blocked ? 0 : grid.wCenter(f.w, i, j, k);
     const o = k * 6;
-    levels[o] = (k + 0.5) * grid.dz;
+    levels[o] = grid.lv.zc[k];
     levels[o + 1] = p / 100;
     levels[o + 2] = T - 273.15;
     levels[o + 3] = dewpointC(qv, p);

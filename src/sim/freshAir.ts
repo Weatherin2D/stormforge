@@ -37,7 +37,7 @@ export function freshAirTable(
   const air = share(AIR_SPEED);
   const out = new Float32Array(8 * grid.nz);
   for (let k = 0; k < grid.nz; k++) {
-    const high = Math.max(0, Math.min(1, ((k + 0.5) * grid.dz - LOW) / 1000));
+    const high = Math.max(0, Math.min(1, (grid.lv.zc[k] - LOW) / 1000));
     out.set([
       f.theta0[k] + (change?.theta[k] ?? 0),
       Math.max(0, f.qv0[k] + (change?.qv[k] ?? 0)),

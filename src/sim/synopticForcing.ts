@@ -151,13 +151,13 @@ export function stepSynopticForcing(
   );
   if (!fronts.length) return;
 
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
   const nF = fronts.length;
   const buf = getBuffers(nx, ny, nF);
   buf.dist.fill(Infinity);
-  const prof = levelProfiles(nz, dz);
+  const prof = levelProfiles(lv);
 
   // Front geometry for every cell: the band follows the line, the air mass
   // fills the whole side of it.
@@ -397,11 +397,11 @@ export function applySynopticPattern(
   oldSetup: SynopticSetup,
   newSetup: SynopticSetup,
 ): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
   const nxny = nx * ny;
-  const prof = levelProfiles(nz, dz);
+  const prof = levelProfiles(lv);
   ensureBalancedWind(f);
   const uBal = f.uBal!;
   const vBal = f.vBal!;

@@ -1,5 +1,6 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
+import type { Levels } from "./levels";
 import { marineFractionAt, seaTempAt } from "./surface";
 import { thetaFromT, TFromTheta, belowSaturation, exnerFromP, humidityLimit, qsat } from "./thermo";
 
@@ -925,8 +926,7 @@ export function frontGeometry(
  * these factors ready-made instead of calling exp() for every cell.
  */
 export interface LevelProfiles {
-  nz: number;
-  dz: number;
+  key: string;
   /** exp(-z/depth) per front kind, indexed kindIdx * nz + k. */
   depthW: Float32Array;
   /** exp(-z/liftDepth) per front kind, indexed kindIdx * nz + k. */
@@ -947,10 +947,9 @@ export interface LevelProfiles {
 
 let profileCache: LevelProfiles | null = null;
 
-export function levelProfiles(nz: number, dz: number): LevelProfiles {
-  if (profileCache && profileCache.nz === nz && profileCache.dz === dz) {
-    return profileCache;
-  }
+export function levelProfiles(lv: Levels): LevelProfiles {
+  if (profileCache && profileCache.key === lv.key) return profileCache;
+  const { nz } = lv;
   const nKinds = FRONT_KINDS.length;
   const depthW = new Float32Array(nKinds * nz);
   const liftW = new Float32Array(nKinds * nz);
@@ -958,7 +957,7 @@ export function levelProfiles(nz: number, dz: number): LevelProfiles {
   for (let ki = 0; ki < nKinds; ki++) {
     const spec = FRONT_SPEC[FRONT_KINDS[ki]];
     for (let k = 0; k < nz; k++) {
-      const z = (k + 0.5) * dz;
+      const z = lv.zc[k];
       depthW[ki * nz + k] = Math.exp(-z / spec.depth);
       liftW[ki * nz + k] = Math.exp(-z / spec.liftDepth);
       windW[ki * nz + k] = Math.exp(-z / spec.windDepth);
@@ -970,7 +969,7 @@ export function levelProfiles(nz: number, dz: number): LevelProfiles {
   const z450 = new Float32Array(nz);
   const zJet = new Float32Array(nz);
   for (let k = 0; k < nz; k++) {
-    const z = (k + 0.5) * dz;
+    const z = lv.zc[k];
     z1600[k] = Math.exp(-z / 1600);
     z2200[k] = Math.exp(-z / 2200);
     z1400[k] = Math.exp(-z / 1400);
@@ -978,8 +977,7 @@ export function levelProfiles(nz: number, dz: number): LevelProfiles {
     zJet[k] = Math.exp(-Math.pow((z - 9000) / 2500, 2));
   }
   profileCache = {
-    nz,
-    dz,
+    key: lv.key,
     depthW,
     liftW,
     windW,
@@ -1058,7 +1056,7 @@ export function frontSampleLevel(
   let qScale = 1;
   let du = 0;
   let dv = 0;
-  const nz = prof.nz;
+  const nz = prof.z1600.length;
 
   for (const hit of hits) {
     if (!Number.isFinite(hit.dist)) continue;
@@ -1356,8 +1354,7 @@ export function patternColumn(nz: number): PatternColumn {
 }
 
 interface HeightFactors {
-  nz: number;
-  dz: number;
+  key: string;
   depth: Float64Array[];
   lift: Float64Array[];
   wind: Float64Array[];
@@ -1371,13 +1368,12 @@ interface HeightFactors {
 let heightCache: HeightFactors | null = null;
 
 /** The factors of the pattern that depend on height only, in full precision. */
-function heightFactors(nz: number, dz: number): HeightFactors {
-  if (heightCache && heightCache.nz === nz && heightCache.dz === dz) return heightCache;
-  const at = (fn: (z: number) => number) => Float64Array.from({ length: nz }, (_, k) => fn((k + 0.5) * dz));
+function heightFactors(lv: Levels): HeightFactors {
+  if (heightCache && heightCache.key === lv.key) return heightCache;
+  const at = (fn: (z: number) => number) => lv.zc.map(fn);
   const specs = FRONT_KINDS.map((kind) => FRONT_SPEC[kind]);
   heightCache = {
-    nz,
-    dz,
+    key: lv.key,
     depth: specs.map((s) => at((z) => Math.exp(-z / s.depth))),
     lift: specs.map((s) => at((z) => Math.exp(-z / s.liftDepth))),
     wind: specs.map((s) => at((z) => Math.exp(-z / s.windDepth))),
@@ -1411,18 +1407,18 @@ export function samplePatternColumn(
   setup: SynopticSetup,
   xn: number,
   yn: number,
-  nz: number,
-  dz: number,
+  lv: Levels,
   out: PatternColumn,
   limitBackground = true,
 ): void {
+  const { nz } = lv;
   const { dTheta, qScale, du, dv } = out;
   dTheta.fill(0);
   qScale.fill(1);
   du.fill(0);
   dv.fill(0);
   if (setup.enabled === false) return;
-  const h = heightFactors(nz, dz);
+  const h = heightFactors(lv);
   for (const hit of frontGeometry(setup, xn, yn, columnGeo).hits) {
     if (!Number.isFinite(hit.dist)) continue;
     const spec = FRONT_SPEC[hit.kind];
@@ -1514,7 +1510,7 @@ export function fillSynopticEnvironment(
   frontDist: Float32Array,
   setup: SynopticSetup = getActiveSynoptic(),
 ): void {
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const nxy = nx * ny;
   if (setup.enabled === false) {
     for (let k = 0; k < nz; k++) {
@@ -1537,7 +1533,7 @@ export function fillSynopticEnvironment(
   // backgroundFromWeightsLevel(), so the values are the same to the last bit.
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
-  const prof = levelProfiles(nz, dz);
+  const prof = levelProfiles(lv);
   const near = envColumn(0, nxy).fill(Infinity);
   const top = envColumn(6, nxy).fill(0);
   const hit: PolyHit = { dist: 0, signed: 0, tx: 1, ty: 0 };
@@ -1665,7 +1661,7 @@ export function applySynopticFeatures(
   setup?: SynopticSetup,
 ): void {
   setActiveSynoptic(setup);
-  const { nx, ny, nz, dz } = grid;
+  const { nx, ny, nz, lv } = grid;
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
   const nxny = nx * ny;
@@ -1676,7 +1672,7 @@ export function applySynopticFeatures(
   const dv = new Float64Array(grid.n);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      samplePatternColumn(active, i / xDen, j / yDen, nz, dz, column, false);
+      samplePatternColumn(active, i / xDen, j / yDen, lv, column, false);
       for (let k = 0; k < nz; k++) {
         const id = i + j * nx + k * nxny;
         const th = fields.theta0[k] + column.dTheta[k];

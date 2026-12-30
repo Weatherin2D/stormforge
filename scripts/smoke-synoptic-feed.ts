@@ -78,7 +78,7 @@ const modelSetup = defaultBoundarySoundings(sounding);
 modelSetup.synopticModel = true;
 s.setBoundarySoundings(modelSetup);
 setActiveSynoptic(front);
-setActiveBoundarySoundings(modelSetup, g.nz, g.dz, sounding);
+setActiveBoundarySoundings(modelSetup, g.lv, sounding);
 
 const model = sampleBoundaryInflow(0, 8, g.nx, g.ny, 1, 8, 0);
 const wind = edgeFaceWind("west", 0.5, 1);
