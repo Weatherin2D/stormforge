@@ -2,6 +2,7 @@ import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
+import { SKY_STOPS_ROUND, SKY_STOPS_UP, skyColours } from "./skyColours";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
 import { isCgKind, type LightningKind } from "../sim/FluidSolver";
@@ -300,6 +301,9 @@ export class CloudRainRenderer {
 
   private sunFrac = 0;
   private sunDir = new THREE.Vector3(0.25, 0.75, 0.2);
+  /** The clear sky's colours for the sun at sine-of-elevation `skyFor`; null where the shaders have no room for them. */
+  private skyTable: Float32Array | null = null;
+  private skyFor = Number.NaN;
   private cloudsOn = true;
   private timeSeconds = 0;
   private lastFrameMs = performance.now();
@@ -671,6 +675,13 @@ export class CloudRainRenderer {
       depthWrite: false,
       uniforms: this.presentMat.uniforms,
     });
+    // 35 colours as plain numbers. Every graphics chip of the last many years has room; a very small one keeps the simpler sky.
+    const room = this.renderer.capabilities;
+    if (room.maxFragmentUniforms >= 512 && room.maxVertexUniforms >= 512) {
+      this.skyTable = new Float32Array(SKY_STOPS_UP * SKY_STOPS_ROUND * 3);
+      this.presentMat.uniforms.uSkyC = { value: this.skyTable };
+      this.backMat.defines = { SKY_TABLE: "" };
+    }
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute(
@@ -2025,6 +2036,11 @@ export class CloudRainRenderer {
     hailAt.w = THREE.MathUtils.euclideanModulo(this.camera.position.z, HAIL_TILE);
     (u.uSun.value as THREE.Vector3).copy(this.sunDir);
     (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
+    // The sky's colours change fastest with the sun near the horizon.
+    const y = this.sunDir.y;
+    if (this.skyTable && !(Math.abs(y - this.skyFor) < (Math.abs(y) < 0.2 ? 0.0012 : 0.008))) {
+      skyColours((this.skyFor = y), this.skyTable);
+    }
     u.uB.value = this.basis;
     u.uTime.value = this.timeSeconds;
     u.uFall.value = this.rainFallUnits;
