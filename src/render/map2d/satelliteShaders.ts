@@ -169,8 +169,10 @@ uniform vec4 uMap;
 uniform float uHeight;
 /** 0 true colour, 1 grey, 2 infrared. */
 uniform int uMode;
-/** Towards the sun: east, north, up. */
-uniform vec3 uSun;
+/** Towards the sun over the middle of the map: east, north, up. */
+uniform vec3 uSunMid;
+/** Lean of the vertical per km from there, and where this picture's middle lies, km. */
+uniform vec3 uLean;
 /** Highest cloud, km. */
 uniform float uCeiling;
 /** Lowest cloud base, km. */
@@ -250,6 +252,17 @@ float openness(sampler2D t, vec2 p, float here, float r) {
   return 1.0 / (1.0 + 0.55 * s / (6.0 * r));
 }
 
+/** The sun over a place on the map. The Earth is round: sunAt() in SurfaceRadiation.ts. */
+vec3 sunOver(vec2 p) {
+  vec2 d = p - 0.5 * uKm + uLean.yz;
+  float r = length(d);
+  if (r < 0.001 || uLean.x == 0.0) return uSunMid;
+  float c = cos(r * uLean.x), s = sin(r * uLean.x);
+  vec2 o = d / r;
+  float outward = dot(uSunMid.xy, o);
+  return vec3(uSunMid.xy + o * (outward * c - uSunMid.z * s - outward), uSunMid.z * c + outward * s);
+}
+
 vec3 landColour(vec2 q, vec4 s, vec4 g, float px) {
   // Woods along the valleys, open country between, farm land where it is damp enough.
   float wide = max(9.0, 2.0 * uCell);
@@ -310,12 +323,15 @@ void main() {
   }
 
   // The sun, or after dusk a high moon, as the night-time visible sensors use it.
-  float day = smoothstep(-0.03, 0.12, uSun.z);
-  bool night = uSun.z < 0.0;
-  vec3 s = night ? normalize(vec3(-0.45, 0.35, 0.72)) : normalize(vec3(uSun.xy, max(uSun.z, 0.05)));
-  float power = night ? 0.11 * smoothstep(0.0, 0.12, -uSun.z) : day;
+  vec3 here = sunOver(p);
+  float day = smoothstep(-0.03, 0.12, here.z);
+  bool night = here.z < 0.0;
+  vec3 s = night ? normalize(vec3(-0.45, 0.35, 0.72)) : normalize(vec3(here.xy, max(here.z, 0.05)));
+  float power = night ? 0.11 * smoothstep(0.0, 0.05, -here.z) : day * smoothstep(0.0, 0.05, here.z);
   vec3 sun = night ? vec3(0.80, 0.90, 1.10) : mix(vec3(1.05, 0.68, 0.42), vec3(1.0, 0.985, 0.955), smoothstep(0.0, 0.38, s.z));
-  vec3 sky = (night ? vec3(0.030, 0.036, 0.050) : vec3(0.0)) + vec3(0.115, 0.150, 0.215) * smoothstep(-0.12, 0.35, uSun.z);
+  // Wide maps show the line between day and night, so nothing may jump there.
+  float dark = 1.0 - smoothstep(-0.06, 0.04, here.z);
+  vec3 sky = vec3(0.030, 0.036, 0.050) * dark + vec3(0.115, 0.150, 0.215) * smoothstep(-0.12, 0.35, here.z);
   float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
   float level = 1.0 / (0.8 * s.z + 0.25);
 
@@ -360,7 +376,7 @@ void main() {
     c = ah * lit * 0.92 + pow(through, 1.6) * c;
   }
   // By moonlight the eye, and the sensor, hardly tell colours apart.
-  if (night) c = mix(c, dot(c, vec3(0.3, 0.5, 0.2)) * vec3(0.72, 0.92, 1.35), 0.75);
+  c = mix(c, dot(c, vec3(0.3, 0.5, 0.2)) * vec3(0.72, 0.92, 1.35), 0.75 * dark);
   if (uMode == 1) c = vec3(dot(c, vec3(0.80, 0.20, 0.0)));
   // Bright tops keep their shape instead of running into white.
   c = c / pow(1.0 + pow(c, vec3(5.0)), vec3(0.2));

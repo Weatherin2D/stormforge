@@ -103,7 +103,8 @@ export class GroundHail {
     f: SimFields,
     sizes: Float32Array,
     time: number,
-    sunFrac: number,
+    /** Sine of the sun's height, 0 at night: one for the whole map, or by column. */
+    sunFrac: number | ((s: number) => number),
     east = 0,
     north = 0,
     openK: ArrayLike<number> | null = null,
@@ -125,7 +126,6 @@ export class GroundHail {
     this.time = time;
     if (!(dt > 0)) return;
     const fall = Math.min(dt, MAX_FALL);
-    const sun = Math.max(0, Math.min(1, sunFrac));
     const { mass, typical, largest } = this;
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
@@ -137,6 +137,7 @@ export class GroundHail {
         const id = ij + nxy * k0;
         const rho = f.rho0[k0];
         if (lying) {
+          const sun = Math.max(0, Math.min(1, typeof sunFrac === "number" ? sunFrac : sunFrac(ij)));
           let path = 0;
           if (sun > 0) {
             // Nothing gets through more than a kilogram of cloud per square metre.
