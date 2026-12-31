@@ -280,7 +280,8 @@ vec3 sampleSigma(vec3 p, float shapeCarve, float fineDetail) {
   float rain = f.z;
 
   float anvilBase = 0.0, anvilPresence = 0.0;
-  bool doMamma = fineDetail > 0.08 && ice > 0.002 && uMammatusDepth > 1.0;
+  // Skip expensive mammatus check when detail is off (distant) or ice is negligible
+  bool doMamma = fineDetail > 0.3 && ice > 0.005 && uMammatusDepth > 1.0;
   if (doMamma) {
     float iceAbove = 0.0;
     int steps = 0;
@@ -321,8 +322,8 @@ vec3 sampleSigma(vec3 p, float shapeCarve, float fineDetail) {
       float rise = fract(uTime * 0.0035 + pk.x * 0.06 + pk.z * 0.04);
       sn = mix(sn, billow, vigor * (0.55 + 0.25 * sin(rise * 6.28318)));
     }
-    // Fibrous ice / anvil striations.
-    if (iceFrac > 0.0) {
+    // Fibrous ice / anvil striations — skip when ice fraction is too low to matter
+    if (iceFrac > 0.15) {
       vec3 iceUv = pk * uIceStretch + vec3(uTime * 0.00035, 0.0, 0.0);
       vec4 iceShape = shapeSample(iceUv);
       float fibrous = iceShape.r * 0.4 + iceShape.g * 0.35 + iceShape.b * 0.25;
@@ -337,7 +338,7 @@ vec3 sampleSigma(vec3 p, float shapeCarve, float fineDetail) {
     erodeAmt *= mix(0.55, 1.0, smoothstep(0.03, 0.3, base));
     erodeAmt = min(erodeAmt, 0.85);
 
-    if (fineDetail > 0.1) {
+    if (fineDetail > 0.15) {
       vec3 dn = detailSample(pk * mix(1.05, 1.4, vigor));
       float df = detailFbm(dn);
       float detailErode = mix(0.15, 0.45, vigor) * (1.0 - iceFrac * 0.7) * fineDetail;
@@ -365,7 +366,7 @@ vec3 sampleSigma(vec3 p, float shapeCarve, float fineDetail) {
     }
   }
 
-  if (fineDetail > 0.08 && rain > 0.0004) {
+  if (fineDetail > 0.15 && rain > 0.001) {
     vec3 sheared = p + uRainWindShear * (p.y - uBoxMin.y);
     vec3 pkR = sheared * 0.001;
     float streak = detailFbm(detailSample(vec3(pkR.x * 1.6, pkR.y * 0.05 - uTime * 0.001 * uRainFallSpeed, pkR.z * 1.6)));
@@ -591,7 +592,10 @@ void main() {
     }
 
     float midH = mix(ro.y, p.y, 0.5);
-    S = aerialFog(S, rd, t, midH);
+    // Skip expensive aerial fog for close samples (< 4km)
+    if (t > 4000.0) {
+      S = aerialFog(S, rd, t, midH);
+    }
 
     float stepT = exp(-sigT * dtLod);
     float w = T * (1.0 - stepT);

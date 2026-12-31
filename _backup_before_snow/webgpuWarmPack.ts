@@ -1,0 +1,1015 @@
+/**
+ * GPU-resident warm saturation + Kessler and display pack / stats kernels.
+ * Used by WebGPUBackend so dynamical buffers stay on device across steps.
+ *
+ * Packed kernels stay at ≤8 storage buffers so they bind on the WebGPU
+ * minimum. Warm hydrometeors live in `array<vec4<f32>>` (θ, qv, qc, qr);
+ * cold species live in a second vec4 (qi, qs, qg, qh). Column thermo is
+ * one vec4 per level (p0, exner, rho0, unused).
+ */
+
+import { NU_CAP_FRAC, PR } from "./turbulence";
+
+export const packedParams = /* wgsl */ `
+struct Params {
+  nx: f32, ny: f32, nz: f32,
+  dx: f32, dy: f32, dz: f32,
+  invDx: f32, invDy: f32, invDz: f32,
+  dt: f32, invDt: f32, g: f32,
+  nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
+  nxny: f32,
+  corA: f32, corB: f32, sponge: f32, qvFloor: f32,
+  profileRate: f32, sunFrac: f32, nuMom: f32, rim: f32,
+  kFloor: f32, coldPool: f32, nuH: f32, nuV: f32,
+  _pad0: f32, _pad1: f32, _pad2: f32, _pad3: f32,
+  autoc: f32, qcrit: f32, accr: f32, evapRain: f32, rainFall: f32,
+  swing: f32,
+  iceNuc: f32, iceAuto: f32, iceGate: f32, riming: f32,
+  snowAuto: f32, snowGate: f32, hail: f32, melting: f32,
+};
+@group(0) @binding(0) var<uniform> par: Params;
+`;
+
+/** Pack θ/qv/qc/qr into a vec4 field. 5 storage buffers. */
+export const packWarmWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> theta: array<f32>;
+@group(1) @binding(1) var<storage, read> qv: array<f32>;
+@group(1) @binding(2) var<storage, read> qc: array<f32>;
+@group(1) @binding(3) var<storage, read> qr: array<f32>;
+@group(1) @binding(4) var<storage, read_write> warm: array<vec4<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let n = i32(arrayLength(&warm));
+  if (i >= n) { return; }
+  warm[i] = vec4<f32>(theta[i], qv[i], qc[i], qr[i]);
+}
+`;
+
+export const unpackWarmWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> warm: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read_write> theta: array<f32>;
+@group(1) @binding(2) var<storage, read_write> qv: array<f32>;
+@group(1) @binding(3) var<storage, read_write> qc: array<f32>;
+@group(1) @binding(4) var<storage, read_write> qr: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let n = i32(arrayLength(&warm));
+  if (i >= n) { return; }
+  let w = warm[i];
+  theta[i] = w.x;
+  qv[i] = w.y;
+  qc[i] = w.z;
+  qr[i] = w.w;
+}
+`;
+
+export const packColdWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> qi: array<f32>;
+@group(1) @binding(1) var<storage, read> qs: array<f32>;
+@group(1) @binding(2) var<storage, read> qg: array<f32>;
+@group(1) @binding(3) var<storage, read> qh: array<f32>;
+@group(1) @binding(4) var<storage, read_write> cold: array<vec4<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let n = i32(arrayLength(&cold));
+  if (i >= n) { return; }
+  cold[i] = vec4<f32>(qi[i], qs[i], qg[i], qh[i]);
+}
+`;
+
+export const unpackColdWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> cold: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read_write> qi: array<f32>;
+@group(1) @binding(2) var<storage, read_write> qs: array<f32>;
+@group(1) @binding(3) var<storage, read_write> qg: array<f32>;
+@group(1) @binding(4) var<storage, read_write> qh: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let n = i32(arrayLength(&cold));
+  if (i >= n) { return; }
+  let c = cold[i];
+  qi[i] = c.x;
+  qs[i] = c.y;
+  qg[i] = c.z;
+  qh[i] = c.w;
+}
+`;
+
+export const warmSatWgsl = /* wgsl */ `
+struct Params {
+  nx: f32, ny: f32, nz: f32,
+  dx: f32, dy: f32, dz: f32,
+  invDx: f32, invDy: f32, invDz: f32,
+  dt: f32, invDt: f32, g: f32,
+  nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
+  nxny: f32,
+};
+@group(0) @binding(0) var<uniform> par: Params;
+@group(1) @binding(0) var<storage, read> p0: array<f32>;
+@group(1) @binding(1) var<storage, read> exner: array<f32>;
+@group(1) @binding(2) var<storage, read_write> theta: array<f32>;
+@group(1) @binding(3) var<storage, read_write> qv: array<f32>;
+@group(1) @binding(4) var<storage, read_write> qc: array<f32>;
+
+fn esat(T: f32) -> f32 {
+  let Tc = T - 273.15;
+  return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
+}
+fn mixr(e: f32, p: f32) -> f32 {
+  return 0.622 * e / max(1.0, p - e);
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny) { return; }
+  let LV = 2.5e6;
+  let CP = 1004.0;
+  for (var k: i32 = 0; k < nz; k = k + 1) {
+    let idc = i + nx * (j + ny * k);
+    var th = theta[idc];
+    var q = max(0.0, qv[idc]);
+    var c = max(0.0, qc[idc]);
+    let p = p0[k];
+    let ex = exner[k];
+    let T = th * ex;
+    let qs = max(1e-6, mixr(esat(T), p));
+    let excess = q - qs;
+    if (excess > 0.0) {
+      if (!(c < 1e-6 && excess < 0.003 * qs)) {
+        let dqs_dT = (qs * LV) / (461.5 * max(T, 1.0) * max(T, 1.0));
+        let dT_dq = (LV / CP) * (th / max(T, 1.0)) * ex;
+        let denom = max(0.2, 1.0 + dqs_dT * dT_dq);
+        var cond = excess / denom;
+        if (c < 1e-5) { cond = cond * min(1.0, max(par.dt, 0.0) / 12.0); }
+        q = q - cond;
+        c = c + cond;
+        th = th + (LV / CP) * cond * (th / max(T, 1.0));
+      }
+    } else if (c > 0.0) {
+      var evap = min(c, -excess);
+      q = q + evap;
+      c = c - evap;
+      th = th - (LV / CP) * evap * (th / max(T, 1.0));
+    }
+    theta[idc] = th;
+    qv[idc] = max(0.0, q);
+    qc[idc] = max(0.0, c);
+  }
+}
+`;
+
+export const warmKesslerWgsl = /* wgsl */ `
+struct Params {
+  nx: f32, ny: f32, nz: f32,
+  dx: f32, dy: f32, dz: f32,
+  invDx: f32, invDy: f32, invDz: f32,
+  dt: f32, invDt: f32, g: f32,
+  nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
+  nxny: f32,
+  _a: vec4<f32>, _b: vec4<f32>, _c: vec4<f32>, _d: vec4<f32>,
+  // User settings, as on the CPU.
+  autoc: f32, qcrit: f32, accr: f32, evapRain: f32, rainFall: f32,
+};
+@group(0) @binding(0) var<uniform> par: Params;
+@group(1) @binding(0) var<storage, read> p0: array<f32>;
+@group(1) @binding(1) var<storage, read> exner: array<f32>;
+@group(1) @binding(2) var<storage, read> rho0: array<f32>;
+@group(1) @binding(3) var<storage, read_write> theta: array<f32>;
+@group(1) @binding(4) var<storage, read_write> qv: array<f32>;
+@group(1) @binding(5) var<storage, read_write> qc: array<f32>;
+@group(1) @binding(6) var<storage, read_write> qr: array<f32>;
+
+fn esat(T: f32) -> f32 {
+  let Tc = T - 273.15;
+  return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
+}
+fn mixr(e: f32, p: f32) -> f32 {
+  return 0.622 * e / max(1.0, p - e);
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny) { return; }
+  let dt = par.dt;
+  let autoc = par.autoc;
+  let qcrit = par.qcrit;
+  let accr = par.accr;
+  let evapRain = par.evapRain;
+  let LV = 2.5e6;
+  let CP = 1004.0;
+  for (var k: i32 = 0; k < nz; k = k + 1) {
+    let idc = i + nx * (j + ny * k);
+    var q = max(0.0, qv[idc]);
+    var c = max(0.0, qc[idc]);
+    var r = max(0.0, qr[idc]);
+    var th = theta[idc];
+    if (c < 1e-10 && r < 1e-10) { continue; }
+    let p = p0[k];
+    let ex = exner[k];
+    let T = th * ex;
+    let qs = max(1e-6, mixr(esat(T), p));
+    if (c > qcrit) {
+      let autoAmt = min(c - qcrit * 0.5, autoc * dt * (c - qcrit));
+      if (autoAmt > 0.0) {
+        c = c - autoAmt;
+        r = r + autoAmt;
+      }
+    }
+    if (c > 0.0 && r > 0.0) {
+      let ac = min(c, accr * c * pow(r, 0.875) * dt);
+      c = c - ac;
+      r = r + ac;
+    }
+    if (r > 0.0 && q < qs) {
+      // Klemp-Wilhelmson bulk evaporation (matches Microphysics.ts).
+      let rhoK = rho0[k];
+      let rhoCgs = 1e-3 * rhoK;
+      let rq = max(1e-12, rhoCgs * r);
+      let vent = 1.6 + 124.9 * pow(rq, 0.2046);
+      let evRate = ((1.0 - q / qs) * vent * pow(rq, 0.525)) / (rhoCgs * (5.4e5 + 2.55e8 / (p * qs)));
+      var ev = min(min(r, qs - q), evRate * evapRain * dt);
+      // Evaporation cools the air, which then holds less (saturatedEvapLimit).
+      let cooled = mixr(esat(T - (LV / CP) * ev), p);
+      if (q + ev > cooled) { ev = clamp(cooled - q, 0.0, ev); }
+      r = r - ev;
+      q = q + ev;
+      th = th - (LV / CP) * ev * (th / max(T, 1.0));
+    }
+    qv[idc] = max(0.0, q);
+    qc[idc] = max(0.0, c);
+    qr[idc] = max(0.0, r);
+    theta[idc] = th;
+  }
+  // Bottom-up multi-cell fall: flux lands in lower cells that were already
+  // processed, so a parcel falls once per step (top-down made it fall again in
+  // each cell it reached). No minimum fall: a slow shaft still has to move.
+  for (var kFall: i32 = 0; kFall < nz; kFall = kFall + 1) {
+    let idc = i + nx * (j + ny * kFall);
+    var r = max(0.0, qr[idc]);
+    if (r < 1e-9) { continue; }
+    let rho = rho0[kFall];
+    let vt = 36.34 * par.rainFall * pow(1e-3 * rho * r, 0.1364) * sqrt(1.2 / rho);
+    let fall = min(48.0, vt * dt / max(par.dz, 1.0));
+    let kDest = f32(kFall) - fall;
+    qr[idc] = 0.0;
+    if (kFall == 0) {
+      // Lowest cell: rain leaves through the ground at vt/dz instead of piling up
+      // there forever. What is left is what precipGround reads as the surface rate.
+      qr[idc] = r * (1.0 - min(1.0, fall));
+    } else if (kDest <= 0.0) {
+      // Falls through to the ground this step: lands in the lowest cell.
+      qr[i + nx * j] = qr[i + nx * j] + r * rho / rho0[0];
+    } else {
+      let k0 = i32(floor(kDest));
+      let k1 = min(nz - 1, k0 + 1);
+      let fz = kDest - f32(k0);
+      let id0 = i + nx * (j + ny * k0);
+      // Same mass in denser air is a smaller ratio.
+      qr[id0] = qr[id0] + r * (1.0 - fz) * rho / rho0[k0];
+      if (k1 != k0) {
+        let id1 = i + nx * (j + ny * k1);
+        qr[id1] = qr[id1] + r * fz * rho / rho0[k1];
+      }
+    }
+  }
+}
+`;
+
+/** Display pack: max-pool hydrometeors into ≤160×160×72 RGBA (as packed u32). */
+export const packVolumeWgsl = /* wgsl */ `
+struct PackParams {
+  nx: f32, ny: f32, nz: f32,
+  dnx: f32, dny: f32, dnz: f32,
+  sx: f32, sy: f32, sz: f32,
+  _pad0: f32, _pad1: f32, _pad2: f32,
+  _pad3: f32, _pad4: f32, _pad5: f32, _pad6: f32,
+};
+@group(0) @binding(0) var<uniform> par: PackParams;
+@group(1) @binding(0) var<storage, read> qc: array<f32>;
+@group(1) @binding(1) var<storage, read> qr: array<f32>;
+@group(1) @binding(2) var<storage, read> qi: array<f32>;
+@group(1) @binding(3) var<storage, read> qs: array<f32>;
+@group(1) @binding(4) var<storage, read> qg: array<f32>;
+@group(1) @binding(5) var<storage, read> qh: array<f32>;
+@group(1) @binding(6) var<storage, read_write> outPack: array<u32>;
+
+fn cloudOp(c: f32) -> f32 {
+  // Match FluidSolver.packVolumeRGBA (MeteoLAB-style opacity).
+  if (c > 2.5e-5) { return 1.0 - exp(-(c - 2.5e-5) / 6e-4); }
+  return 0.0;
+}
+fn byte01(v: f32) -> u32 {
+  if (v <= 0.0) { return 0u; }
+  let x = v * 255.0;
+  if (x >= 255.0) { return 255u; }
+  return u32(x);
+}
+fn rainByte(qr: f32) -> u32 {
+  if (qr <= 0.0) { return 0u; }
+  let x = pow(qr / 0.0015, 0.65) * 255.0;
+  if (x >= 255.0) { return 255u; }
+  return u32(x);
+}
+fn hailByte(qh: f32) -> u32 {
+  if (qh <= 1e-7) { return 0u; }
+  let x = pow(qh / 0.0008, 0.65) * 255.0;
+  if (x >= 255.0) { return 255u; }
+  return u32(x);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let dnx = i32(par.dnx);
+  let dny = i32(par.dny);
+  let dnz = i32(par.dnz);
+  let linear = i32(id.x);
+  let nDisp = dnx * dny * dnz;
+  if (linear >= nDisp) { return; }
+  let di = linear % dnx;
+  let dj = (linear / dnx) % dny;
+  let dk = linear / (dnx * dny);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  let sx = max(i32(par.sx), 1);
+  let sy = max(i32(par.sy), 1);
+  let sz = max(i32(par.sz), 1);
+  let i0 = min(nx - 1, di * sx);
+  let i1 = min(nx, i0 + sx);
+  let j0 = min(ny - 1, dj * sy);
+  let j1 = min(ny, j0 + sy);
+  let k0 = min(nz - 1, dk * sz);
+  let k1 = min(nz, k0 + sz);
+  var bestQc = 0.0;
+  var bestCold = 0.0;
+  var bestQr = 0.0;
+  var bestQh = 0.0;
+  for (var kk = k0; kk < k1; kk = kk + 1) {
+    for (var jj = j0; jj < j1; jj = jj + 1) {
+      let base = nx * (jj + ny * kk);
+      for (var ii = i0; ii < i1; ii = ii + 1) {
+        let cid = ii + base;
+        let liq = cloudOp(qc[cid]);
+        if (liq > bestQc) { bestQc = liq; }
+        let ice = cloudOp(0.25 * qi[cid]);
+        var snow = 0.0;
+        if (qs[cid] > 1e-8) { snow = min(1.0, pow(qs[cid] / 0.00015, 0.55)); }
+        let graupel = cloudOp(0.2 * qg[cid]);
+        let cold = min(1.0, ice + snow * 0.85 + graupel);
+        if (cold > bestCold) { bestCold = cold; }
+        if (qr[cid] > bestQr) { bestQr = qr[cid]; }
+        if (qh[cid] > bestQh) { bestQh = qh[cid]; }
+      }
+    }
+  }
+  let row = dk + dnz * (dny - 1 - dj);
+  let o = di + dnx * row;
+  let r = byte01(bestQc);
+  let g = byte01(bestCold);
+  let b = rainByte(bestQr);
+  let a = hailByte(bestQh);
+  outPack[o] = r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+`;
+
+/** Column-wise cloud/rain maxima + mass into a small buffer (nx*ny of vec4). */
+export const columnStatsWgsl = /* wgsl */ `
+struct Params {
+  nx: f32, ny: f32, nz: f32,
+  dx: f32, dy: f32, dz: f32,
+  invDx: f32, invDy: f32, invDz: f32,
+  dt: f32, invDt: f32, g: f32,
+  nxPlus1: f32, nyPlus1: f32, nzPlus1: f32,
+  nxny: f32,
+};
+@group(0) @binding(0) var<uniform> par: Params;
+@group(1) @binding(0) var<storage, read> qc: array<f32>;
+@group(1) @binding(1) var<storage, read> qr: array<f32>;
+@group(1) @binding(2) var<storage, read> qi: array<f32>;
+@group(1) @binding(3) var<storage, read> qs: array<f32>;
+@group(1) @binding(4) var<storage, read> qg: array<f32>;
+@group(1) @binding(5) var<storage, read> qh: array<f32>;
+@group(1) @binding(6) var<storage, read_write> colOut: array<vec4<f32>>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny) { return; }
+  var cloudMax = 0.0;
+  var rainMax = 0.0;
+  var mass = 0.0;
+  for (var k: i32 = 0; k < nz; k = k + 1) {
+    let cid = i + nx * (j + ny * k);
+    let cold = qi[cid] + qs[cid] + qg[cid] + qh[cid];
+    let cloud = qc[cid] + cold;
+    if (cloud > cloudMax) { cloudMax = cloud; }
+    if (qr[cid] > rainMax) { rainMax = qr[cid]; }
+    mass = mass + cloud + qr[cid];
+  }
+  colOut[i + j * nx] = vec4<f32>(cloudMax, rainMax, mass, rainMax);
+}
+`;
+
+export const lidsWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> w: array<f32>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny) { return; }
+  w[i + nx * (j + ny * 0)] = 0.0;
+  w[i + nx * (j + ny * nz)] = 0.0;
+}
+`;
+
+export const windReduceWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> u: array<f32>;
+@group(1) @binding(1) var<storage, read> v: array<f32>;
+@group(1) @binding(2) var<storage, read> w: array<f32>;
+@group(1) @binding(3) var<storage, read_write> colWind: array<vec4<f32>>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny) { return; }
+  let nu = i32(par.nxPlus1);
+  let nv = i32(par.nyPlus1);
+  var mu = 0.0;
+  var mv = 0.0;
+  var mw = 0.0;
+  for (var k: i32 = 0; k < nz; k = k + 1) {
+    mu = max(mu, abs(u[i + nu * (j + ny * k)]));
+    mu = max(mu, abs(u[(i + 1) + nu * (j + ny * k)]));
+    mv = max(mv, abs(v[i + nx * (j + nv * k)]));
+    mv = max(mv, abs(v[i + nx * ((j + 1) + nv * k)]));
+    mw = max(mw, abs(w[i + nx * (j + ny * k)]));
+    mw = max(mw, abs(w[i + nx * (j + ny * (k + 1))]));
+  }
+  colWind[i + j * nx] = vec4<f32>(mu, mv, mw, 0.0);
+}
+`;
+
+export const coriolisWgsl = /* wgsl */ `
+${packedParams}
+// Coriolis acts on the departure from the balanced reference wind
+// (uBal / vBal): the geostrophic flow held by the large-scale pressure field.
+@group(1) @binding(0) var<storage, read> u: array<f32>;
+@group(1) @binding(1) var<storage, read> v: array<f32>;
+@group(1) @binding(2) var<storage, read> uBal: array<f32>;
+@group(1) @binding(3) var<storage, read> vBal: array<f32>;
+// Each component reads the other, so the results need their own buffers.
+@group(1) @binding(4) var<storage, read_write> uOut: array<f32>;
+@group(1) @binding(5) var<storage, read_write> vOut: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (k >= nz) { return; }
+  let a = par.corA;
+  let b = par.corB;
+  let nu = i32(par.nxPlus1);
+  let nv = i32(par.nyPlus1);
+  if (i <= nx && j < ny) {
+    let uid = i + nu * (j + ny * k);
+    let iC = min(i, nx - 1);
+    let iW = max(i - 1, 0);
+    let v00 = iC + nx * (j + nv * k);
+    let v01 = iC + nx * ((j + 1) + nv * k);
+    let v10 = iW + nx * (j + nv * k);
+    let v11 = iW + nx * ((j + 1) + nv * k);
+    let vHere = 0.25 * (
+      (v[v00] - vBal[v00]) + (v[v01] - vBal[v01]) +
+      (v[v10] - vBal[v10]) + (v[v11] - vBal[v11])
+    );
+    let up = u[uid] - uBal[uid];
+    uOut[uid] = uBal[uid] + a * up - b * vHere;
+  }
+  if (i < nx && j <= ny) {
+    let vid = i + nx * (j + nv * k);
+    let jC = min(j, ny - 1);
+    let jS = max(j - 1, 0);
+    let u00 = i + nu * (jC + ny * k);
+    let u01 = (i + 1) + nu * (jC + ny * k);
+    let u10 = i + nu * (jS + ny * k);
+    let u11 = (i + 1) + nu * (jS + ny * k);
+    let uHere = 0.25 * (
+      (u[u00] - uBal[u00]) + (u[u01] - uBal[u01]) +
+      (u[u10] - uBal[u10]) + (u[u11] - uBal[u11])
+    );
+    let vp = v[vid] - vBal[vid];
+    vOut[vid] = vBal[vid] + b * uHere + a * vp;
+  }
+}
+`;
+
+export const spongeWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> u: array<f32>;
+@group(1) @binding(1) var<storage, read_write> v: array<f32>;
+@group(1) @binding(2) var<storage, read_write> w: array<f32>;
+@group(1) @binding(3) var<storage, read_write> warm: array<vec4<f32>>;
+@group(1) @binding(4) var<storage, read> colThermo: array<vec4<f32>>;
+@group(1) @binding(5) var<storage, read> u0: array<f32>;
+@group(1) @binding(6) var<storage, read> v0: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny || k >= nz) { return; }
+  let sponge = max(par.sponge, 0.0);
+  let dt = par.dt;
+  let nu = i32(par.nxPlus1);
+  let nv = i32(par.nyPlus1);
+  let kSponge = i32(floor(f32(nz) * 0.75));
+  if (k >= kSponge) {
+    let t = f32(k - kSponge) / max(1.0, f32(nz - 1 - kSponge));
+    let damp = 1.0 - exp(-0.05 * t * t * dt * sponge);
+    let cid = i + nx * (j + ny * k);
+    var ww = warm[cid];
+    ww.x = ww.x + (colThermo[k].w - ww.x) * damp * 0.5;
+    ww.y = max(0.0, ww.y + (colThermo[k + nz].x - ww.y) * damp * 0.5);
+    warm[cid] = ww;
+    u[i + nu * (j + ny * k)] = u[i + nu * (j + ny * k)] + (u0[k] - u[i + nu * (j + ny * k)]) * damp;
+    if (i == nx - 1) {
+      u[nx + nu * (j + ny * k)] = u[nx + nu * (j + ny * k)] + (u0[k] - u[nx + nu * (j + ny * k)]) * damp;
+    }
+    v[i + nx * (j + nv * k)] = v[i + nx * (j + nv * k)] + (v0[k] - v[i + nx * (j + nv * k)]) * damp;
+    if (j == ny - 1) {
+      v[i + nx * (ny + nv * k)] = v[i + nx * (ny + nv * k)] + (v0[k] - v[i + nx * (ny + nv * k)]) * damp;
+    }
+    w[i + nx * (j + ny * k)] = w[i + nx * (j + ny * k)] * (1.0 - damp);
+    w[i + nx * (j + ny * (k + 1))] = w[i + nx * (j + ny * (k + 1))] * (1.0 - damp);
+  }
+  let rim = i32(par.rim);
+  let di = min(i, nx - 1 - i);
+  let dj = min(j, ny - 1 - j);
+  let dEdge = min(di, dj);
+  if (dEdge < rim) {
+    let t = 1.0 - f32(dEdge) / max(1.0, f32(rim));
+    let damp = min(0.45, 0.06 * t * t * dt * sponge);
+    w[i + nx * (j + ny * k)] = w[i + nx * (j + ny * k)] * (1.0 - damp);
+    w[i + nx * (j + ny * (k + 1))] = w[i + nx * (j + ny * (k + 1))] * (1.0 - damp);
+  }
+}
+`;
+
+export const moistureWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> warm: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read> cold: array<vec4<f32>>;
+@group(1) @binding(2) var<storage, read> colThermo: array<vec4<f32>>;
+
+fn esat(T: f32) -> f32 {
+  let Tc = T - 273.15;
+  return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
+}
+fn mixr(e: f32, p: f32) -> f32 {
+  return 0.622 * e / max(1.0, p - e);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny || k >= nz) { return; }
+  let cid = i + nx * (j + ny * k);
+  var ww = warm[cid];
+  let cld = cold[cid];
+  let thermo = colThermo[k];
+  let T = ww.x * thermo.y;
+  let qs = max(1e-6, mixr(esat(T), thermo.x));
+  if (ww.y > qs * 1.05) { ww.y = qs * 1.05; }
+  let hydro = ww.z + ww.w + cld.x + cld.y + cld.z + cld.w;
+  let qFloor = select(0.0, max(1e-6, colThermo[k + nz].x * par.qvFloor), k <= i32(par.kFloor));
+  if (qFloor > 0.0 && hydro < 5e-4 && ww.y < qFloor) { ww.y = qFloor; }
+  ww.y = max(0.0, ww.y);
+  warm[cid] = ww;
+}
+`;
+
+export const profileRestoreWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> warm: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read> cold: array<vec4<f32>>;
+@group(1) @binding(2) var<storage, read> w: array<f32>;
+@group(1) @binding(3) var<storage, read> colThermo: array<vec4<f32>>;
+
+fn esat(T: f32) -> f32 {
+  let Tc = T - 273.15;
+  return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
+}
+fn mixr(e: f32, p: f32) -> f32 {
+  return 0.622 * e / max(1.0, p - e);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny || k >= nz) { return; }
+  let cid = i + nx * (j + ny * k);
+  var ww = warm[cid];
+  let cld = cold[cid];
+  let hydro = ww.z + ww.w + cld.x + cld.y + cld.z + cld.w;
+  if (hydro > 1e-5) { return; }
+  let wAbs = abs(w[i + nx * (j + ny * k)]);
+  if (wAbs > 1.0) { return; }
+  let z = (f32(k) + 0.5) * par.dz;
+  let zFrac = (f32(k) + 0.5) / f32(nz);
+  var rate = par.profileRate * (0.35 + 1.1 * zFrac * zFrac);
+  if (z < 2500.0) { rate = rate * 0.2; }
+  if (rate < 1e-9) { return; }
+  let th0 = colThermo[k].w;
+  let qv0 = colThermo[k + nz].x;
+  let dTh = th0 - ww.x;
+  if (z < 3000.0) {
+    if (dTh > 0.15) { ww.x = ww.x + dTh * rate; }
+  } else if (abs(dTh) > 0.1) {
+    ww.x = ww.x + dTh * rate;
+  }
+  let T = ww.x * colThermo[k].y;
+  let qsLoc = max(1e-6, mixr(esat(T), colThermo[k].x));
+  if (ww.y < qv0 * 0.85 && ww.y < 0.75 * qsLoc) {
+    let edgeAim = min(qv0, 0.8 * qsLoc);
+    ww.y = ww.y + (edgeAim - ww.y) * rate;
+  }
+  ww.y = max(0.0, ww.y);
+  warm[cid] = ww;
+}
+`;
+
+/** Smagorinsky mixing of θ and qv, as applySmagorinsky does on the CPU. */
+export const mixWarmWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> warm: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read_write> warmOut: array<vec4<f32>>;
+@group(1) @binding(2) var<storage, read> u: array<f32>;
+@group(1) @binding(3) var<storage, read> v: array<f32>;
+@group(1) @binding(4) var<storage, read> w: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny || k >= nz) { return; }
+  let nxy = nx * ny;
+  let cid = i + nx * j + nxy * k;
+  let uid = i + (nx + 1) * (j + ny * k);
+  let vid = i + nx * (j + (ny + 1) * k);
+  let du = (u[uid + 1] - u[uid]) * par.invDx;
+  let dv = (v[vid + nx] - v[vid]) * par.invDy;
+  let dw = (w[cid + nxy] - w[cid]) * par.invDz;
+  let strain = sqrt(2.0 * (du * du + dv * dv + dw * dw) + 1e-12);
+  let dMin = min(par.dx, par.dy);
+  let cap = ${NU_CAP_FRAC} * dMin * dMin / max(par.dt, 1e-3);
+  let kh = min(cap, par.nuH * strain) / ${PR.toFixed(1)};
+  let kv = min(cap, par.nuV * strain) / ${PR.toFixed(1)};
+  let c = warm[cid];
+  let west = warm[select(cid, cid - 1, i > 0)].xy;
+  let east = warm[select(cid, cid + 1, i < nx - 1)].xy;
+  let south = warm[select(cid, cid - nx, j > 0)].xy;
+  let north = warm[select(cid, cid + nx, j < ny - 1)].xy;
+  let below = warm[select(cid, cid - nxy, k > 0)].xy;
+  let above = warm[select(cid, cid + nxy, k < nz - 1)].xy;
+  // Differences, not sums, so f32 keeps its digits.
+  let flux =
+    kh * par.invDx * par.invDx * ((east - c.xy) - (c.xy - west)) +
+    kh * par.invDy * par.invDy * ((north - c.xy) - (c.xy - south)) +
+    kv * par.invDz * par.invDz * ((above - c.xy) - (c.xy - below));
+  let mixed = c.xy + flux * par.dt;
+  warmOut[cid] = vec4<f32>(mixed.x, max(0.0, mixed.y), c.z, c.w);
+}
+`;
+
+export const mapReflWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> qc: array<f32>;
+@group(1) @binding(1) var<storage, read> qr: array<f32>;
+@group(1) @binding(2) var<storage, read> qi: array<f32>;
+@group(1) @binding(3) var<storage, read> qs: array<f32>;
+@group(1) @binding(4) var<storage, read> qg: array<f32>;
+@group(1) @binding(5) var<storage, read> qh: array<f32>;
+@group(1) @binding(6) var<storage, read> w: array<f32>;
+@group(1) @binding(7) var<storage, read_write> outMap: array<u32>;
+
+fn dbzOf(qr: f32, qc: f32, cold: f32, ww: f32) -> f32 {
+  let qrp = max(qr, 0.0);
+  let qcp = max(qc, 0.0);
+  let qip = max(cold, 0.0);
+  if (qrp < 1e-8 && qcp < 5e-5 && qip < 1e-9) { return -30.0; }
+  let ze = 8.0e8 * pow(qrp, 1.6) + 2.0e5 * qcp * qcp + 4.0e9 * pow(qip, 1.6);
+  var dbz = 10.0 * log(max(ze, 1e-8)) / log(10.0);
+  if (ww > 4.0 && qrp > 2e-4) {
+    let up = min(1.0, (ww - 4.0) / 12.0);
+    let rain = min(1.0, qrp / 0.004);
+    dbz = dbz + 16.0 * up * rain;
+  }
+  return dbz;
+}
+
+fn reflRgba(dbz: f32) -> u32 {
+  var r = 0u; var g = 0u; var b = 0u; var a = 0u;
+  if (dbz < 5.0) { return 10u | (16u << 8u) | (28u << 16u) | (255u << 24u); }
+  a = 255u;
+  if (dbz < 17.5) { r = 29u; g = 37u; b = 60u; }
+  else if (dbz < 22.5) { r = 89u; g = 155u; b = 171u; }
+  else if (dbz < 32.5) { r = 33u; g = 186u; b = 72u; }
+  else if (dbz < 37.5) { r = 5u; g = 101u; b = 1u; }
+  else if (dbz < 42.5) { r = 251u; g = 252u; b = 0u; }
+  else if (dbz < 50.0) { r = 253u; g = 149u; b = 2u; }
+  else if (dbz < 60.0) { r = 253u; g = 38u; b = 0u; }
+  else if (dbz < 70.0) { r = 193u; g = 148u; b = 179u; }
+  else if (dbz < 75.0) { r = 165u; g = 2u; b = 215u; }
+  else { r = 135u; g = 255u; b = 253u; }
+  return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny) { return; }
+  var maxDbz = -30.0;
+  let stepK = select(1, (nz + 47) / 48, nz > 48);
+  for (var k: i32 = 0; k < nz; k = k + stepK) {
+    let cid = i + nx * (j + ny * k);
+    let cold = qi[cid] + 0.6 * qs[cid] + 2.0 * qg[cid] + 3.5 * qh[cid];
+    let ww = 0.5 * (w[cid] + w[cid + nx * ny]);
+    let dbz = dbzOf(qr[cid], qc[cid], cold, ww);
+    if (dbz > maxDbz) { maxDbz = dbz; }
+  }
+  let row = ny - 1 - j;
+  outMap[i + nx * row] = reflRgba(maxDbz);
+}
+`;
+
+export const groundCoverWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> rainAccum: array<f32>;
+@group(1) @binding(1) var<storage, read> snowDepth: array<f32>;
+@group(1) @binding(2) var<storage, read_write> outMap: array<u32>;
+
+fn coverByte(v: f32) -> u32 {
+  let x = clamp(v, 0.0, 1.0) * 255.0;
+  return u32(x);
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  if (i >= nx || j >= ny) { return; }
+  let s = i + j * nx;
+  let r = coverByte(rainAccum[s] / 40.0);
+  let g = coverByte(snowDepth[s] / 0.15);
+  let row = ny - 1 - j;
+  outMap[i + nx * row] = r | (g << 8u);
+}
+`;
+
+export const precipGroundWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> qr: array<f32>;
+@group(1) @binding(1) var<storage, read> rho0: array<f32>;
+@group(1) @binding(2) var<storage, read_write> rainAccum: array<f32>;
+@group(1) @binding(3) var<storage, read_write> precipRate: array<f32>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  if (i >= nx || j >= ny) { return; }
+  let cid = i + nx * j;
+  let r = max(0.0, qr[cid]);
+  let rho = rho0[0];
+  // Landed rain is the flux through the ground, ρ·qr·v (kg/m²/s = mm/s).
+  let flux = rho * r * 36.34 * par.rainFall * pow(1e-3 * rho * r, 0.1364) * sqrt(1.2 / rho);
+  let s = i + j * nx;
+  rainAccum[s] = rainAccum[s] + flux * par.dt;
+  precipRate[s] = flux * 3600.0;
+}
+`;
+
+/** Coarse Jacobi on a 2× downsampled xy grid. Coarse sizes live in pads. */
+export const coarseJacobiWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read_write> p: array<f32>;
+@group(1) @binding(1) var<storage, read> rhs: array<f32>;
+@group(1) @binding(2) var<storage, read> rho0: array<f32>;
+@group(1) @binding(3) var<storage, read> rho0w: array<f32>;
+@group(1) @binding(4) var<storage, read_write> pNext: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par._pad0);
+  let ny = i32(par._pad1);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny || k >= nz) { return; }
+  let idc = i + nx * (j + ny * k);
+  let rho = rho0[k];
+  let rhowB = rho0w[k];
+  let rhowT = rho0w[k + 1];
+  let dx = max(par._pad2, 1.0);
+  let dy = max(par._pad3, 1.0);
+  let dx2 = dx * dx;
+  let dy2 = dy * dy;
+  let dz2 = par.dz * par.dz;
+  let diag = (2.0 * rho) / dx2 + (2.0 * rho) / dy2 + rhowT / dz2 + rhowB / dz2;
+  let invDiag = 1.0 / max(diag, 1e-12);
+  let rhoDx = rho / dx2;
+  let rhoDy = rho / dy2;
+  let rT = rhowT / dz2;
+  let rB = rhowB / dz2;
+  let ip = min(i + 1, nx - 1);
+  let im = max(i - 1, 0);
+  let jp = min(j + 1, ny - 1);
+  let jm = max(j - 1, 0);
+  let kp = min(k + 1, nz - 1);
+  let km = max(k - 1, 0);
+  let sum =
+    rhoDx * (p[ip + nx * (j + ny * k)] + p[im + nx * (j + ny * k)]) +
+    rhoDy * (p[i + nx * (jp + ny * k)] + p[i + nx * (jm + ny * k)]) +
+    rT * p[i + nx * (j + ny * kp)] +
+    rB * p[i + nx * (j + ny * km)];
+  pNext[idc] = (sum - rhs[idc]) * invDiag;
+}
+`;
+
+export const restrictPWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> fine: array<f32>;
+@group(1) @binding(1) var<storage, read_write> coarse: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let I = i32(id.x);
+  let J = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  let cnx = i32(par._pad0);
+  let cny = i32(par._pad1);
+  if (I >= cnx || J >= cny || k >= nz) { return; }
+  let i0 = min(nx - 1, I * 2);
+  let i1 = min(nx - 1, i0 + 1);
+  let j0 = min(ny - 1, J * 2);
+  let j1 = min(ny - 1, j0 + 1);
+  let a = fine[i0 + nx * (j0 + ny * k)];
+  let b = fine[i1 + nx * (j0 + ny * k)];
+  let c = fine[i0 + nx * (j1 + ny * k)];
+  let d = fine[i1 + nx * (j1 + ny * k)];
+  coarse[I + cnx * (J + cny * k)] = 0.25 * (a + b + c + d);
+}
+`;
+
+export const prolongAddWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> coarse: array<f32>;
+@group(1) @binding(1) var<storage, read_write> fine: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  let cnx = i32(par._pad0);
+  let cny = i32(par._pad1);
+  if (i >= nx || j >= ny || k >= nz) { return; }
+  let I = min(cnx - 1, i / 2);
+  let J = min(cny - 1, j / 2);
+  fine[i + nx * (j + ny * k)] = fine[i + nx * (j + ny * k)] + coarse[I + cnx * (J + cny * k)];
+}
+`;
+
+export const residualWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> p: array<f32>;
+@group(1) @binding(1) var<storage, read> rhs: array<f32>;
+@group(1) @binding(2) var<storage, read> rho0: array<f32>;
+@group(1) @binding(3) var<storage, read> rho0w: array<f32>;
+@group(1) @binding(4) var<storage, read_write> resid: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x);
+  let j = i32(id.y);
+  let k = i32(id.z);
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  if (i >= nx || j >= ny || k >= nz) { return; }
+  let idc = i + nx * (j + ny * k);
+  let rho = rho0[k];
+  let rhowB = rho0w[k];
+  let rhowT = rho0w[k + 1];
+  let dx2 = par.dx * par.dx;
+  let dy2 = par.dy * par.dy;
+  let dz2 = par.dz * par.dz;
+  let diag = (2.0 * rho) / dx2 + (2.0 * rho) / dy2 + rhowT / dz2 + rhowB / dz2;
+  let rhoDx = rho / dx2;
+  let rhoDy = rho / dy2;
+  let rT = rhowT / dz2;
+  let rB = rhowB / dz2;
+  let ip = min(i + 1, nx - 1);
+  let im = max(i - 1, 0);
+  let jp = min(j + 1, ny - 1);
+  let jm = max(j - 1, 0);
+  let kp = min(k + 1, nz - 1);
+  let km = max(k - 1, 0);
+  let sum =
+    rhoDx * (p[ip + nx * (j + ny * k)] + p[im + nx * (j + ny * k)]) +
+    rhoDy * (p[i + nx * (jp + ny * k)] + p[i + nx * (jm + ny * k)]) +
+    rT * p[i + nx * (j + ny * kp)] +
+    rB * p[i + nx * (j + ny * km)];
+  // Same residual as FluidSolver.residualLevel. The previous sign left a
+  // nonzero residual at the Jacobi solution and the coarse correction
+  // kept adding pressure back into the wind.
+  resid[idc] = rhs[idc] - sum + diag * p[idc];
+}
+`;
+
+export const copyPWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> src: array<f32>;
+@group(1) @binding(1) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let idx = i32(id.x);
+  let n = i32(arrayLength(&src));
+  if (idx >= n) { return; }
+  dst[idx] = src[idx];
+}
+`;

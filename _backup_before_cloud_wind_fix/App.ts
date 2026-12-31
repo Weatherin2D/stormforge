@@ -1,0 +1,2935 @@
+import { HomeScreen } from "./home/HomeScreen";
+import { SetupScreen, SetupValues } from "./setup/SetupScreen";
+import { SynopticSetup, defaultSynoptic, cloneSynoptic } from "./sim/synoptic";
+import type { DrawnFront, MapPoint } from "./sim/synoptic";
+import {
+  copyFullVolumeToDisplay,
+  getVolumeDisplayCaps,
+  Grid3D,
+  gridFromExtentAndResolution,
+  setVolumeDisplayCaps,
+} from "./sim/Grid3D";
+import { stableOuterDt } from "./sim/FluidSolver";
+import { LiveMeta } from "./sim/LiveMeta";
+import type { LightningCandidate, LightningKind, LightningStrike } from "./sim/FluidSolver";
+import type { SimBackend } from "./sim/SimBackend";
+import { LiveBridge, LiveState } from "./sim/LiveBridge";
+import { CloudRainRenderer } from "./render/CloudRainRenderer";
+import { Radar2DView } from "./render/Radar2DView";
+import { SoundingCreator } from "./skewt/creator";
+import { SynopticEditor } from "./setup/SynopticEditor";
+import { defaultSounding, SoundingLevel } from "./sim/thermo";
+import {
+  cloneBoundarySoundings,
+  defaultBoundarySoundings,
+  type BoundarySoundingSetup,
+  type DomainEdge,
+} from "./sim/boundarySoundings";
+import {
+  bindSoundingFeed,
+  defaultSoundingFeed,
+  edgeListLabel,
+  soundingFeedMarkup,
+} from "./setup/SoundingFeedControls";
+import {
+  formatSolarClock,
+  sunDirection,
+  type RadiationOptions,
+} from "./sim/SurfaceRadiation";
+import { MAP_PRODUCTS, MapProductId, paintLegend } from "./sim/mapProducts";
+import { sampleSurfaceWinds } from "./sim/surfaceWinds";
+import { FrameStore } from "./sim/FrameStore";
+import { asSimSpeed, downloadSave, parseSave, StormforgeSave } from "./sim/SaveFile";
+import type { SimSpeed } from "./sim/SaveFile";
+import {
+  getAdvanced,
+  getToggles,
+  mountAdvancedSettingsUI,
+  replaceAdvanced,
+  replaceToggles,
+  setAdvanced,
+  type AdvancedToggles,
+  type AdvancedValues,
+} from "./sim/AdvancedSettings";
+import { unpackVortexLevels } from "./sim/fieldPack";
+import {
+  buildHeights,
+  nestGrid,
+  normalizeNest,
+  sampleCover,
+  type SurfaceSpec,
+} from "./sim/surface";
+import type { OverlayField } from "./render/fields";
+
+type SessionMode = "live" | "batching" | "playback";
+
+const MONTH_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+/** True when two front polylines are the same line. */
+function samePoints(a: MapPoint[], b: MapPoint[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (Math.abs(a[i].x - b[i].x) > 1e-6) return false;
+    if (Math.abs(a[i].y - b[i].y) > 1e-6) return false;
+  }
+  return true;
+}
+
+export class App {
+  private home: HomeScreen;
+  private setup: SetupScreen;
+  private simScreen: HTMLElement;
+  private viewport: HTMLElement;
+  private statsEl: HTMLElement;
+  private panelTitle: HTMLElement | null = null;
+  private panelDesc: HTMLElement | null = null;
+  private renderer: CloudRainRenderer | null = null;
+  private radar2d: Radar2DView | null = null;
+  private solver: SimBackend | null = null;
+  private creator: SoundingCreator | null = null;
+  /** Front editor inside the running simulation. */
+  private frontEditor: SynopticEditor | null = null;
+  private frontsApplyTimer = 0;
+  private sounding: SoundingLevel[] = defaultSounding(12000, 41);
+  /** Soundings currently feeding each domain edge. */
+  private boundaries: BoundarySoundingSetup = defaultBoundarySoundings(
+    this.sounding,
+  );
+  private soundingFeed: ReturnType<typeof bindSoundingFeed> | null = null;
+  /** Edge currently loaded in the sounding editor, if exactly one is selected. */
+  private loadedBoundaryEdge: DomainEdge | null = null;
+  private bubbleStrength = 3;
+  private paused = false;
+  /** Freeze sun/clock only; simulation keeps running. */
+  private clockPaused = false;
+  private lightningFreq = 1;
+  private advancedSync: { syncFromStore: () => void } | null = null;
+  private raf = 0;
+  private lastTs = 0;
+  private runName = "Stormforge Run";
+  private scrubbingSolar = false;
+  private showClouds = true;
+  /** 3D radar plane in the Three.js viewport. */
+  private showRadar3d = false;
+  /** Full 2D map overlay (refl / doppler / cape / tsfc). */
+  private showRadar2d = false;
+  /** Surface wind arrow mesh / 2D overlay (live fields only). */
+  private showSurfaceWinds = false;
+  /** Rain/snow particles in the 3D view. */
+  private showDroplets = true;
+  /** Walk pace, sound and speaker-safe bass; kept here so a new renderer picks them up. */
+  private walkPace = false;
+  private soundOn = false;
+  private speakerSafe = true;
+  private soundVolume = 0.75;
+  private wxHudMs = 0;
+  /** Accumulated precip swath on the ground. */
+  private showSwath = false;
+  /** Cold-pool shade on the ground. */
+  private showColdPool = false;
+  /** Synoptic front lines in the 3D view. */
+  private showFronts3d = true;
+  /** Mesocyclone vortex rings. */
+  private showVortex = false;
+  /** Domain Galilean frame follows estimated storm motion. */
+  private followStorm = false;
+  /** 3D scalar field overlay mode. */
+  private fieldMode: OverlayField = "off";
+  private mapProduct: MapProductId = "refl";
+  /** Last sim-time bucket written into the live 2D map / radar plane. */
+  private mapBucket = -1;
+  private mapPackedProduct: MapProductId | null = null;
+  private sessionMode: SessionMode = "live";
+  private frameStore: FrameStore | null = null;
+  private playbackIndex = 0;
+  private playbackPlaying = false;
+  private playbackSpeed = 1;
+  /** Sim seconds per wall second. 1 is realtime. Lightning flashes at every speed. */
+  private simSpeed: SimSpeed = 40;
+  /** Live physics, off the render thread. */
+  private live: LiveBridge | null = null;
+  private liveDebt = 0;
+  private liveVolumeAsk = 0;
+  /** Last time we asked the worker for surface winds (ms). */
+  private liveWindsAsk = 0;
+  private liveWindStride = 0;
+  /** Last time swath, cold pool, field, and vortex were packed (ms). */
+  private liveOverlayAsk = 0;
+  /** Wall seconds owed to lightning since the last flash roll. */
+  private lightningWall = 0;
+  /** Wall window used for the in-flight flash roll. */
+  private lightningWindow = 0.05;
+  /** Last time a worker publish arrived, for strike delay span. */
+  private lastStrikePublishAt = 0;
+  /** Strikes waiting to appear on a later display frame. */
+  private pendingStrikes: { hit: LightningStrike; at: number }[] = [];
+  /** Storm columns that can flash on any display frame. */
+  private lightningCandidates: LightningCandidate[] = [];
+  /** Last worker message, so a view pack sits between physics steps. */
+  private liveLastKind: "" | "step" | "view" | "flash" = "";
+  /** A cloud volume has come back from the worker at least once. */
+  private liveVolumeSeen = false;
+  private liveRetry = 0;
+  private livePayload: Parameters<LiveBridge["rebuild"]>[0] | null = null;
+  /** Last probe/section edit already sampled while the run was paused. */
+  private inspectSentGen = -1;
+  private liveDth: number | null = null;
+  private liveCloud: { cloudMax: number; rainMax: number; cloudMass: number } | null = null;
+  /** Last nest display grid key applied to the 3D renderer (nx×ny×extent). */
+  private liveNestGridKey = "";
+  /** Grid the current strike indices belong to. Nest child when one is running. */
+  private liveStrikeGrid: {
+    nx: number;
+    ny: number;
+    xExtent: number;
+    yExtent: number;
+    zTop: number;
+    dz: number;
+  } | null = null;
+  private outputIntervalSec = 5;
+  private batchCancel = false;
+  private pendingSetup: SetupValues | null = null;
+  private synoptic: SynopticSetup = defaultSynoptic();
+  /** Where the fronts are in the running simulation (they drift east). */
+  private simFronts: DrawnFront[] = [];
+  /** The pattern the front editor last handed over, before merging. */
+  private lastEditorSetup: SynopticSetup | null = null;
+  private playbackAccumMs = 0;
+  /** Pending save to apply after the new run mounts (for load-save flow). */
+  private pendingLoadSave: StormforgeSave | null = null;
+
+  constructor(private host: HTMLElement) {
+    this.host.innerHTML = "";
+    this.home = new HomeScreen(() => this.enterSetup());
+    this.setup = new SetupScreen((v) => void this.startRun(v));
+    this.setup.hide();
+    this.host.appendChild(this.home.root);
+    this.host.appendChild(this.setup.root);
+
+    this.simScreen = document.createElement("div");
+    this.simScreen.id = "sim-screen";
+    this.simScreen.className = "screen";
+    this.simScreen.innerHTML = `
+      <header class="sim-bar" aria-label="Simulation toolbar">
+        <button type="button" id="btn-menu" class="sim-bar__back" title="Leave the simulation and return to setup">
+          <svg class="line" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg>Setup
+        </button>
+        <div class="sim-bar__run">
+          <strong id="sim-run">Stormforge Run</strong>
+          <button type="button" id="sun-clock" class="sun-clock" title="Open sun controls">15:00:00 · day</button>
+        </div>
+        <div class="seg sim-bar__views" role="group" aria-label="View">
+          <button type="button" id="btn-view3d" class="active" aria-pressed="true" title="3D view (M switches)">3D</button>
+          <button type="button" id="btn-radar2d" aria-pressed="false" title="2D maps (M switches)">Maps</button>
+        </div>
+        <div class="sim-bar__transport">
+          <button type="button" id="btn-pause" title="Pause / resume simulation time (Space)">Pause</button>
+          <label
+            class="sim-speed"
+            title="How fast simulation time advances relative to the wall clock. The solver still takes CFL-safe substeps — this is a time rate, not a step count."
+          >
+            <span>Speed</span>
+                <select id="sim-speed">
+                  <option value="1">Real time</option>
+                  <option value="5">5×</option>
+                  <option value="15">15×</option>
+                  <option value="40" selected>40×</option>
+                  <option value="75">75×</option>
+                  <option value="100">100×</option>
+                  <option value="250">250×</option>
+                  <option value="1000">1,000×</option>
+                  <option value="5000">5,000×</option>
+                </select>
+          </label>
+          <button type="button" id="btn-bubble" title="Release another warm bubble in the middle of the area">Add bubble</button>
+          <button type="button" id="btn-reset" title="Start this run again from the current sounding">Restart</button>
+        </div>
+        <div class="sim-bar__panels">
+          <button type="button" id="btn-open-sounding" aria-expanded="false" title="Edit the sounding and fronts while the run continues">Sounding</button>
+          <button type="button" id="btn-sim-menu" aria-expanded="false" aria-controls="sim-menu">Settings</button>
+        </div>
+      </header>
+      <div class="sim-body">
+        <div id="viewport">
+          <details class="sim-layers" open aria-label="View controls">
+            <summary>Layers</summary>
+            <div class="sim-layers__body">
+              <h3>Sky</h3>
+              <button type="button" id="btn-clouds" class="sf-chip active" title="3D cloud volume">Clouds</button>
+              <button type="button" id="btn-droplets" class="sf-chip active" title="Rain and snow particles">Rain and snow</button>
+              <button type="button" id="btn-vortex" class="sf-chip" title="Mesocyclone vortex rings">Rotation rings</button>
+              <h3>Ground</h3>
+              <button type="button" id="btn-radar3d" class="sf-chip" title="Radar plane in the 3D view">Radar</button>
+              <button type="button" id="btn-winds" class="sf-chip" title="Surface wind arrows">Wind arrows</button>
+              <button type="button" id="btn-swath" class="sf-chip" title="Accumulated precipitation swath">Rain swath</button>
+              <button type="button" id="btn-coldpool" class="sf-chip" title="Cold-pool shade">Cold pool</button>
+              <label class="sim-layers__field" title="3D scalar field overlay">
+                <span>3D field</span>
+                <select id="sel-field">
+                  <option value="off" selected>Off</option>
+                  <option value="updraft">Updraft</option>
+                  <option value="theta">Temperature anomaly (θ′)</option>
+                  <option value="moisture">Humidity</option>
+                  <option value="vorticity">Vorticity</option>
+                  <option value="coldpool">Cold pool</option>
+                </select>
+              </label>
+              <h3>Camera</h3>
+              <button type="button" id="btn-follow-storm" class="sf-chip" title="Move the domain with the storm so it stays in view">Follow storm</button>
+              <button type="button" id="btn-teleport" class="sf-chip" title="Open the map and click to move">Teleport</button>
+              <button type="button" id="btn-walk" class="sf-chip" title="Slow walking pace with footsteps, to get right up close to the rain. Shift jogs. (F)">Walk pace</button>
+              <button type="button" id="btn-to-rain" class="sf-chip" title="Drop to the ground at the heaviest rain in the domain">Go to rain</button>
+              <h3>Sound</h3>
+              <button type="button" id="btn-sound" class="sf-chip" title="Rain, wind, hail and thunder, made live from the storm (N)">Sound</button>
+              <button type="button" id="btn-speaker-safe" class="sf-chip active" title="Cuts deep bass small speakers cannot play and limits peaks, so they do not crackle. Turn off for headphones or a subwoofer.">Speaker-safe bass</button>
+              <label class="sim-layers__field" title="Sound volume">
+                <span>Volume</span>
+                <input type="range" id="rng-volume" min="0" max="100" value="75" />
+              </label>
+            </div>
+          </details>
+          <div class="sim-status" id="viewport-hint">
+            <span id="look-hint">Drag to look · scroll to zoom</span>
+            <span id="player-where">0.0 km E · 0.0 km N · 2 m</span>
+            <span id="wx-hud" class="wx-hud"></span>
+            <span id="thunder-hud" class="wx-hud wx-hud--thunder" hidden></span>
+          </div>
+          <div class="crosshair" id="view-crosshair" aria-hidden="true"></div>
+          <div id="teleport-panel" class="teleport-panel hidden">
+            <div class="teleport-card">
+              <h3>Teleport</h3>
+              <p class="hint">Click the map. North is up. You stay facing the way you were looking.</p>
+              <canvas id="teleport-map" width="280" height="280"></canvas>
+              <label class="teleport-alt">
+                Altitude
+                <input id="teleport-alt" type="range" min="2" max="12000" step="10" value="2" />
+                <span id="teleport-alt-val">2 m</span>
+              </label>
+              <p class="hint" id="teleport-where">Center · 2 m</p>
+            </div>
+          </div>
+          <div id="radar-legend" class="radar-legend hidden" aria-hidden="true">
+            <div class="radar-legend-title">dBZ</div>
+            <div class="radar-legend-bar"></div>
+            <div class="radar-legend-ticks"><span>5</span><span>30</span><span>50</span><span>70</span></div>
+          </div>
+          <div id="leave-sim-confirm" class="leave-sim-confirm hidden" role="dialog" aria-modal="true" aria-labelledby="leave-sim-title">
+            <div class="leave-sim-card">
+              <h3 id="leave-sim-title">Leave sim?</h3>
+              <p>The current run will stop and you will return to setup.</p>
+              <div class="leave-sim-actions">
+                <button type="button" id="btn-leave-stay">Stay</button>
+                <button type="button" id="btn-leave-confirm" class="sim-leave-btn">Leave sim</button>
+              </div>
+            </div>
+          </div>
+          <div id="batch-overlay" class="batch-overlay hidden" aria-live="polite">
+            <div class="batch-overlay-card">
+              <h3>Batch run</h3>
+              <p id="batch-status">Preparing…</p>
+              <div class="batch-progress-track">
+                <div id="batch-progress-bar" class="batch-progress-bar"></div>
+              </div>
+              <p id="batch-progress-meta" class="hint">—</p>
+              <button type="button" id="btn-batch-cancel">Cancel</button>
+            </div>
+          </div>
+          <div id="playback-bar" class="playback-bar hidden">
+            <button type="button" id="btn-playback-play">Play</button>
+            <input id="playback-scrub" type="range" min="0" max="0" step="1" value="0" />
+            <select id="playback-speed" title="Playback speed">
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+            </select>
+            <span id="playback-meta" class="playback-meta">frame 0/0</span>
+          </div>
+        </div>
+        <aside id="sim-menu" class="sim-drawer sim-menu hidden" aria-label="Settings">
+          <header class="sim-drawer__head">
+            <h2>Settings</h2>
+            <button type="button" id="btn-sim-menu-close" class="icon-btn" aria-label="Close settings">×</button>
+          </header>
+          <div class="sim-drawer__body">
+            <div class="sim-menu-actions">
+              <button type="button" id="btn-save" title="Save current simulation setup to a .sfz file">Save run</button>
+              <label class="file-btn file-btn-load" title="Load a .sfz save file">
+                Load run
+                <input id="load-file" type="file" accept=".sfz,.json" hidden />
+              </label>
+            </div>
+
+            <details class="menu-section" open id="menu-section-sun">
+              <summary>Sun and season</summary>
+              <div class="menu-section-body sun-controls">
+                <div id="sun-panel" class="sun-panel">
+                  <label>
+                    Hour
+                    <input id="live-hour" type="range" min="0" max="23.75" step="0.25" value="15" />
+                    <span id="live-hour-val">15:00:00</span>
+                  </label>
+                  <label>
+                    Latitude
+                    <input id="live-lat" type="range" min="-60" max="60" step="1" value="-34" />
+                    <span id="live-lat-val">-34°</span>
+                  </label>
+                  <label>
+                    Month
+                    <input id="live-month" type="range" min="1" max="12" step="1" value="11" />
+                    <span id="live-month-val">Nov</span>
+                  </label>
+                  <label class="pause-time-label">
+                    <input id="live-pause" type="checkbox" />
+                    Pause clock / sun
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <details class="menu-section" open id="menu-section-look">
+              <summary>Clouds and light</summary>
+              <div class="menu-section-body">
+                <label class="sim-speed">
+                  Cloud look
+                  <select id="cloud-look" title="Sun and erosion matched to a reference photo.">
+                    <option value="">Live sun</option>
+                    <option value="E_afternoonHighDeck">3pm AEST high deck</option>
+                    <option value="A_towerWithAnvil">Tower with anvil</option>
+                    <option value="B_matureAnvil">Mature anvil</option>
+                    <option value="C_flatBaseRain">Flat base and rain</option>
+                    <option value="D_towerPileus">Tower with pileus</option>
+                  </select>
+                </label>
+                <div class="cloud-tune">
+                  <label>
+                    Core density
+                    <input id="cloud-gain" type="range" min="0.25" max="2.5" step="0.05" value="1" />
+                    <span id="cloud-gain-val">1.00</span>
+                  </label>
+                  <label>
+                    Base darkness
+                    <input id="cloud-sigma" type="range" min="0.0005" max="0.014" step="0.0001" value="0.011" />
+                    <span id="cloud-sigma-val">0.0110</span>
+                  </label>
+                  <label>
+                    Cloud distance
+                    <input id="cloud-distance" type="range" min="8000" max="80000" step="1000" value="28000" />
+                    <span id="cloud-distance-val">28 km</span>
+                  </label>
+                  <label>
+                    Liquid billow
+                    <input id="cloud-erosion" type="range" min="0" max="1" step="0.05" value="1" />
+                    <span id="cloud-erosion-val">1.00</span>
+                  </label>
+                  <label>
+                    Ice fibres
+                    <input id="cloud-erosion-ice" type="range" min="0" max="1" step="0.05" value="0.5" />
+                    <span id="cloud-erosion-ice-val">0.50</span>
+                  </label>
+                  <label>
+                    Rain shaft thickness
+                    <input id="cloud-sigma-rain" type="range" min="0.0002" max="0.008" step="0.0001" value="0.0022" />
+                    <span id="cloud-sigma-rain-val">0.0022</span>
+                  </label>
+                  <label>
+                    Lightning frequency
+                    <input id="lightning-freq" type="range" min="0" max="1" step="0.01" value="1" />
+                    <span id="lightning-freq-val">100%</span>
+                  </label>
+                  <label title="Severe-weather green cast on sky, ambient, and shafts">
+                    Green hue
+                    <input id="cloud-green-hue" type="range" min="0" max="1" step="0.01" value="0" />
+                    <span id="cloud-green-hue-val">0%</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <details class="menu-section" id="menu-section-strike">
+              <summary>Test lightning</summary>
+              <div class="menu-section-body">
+                <label class="sim-speed">
+                  Type
+                  <select id="strike-kind" title="Kind of flash to fire at the storm">
+                    <option value="random">Random</option>
+                    <option value="negcg">Cloud-to-ground (negative)</option>
+                    <option value="poscg">Cloud-to-ground (positive)</option>
+                    <option value="ribbon">Ribbon / multi-stroke</option>
+                    <option value="bead">Bead lightning</option>
+                    <option value="anvil">Anvil crawler to ground</option>
+                    <option value="ic">Intra-cloud</option>
+                    <option value="ca">Cloud-to-air</option>
+                    <option value="spider">Spider crawler</option>
+                    <option value="sprite">Sprite</option>
+                  </select>
+                </label>
+                <label class="pause-time-label" title="Pick a random strength for each flash">
+                  <input id="strike-auto" type="checkbox" checked />
+                  Auto strength
+                </label>
+                <div class="cloud-tune">
+                  <label title="Strength sets the colour, thickness and brightness of the flash">
+                    Strength
+                    <input id="strike-strength" type="range" min="0" max="1" step="0.01" value="0.6" disabled />
+                    <span id="strike-strength-val">60%</span>
+                  </label>
+                </div>
+                <button type="button" id="btn-strike" title="Fire a flash at the heaviest rain, or ahead of you when it is dry">⚡ Strike now</button>
+              </div>
+            </details>
+
+            <div id="advanced-settings-host"></div>
+
+            <details class="menu-section">
+              <summary>Run details</summary>
+              <div class="menu-section-body">
+                <span class="solver-badge" id="solver-badge" title="Live physics backend">CPU</span>
+                <p class="stats" id="sim-stats">—</p>
+              </div>
+            </details>
+          </div>
+        </aside>
+        <aside class="sim-drawer sounding-drawer hidden" id="sounding-drawer">
+          <div class="sim-drawer__head">
+            <h2 id="panel-title">Sounding &amp; fronts</h2>
+            <button type="button" id="btn-hide-panel" class="icon-btn" aria-label="Close sounding" title="Close">×</button>
+          </div>
+          <div class="sim-drawer__body sounding-drawer-body">
+            <p class="panel-desc" id="panel-desc">Edit the sounding, choose which edges receive it, then apply. The running storm stays in place.</p>
+            ${soundingFeedMarkup("snd")}
+            <div id="creator-host"></div>
+            <div class="sounding-drawer-actions panel-actions">
+              <button type="button" id="btn-apply" class="primary">Apply to edges</button>
+              <button type="button" id="btn-export">Export</button>
+              <button type="button" id="btn-default">Default</button>
+            </div>
+            <div id="fronts-panel" class="fronts-panel fronts-below-sounding">
+              <div id="fronts-editor-host"></div>
+              <div class="fronts-apply-row">
+                <button type="button" id="btn-apply-fronts" class="primary">Apply fronts</button>
+                <span class="hint" id="fronts-status">Applies to the running simulation</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    `;
+    this.host.appendChild(this.simScreen);
+    paintLegend(
+      this.simScreen.querySelector("#radar-legend .radar-legend-bar") as HTMLElement,
+      this.simScreen.querySelector("#radar-legend .radar-legend-ticks") as HTMLElement,
+      MAP_PRODUCTS.refl,
+    );
+
+    this.viewport = this.simScreen.querySelector("#viewport") as HTMLElement;
+    this.statsEl = this.simScreen.querySelector("#sim-stats") as HTMLElement;
+    this.panelTitle = this.simScreen.querySelector("#panel-title") as HTMLElement;
+    this.panelDesc = this.simScreen.querySelector("#panel-desc") as HTMLElement;
+
+    this.bindSimUi();
+  }
+
+  private syncSoundingFromEditors(): SoundingLevel[] {
+    if (this.creator) return this.creator.getLevels();
+    return this.sounding;
+  }
+
+  private refreshSoundingFeedStatus(applied?: DomainEdge[]): void {
+    const state = this.soundingFeed?.getState() ?? defaultSoundingFeed();
+    const applyBtn = this.simScreen.querySelector(
+      "#btn-apply",
+    ) as HTMLButtonElement | null;
+    if (applyBtn && this.sessionMode === "live") {
+      applyBtn.disabled = state.edges.length === 0;
+    }
+    if (state.synopticModel) {
+      this.soundingFeed?.setStatus(
+        "Edges feed soundings from the live synoptic model. Apply still sets the background sounding the model builds from.",
+      );
+      return;
+    }
+    if (applied?.length) {
+      this.soundingFeed?.setStatus(
+        `${edgeListLabel(applied)} now feed this sounding. The storm already in the domain is unchanged.`,
+      );
+      return;
+    }
+    this.soundingFeed?.setStatus(
+      `Apply updates ${edgeListLabel(state.edges)} only. The run keeps going.`,
+    );
+  }
+
+  private onSoundingFeedChange(edges: DomainEdge[], synopticModel: boolean): void {
+    this.boundaries.synopticModel = synopticModel;
+    if (this.sessionMode === "live" && this.solver) {
+      this.solver.setBoundarySoundings(this.boundaries);
+      this.live?.boundaries(this.boundaries);
+    }
+    if (edges.length === 1 && this.creator) {
+      const edge = edges[0];
+      // Reload only when the edited edge changes. Reselecting the same edge
+      // must keep the sounding the user is about to apply again.
+      if (edge !== this.loadedBoundaryEdge) {
+        this.creator.setLevels(this.boundaries[edge]);
+        this.loadedBoundaryEdge = edge;
+      }
+    } else {
+      this.loadedBoundaryEdge = null;
+    }
+    this.refreshSoundingFeedStatus();
+  }
+
+  /** Write the editor sounding onto the selected edges. Does not reset the run. */
+  private applyEdgeSoundings(): void {
+    if (this.sessionMode !== "live" || !this.solver) return;
+    const state = this.soundingFeed?.getState() ?? defaultSoundingFeed();
+    if (!state.edges.length) {
+      this.refreshSoundingFeedStatus();
+      return;
+    }
+    const levels = this.syncSoundingFromEditors().map((l) => ({ ...l }));
+    for (const edge of state.edges) {
+      this.boundaries[edge] = levels.map((l) => ({ ...l }));
+    }
+    this.boundaries.synopticModel = state.synopticModel;
+    this.solver.setBoundarySoundings(this.boundaries);
+    this.live?.boundaries(this.boundaries);
+    this.loadedBoundaryEdge = state.edges.length === 1 ? state.edges[0] : null;
+    this.refreshSoundingFeedStatus(state.edges);
+  }
+
+  private openSoundingDrawer(): void {
+    this.setSettingsOpen(false);
+    this.setDrawer("#sounding-drawer", "#btn-open-sounding", true);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        this.creator?.resize();
+        this.frontEditor?.resize();
+      });
+    });
+  }
+
+  private closeSoundingDrawer(): void {
+    this.setDrawer("#sounding-drawer", "#btn-open-sounding", false);
+  }
+
+  private setSettingsOpen(open: boolean): void {
+    if (open) this.closeSoundingDrawer();
+    this.setDrawer("#sim-menu", "#btn-sim-menu", open);
+  }
+
+  /** Drawers sit beside the view, so the view is resized with them. */
+  private setDrawer(panel: string, button: string, open: boolean): void {
+    const el = this.simScreen.querySelector(panel) as HTMLElement;
+    const btn = this.simScreen.querySelector(button) as HTMLElement;
+    const was = !el.classList.contains("hidden");
+    el.classList.toggle("hidden", !open);
+    btn.classList.toggle("active", open);
+    btn.setAttribute("aria-expanded", String(open));
+    if (was !== open) this.renderer?.resize();
+  }
+
+  private isDrawerOpen(panel: string): boolean {
+    return !this.simScreen.querySelector(panel)?.classList.contains("hidden");
+  }
+
+  /** The 3D / Maps switch shows which of the two is on screen. */
+  private syncViewSwitch(): void {
+    const set = (id: string, on: boolean) => {
+      const btn = this.simScreen.querySelector(id);
+      btn?.classList.toggle("active", on);
+      btn?.setAttribute("aria-pressed", String(on));
+    };
+    set("#btn-view3d", !this.showRadar2d);
+    set("#btn-radar2d", this.showRadar2d);
+  }
+
+  private setPaused(paused: boolean): void {
+    this.paused = paused;
+    this.live?.lightning(paused);
+    if (!paused) this.lightningWall = 0;
+    this.syncPauseButton();
+  }
+
+  /**
+   * Push a new synoptic pattern into the running simulation. The front
+   * forcing re-imposes the pattern on the fields, so the change shows up in
+   * the next steps instead of waiting for a restart.
+   */
+  private applyFronts(setup: SynopticSetup): void {
+    this.lastEditorSetup = cloneSynoptic(setup);
+    const merged = this.mergeSimPositions(setup);
+    this.synoptic = merged;
+    this.solver?.setSynoptic(merged);
+    this.live?.synoptic(merged);
+    this.pushFrontsToMap();
+    const status = this.simScreen.querySelector("#fronts-status") as HTMLElement | null;
+    if (status) {
+      const fronts = merged.fronts.filter((f) => f.enabled).length;
+      status.textContent = `Applied · ${fronts} front${fronts === 1 ? "" : "s"} active`;
+    }
+  }
+
+  /**
+   * Fronts travel east while the simulation runs, so the pattern the editor
+   * holds is behind the one on the map. A front the user has not touched
+   * keeps the position it has in the simulation, so applying the pattern
+   * does not snap it back to where it was drawn.
+   */
+  private mergeSimPositions(setup: SynopticSetup): SynopticSetup {
+    const out = cloneSynoptic(setup);
+    if (!this.simFronts.length) return out;
+    for (const front of out.fronts) {
+      const sim = this.simFronts.find((f) => f.id === front.id);
+      if (!sim) continue;
+      const prev = this.lastEditorSetup?.fronts.find((f) => f.id === front.id);
+      const untouched = !prev || samePoints(prev.points, front.points);
+      if (!untouched) continue;
+      front.points = sim.points.map((p) => ({ x: p.x, y: p.y }));
+    }
+    return out;
+  }
+
+  /** Apply the edited pattern a moment after the user stops changing it. */
+  private scheduleFrontsApply(setup: SynopticSetup): void {
+    const status = this.simScreen.querySelector("#fronts-status") as HTMLElement | null;
+    if (status) status.textContent = "Pending…";
+    if (this.frontsApplyTimer) window.clearTimeout(this.frontsApplyTimer);
+    this.frontsApplyTimer = window.setTimeout(() => {
+      this.frontsApplyTimer = 0;
+      this.applyFronts(setup);
+    }, 500);
+  }
+
+  /** Draw the active fronts on the 2D map so they are visible while running. */
+  private pushFrontsToMap(): void {
+    this.radar2d?.setFronts(this.synoptic.fronts);
+  }
+
+  private syncPauseButton(): void {
+    const btn = this.simScreen.querySelector(
+      "#btn-pause",
+    ) as HTMLButtonElement | null;
+    if (!btn) return;
+    if (this.sessionMode === "playback") {
+      btn.disabled = false;
+      btn.textContent = this.playbackPlaying ? "Pause" : "Resume";
+      btn.classList.toggle("active", !this.playbackPlaying);
+      btn.title = "Pause / resume playback (Space)";
+    } else if (this.sessionMode === "batching") {
+      btn.textContent = "Pause";
+      btn.classList.remove("active");
+      btn.disabled = true;
+      btn.title = "Batch integrating…";
+    } else {
+      btn.disabled = false;
+      btn.textContent = this.paused ? "Resume" : "Pause";
+      btn.classList.toggle("active", this.paused);
+      btn.title = "Pause / resume simulation time (Space)";
+    }
+  }
+
+  private setPlaybackPlaying(playing: boolean): void {
+    this.playbackPlaying = playing;
+    this.paused = !playing;
+    const playBtn = this.simScreen.querySelector(
+      "#btn-playback-play",
+    ) as HTMLButtonElement | null;
+    if (playBtn) {
+      playBtn.textContent = playing ? "Pause" : "Play";
+      playBtn.classList.toggle("active", playing);
+    }
+    this.syncPauseButton();
+  }
+
+  private syncSessionControls(): void {
+    const review = this.sessionMode === "playback";
+    const batching = this.sessionMode === "batching";
+    const lockPhysics = review || batching;
+    this.soundingFeed?.setDisabled(lockPhysics);
+    for (const id of [
+      "#btn-bubble",
+      "#btn-reset",
+      "#btn-apply",
+      "#btn-default",
+    ]) {
+      const el = this.simScreen.querySelector(id) as HTMLButtonElement | null;
+      if (el) el.disabled = lockPhysics;
+    }
+    const sunPanel = this.simScreen.querySelector(
+      "#sun-panel",
+    ) as HTMLElement | null;
+    if (sunPanel) {
+      for (const input of sunPanel.querySelectorAll("input")) {
+        (input as HTMLInputElement).disabled = lockPhysics;
+      }
+    }
+    this.radar2d?.setRecordedOnly(review);
+    if (!lockPhysics) this.refreshSoundingFeedStatus();
+    // Winds need live fields — not stored in batch frames
+    if (review && this.showSurfaceWinds) {
+      this.showSurfaceWinds = false;
+      this.renderer?.setWindsVisible(false);
+      this.radar2d?.setWindsVisible(false);
+      this.simScreen
+        .querySelector("#btn-winds")
+        ?.classList.remove("active");
+    }
+    const windsBtn = this.simScreen.querySelector(
+      "#btn-winds",
+    ) as HTMLButtonElement | null;
+    if (windsBtn) {
+      windsBtn.disabled = review;
+      windsBtn.title = review
+        ? "Surface winds not recorded in batch review"
+        : "Surface wind direction arrows (overlay on 3D or Maps 2D)";
+    }
+    this.viewport.classList.toggle("playback-mode", review);
+    this.simScreen
+      .querySelector("#playback-bar")
+      ?.classList.toggle("hidden", !review);
+    this.simScreen
+      .querySelector("#batch-overlay")
+      ?.classList.toggle("hidden", !batching);
+    const hint = this.simScreen.querySelector("#look-hint") as HTMLElement | null;
+    if (hint) {
+      if (review) {
+        hint.textContent = "Scrub the timeline below";
+      } else if (batching) {
+        hint.textContent = "Integrating batch run…";
+      } else {
+        hint.textContent = "Drag to look · scroll to zoom";
+      }
+    }
+    this.syncPauseButton();
+  }
+
+  private setClockPaused(paused: boolean): void {
+    this.clockPaused = paused;
+    if (this.solver) this.solver.clockPaused = paused;
+    this.live?.clock(paused);
+    const chk = this.simScreen.querySelector(
+      "#live-pause",
+    ) as HTMLInputElement | null;
+    if (chk) chk.checked = paused;
+  }
+
+  private bindSimUi(): void {
+    const q = (id: string) => this.simScreen.querySelector(id) as HTMLElement;
+
+    q("#btn-hide-panel").addEventListener("click", () => {
+      this.closeSoundingDrawer();
+    });
+    q("#btn-open-sounding").addEventListener("click", () => {
+      if (this.isDrawerOpen("#sounding-drawer")) this.closeSoundingDrawer();
+      else this.openSoundingDrawer();
+    });
+    q("#btn-pause").addEventListener("click", () => {
+      if (this.sessionMode === "batching") return;
+      if (this.sessionMode === "playback") {
+        this.setPlaybackPlaying(!this.playbackPlaying);
+      } else {
+        this.setPaused(!this.paused);
+      }
+    });
+
+    q("#live-pause").addEventListener("change", () => {
+      if (this.sessionMode !== "live") return;
+      this.setClockPaused((q("#live-pause") as HTMLInputElement).checked);
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code !== "Space") return;
+      if (!this.simScreen.classList.contains("active")) return;
+      if (this.sessionMode === "batching") return;
+      const t = e.target as HTMLElement | null;
+      if (
+        t &&
+        (t.tagName === "INPUT" ||
+          t.tagName === "TEXTAREA" ||
+          t.tagName === "SELECT" ||
+          t.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (this.sessionMode === "playback") {
+        this.setPlaybackPlaying(!this.playbackPlaying);
+      } else {
+        this.setPaused(!this.paused);
+      }
+    });
+
+    q("#btn-bubble").addEventListener("click", () => {
+      if (this.sessionMode !== "live" || !this.solver) return;
+      this.solver.respawnBubble({ bubbleStrength: this.bubbleStrength });
+      this.live?.bubble(this.bubbleStrength);
+    });
+
+    q("#btn-reset").addEventListener("click", () => {
+      if (this.sessionMode !== "live" || !this.solver) return;
+      const levels = this.syncSoundingFromEditors();
+      this.sounding = levels.map((l) => ({ ...l }));
+      this.boundaries = defaultBoundarySoundings(this.sounding);
+      this.boundaries.synopticModel =
+        this.soundingFeed?.getState().synopticModel ?? false;
+      const opts = {
+        bubbleStrength: this.bubbleStrength,
+        synoptic: this.synoptic,
+        boundaries: this.boundaries,
+      };
+      this.solver.reset(levels, opts);
+      this.live?.reset(levels, opts);
+      this.radar2d?.restart();
+      this.refreshSoundingFeedStatus();
+      if (this.followStorm) {
+        this.solver.setFollowStorm(true);
+        this.live?.followStorm(true);
+      }
+    });
+
+    q("#btn-batch-cancel").addEventListener("click", () => {
+      this.batchCancel = true;
+      this.live?.cancelBatch();
+    });
+
+    q("#btn-playback-play").addEventListener("click", () => {
+      if (this.sessionMode !== "playback") return;
+      this.setPlaybackPlaying(!this.playbackPlaying);
+    });
+
+    const scrub = q("#playback-scrub") as HTMLInputElement;
+    scrub.addEventListener("input", () => {
+      if (this.sessionMode !== "playback") return;
+      this.playbackIndex = Number(scrub.value);
+      this.playbackAccumMs = 0;
+      this.showPlaybackFrame(this.playbackIndex);
+    });
+
+    const speedSel = q("#playback-speed") as HTMLSelectElement;
+    speedSel.addEventListener("change", () => {
+      this.playbackSpeed = Number(speedSel.value) || 1;
+    });
+
+    q("#btn-menu").addEventListener("click", () => {
+      this.setLeaveConfirm(true);
+    });
+    q("#btn-leave-stay").addEventListener("click", () => {
+      this.setLeaveConfirm(false);
+    });
+    q("#btn-leave-confirm").addEventListener("click", () => {
+      this.setLeaveConfirm(false);
+      this.leaveSim();
+    });
+    q("#leave-sim-confirm").addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) this.setLeaveConfirm(false);
+    });
+
+    const anyRadar = () => this.showRadar3d || this.showRadar2d;
+    const ensureOneView = () => {
+      if (!this.showClouds && !anyRadar()) this.showClouds = true;
+    };
+
+    const syncViewToggles = () => {
+      q("#btn-clouds").classList.toggle("active", this.showClouds);
+      q("#btn-droplets").classList.toggle("active", this.showDroplets);
+      q("#btn-swath").classList.toggle("active", this.showSwath);
+      q("#btn-coldpool").classList.toggle("active", this.showColdPool);
+      q("#btn-vortex").classList.toggle("active", this.showVortex);
+      q("#btn-follow-storm")?.classList.toggle("active", this.followStorm);
+      q("#btn-walk")?.classList.toggle("active", this.walkPace);
+      q("#btn-sound")?.classList.toggle("active", this.soundOn);
+      q("#btn-speaker-safe")?.classList.toggle("active", this.speakerSafe);
+      q("#btn-radar3d").classList.toggle("active", this.showRadar3d);
+      this.syncViewSwitch();
+      q("#btn-winds").classList.toggle("active", this.showSurfaceWinds);
+      const legend = q("#radar-legend");
+      // 3D legend only when 3D radar is on and 2D overlay is not covering
+      const show3dLegend = this.showRadar3d && !this.showRadar2d;
+      legend.classList.toggle("hidden", !show3dLegend);
+      legend.setAttribute("aria-hidden", show3dLegend ? "false" : "true");
+      this.radar2d?.setVisible(this.showRadar2d);
+      this.renderer?.setWindsVisible(
+        this.showSurfaceWinds && !this.showRadar2d,
+      );
+      this.radar2d?.setWindsVisible(
+        this.showSurfaceWinds && this.showRadar2d,
+      );
+      this.renderer?.setDropletsVisible(this.showDroplets && !this.showRadar2d);
+      this.renderer?.setShowSwath(this.showSwath && !this.showRadar2d);
+      this.renderer?.setShowColdPool(this.showColdPool && !this.showRadar2d);
+      this.renderer?.setShowVortex(this.showVortex && !this.showRadar2d);
+      this.renderer?.setShowFronts(this.showFronts3d && !this.showRadar2d);
+      this.renderer?.setFieldMode(
+        this.showRadar2d ? "off" : this.fieldMode,
+      );
+    };
+
+    q("#btn-clouds").addEventListener("click", () => {
+      this.showClouds = !this.showClouds;
+      ensureOneView();
+      syncViewToggles();
+      if (this.sessionMode === "playback") {
+        this.showPlaybackFrame(this.playbackIndex);
+      }
+    });
+
+    q("#btn-radar3d").addEventListener("click", () => {
+      this.showRadar3d = !this.showRadar3d;
+      if (this.showRadar3d) this.mapBucket = -1;
+      ensureOneView();
+      syncViewToggles();
+      if (this.sessionMode === "playback") {
+        this.showPlaybackFrame(this.playbackIndex);
+      }
+    });
+
+    q("#btn-radar2d").addEventListener("click", () => {
+      this.showRadar2d = !this.showRadar2d;
+      ensureOneView();
+      syncViewToggles();
+      if (this.sessionMode === "playback") {
+        this.showPlaybackFrame(this.playbackIndex);
+      }
+    });
+
+    q("#btn-view3d").addEventListener("click", () => this.closeMaps2d());
+    window.addEventListener("keydown", (e) => {
+      if (e.code !== "KeyM" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!this.simScreen.classList.contains("active")) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest("input, textarea, select")) return;
+      q("#btn-radar2d").click();
+    });
+
+    q("#btn-winds").addEventListener("click", () => {
+      if (this.sessionMode === "playback" || this.sessionMode === "batching") {
+        return;
+      }
+      this.showSurfaceWinds = !this.showSurfaceWinds;
+      syncViewToggles();
+      this.pushSurfaceWinds();
+    });
+
+    q("#btn-droplets").addEventListener("click", () => {
+      this.showDroplets = !this.showDroplets;
+      syncViewToggles();
+      if (this.sessionMode === "playback") {
+        this.showPlaybackFrame(this.playbackIndex);
+      }
+    });
+
+    q("#btn-swath").addEventListener("click", () => {
+      this.showSwath = !this.showSwath;
+      syncViewToggles();
+    });
+    q("#btn-coldpool").addEventListener("click", () => {
+      this.showColdPool = !this.showColdPool;
+      syncViewToggles();
+    });
+    q("#btn-vortex").addEventListener("click", () => {
+      this.showVortex = !this.showVortex;
+      syncViewToggles();
+    });
+    q("#btn-follow-storm")?.addEventListener("click", () => {
+      this.followStorm = !this.followStorm;
+      this.solver?.setFollowStorm(this.followStorm);
+      this.live?.followStorm(this.followStorm);
+      syncViewToggles();
+    });
+    const setWalk = (on: boolean) => {
+      this.walkPace = on;
+      this.renderer?.setWalkMode(on);
+      syncViewToggles();
+    };
+    const setSound = (on: boolean) => {
+      // Browsers only start sound from a click or key press, which is what calls this.
+      this.soundOn = this.renderer ? this.renderer.setSoundEnabled(on) : false;
+      syncViewToggles();
+    };
+    q("#btn-walk")?.addEventListener("click", () => setWalk(!this.walkPace));
+    q("#btn-sound")?.addEventListener("click", () => setSound(!this.soundOn));
+    q("#btn-speaker-safe")?.addEventListener("click", () => {
+      this.speakerSafe = !this.speakerSafe;
+      this.renderer?.setSpeakerSafe(this.speakerSafe);
+      syncViewToggles();
+    });
+    q("#rng-volume")?.addEventListener("input", (e) => {
+      this.soundVolume = Math.min(1, Math.max(0, Number((e.target as HTMLInputElement).value) / 100));
+      this.renderer?.setSoundVolume(this.soundVolume);
+    });
+    q("#btn-to-rain")?.addEventListener("click", () => {
+      const core = this.renderer?.rainCoreNormalised();
+      if (!core || !this.renderer) return;
+      this.renderer.teleportTo(core.xn, core.yn, 2);
+      this.refreshPlayerHud();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code !== "KeyF" && e.code !== "KeyN") return;
+      if (!this.simScreen.classList.contains("active")) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest("input, textarea, select")) return;
+      if (e.code === "KeyF") setWalk(!this.walkPace);
+      else setSound(!this.soundOn);
+    });
+    q("#sel-field").addEventListener("change", () => {
+      const v = (q("#sel-field") as HTMLSelectElement).value;
+      this.fieldMode = (v || "off") as typeof this.fieldMode;
+      syncViewToggles();
+    });
+
+    this.bindTeleport();
+
+    const sunSection = this.simScreen.querySelector(
+      "#menu-section-sun",
+    ) as HTMLDetailsElement | null;
+    q("#btn-sim-menu").addEventListener("click", () => {
+      this.setSettingsOpen(!this.isDrawerOpen("#sim-menu"));
+    });
+    q("#btn-sim-menu-close").addEventListener("click", () => {
+      this.setSettingsOpen(false);
+    });
+    q("#sun-clock").addEventListener("click", () => {
+      this.setSettingsOpen(true);
+      if (sunSection) sunSection.open = true;
+      sunSection?.scrollIntoView({ block: "nearest" });
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      const leaveConfirm = this.simScreen.querySelector("#leave-sim-confirm");
+      if (leaveConfirm && !leaveConfirm.classList.contains("hidden")) {
+        this.setLeaveConfirm(false);
+        e.preventDefault();
+        return;
+      }
+      if (this.isDrawerOpen("#sim-menu")) {
+        this.setSettingsOpen(false);
+        e.preventDefault();
+      }
+    });
+
+    const speedEl = q("#sim-speed") as HTMLSelectElement;
+    speedEl.addEventListener("change", () => {
+      this.simSpeed = asSimSpeed(Number(speedEl.value));
+      // Drop surplus catch-up from a faster rate so realtime does not jump.
+      this.liveDebt = Math.min(this.liveDebt, this.simSpeedDebtCap());
+      if (this.simSpeed !== 1) {
+        this.pendingStrikes.length = 0;
+        this.renderer?.clearLightning();
+        this.radar2d?.setLightning([]);
+      }
+    });
+
+    const lookEl = q("#cloud-look") as HTMLSelectElement;
+    const gainEl = q("#cloud-gain") as HTMLInputElement;
+    const sigmaEl = q("#cloud-sigma") as HTMLInputElement;
+    const distanceEl = q("#cloud-distance") as HTMLInputElement;
+    const sigmaRainEl = q("#cloud-sigma-rain") as HTMLInputElement;
+    const erosionEl = q("#cloud-erosion") as HTMLInputElement;
+    const erosionIceEl = q("#cloud-erosion-ice") as HTMLInputElement;
+    const lightningFreqEl = q("#lightning-freq") as HTMLInputElement;
+    const greenHueEl = q("#cloud-green-hue") as HTMLInputElement;
+    const fmtKm = (m: number) => `${Math.round(m / 1000)} km`;
+    const fmtPct = (v: number) => `${Math.round(v * 100)}%`;
+    const showTune = () => {
+      const tune = this.renderer?.cloudTune();
+      if (!tune) return;
+      gainEl.value = String(tune.gain);
+      sigmaEl.value = String(tune.sigmaLiquid);
+      distanceEl.value = String(tune.lodDistance);
+      sigmaRainEl.value = String(tune.sigmaRain);
+      erosionEl.value = String(tune.erosionLiquid);
+      erosionIceEl.value = String(tune.erosionIce);
+      greenHueEl.value = String(tune.greenHue);
+      (q("#cloud-gain-val") as HTMLElement).textContent = tune.gain.toFixed(2);
+      (q("#cloud-sigma-val") as HTMLElement).textContent = tune.sigmaLiquid.toFixed(4);
+      (q("#cloud-distance-val") as HTMLElement).textContent = fmtKm(tune.lodDistance);
+      (q("#cloud-sigma-rain-val") as HTMLElement).textContent = tune.sigmaRain.toFixed(4);
+      (q("#cloud-erosion-val") as HTMLElement).textContent = tune.erosionLiquid.toFixed(2);
+      (q("#cloud-erosion-ice-val") as HTMLElement).textContent = tune.erosionIce.toFixed(2);
+      (q("#cloud-green-hue-val") as HTMLElement).textContent = fmtPct(tune.greenHue);
+    };
+    const pushTune = () => {
+      const gain = Number(gainEl.value);
+      const sigmaLiquid = Number(sigmaEl.value);
+      const lodDistance = Number(distanceEl.value);
+      const sigmaRain = Number(sigmaRainEl.value);
+      const erosionLiquid = Number(erosionEl.value);
+      const erosionIce = Number(erosionIceEl.value);
+      const greenHue = Number(greenHueEl.value);
+      this.renderer?.setCloudTune({
+        gain,
+        sigmaLiquid,
+        sigmaRain,
+        erosionLiquid,
+        erosionIce,
+        lodDistance,
+        greenHue,
+      });
+      setAdvanced({ lodDistance });
+      (q("#cloud-gain-val") as HTMLElement).textContent = gain.toFixed(2);
+      (q("#cloud-sigma-val") as HTMLElement).textContent = sigmaLiquid.toFixed(4);
+      (q("#cloud-distance-val") as HTMLElement).textContent = fmtKm(lodDistance);
+      (q("#cloud-sigma-rain-val") as HTMLElement).textContent = sigmaRain.toFixed(4);
+      (q("#cloud-erosion-val") as HTMLElement).textContent = erosionLiquid.toFixed(2);
+      (q("#cloud-erosion-ice-val") as HTMLElement).textContent = erosionIce.toFixed(2);
+      (q("#cloud-green-hue-val") as HTMLElement).textContent = fmtPct(greenHue);
+    };
+    lookEl.addEventListener("change", () => {
+      this.renderer?.setCloudLook(lookEl.value);
+      showTune();
+    });
+    for (const el of [
+      gainEl,
+      sigmaEl,
+      distanceEl,
+      sigmaRainEl,
+      erosionEl,
+      erosionIceEl,
+      greenHueEl,
+    ]) {
+      el.addEventListener("input", pushTune);
+    }
+    lightningFreqEl.addEventListener("input", () => {
+      this.lightningFreq = Number(lightningFreqEl.value);
+      (q("#lightning-freq-val") as HTMLElement).textContent = Math.round(this.lightningFreq * 100) + "%";
+    });
+    const strikeAuto = q("#strike-auto") as HTMLInputElement;
+    const strikeStrength = q("#strike-strength") as HTMLInputElement;
+    strikeAuto.addEventListener("change", () => {
+      strikeStrength.disabled = strikeAuto.checked;
+    });
+    strikeStrength.addEventListener("input", () => {
+      (q("#strike-strength-val") as HTMLElement).textContent = Math.round(Number(strikeStrength.value) * 100) + "%";
+    });
+    q("#btn-strike").addEventListener("click", () => {
+      const kind = (q("#strike-kind") as HTMLSelectElement).value as LightningKind | "random";
+      this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value));
+    });
+    const liveHour = q("#live-hour") as HTMLInputElement;
+    const liveLat = q("#live-lat") as HTMLInputElement;
+    const liveMonth = q("#live-month") as HTMLInputElement;
+
+    const applyLiveSun = (ev?: Event) => {
+      if (!this.solver) return;
+      // The sun runs 1:1 with sim time (diurnalSpeed 1); Speed sets the rate.
+      const radiation: Partial<RadiationOptions> = {
+        latitudeDeg: Number(liveLat.value),
+        month: Number(liveMonth.value),
+        diurnalSpeed: 1,
+      };
+      // Only the Hour slider may move the clock. Other sliders must not
+      // overwrite the sim's hour with the (slightly older) displayed one.
+      if (ev?.target === liveHour) radiation.solarHour = Number(liveHour.value);
+      this.solver.setRadiation(radiation);
+      this.live?.radiation(radiation);
+      this.syncSunUi(false);
+    };
+
+    liveHour.addEventListener("pointerdown", () => {
+      this.scrubbingSolar = true;
+    });
+    liveHour.addEventListener("pointerup", () => {
+      this.scrubbingSolar = false;
+    });
+    liveHour.addEventListener("pointerleave", () => {
+      this.scrubbingSolar = false;
+    });
+    liveHour.addEventListener("input", applyLiveSun);
+    liveLat.addEventListener("input", applyLiveSun);
+    liveMonth.addEventListener("input", applyLiveSun);
+
+    const advHost = this.simScreen.querySelector(
+      "#advanced-settings-host",
+    ) as HTMLElement | null;
+    if (advHost) {
+      this.advancedSync = mountAdvancedSettingsUI(advHost, () => {
+        this.applyAdvancedSettings();
+        const dist = getAdvanced().lodDistance;
+        const distInput = q("#cloud-distance") as HTMLInputElement | null;
+        const distVal = q("#cloud-distance-val") as HTMLElement | null;
+        if (distInput) distInput.value = String(dist);
+        if (distVal) distVal.textContent = `${Math.round(dist / 1000)} km`;
+      });
+      this.applyAdvancedSettings();
+    }
+
+    const applyFrontsBtn = q("#btn-apply-fronts");
+    applyFrontsBtn.addEventListener("click", () => {
+      if (!this.frontEditor) return;
+      this.applyFronts(this.frontEditor.getSetup());
+    });
+
+    this.soundingFeed = bindSoundingFeed(this.simScreen, "snd", (state) => {
+      this.onSoundingFeedChange(state.edges, state.synopticModel);
+    });
+
+    q("#btn-apply").addEventListener("click", () => {
+      this.applyEdgeSoundings();
+    });
+
+    q("#btn-export").addEventListener("click", () => {
+      this.syncSoundingFromEditors();
+      const text = this.creator?.exportText("stormforge") ?? "";
+      const blob = new Blob([text], { type: "text/plain" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "stormforge_sounding.txt";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+
+    q("#btn-default").addEventListener("click", () => {
+      this.creator?.resetDefault();
+      if (this.creator) this.syncFreezingLevel();
+    });
+
+    // -- Save ------------------------------------------------------------------
+    q("#btn-save").addEventListener("click", () => {
+      this.saveToDisk();
+    });
+
+    // -- Load -----------------------------------------------------------------
+    const loadFileInput = this.simScreen.querySelector(
+      "#load-file",
+    ) as HTMLInputElement;
+    loadFileInput?.addEventListener("change", () => {
+      const file = loadFileInput.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result ?? "");
+        loadFileInput.value = "";
+        this.loadFromText(text);
+      };
+      reader.readAsText(file);
+    });
+  }
+
+  private bindTeleport(): void {
+    const panel = this.simScreen.querySelector("#teleport-panel") as HTMLElement;
+    const map = this.simScreen.querySelector("#teleport-map") as HTMLCanvasElement;
+    const alt = this.simScreen.querySelector("#teleport-alt") as HTMLInputElement;
+    const altVal = this.simScreen.querySelector("#teleport-alt-val") as HTMLElement;
+    const btn = this.simScreen.querySelector("#btn-teleport") as HTMLElement;
+
+    btn.addEventListener("click", () => {
+      const open = panel.classList.toggle("hidden") === false;
+      btn.classList.toggle("active", open);
+      if (!open || !this.renderer) return;
+      const st = this.renderer.playerState();
+      alt.value = String(Math.round(st.altitudeM));
+      altVal.textContent = `${Math.round(st.altitudeM)} m`;
+      this.drawTeleportMap();
+      this.refreshPlayerHud();
+    });
+
+    alt.addEventListener("input", () => {
+      altVal.textContent = `${alt.value} m`;
+      if (!this.renderer) return;
+      const st = this.renderer.playerState();
+      this.renderer.teleportTo(st.xn, st.yn, Number(alt.value));
+      this.drawTeleportMap();
+      this.refreshPlayerHud();
+    });
+
+    map.addEventListener("click", (e) => {
+      if (!this.renderer) return;
+      const r = map.getBoundingClientRect();
+      const xn = (e.clientX - r.left) / Math.max(1, r.width);
+      const yn = 1 - (e.clientY - r.top) / Math.max(1, r.height);
+      this.renderer.teleportTo(xn, yn, Number(alt.value));
+      this.drawTeleportMap();
+      this.refreshPlayerHud();
+    });
+  }
+
+  private drawTeleportMap(): void {
+    const map = this.simScreen.querySelector("#teleport-map") as HTMLCanvasElement | null;
+    const ctx = map?.getContext("2d");
+    if (!map || !ctx || !this.renderer) return;
+    const w = map.width;
+    const h = map.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#1d4a30";
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = "rgba(190, 230, 200, 0.28)";
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 8; i++) {
+      const x = (i / 8) * w;
+      const y = (i / 8) * h;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = "#e4f2e8";
+    ctx.strokeRect(1, 1, w - 2, h - 2);
+    ctx.fillStyle = "#e8eef8";
+    ctx.font = "12px Segoe UI, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText("N", w / 2, 6);
+    ctx.textBaseline = "bottom";
+    ctx.fillText("S", w / 2, h - 4);
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.fillText("E", w - 16, h / 2);
+    ctx.textAlign = "right";
+    ctx.fillText("W", 16, h / 2);
+
+    const p = this.renderer.playerState();
+    ctx.fillStyle = "#ffd36a";
+    ctx.beginPath();
+    ctx.arc(p.xn * w, (1 - p.yn) * h, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#1a1408";
+    ctx.stroke();
+  }
+
+  private refreshPlayerHud(): void {
+    if (!this.renderer) return;
+    const p = this.renderer.playerState();
+    const east = p.eastM / 1000;
+    const north = p.northM / 1000;
+    const fmt = (km: number, pos: string, neg: string) =>
+      `${Math.abs(km).toFixed(1)} km ${km >= 0 ? pos : neg}`;
+    const place = `${fmt(east, "E", "W")} · ${fmt(north, "N", "S")} · ${Math.round(p.altitudeM)} m`;
+    const where = this.simScreen.querySelector("#player-where");
+    if (where) where.textContent = place;
+    const spot = this.simScreen.querySelector("#teleport-where");
+    if (spot && !this.simScreen.querySelector("#teleport-panel")?.classList.contains("hidden")) {
+      spot.textContent = place;
+      this.drawTeleportMap();
+    }
+    this.refreshWeatherHud();
+  }
+
+  /** Rain, hail, wind and the last thunder, a few times a second. */
+  private refreshWeatherHud(): void {
+    if (!this.renderer) return;
+    const now = performance.now();
+    if (now - this.wxHudMs < 250) return;
+    this.wxHudMs = now;
+    const h = this.renderer.weatherHud();
+    const dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+    const wind =
+      h.windMs < 0.5
+        ? "calm"
+        : `wind ${h.windMs.toFixed(0)} m/s from ${dirs[Math.round(h.windFromDeg / 22.5) % 16]}`;
+    const precip =
+      h.vis < 0.03
+        ? h.nearRain
+          ? `dry here · rain ${h.nearRain.km < 10 ? h.nearRain.km.toFixed(1) : h.nearRain.km.toFixed(0)} km ${dirs[Math.round(h.nearRain.deg / 22.5) % 16]} (Go to rain)`
+          : "dry here"
+        : h.rate < 0.05
+          ? "drizzle"
+          : `${h.dbz.toFixed(0)} dBZ · ${h.rate < 10 ? h.rate.toFixed(1) : h.rate.toFixed(0)} mm/h` +
+            (h.hailCm > 0 ? ` · hail ${h.hailCm.toFixed(1)} cm` : "");
+    const wxEl = this.simScreen.querySelector("#wx-hud");
+    if (wxEl) wxEl.textContent = `${precip} · ${wind}`;
+    const thEl = this.simScreen.querySelector("#thunder-hud") as HTMLElement | null;
+    if (thEl) {
+      const t = h.thunder;
+      const show = !!t && t.age < 30 + t.len;
+      thEl.hidden = !show;
+      if (show && t) {
+        const through =
+          t.rain > 0.6 ? " · through rain" : t.cloud > 1.2 ? " · through cloud" : "";
+        thEl.textContent = `⚡ ${t.name} · ${t.rmin.toFixed(1)} km · ${t.alt.toFixed(1)} km up · heard ${t.delay.toFixed(1)} s after the flash${through}`;
+      }
+    }
+  }
+
+  private syncSunUi(fromSolver = true): void {
+    if (!this.solver) return;
+    const rad = this.solver.radiation;
+    const st = this.solver.getSolarStatus();
+    const sun = sunDirection(rad.latitudeDeg, rad.month, rad.solarHour);
+    this.renderer?.setSun(st.sunFrac, sun);
+    this.renderer?.setSunPhase(rad.solarHour < 12);
+    const g = this.solver.grid;
+    const anvilK = Math.min(
+      g.nz - 1,
+      Math.max(0, Math.round(8000 / Math.max(g.dz, 1))),
+    );
+    this.renderer?.setEnvironmentWind(
+      this.solver.fields.u0[anvilK],
+      this.solver.fields.v0[anvilK],
+    );
+    this.renderer?.setSurfaceWind(this.solver.fields.u0[0], this.solver.fields.v0[0]);
+    const clockEl = this.simScreen.querySelector("#sun-clock") as HTMLElement;
+    clockEl.textContent = `${st.clock} · ${st.label}`;
+    this.radar2d?.setLatitude(rad.latitudeDeg);
+    clockEl.classList.toggle("night", !st.isDay);
+
+    if (fromSolver && !this.scrubbingSolar) {
+      const liveHour = this.simScreen.querySelector(
+        "#live-hour",
+      ) as HTMLInputElement;
+      const liveLat = this.simScreen.querySelector(
+        "#live-lat",
+      ) as HTMLInputElement;
+      const liveMonth = this.simScreen.querySelector(
+        "#live-month",
+      ) as HTMLInputElement;
+      liveHour.value = String(rad.solarHour);
+      liveLat.value = String(Math.round(rad.latitudeDeg));
+      liveMonth.value = String(rad.month);
+      (
+        this.simScreen.querySelector("#live-hour-val") as HTMLElement
+      ).textContent = formatSolarClock(rad.solarHour);
+      (
+        this.simScreen.querySelector("#live-lat-val") as HTMLElement
+      ).textContent = `${Math.round(rad.latitudeDeg)}°`;
+      (
+        this.simScreen.querySelector("#live-month-val") as HTMLElement
+      ).textContent = MONTH_NAMES[rad.month - 1] ?? String(rad.month);
+    } else {
+      (
+        this.simScreen.querySelector("#live-hour-val") as HTMLElement
+      ).textContent = formatSolarClock(rad.solarHour);
+      (
+        this.simScreen.querySelector("#live-lat-val") as HTMLElement
+      ).textContent = `${Math.round(rad.latitudeDeg)}°`;
+      (
+        this.simScreen.querySelector("#live-month-val") as HTMLElement
+      ).textContent = MONTH_NAMES[rad.month - 1] ?? String(rad.month);
+    }
+  }
+
+  private async startRun(values: SetupValues): Promise<void> {
+    this.runName = values.name;
+    this.bubbleStrength = values.bubbleStrength;
+    this.pendingSetup = values;
+    this.outputIntervalSec = Math.max(0.5, values.outputIntervalSec);
+    this.frameStore = null;
+    this.batchCancel = false;
+    document.title = `Stormforge — ${this.runName}`;
+    (this.simScreen.querySelector("#sim-run") as HTMLElement).textContent =
+      this.runName;
+
+    const grid = gridFromExtentAndResolution(
+      values.nx,
+      values.ny,
+      values.nz,
+      values.zTop,
+      (values.extentXKm ?? 64) * 1000,
+      (values.extentYKm ?? 64) * 1000,
+    );
+
+    this.sounding =
+      values.sounding?.length > 0
+        ? values.sounding.map((l) => ({ ...l }))
+        : defaultSounding(values.zTop, Math.max(20, values.nz + 1));
+    this.boundaries = values.boundaries
+      ? cloneBoundarySoundings(values.boundaries)
+      : defaultBoundarySoundings(this.sounding);
+    this.boundaries.synopticModel = !!(
+      values.synopticModelFeed || values.boundaries?.synopticModel
+    );
+    this.solver = await this.createSolver(grid);
+    this.synoptic = values.synoptic;
+    const surface = this.surfaceOf(values);
+    this.solver.rebuild(grid, this.sounding, {
+      bubbleStrength: values.bubbleStrength,
+      synoptic: this.synoptic,
+      surface,
+      boundaries: this.boundaries,
+    });
+    this.solver.hydrostatic = values.hydrostatic ? "on" : "off";
+    const radiation = {
+      enabled: true,
+      latitudeDeg: values.latitudeDeg,
+      month: values.month,
+      solarHour: values.startHour,
+      diurnalSpeed: 1,
+    };
+    this.solver.setRadiation(radiation);
+    this.liveDebt = 0;
+    this.liveDth = null;
+    this.liveCloud = null;
+    this.liveVolumeSeen = false;
+    this.liveRetry = 0;
+    this.liveNestGridKey = "";
+    this.livePayload = {
+      grid: {
+        nx: grid.nx,
+        ny: grid.ny,
+        nz: grid.nz,
+        zTop: grid.zTop,
+        xExtent: grid.xExtent,
+        yExtent: grid.yExtent,
+      },
+      sounding: this.sounding,
+      opts: {
+        bubbleStrength: values.bubbleStrength,
+        synoptic: this.synoptic,
+        surface,
+        boundaries: this.boundaries,
+      },
+      radiation,
+      clockPaused: this.clockPaused,
+      hydrostatic: values.hydrostatic ? "on" : "off",
+    };
+    this.ensureLive().rebuild(this.livePayload);
+    if (this.followStorm) {
+      this.solver.setFollowStorm(true);
+      this.live?.followStorm(true);
+    }
+    this.syncSunUi(true);
+
+    this.setup.hide();
+    this.simScreen.classList.add("active");
+    this.sessionMode = values.runMode === "batch" ? "batching" : "live";
+    this.setPaused(values.runMode === "batch");
+    this.setClockPaused(false);
+    this.showClouds = true;
+    this.showRadar3d = false;
+    this.showRadar2d = false;
+    this.showSurfaceWinds = false;
+    this.showDroplets = true;
+    this.mapProduct = "refl";
+    this.mapBucket = -1;
+    this.mapPackedProduct = null;
+    this.simScreen
+      .querySelector("#btn-clouds")
+      ?.classList.toggle("active", true);
+    this.simScreen
+      .querySelector("#btn-droplets")
+      ?.classList.toggle("active", true);
+    this.simScreen
+      .querySelector("#btn-radar3d")
+      ?.classList.toggle("active", false);
+    this.syncViewSwitch();
+    this.simScreen
+      .querySelector("#btn-winds")
+      ?.classList.toggle("active", false);
+    this.simScreen.querySelector("#radar-legend")?.classList.add("hidden");
+    this.syncSessionControls();
+
+    // Wait for CSS layout so canvases/viewport get real non-zero sizes
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        this.mountSimView(grid, values.zTop);
+        this.applyRunSurface(grid, values);
+      });
+    });
+  }
+
+  /**
+   * Main-thread mirror for controls/metadata. Live physics runs in the worker
+   * (WebGPU for flat storm-scale, CPU otherwise).
+   */
+  private async createSolver(grid: Grid3D): Promise<SimBackend> {
+    return new LiveMeta(grid);
+  }
+
+  /** Height of the 0 °C level above ground from the current sounding, in metres. */
+  private freezingHeightAgl(): number | null {
+    const levels = this.sounding;
+    if (!levels || levels.length < 2) return null;
+    // Sounding editors keep levels ordered, but never assume it.
+    const sorted = [...levels].sort((a, b) => a.z - b.z);
+    const target = 273.15;
+    for (let n = 1; n < sorted.length; n++) {
+      const a = sorted[n - 1];
+      const b = sorted[n];
+      if (b.T === a.T) continue;
+      if ((a.T - target) * (b.T - target) <= 0) {
+        const t = (target - a.T) / (b.T - a.T);
+        return a.z + Math.min(1, Math.max(0, t)) * (b.z - a.z);
+      }
+    }
+    return null;
+  }
+
+  private syncFreezingLevel(): void {
+    this.renderer?.setFreezingLevel(this.freezingHeightAgl());
+  }
+
+  /** Close the Maps 2D instrument (Close button / Esc) and restore 3D chrome. */
+  private closeMaps2d(): void {
+    if (!this.showRadar2d) return;
+    this.showRadar2d = false;
+    if (!this.showClouds && !this.showRadar3d) this.showClouds = true;
+    const q = (sel: string) => this.simScreen.querySelector(sel) as HTMLElement;
+    q("#btn-clouds")?.classList.toggle("active", this.showClouds);
+    q("#btn-radar3d")?.classList.toggle("active", this.showRadar3d);
+    this.syncViewSwitch();
+    const legend = q("#radar-legend");
+    if (legend) {
+      const show3dLegend = this.showRadar3d;
+      legend.classList.toggle("hidden", !show3dLegend);
+      legend.setAttribute("aria-hidden", show3dLegend ? "false" : "true");
+    }
+    this.radar2d?.setVisible(false);
+    this.renderer?.setVolumeVisible(this.showClouds);
+    this.renderer?.setWindsVisible(this.showSurfaceWinds);
+    this.radar2d?.setWindsVisible(false);
+    this.renderer?.setDropletsVisible(this.showDroplets);
+    this.renderer?.setShowSwath(this.showSwath);
+    this.renderer?.setShowColdPool(this.showColdPool);
+    this.renderer?.setShowVortex(this.showVortex);
+    this.renderer?.setShowFronts(this.showFronts3d);
+    this.renderer?.setFieldMode(this.fieldMode);
+    if (this.sessionMode === "playback") {
+      this.showPlaybackFrame(this.playbackIndex);
+    }
+  }
+
+  private surfaceOf(values: SetupValues | null): SurfaceSpec | null {
+    if (!values) return null;
+    if (
+      !values.terrain &&
+      !values.water &&
+      !values.kind &&
+      !values.soil &&
+      !values.veg &&
+      !values.nest
+    ) {
+      return null;
+    }
+    return {
+      terrain: values.terrain,
+      water: values.water,
+      kind: values.kind,
+      waterTemp: values.waterTemp,
+      soil: values.soil,
+      veg: values.veg,
+      sstC: values.sstC,
+      nest: values.nest ?? null,
+    };
+  }
+
+  /** Show the nest in 3D, and offer Parent / Nest on the map. */
+  private applyRunSurface(parent: Grid3D, values: SetupValues): void {
+    const nest = values.nest ? normalizeNest(values.nest) : null;
+    const shown = nest ? nestGrid(parent, nest) : parent;
+    if (nest && this.renderer) {
+      this.renderer.setGrid(shown);
+      this.renderer.resize();
+    }
+    const x0 = nest?.x0 ?? 0;
+    const y0 = nest?.y0 ?? 0;
+    const x1 = nest?.x1 ?? 1;
+    const y1 = nest?.y1 ?? 1;
+    const cover = sampleCover(this.surfaceOf(values), shown.nx, shown.ny, x0, y0, x1, y1);
+    const { height } = buildHeights(values.terrain, cover.ocean, shown, x0, y0, x1, y1);
+    let raised = cover.anyWater || cover.anySoil || cover.anyVeg;
+    for (let i = 0; i < height.length; i++) {
+      if (height[i] > 1) raised = true;
+    }
+    this.renderer?.setSurface(
+      raised ? height : null,
+      raised ? cover.water : null,
+      shown.nx,
+      shown.ny,
+      raised ? { kind: cover.kind, soil: cover.soil, veg: cover.veg } : null,
+    );
+    const water = values.water ?? null;
+    const side = water ? Math.round(Math.sqrt(water.length)) : 0;
+    this.radar2d?.setWater(water, side, side);
+    this.radar2d?.setDomains(
+      {
+        nx: parent.nx,
+        ny: parent.ny,
+        xExtent: parent.xExtent,
+        yExtent: parent.yExtent,
+      },
+      nest
+        ? {
+            nx: shown.nx,
+            ny: shown.ny,
+            xExtent: shown.xExtent,
+            yExtent: shown.yExtent,
+            x0: nest.x0,
+            y0: nest.y0,
+            x1: nest.x1,
+            y1: nest.y1,
+          }
+        : null,
+    );
+    if (values.runMode === "batch" && nest) this.radar2d?.selectDomain("nest");
+  }
+
+  /** Draw whatever cloud is already in the solver, without waiting on the worker. */
+  private showSolverClouds(): void {
+    if (!this.solver || !this.renderer || !this.showClouds || this.showRadar2d) return;
+    try {
+      const st = this.solver.cloudRainStats();
+      this.renderer.updateVolume((out) => {
+        this.solver?.packVolumeRGBA(out);
+      }, st.cloudMax, st.rainMax, true);
+      this.liveCloud = st;
+    } catch (err) {
+      console.error("Stormforge cloud pack failed", err);
+    }
+  }
+
+  private mountSimView(grid: Grid3D, zTop: number): void {
+    this.viewport.querySelectorAll("canvas").forEach((c) => {
+      if (c.parentElement === this.viewport) c.remove();
+    });
+    this.radar2d?.dispose();
+    this.radar2d = null;
+    this.renderer?.dispose();
+    this.renderer = new CloudRainRenderer(this.viewport);
+    const altInput = this.simScreen.querySelector(
+      "#teleport-alt",
+    ) as HTMLInputElement;
+    altInput.max = String(Math.max(20, Math.round(zTop) - 2));
+    altInput.value = "2";
+    (
+      this.simScreen.querySelector("#teleport-alt-val") as HTMLElement
+    ).textContent = "2 m";
+    this.renderer.setGrid(grid);
+    this.renderer.resize();
+    this.syncFreezingLevel();
+    this.radar2d = new Radar2DView(this.viewport);
+    this.radar2d.setGrid(grid.nx, grid.ny, grid.xExtent, grid.yExtent);
+    // The maps remember what was open last time.
+    this.mapProduct = this.radar2d.getProduct();
+    this.radar2d.setOnProductChange((id) => {
+      this.mapProduct = id;
+      if (this.sessionMode === "playback") {
+        this.showPlaybackFrame(this.playbackIndex);
+      }
+    });
+    this.radar2d.setOnClose(() => this.closeMaps2d());
+    this.radar2d.setOnWindsToggle(() => {
+      (this.simScreen.querySelector("#btn-winds") as HTMLElement).click();
+    });
+    this.radar2d.setDepth(zTop);
+    this.renderer.setRadarDetail(this.radar2d.getDetail());
+    this.radar2d.setVisible(false);
+    this.radar2d.setWindsVisible(false);
+    this.renderer.setWindsVisible(false);
+    this.renderer.setDropletsVisible(this.showDroplets);
+    // The mouse wheel zooms; keep the Field of view setting following it.
+    this.renderer.onFovChange = (fov) => {
+      setAdvanced({ fov });
+      this.advancedSync?.syncFromStore();
+    };
+    this.renderer.setWalkMode(this.walkPace);
+    this.renderer.setSpeakerSafe(this.speakerSafe);
+    this.renderer.setSoundVolume(this.soundVolume);
+    if (this.soundOn) this.soundOn = this.renderer.setSoundEnabled(true);
+    this.simScreen.querySelector("#btn-sound")?.classList.toggle("active", this.soundOn);
+    this.simScreen.querySelector("#btn-walk")?.classList.toggle("active", this.walkPace);
+    this.applyAdvancedSettings();
+    this.mapBucket = -1;
+    this.mapPackedProduct = null;
+
+    this.creator?.dispose();
+    this.creator = new SoundingCreator({ compact: true });
+    this.creator.setZTop(zTop);
+    this.creator.setLevels(this.sounding);
+    this.creator.onChange = () => {
+      this.syncFreezingLevel();
+    };
+    const creatorHost = this.simScreen.querySelector(
+      "#creator-host",
+    ) as HTMLElement;
+    creatorHost.innerHTML = "";
+    creatorHost.appendChild(this.creator.root);
+
+    // Front editor for the running simulation. It starts from the pattern the
+    // run was launched with and can change it while the simulation runs.
+    const frontsHost = this.simScreen.querySelector(
+      "#fronts-editor-host",
+    ) as HTMLElement | null;
+    this.frontEditor?.root.remove();
+    this.frontEditor = new SynopticEditor({
+      compact: true,
+      embedded: true,
+      setup: this.synoptic,
+    });
+    this.frontEditor.onChange = (setup) => {
+      this.scheduleFrontsApply(setup);
+    };
+    frontsHost?.appendChild(this.frontEditor.root);
+    this.pushFrontsToMap();
+
+    this.loadedBoundaryEdge = null;
+    this.soundingFeed?.setState({
+      edges: this.pendingSetup?.edgeTargets?.length
+        ? this.pendingSetup.edgeTargets
+        : defaultSoundingFeed().edges,
+      synopticModel: this.boundaries.synopticModel,
+    });
+    this.refreshSoundingFeedStatus();
+    this.closeSoundingDrawer();
+    this.creator.resize();
+    this.renderer.resize();
+    this.syncSessionControls();
+
+    this.showSolverClouds();
+    this.lastTs = performance.now();
+    this.stopLoop();
+    this.loop(this.lastTs);
+
+    if (this.sessionMode === "batching" && this.pendingSetup) {
+      void this.beginBatch(this.pendingSetup);
+    }
+
+    // Restore view state from a loaded save file (must run after renderer is ready).
+    if (this.pendingLoadSave) {
+      this.applyPendingLoad();
+    }
+  }
+
+  private async beginBatch(values: SetupValues): Promise<void> {
+    if (!this.solver) return;
+    this.batchCancel = false;
+    this.sessionMode = "batching";
+    this.syncSessionControls();
+
+    const status = this.simScreen.querySelector(
+      "#batch-status",
+    ) as HTMLElement | null;
+    const bar = this.simScreen.querySelector(
+      "#batch-progress-bar",
+    ) as HTMLElement | null;
+    const meta = this.simScreen.querySelector(
+      "#batch-progress-meta",
+    ) as HTMLElement | null;
+
+    const live = this.ensureLive();
+    const waitReady = async () => {
+      const start = performance.now();
+      while (!live.ready && !live.failed && !this.batchCancel) {
+        if (performance.now() - start > 20000) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    };
+    await waitReady();
+    if (this.batchCancel || live.failed || !live.ready) {
+      if (this.batchCancel) this.returnToMenu();
+      else if (status) status.textContent = "Batch failed.";
+      return;
+    }
+
+    try {
+      const store = await new Promise<FrameStore>((resolve, reject) => {
+        live.onBatchProgress = (p) => {
+          if (this.batchCancel) live.cancelBatch();
+          if (status) status.textContent = p.message;
+          if (bar) bar.style.width = `${(p.frac * 100).toFixed(1)}%`;
+          if (meta) {
+            meta.textContent = `${p.frames} frames · t=${p.t.toFixed(0)}s`;
+          }
+        };
+        live.onBatchDone = (done) => resolve(done);
+        live.onBatchCancelled = () => reject(new Error("Batch cancelled"));
+        const prevError = live.onState;
+        const started = live.batch({
+          durationSec: values.durationSec,
+          outputIntervalSec: values.outputIntervalSec,
+        });
+        if (!started) reject(new Error("Batch worker busy"));
+        void prevError;
+      });
+      if (this.batchCancel) {
+        this.returnToMenu();
+        return;
+      }
+      this.enterPlayback(store);
+    } catch {
+      if (this.batchCancel) {
+        this.returnToMenu();
+        return;
+      }
+      if (status) status.textContent = "Batch failed.";
+      if (meta) meta.textContent = "Return to main menu and try again.";
+    }
+  }
+
+  /** Push the live advanced slider/toggle stores into renderer (physics reads the store). */
+  private applyAdvancedSettings(): void {
+    const s = getAdvanced();
+    const t = getToggles();
+    this.renderer?.applyAdvanced(s, t);
+    if (this.solver) this.solver.vorticityStrength = s.vorticityBoost;
+  }
+
+  // -- Save / Load -------------------------------------------------------------
+
+  /** Collect current state and trigger a .sfz download. */
+  private saveToDisk(): void {
+    if (!this.solver || !this.pendingSetup) return;
+
+    const tune = this.renderer?.cloudTune() ?? {
+      gain: 1,
+      sigmaLiquid: 0.011,
+      sigmaRain: 0.0024,
+      erosionLiquid: 1.0,
+      erosionIce: 0.5,
+      lodDistance: 28000,
+    };
+
+    const lookPreset =
+      (this.simScreen.querySelector("#cloud-look") as HTMLSelectElement | null)
+        ?.value ?? "";
+
+    const simSpeed = asSimSpeed(this.simSpeed);
+
+    // Build a complete SetupValues snapshot from current live state so that
+    // the restored run starts with exactly the same sounding and synoptic.
+    const feed = this.soundingFeed?.getState() ?? defaultSoundingFeed();
+    const setup: typeof this.pendingSetup = {
+      ...this.pendingSetup,
+      sounding: this.sounding.map((l) => ({ ...l })),
+      edgeTargets: feed.edges,
+      synopticModelFeed: feed.synopticModel,
+      boundaries: cloneBoundarySoundings(this.boundaries),
+      synoptic: JSON.parse(JSON.stringify(this.synoptic)),
+      // Radiation fields at save time (lat, month, startHour captured from solver)
+      latitudeDeg: this.solver.radiation.latitudeDeg,
+      month: this.solver.radiation.month,
+      startHour: this.solver.radiation.solarHour,
+    };
+
+    const save: StormforgeSave = {
+      version: 1,
+      created: new Date().toISOString(),
+      name: this.runName,
+      setup,
+      simTime: this.solver.time,
+      solarHour: this.solver.radiation.solarHour,
+      view: {
+        showClouds: this.showClouds,
+        showRadar3d: this.showRadar3d,
+        showRadar2d: this.showRadar2d,
+        showSurfaceWinds: this.showSurfaceWinds,
+        showDroplets: this.showDroplets,
+        mapProduct: this.mapProduct,
+        simSpeed,
+        cloudLookPreset: lookPreset,
+        cloudTune: { ...tune },
+        lightningFreq: this.lightningFreq,
+        clockPaused: this.clockPaused,
+        advanced: { ...getAdvanced() },
+        advancedToggles: { ...getToggles() },
+      },
+    };
+
+    downloadSave(save);
+  }
+
+  /** Parse a .sfz JSON string and restart the simulation from it. */
+  private loadFromText(text: string): void {
+    let save: StormforgeSave;
+    try {
+      save = parseSave(text);
+    } catch (err) {
+      alert(`Could not load save file:\n${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+
+    // Store the view preferences — applied after mountSimView() finishes.
+    this.pendingLoadSave = save;
+
+    // Start a fresh run with the saved setup. startRun() will call mountSimView()
+    // which calls applyPendingLoad() at the end.
+    void this.startRun(save.setup);
+  }
+
+  /**
+   * Apply the view and solar-time state from a loaded save file.
+   * Called once mountSimView() has finished and the renderer/solver are live.
+   */
+  private applyPendingLoad(): void {
+    const save = this.pendingLoadSave;
+    if (!save) return;
+    this.pendingLoadSave = null;
+
+    const v = save.view;
+    const q = (id: string) => this.simScreen.querySelector(id) as HTMLElement;
+
+    // -- Solar time ------------------------------------------------------------
+    if (this.solver) {
+      this.solver.setSolarHour(save.solarHour);
+      this.live?.radiation({ solarHour: save.solarHour });
+      this.syncSunUi(true);
+    }
+
+    // -- Sim speed -------------------------------------------------------------
+    this.simSpeed = asSimSpeed(v.simSpeed);
+    const speedEl = this.simScreen.querySelector("#sim-speed") as HTMLSelectElement | null;
+    if (speedEl) speedEl.value = String(v.simSpeed);
+
+    // -- Display toggles -------------------------------------------------------
+    this.showClouds = v.showClouds;
+    this.showRadar3d = v.showRadar3d;
+    this.showRadar2d = v.showRadar2d;
+    this.showSurfaceWinds = v.showSurfaceWinds;
+    this.showDroplets = v.showDroplets !== false;
+    this.mapProduct = v.mapProduct;
+
+    q("#btn-clouds").classList.toggle("active", this.showClouds);
+    q("#btn-droplets").classList.toggle("active", this.showDroplets);
+    q("#btn-radar3d").classList.toggle("active", this.showRadar3d);
+    this.syncViewSwitch();
+    q("#btn-winds").classList.toggle("active", this.showSurfaceWinds);
+
+    this.renderer?.setVolumeVisible(this.showClouds);
+    this.renderer?.setDropletsVisible(this.showDroplets && !this.showRadar2d);
+    this.renderer?.setRadarVisible(this.showRadar3d);
+    this.radar2d?.setVisible(this.showRadar2d);
+    if (this.showRadar2d) this.radar2d?.setProduct(v.mapProduct);
+
+    // -- Cloud look preset -----------------------------------------------------
+    const lookEl = this.simScreen.querySelector("#cloud-look") as HTMLSelectElement | null;
+    if (lookEl) {
+      lookEl.value = v.cloudLookPreset;
+      this.renderer?.setCloudLook(v.cloudLookPreset);
+    }
+
+    // -- Cloud tune sliders ----------------------------------------------------
+    const ct = v.cloudTune;
+    this.renderer?.setCloudTune(ct);
+
+    const setSlider = (id: string, val: number, decimals: number) => {
+      const input = this.simScreen.querySelector(id) as HTMLInputElement | null;
+      const span = this.simScreen.querySelector(`${id}-val`) as HTMLElement | null;
+      if (input) input.value = String(val);
+      if (span) span.textContent = val.toFixed(decimals);
+    };
+    setSlider("#cloud-gain", ct.gain, 2);
+    setSlider("#cloud-sigma", ct.sigmaLiquid, 4);
+    setSlider("#cloud-sigma-rain", ct.sigmaRain, 4);
+    setSlider("#cloud-erosion", ct.erosionLiquid, 2);
+    setSlider("#cloud-erosion-ice", ct.erosionIce, 2);
+    {
+      const dist = ct.lodDistance ?? getAdvanced().lodDistance;
+      const input = this.simScreen.querySelector("#cloud-distance") as HTMLInputElement | null;
+      const span = this.simScreen.querySelector("#cloud-distance-val") as HTMLElement | null;
+      if (input) input.value = String(dist);
+      if (span) span.textContent = `${Math.round(dist / 1000)} km`;
+      this.renderer?.setCloudTune({ lodDistance: dist });
+    }
+    const lf = v.lightningFreq ?? 1;
+    this.lightningFreq = lf;
+    const lfEl = this.simScreen.querySelector("#lightning-freq") as HTMLInputElement | null;
+    if (lfEl) lfEl.value = String(lf);
+    const lfVal = this.simScreen.querySelector("#lightning-freq-val") as HTMLElement | null;
+    if (lfVal) lfVal.textContent = Math.round(lf * 100) + "%";
+
+    // -- Advanced settings -----------------------------------------------------
+    if (v.advanced) replaceAdvanced(v.advanced as AdvancedValues);
+    if (v.advancedToggles) replaceToggles(v.advancedToggles as AdvancedToggles);
+    if (v.advanced || v.advancedToggles) {
+      this.advancedSync?.syncFromStore();
+      this.applyAdvancedSettings();
+    }
+
+    // -- Clock pause -----------------------------------------------------------
+    this.setClockPaused(v.clockPaused);
+  }
+
+  private enterSetup(): void {
+    this.home.hide();
+    this.setup.show();
+  }
+
+  private setLeaveConfirm(open: boolean): void {
+    const el = this.simScreen.querySelector("#leave-sim-confirm");
+    el?.classList.toggle("hidden", !open);
+  }
+
+  private leaveSim(): void {
+    if (this.sessionMode === "batching") {
+      // Let beginBatch observe cancel and tear down safely
+      this.batchCancel = true;
+      const status = this.simScreen.querySelector(
+        "#batch-status",
+      ) as HTMLElement | null;
+      if (status) status.textContent = "Cancelling…";
+      return;
+    }
+    this.returnToMenu();
+  }
+
+  private returnToMenu(): void {
+    this.setLeaveConfirm(false);
+    this.stopLoop();
+    this.frameStore = null;
+    this.sessionMode = "live";
+    this.pendingSetup = null;
+    this.pendingLoadSave = null;
+    this.lightningCandidates = [];
+    this.batchCancel = false;
+    this.renderer?.dispose();
+    this.renderer = null;
+    this.radar2d?.dispose();
+    this.radar2d = null;
+    this.creator?.dispose();
+    this.creator = null;
+    this.frontEditor?.root.remove();
+    this.frontEditor = null;
+    this.solver = null;
+    this.syncSessionControls();
+    this.simScreen.classList.remove("active");
+    this.home.hide();
+    this.setup.show();
+  }
+
+  private enterPlayback(store: FrameStore): void {
+    this.frameStore = store;
+    this.sessionMode = "playback";
+    this.playbackIndex = 0;
+    this.playbackAccumMs = 0;
+    this.playbackSpeed = Number(
+      (this.simScreen.querySelector("#playback-speed") as HTMLSelectElement)
+        ?.value || 1,
+    );
+    const scrub = this.simScreen.querySelector(
+      "#playback-scrub",
+    ) as HTMLInputElement;
+    scrub.max = String(Math.max(0, store.length - 1));
+    scrub.value = "0";
+    this.setPlaybackPlaying(true);
+    this.syncSessionControls();
+    this.showPlaybackFrame(0);
+  }
+
+  private showPlaybackFrame(index: number): void {
+    if (!this.frameStore || !this.renderer) return;
+    const n = this.frameStore.length;
+    if (n < 1) return;
+    const i = Math.max(0, Math.min(n - 1, index));
+    this.playbackIndex = i;
+    const frame = this.frameStore.get(i);
+    if (!frame) return;
+
+    const scrub = this.simScreen.querySelector(
+      "#playback-scrub",
+    ) as HTMLInputElement | null;
+    if (scrub) scrub.value = String(i);
+    const meta = this.simScreen.querySelector(
+      "#playback-meta",
+    ) as HTMLElement | null;
+    if (meta) {
+      meta.textContent = `frame ${i + 1}/${n} · t=${frame.t.toFixed(0)}s`;
+    }
+
+    if (this.solver) {
+      this.solver.setSolarHour(frame.solarHour);
+    }
+
+    if (this.showRadar2d && this.radar2d) {
+      this.radar2d.setProduct("refl");
+      this.mapProduct = "refl";
+      this.radar2d.update(
+        (out) => {
+          out.set(frame.radar);
+        },
+        frame.t,
+        frame.solarHour,
+      );
+    } else {
+      this.renderer.setVolumeVisible(this.showClouds);
+      this.renderer.setDropletsVisible(this.showDroplets);
+      this.renderer.setRadarVisible(this.showRadar3d);
+      if (this.showClouds) {
+        this.renderer.updateVolume(
+          (out) => {
+            if (out.length === frame.volume.length) {
+          out.set(frame.volume);
+            } else if (this.solver) {
+              const g = this.solver.grid;
+              copyFullVolumeToDisplay(frame.volume, g.nx, g.ny, g.nz, out);
+            }
+          },
+          1,
+          1,
+          true,
+        );
+      }
+      if (this.showRadar3d) {
+        this.renderer.updateRadar((out) => {
+          out.set(frame.radar);
+        });
+      }
+      this.renderer.render();
+    }
+
+    this.updateStatsLine(true, frame.t);
+    this.syncSunUi(true);
+  }
+
+  /** Live 2D products refresh once per outputIntervalSec of simulation time. */
+  private mapRefreshDue(product: MapProductId): boolean {
+    if (!this.solver) return false;
+    return (
+      this.outputBucket(this.solver.time) !== this.mapBucket ||
+      product !== this.mapPackedProduct
+    );
+  }
+
+  /** Which output interval a simulation time falls in. */
+  private outputBucket(time: number): number {
+    return Math.floor(time / Math.max(0.5, this.outputIntervalSec));
+  }
+
+  private markMapPacked(product: MapProductId): void {
+    this.mapBucket = this.outputBucket(this.solver?.time ?? 0);
+    this.mapPackedProduct = product;
+  }
+
+  /** Push live surface winds to the active view (3D mesh or 2D overlay). */
+  private pushSurfaceWinds(): void {
+    if (!this.showSurfaceWinds || !this.solver) return;
+    if (this.sessionMode !== "live") return;
+    const samples = sampleSurfaceWinds(
+      this.solver.grid,
+      this.solver.fields,
+      undefined,
+      this.showRadar2d ? this.radar2d?.windStride() : undefined,
+    );
+    if (this.showRadar2d && this.radar2d) {
+      this.radar2d.updateWinds(samples);
+    } else {
+      this.renderer?.updateWinds(samples);
+    }
+  }
+
+  private updateStatsLine(fromPlayback: boolean, tOverride?: number): void {
+    if (!this.solver) return;
+    const g = this.solver.grid;
+    const st = this.liveCloud ?? this.solver.cloudRainStats();
+    const midK = Math.floor(g.nz * 0.25);
+    const windSpd = Math.hypot(
+      this.solver.fields.u0[midK],
+      this.solver.fields.v0[midK],
+    );
+    const sun = this.solver.getSolarStatus();
+    // Domain-mean surface ? anomaly vs sounding (radiation signal)
+    let dThSfc = this.liveDth ?? 0;
+    if (this.liveDth == null) {
+    let dThSum = 0;
+    let dThN = 0;
+    for (let j = 0; j < g.ny; j++) {
+      for (let i = 0; i < g.nx; i++) {
+        const id = g.idx(i, j, 0);
+          dThSum += this.solver.fields.theta[id] - this.solver.fields.theta0[0];
+        dThN++;
+      }
+    }
+      dThSfc = dThN ? dThSum / dThN : 0;
+    }
+    const dT =
+      (dThSfc >= 0 ? "+" : "") + `${dThSfc.toFixed(1)}K`;
+    const sunBit = sun.isDay
+      ? `sun ${sun.sunFrac.toFixed(2)} dTs=${dT}`
+      : `IR dTs=${dT}`;
+    const xKm = (g.xExtent / 1000).toFixed(0);
+    const yKm = (g.yExtent / 1000).toFixed(0);
+    const zKm = (g.zTop / 1000).toFixed(1);
+    const viewBit = (
+      this.showRadar2d
+        ? [`map:${this.mapProduct}`]
+        : [
+            this.showClouds ? "clouds" : null,
+            this.showRadar3d ? "radar3d" : null,
+            this.showDroplets ? "droplets" : null,
+          ]
+    )
+      .concat(this.showSurfaceWinds ? ["winds"] : [])
+      .filter(Boolean)
+      .join("+") || "—";
+    const t = tOverride ?? this.solver.time;
+    const modeBit =
+      this.sessionMode === "playback"
+        ? " · REVIEW"
+        : this.sessionMode === "batching"
+          ? " · BATCH"
+          : "";
+    this.statsEl.textContent =
+      `${this.runName} · ${g.nx}x${g.ny}x${g.nz} (${xKm}x${yKm}x${zKm}km) · t=${t.toFixed(0)}s · ` +
+      `${viewBit} · ${sunBit} · wind=${windSpd.toFixed(1)}m/s · qc=${st.cloudMax.toExponential(2)} qr=${st.rainMax.toExponential(2)}` +
+      (this.sessionMode === "live" && this.paused ? " · PAUSED" : "") +
+      (this.sessionMode === "playback" && !this.playbackPlaying
+        ? " · PAUSED"
+        : "") +
+      (this.clockPaused ? " · CLOCK" : "") +
+      modeBit;
+    void fromPlayback;
+  }
+
+  private ensureLive(): LiveBridge {
+    if (!this.live) {
+      this.live = new LiveBridge();
+      this.live.onState = (state) => this.consumeLive(state);
+      this.live.onLightning = (strikes) => this.queueStrikes(strikes, 0.04);
+      this.live.onLightningMap = (candidates) => {
+        this.lightningCandidates = candidates;
+      };
+      this.live.onSolverKind = (kind, volumeCaps) => {
+        this.setSolverBadge(kind);
+        if (!volumeCaps || !this.solver || !this.renderer) return;
+        const prev = getVolumeDisplayCaps();
+        const same =
+          prev.nx === volumeCaps.nx &&
+          prev.ny === volumeCaps.ny &&
+          prev.nz === volumeCaps.nz;
+        setVolumeDisplayCaps(volumeCaps);
+        // Only rebuild cloud textures when the display stride actually changes.
+        if (!same) this.renderer.setGrid(this.solver.displayGrid);
+      };
+    }
+    return this.live;
+  }
+
+  /** Wall-second backlog allowed for the current sim-time rate. */
+  private simSpeedDebtCap(): number {
+    const rate = Math.max(1, this.simSpeed);
+    // Keep at least ~150ms so realtime dispatches are large enough to
+    // amortize a GPU/CPU step without running faster than the selected rate.
+    return Math.min(
+      0.35,
+      Math.max(0.15, 0.05 + 0.3 * Math.min(1, (rate - 1) / 39)),
+    );
+  }
+
+  private setSolverBadge(kind: "cpu" | "gpu"): void {
+    const el = this.simScreen.querySelector("#solver-badge") as HTMLElement | null;
+    if (!el) return;
+    if (kind === "gpu") {
+      el.textContent = "WebGPU";
+      el.title = "Live physics on WebGPU (storm-scale)";
+      el.dataset.kind = "gpu";
+    } else {
+      el.textContent = "CPU (fallback)";
+      el.title =
+        "Live physics on CPU: hydrostatic, painted terrain, or no WebGPU";
+      el.dataset.kind = "cpu";
+    }
+  }
+
+  private placeStrike(hit: LightningStrike): void {
+    if (!this.solver || !this.renderer) return;
+    const g = this.liveStrikeGrid ?? this.solver.grid;
+    const world = (i: number, j: number, k: number) => ({
+      x: ((i + 0.5) / g.nx - 0.5) * g.xExtent,
+      z: -((j + 0.5) / g.ny - 0.5) * g.yExtent,
+      y: -g.zTop / 2 + (k + 0.5) * g.dz,
+    });
+    const start = world(hit.i, hit.j, hit.k);
+    const end = world(hit.endI, hit.endJ, hit.endK);
+    this.renderer.addLightning({
+      i: hit.i,
+      j: hit.j,
+      kind: hit.kind,
+      polarity: hit.polarity,
+      x: start.x,
+      y: start.y,
+      z: start.z,
+      endX: end.x,
+      endY: end.y,
+      endZ: end.z,
+    });
+  }
+
+  private consumeLive(st: LiveState): void {
+    if (!this.solver || !this.renderer) return;
+    // Sim time and the sun are shown with the cloud picture they belong to.
+    // A step-only message can be several sim-seconds ahead of the volume the
+    // renderer still shows, so the clock waits for a frame that carries one.
+    const pictureExpected = this.showClouds && !this.showRadar2d;
+    const rewound = st.time < this.solver.time;
+    if (!pictureExpected || !!st.volume || rewound || !this.liveVolumeSeen) {
+      this.solver.time = st.time;
+      this.solver.setSolarHour(st.solarHour);
+    }
+    this.renderer.setGroundFrameOffset(st.frameEast ?? 0, st.frameNorth ?? 0);
+    const parent = this.solver.grid;
+    this.liveStrikeGrid = st.nest
+      ? {
+          nx: st.nest.nx,
+          ny: st.nest.ny,
+          xExtent: st.nest.xExtent,
+          yExtent: st.nest.yExtent,
+          zTop: parent.zTop,
+          dz: parent.dz,
+        }
+      : parent;
+    if (st.nest) {
+      const parent = this.solver.grid;
+      this.radar2d?.setDomains(
+        {
+          nx: parent.nx,
+          ny: parent.ny,
+          xExtent: parent.xExtent,
+          yExtent: parent.yExtent,
+        },
+        {
+          nx: st.nest.nx,
+          ny: st.nest.ny,
+          xExtent: st.nest.xExtent,
+          yExtent: st.nest.yExtent,
+          x0: st.nest.x0,
+          y0: st.nest.y0,
+          x1: st.nest.x1,
+          y1: st.nest.y1,
+        },
+      );
+      // Volume pack uses the nest child grid ? keep the renderer on that size.
+      const nestKey = `${st.nest.nx}x${st.nest.ny}x${st.nest.xExtent | 0}x${st.nest.yExtent | 0}`;
+      if (nestKey !== this.liveNestGridKey) {
+        const shown = gridFromExtentAndResolution(
+          st.nest.nx,
+          st.nest.ny,
+          parent.nz,
+          parent.zTop,
+          st.nest.xExtent,
+          st.nest.yExtent,
+        );
+        this.renderer.setGrid(shown);
+        this.renderer.resize();
+        this.liveNestGridKey = nestKey;
+      }
+    }
+    this.liveDth = st.dThSfc;
+    this.liveCloud = {
+      cloudMax: st.cloudMax,
+      rainMax: st.rainMax,
+      cloudMass: st.cloudMass,
+    };
+    if (st.ground) this.renderer.updateGroundCover(st.ground);
+    if (st.volume && this.showClouds && !this.showRadar2d) {
+      this.liveVolumeSeen = true;
+      const vol = st.volume;
+      this.renderer.updateVolume(
+        (out) => {
+          if (out.length === vol.length) out.set(vol);
+          else if (this.solver) {
+            const g = this.solver.grid;
+            copyFullVolumeToDisplay(vol, g.nx, g.ny, g.nz, out);
+          }
+        },
+        st.cloudMax,
+        st.rainMax,
+      );
+    }
+    if (st.map && st.mapId && this.radar2d && this.showRadar2d) {
+      this.radar2d.acceptMap(
+        st.mapId,
+        st.map,
+        this.outputBucket(st.time),
+        st.time,
+        st.solarHour,
+      );
+    }
+    if (st.map && st.mapId === "refl" && this.showRadar3d) {
+      const bytes = st.map;
+      this.renderer.updateRadar((out) => {
+        if (out.length === bytes.length) out.set(bytes);
+      });
+      this.markMapPacked("refl");
+    }
+    if (st.winds) {
+      if (this.showRadar2d && this.radar2d) this.radar2d.updateWinds(st.winds);
+      else this.renderer.updateWinds(st.winds);
+    }
+    if (st.probe && this.showRadar2d && this.radar2d) {
+      this.radar2d.setProbe(st.probe);
+    }
+    if (st.section && this.showRadar2d && this.radar2d) {
+      this.radar2d.setSection(st.section);
+    }
+    if (st.fronts) {
+      // The fronts travel east in the simulation: follow them on the map.
+      this.simFronts = st.fronts;
+      if (this.showRadar2d && this.radar2d) this.radar2d.setFronts(st.fronts);
+      else this.renderer.updateFronts(st.fronts);
+    }
+    if (st.swath) {
+      const bytes = st.swath;
+      this.renderer.updateSwath((out) => {
+        if (out.length === bytes.length) out.set(bytes);
+      });
+    }
+    if (st.coldPool) {
+      const bytes = st.coldPool;
+      this.renderer.updateColdPool((out) => {
+        if (out.length === bytes.length) out.set(bytes);
+      });
+    }
+    if (st.field && st.fieldMode && st.fieldMode !== "off") {
+      const bytes = st.field;
+      this.renderer.updateField((out) => {
+        if (out.length === bytes.length) out.set(bytes);
+      });
+    }
+    if (st.vortex) {
+      this.renderer.updateVortex(unpackVortexLevels(st.vortex));
+    }
+    this.syncSunUi(true);
+    this.updateStatsLine(false);
+  }
+
+  private queueStrikes(strikes: LightningStrike[], windowSec: number): void {
+    if (!strikes.length) return;
+    const now = performance.now();
+    const span = Math.max(8, Math.min(80, windowSec * 1000));
+    for (const hit of strikes) {
+      if (this.lightningFreq < 1 && Math.random() >= this.lightningFreq) continue;
+      this.pendingStrikes.push({ hit, at: now + Math.random() * span });
+    }
+    if (this.pendingStrikes.length > 24) {
+      this.pendingStrikes.splice(0, this.pendingStrikes.length - 24);
+    }
+  }
+
+  private drainPendingStrikes(): void {
+    if (!this.pendingStrikes.length) return;
+    const now = performance.now();
+    const keep: { hit: LightningStrike; at: number }[] = [];
+    for (const item of this.pendingStrikes) {
+      if (item.at <= now) this.placeStrike(item.hit);
+      else keep.push(item);
+    }
+    this.pendingStrikes = keep;
+  }
+
+  private askLightningFlash(live: LiveBridge): void {
+    if (this.lightningWall < 1 / 90) return;
+    if (!live.flash({ wall: this.lightningWall })) return;
+    this.lightningWindow = this.lightningWall;
+    this.lightningWall = 0;
+    this.liveLastKind = "flash";
+  }
+
+  private spawnWallLightning(wallSec: number): void {
+    if (this.paused || wallSec <= 0 || !this.lightningCandidates.length) return;
+    const storms = new Map<number, LightningCandidate[]>();
+    for (const hit of this.lightningCandidates) {
+      const id = hit.stormId || hit.i + hit.j * 1000;
+      const list = storms.get(id);
+      if (list) list.push(hit);
+      else storms.set(id, [hit]);
+    }
+    for (const cells of storms.values()) {
+      const rate = cells[0]?.rate ?? 0;
+      if (rate <= 0) continue;
+      const expected = (rate / 60) * wallSec;
+      let flashes = Math.floor(expected);
+      if (Math.random() < expected - flashes) flashes++;
+      flashes = Math.min(flashes, rate >= 40 ? 3 : rate >= 18 ? 2 : 1);
+      for (let n = 0; n < flashes; n++) {
+        if (this.lightningFreq < 1 && Math.random() >= this.lightningFreq) continue;
+        const hit = this.pickStormStrike(cells);
+        this.placeStrike(hit);
+        if (
+          (hit.kind === "poscg" || hit.kind === "anvil") &&
+          hit.score > 8 &&
+          Math.random() < 0.08
+        ) {
+          this.placeStrike({
+            i: hit.i,
+            j: hit.j,
+            k: hit.k,
+            kind: "sprite",
+            polarity: 1,
+            endI: hit.i,
+            endJ: hit.j,
+            endK: hit.endK,
+          });
+        }
+      }
+    }
+  }
+
+  private pickStormStrike(cells: LightningCandidate[]): LightningCandidate {
+    const weight = (cell: LightningCandidate) => {
+      const base = Math.max(0.05, cell.product || cell.score);
+      // Plain IC stays possible, but bolt variants get the flash.
+      return cell.kind === "ic" ? base * 0.28 : base * 1.35;
+    };
+    let total = 0;
+    for (const cell of cells) total += weight(cell);
+    let pick = Math.random() * total;
+    for (const cell of cells) {
+      pick -= weight(cell);
+      if (pick <= 0) return cell;
+    }
+    return cells[cells.length - 1];
+  }
+
+  private syncLightning(wallSec: number): void {
+    if (!this.renderer) return;
+    this.spawnWallLightning(wallSec);
+    this.drainPendingStrikes();
+    this.renderer.tickLightning(wallSec);
+    this.radar2d?.setLightning(this.renderer.lightningMarks());
+  }
+
+  private stopLoop(): void {
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+  }
+
+  private loop = (ts: number): void => {
+    this.raf = requestAnimationFrame(this.loop);
+    const dtMs = Math.min(50, ts - this.lastTs);
+    this.lastTs = ts;
+
+    if (this.sessionMode === "batching") {
+      // Physics advances inside BatchRunner; keep RAF alive for UI only.
+      return;
+    }
+
+    if (this.sessionMode === "playback") {
+      if (this.playbackPlaying && this.frameStore && this.frameStore.length > 1) {
+        const frameMs = (this.outputIntervalSec * 1000) / this.playbackSpeed;
+        this.playbackAccumMs += dtMs;
+        while (this.playbackAccumMs >= frameMs) {
+          this.playbackAccumMs -= frameMs;
+          if (this.playbackIndex >= this.frameStore.length - 1) {
+            this.playbackIndex = 0;
+          } else {
+            this.playbackIndex += 1;
+          }
+          this.showPlaybackFrame(this.playbackIndex);
+        }
+      } else if (this.renderer && !this.showRadar2d) {
+        this.renderer.render();
+      }
+      return;
+    }
+
+    // One hitch must not dump a huge backlog onto the worker — that is what
+    // made every resolution crawl after the speed catch-up change.
+    const wall = Math.min(0.05, Math.max(0, dtMs) / 1000);
+    // A late pack lets the clouds keep drifting, but never while paused.
+    this.renderer?.setVolumeExtrapolation(!this.paused);
+    // Streaks fall at the rain's own speed times the sim rate (capped so very
+    // high rates do not turn them into a blur); held still while paused.
+    this.renderer?.setRainFallSpeed(
+      this.paused
+        ? 0
+        : 9 * getAdvanced().rainFallVisual * Math.min(40, Math.max(1, this.simSpeed)),
+    );
+    if (this.solver) {
+      this.lightningWall = Math.min(0.3, this.lightningWall + wall);
+    }
+    if (this.solver && !this.paused) {
+      const live = this.ensureLive();
+      // Only replace a worker that actually died. A slow first rebuild is still working.
+      if (
+        live.failed &&
+        !live.busy &&
+        this.livePayload &&
+        this.liveRetry < 2
+      ) {
+        this.liveRetry++;
+        live.reboot();
+        live.rebuild(this.livePayload);
+      }
+      const g = this.solver.grid;
+      const cells = (g.nx | 0) * (g.ny | 0) * (g.nz | 0);
+      const minH = Math.min(g.dx, g.dy);
+      const stable = stableOuterDt(
+        g.dx,
+        g.dy,
+        g.dz,
+        this.solver.hydrostatic === "on" ||
+          (this.solver.hydrostatic === "auto" && minH > 4000),
+      );
+      const rate = Math.max(1e-6, this.simSpeed);
+      // Speed is sim-seconds per wall-second. Short backlog at 1× keeps the
+      // average near realtime; high rates may bank more catch-up.
+      const maxDebt = this.simSpeedDebtCap();
+      this.liveDebt = Math.min(maxDebt, this.liveDebt + wall);
+      const owed = this.liveDebt * rate;
+      // One outer dt at the selected time rate. The solver CFL-splits inside
+      // step — do not batch N outer steps to fake speed. Chunk enough sim
+      // time to amortize a GPU/CPU dispatch without exceeding the rate.
+      const maxSimPerMsg = Math.min(120, Math.max(stable, rate * 0.35));
+      const minChunk = Math.min(maxSimPerMsg, Math.max(0.15, rate * 0.05));
+      const simDt = Math.min(owed, maxSimPerMsg);
+      const now = performance.now();
+      // Pack the 3D volume less often as the grid grows. Physics is a
+      // separate message, so a pack never stretches a step.
+      const volumeMs =
+        cells > 1_000_000
+          ? 400
+          : cells > 700_000
+            ? 300
+            : cells > 300_000
+              ? 150
+              : cells > 180_000
+                ? 100
+                : 50;
+      const wantVolume =
+        this.showClouds &&
+        !this.showRadar2d &&
+        now - this.liveVolumeAsk >= volumeMs &&
+        // Asked halfway through the current fade so the next pack is already
+        // waiting when it ends, instead of after the picture has stopped.
+        (this.renderer?.volumeWantsNext() ?? true);
+      const map =
+        this.showRadar2d && this.radar2d
+          ? this.radar2d.nextMap(this.outputBucket(this.solver.time))
+          : !this.showRadar2d && this.showRadar3d && this.mapRefreshDue("refl")
+            ? "refl"
+            : null;
+      const windsMs = cells > 180_000 ? 200 : 80;
+      const windsDue =
+        this.showSurfaceWinds && now - this.liveWindsAsk >= windsMs;
+      const overlayOn =
+        !this.showRadar2d &&
+        (this.showSwath ||
+          this.showColdPool ||
+          this.fieldMode !== "off" ||
+          this.showVortex);
+      const overlayDue = overlayOn && now - this.liveOverlayAsk >= volumeMs;
+      const inspectDue =
+        !!this.showRadar2d &&
+        !!this.radar2d &&
+        this.radar2d.inspectGeneration() !== this.inspectSentGen;
+      const viewDue =
+        wantVolume || map !== null || windsDue || overlayDue || inspectDue;
+      // Wait for a useful time chunk (or a full backlog) so Speed stays a
+      // rate and tiny per-frame steps do not dominate GPU overhead.
+      const physicsDue =
+        simDt >= 1e-4 &&
+        (owed >= minChunk || this.liveDebt >= maxDebt * 0.98);
+      // Prefer physics while behind the selected rate — but never block the
+      // view while the worker is busy, or realtime can deadlock.
+      // A solver that cannot hold the rate stays "behind" forever; without a
+      // guard the picture would starve while the sim (and sun) race ahead.
+      const pictureStarved =
+        this.showClouds &&
+        !this.showRadar2d &&
+        now - this.liveVolumeAsk >= Math.max(500, volumeMs * 4);
+      const catchingUp =
+        !live.busy &&
+        this.liveDebt > maxDebt * 0.6 &&
+        physicsDue &&
+        !pictureStarved;
+      const pictureFirst =
+        this.showClouds &&
+        !this.showRadar2d &&
+        !this.liveVolumeSeen &&
+        this.liveLastKind !== "view";
+      if (
+        (pictureFirst || (viewDue && !catchingUp)) &&
+        (pictureFirst || this.liveLastKind === "step" || !physicsDue)
+      ) {
+        const packWinds =
+          this.showSurfaceWinds && (windsDue || wantVolume || map !== null);
+        const packOverlay = overlayDue || (wantVolume && overlayOn);
+        const probe =
+          this.showRadar2d && this.radar2d && (inspectDue || map !== null)
+            ? this.radar2d.probeRequest()
+            : null;
+        const section =
+          this.showRadar2d && this.radar2d && (inspectDue || map !== null)
+            ? this.radar2d.sectionRequest()
+            : null;
+        if (
+          live.view({
+            wantVolume: wantVolume || pictureFirst,
+            map,
+            winds: packWinds,
+            windStride: this.showRadar2d ? this.radar2d?.windStride() : undefined,
+            wantSwath: packOverlay && this.showSwath,
+            wantColdPool: packOverlay && this.showColdPool,
+            fieldMode:
+              packOverlay && this.fieldMode !== "off" ? this.fieldMode : "off",
+            wantVortex: packOverlay && this.showVortex,
+            mapDomain: this.radar2d?.mapDomain() ?? "parent",
+            probe,
+            section,
+          })
+        ) {
+          this.liveLastKind = "view";
+          if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
+          if (packWinds) {
+            this.liveWindsAsk = now;
+            this.liveWindStride = this.radar2d?.windStride() ?? 0;
+          }
+          if (packOverlay) this.liveOverlayAsk = now;
+          if (inspectDue && this.radar2d) {
+            this.inspectSentGen = this.radar2d.inspectGeneration();
+          }
+        }
+      } else if (physicsDue && live.step({ dt: simDt })) {
+        this.liveDebt = Math.max(0, this.liveDebt - simDt / rate);
+        this.lightningWall = 0;
+        this.liveLastKind = "step";
+      }
+    } else if (
+      this.paused &&
+      this.showRadar2d &&
+      this.radar2d &&
+      this.solver &&
+      !this.ensureLive().busy
+    ) {
+      // A map picked while paused still has to be drawn from the held state.
+      const map = this.radar2d.nextMap(this.outputBucket(this.solver.time));
+      const windStride = this.radar2d.windStride();
+      // The barb mesh can change while paused too.
+      const winds = this.showSurfaceWinds && windStride !== this.liveWindStride;
+      const inspectDue =
+        this.radar2d.inspectGeneration() !== this.inspectSentGen;
+      const probe = inspectDue ? this.radar2d.probeRequest() : null;
+      const section = inspectDue ? this.radar2d.sectionRequest() : null;
+      if (
+        (map || winds || probe || section) &&
+        this.ensureLive().view({
+          wantVolume: false,
+          map,
+          winds,
+          windStride,
+          probe,
+          section,
+          mapDomain: this.radar2d.mapDomain(),
+        })
+      ) {
+        this.inspectSentGen = this.radar2d.inspectGeneration();
+        if (winds) this.liveWindStride = windStride;
+        this.liveLastKind = "view";
+      }
+    }
+
+    if (this.solver && this.renderer) {
+      this.syncLightning(wall);
+
+      if (this.showRadar2d && this.radar2d) {
+        this.mapProduct = this.radar2d.getProduct();
+      } else {
+        this.renderer.setVolumeVisible(this.showClouds);
+        this.renderer.setDropletsVisible(this.showDroplets);
+        this.renderer.setRadarVisible(this.showRadar3d);
+        this.renderer.setWindsVisible(this.showSurfaceWinds);
+        this.renderer.render();
+      }
+
+      this.updateStatsLine(false);
+      this.syncSunUi(true);
+      this.refreshPlayerHud();
+    }
+  };
+}

@@ -62,7 +62,7 @@ export const DEFAULT_LOOK: CloudLook = {
   stepSize: 60,
   // Characteristic visibility (~28 km) — mid decks stay opaque longer.
   lodDistance: 28000,
-  detailFade: [8000, 45000],
+  detailFade: [12000, 45000],
   mammatusDepth: 600,
   mammatusCell: 1600,
   shaftMax: 7,

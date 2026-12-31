@@ -1,0 +1,1867 @@
+import * as THREE from "three";
+import { boltResolutionScale } from "../sim/boltScale";
+import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
+import { isCgKind, type LightningKind } from "../sim/FluidSolver";
+import {
+  StormAudio,
+  type AudioWeather,
+  type ThunderEvent,
+  type ThunderInfo,
+  type ThunderType,
+  type V3,
+} from "../audio/StormAudio";
+import { NearFieldFX } from "./fx/NearFieldFX";
+import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
+import type { SurfaceWindSample } from "../sim/surfaceWinds";
+import type { DrawnFront } from "../sim/synoptic";
+import type { VortexLevel } from "../sim/fieldPack";
+import type { OverlayField } from "./fields";
+import { brightness, course, type LightningCourse } from "./lightning";
+import { shaftFragmentShader, shaftVertexShader } from "./shaft/shaftShader";
+import { createShaftDetail, ShaftBloom, ShaftLight } from "./shaft/shaftPasses";
+import {
+  BETA_KM,
+  BOLT_SEGS_PER_SLOT,
+  BOLT_SLOTS,
+  BOLT_TEX_W,
+  genBoltTree,
+  strikeColor,
+  type BoltTree,
+} from "./shaft/boltTree";
+
+const FLASH_SLOTS = BOLT_SLOTS;
+/** Furthest the crossfade may run past the latest pack (1 = the pack itself). */
+const VOLUME_EXTRAP_MAX = 1.5;
+const VOLUME_FADE_MIN_MS = 90;
+const VOLUME_FADE_MAX_MS = 700;
+/** Bloom / glare strength. */
+const BLOOM = 0.3;
+/** Cloud base height (storm units) assumed until a pack shows a real one. */
+const DEFAULT_BASE = 1.35;
+/** Pace of "walk pace" mode, m/s (Shift = jog). */
+const WALK_MPS = 1.7;
+/** Fall speed rain is assumed to have when working out how far the wind leans it. */
+const LEAN_FALL_MPS = 9;
+const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
+/** Rain "rate" the sound engine should play for a visual rain intensity 0..1 (it takes mm/h-style input). */
+const visRate = (vis: number): number => Math.pow(10, clamp01(vis) * 2.3) - 1;
+const smooth = (a: number, b: number, x: number): number => {
+  const t = clamp01((x - a) / (b - a));
+  return t * t * (3 - 2 * t);
+};
+
+/** What the on-screen weather read-out shows. */
+export interface WeatherHud {
+  dbz: number;
+  rate: number;
+  hailCm: number;
+  windMs: number;
+  /** Direction the wind blows FROM, degrees clockwise from north. */
+  windFromDeg: number;
+  aglM: number;
+  speedMs: number;
+  /** Particles are on screen right now. */
+  particles: boolean;
+  /** How much rain is falling on the viewer, 0..1 (what the drops and sound follow). */
+  vis: number;
+  /** Nearest rain on the ground when it is dry here, as a distance and a compass bearing. */
+  nearRain: { km: number; deg: number } | null;
+  /** Last thunder, with its age in seconds since the flash, or null. */
+  thunder: (ThunderInfo & { age: number }) | null;
+}
+
+interface LiveBolt {
+  i: number;
+  j: number;
+  kind: LightningKind;
+  polarity: 1 | -1;
+  x: number;
+  y: number;
+  z: number;
+  endX: number;
+  endY: number;
+  endZ: number;
+  age: number;
+  life: number;
+  seed: number;
+  brightness: number;
+  course: LightningCourse;
+  isCg: boolean;
+  tree: BoltTree;
+}
+
+/**
+ * Fullscreen cloud & rain-shaft view (ported from the Cloud & Rain Shaft Renderer demo).
+ * Keeps the App-facing CloudRainRenderer API; overlay/particle methods are no-ops.
+ */
+export class CloudRainRenderer {
+  readonly renderer: THREE.WebGLRenderer;
+  /** Kept for App compatibility; not used as a scene graph. */
+  readonly scene = new THREE.Scene();
+  readonly camera: THREE.PerspectiveCamera;
+
+  private volumeTex: THREE.Data3DTexture | null = null;
+  private volumeTexPrev: THREE.Data3DTexture | null = null;
+  private volumeData: Uint8Array | null = null;
+  private volumeDataPrev: Uint8Array | null = null;
+  private volumeClear = false;
+  /** A pack that arrived mid-fade waits here (CPU only) and starts the instant the fade ends. */
+  private volumeDataNext: Uint8Array | null = null;
+  private nextPending = false;
+  private nextEmpty = false;
+  /**
+   * Crossfade length in ms. A small control loop keeps it just long enough that
+   * the next pack lands slightly before the fade ends, so motion never pauses.
+   */
+  private volumeIntervalMs = 180;
+  /** Allow carrying the motion a little past the latest pack if the next one is late. */
+  private volumeExtrapolate = true;
+  /** The latest pack was forced, so there is no motion to carry on. */
+  private holdAtPack = true;
+  /**
+   * 0 = showing the previous pack, 1 = fully on the latest pack, up to
+   * VOLUME_EXTRAP_MAX while the next pack is late (motion keeps going).
+   */
+  private volumeMix = 1;
+  private warnedEmpty = false;
+  private volNx = 0;
+  private volNy = 0;
+  private volNz = 0;
+
+  private spanX = 1000;
+  private spanZ = 1000;
+  private spanY = 1000;
+  private groundY = -500;
+  private eyeM = 2;
+  private domainSpan = 2;
+
+  private boxMin = new THREE.Vector3(-500, -500, -500);
+  private boxMax = new THREE.Vector3(500, 500, 500);
+  private unit = 1000 / 14;
+  private boltUnit = 1000 / 14;
+  private boltWidthScale = 1;
+  private surfH: Float32Array | null = null;
+  private surfNx = 0;
+  private surfNy = 0;
+
+  private draggingLook = false;
+  private lookX = 0;
+  private lookY = 0;
+  private yaw = 0;
+  private pitch = -0.22;
+  private readonly fovWide = 80;
+  private readonly fovTight = 18;
+  private unbindLook: (() => void) | null = null;
+  private readonly moveKeys = {
+    forward: false,
+    back: false,
+    left: false,
+    right: false,
+  };
+  private moveLastMs = 0;
+  private readonly moveFwd = new THREE.Vector3();
+  private readonly moveRight = new THREE.Vector3();
+  private readonly walkSpeed = 280;
+  private moveFast = false;
+
+  private sunFrac = 0;
+  private sunDir = new THREE.Vector3(0.25, 0.75, 0.2);
+  private cloudsOn = true;
+  private timeSeconds = 0;
+  private lastFrameMs = performance.now();
+  private animateRain = true;
+  /** How fast the rain streaks fall on screen, m/s (0 holds them still). */
+  private rainFallMps = 9;
+  /** Height the streaks have fallen so far, in scene units. */
+  private rainFallUnits = 0;
+  /** Phase of the close-up rain streaks, seconds. */
+  private streakPhase = 0;
+
+  /** Match HTML demo defaults; applyAdvanced may raise these. */
+  private resScale = 0.5;
+  /** The most the resolution may be (the Cloud resolution setting); auto resolution works below it. */
+  private resMax = 0.5;
+  private autoRes = false;
+  private frameMsEma = 16;
+  private frameCount = 0;
+  private bloomAmt = BLOOM;
+  private stepBudget = 72;
+  private dens = 1;
+  private rain = 1;
+  private exposure = 1;
+  private lightningOn = true;
+  private boltBrightScale = 1;
+  private boltLifeScale = 1;
+  private liveBolts: LiveBolt[] = [];
+  private readonly flashFI = new Float32Array(FLASH_SLOTS);
+  private readonly flashBW = new Float32Array(FLASH_SLOTS);
+  private readonly flashBC = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
+  private readonly flashFB = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
+  private readonly flashLP = Array.from({ length: FLASH_SLOTS * 6 }, () => new THREE.Vector4());
+  private readonly flashBox = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector4());
+  private readonly flashNSeg = new Int32Array(FLASH_SLOTS);
+  private readonly flashOff = new Int32Array(FLASH_SLOTS);
+  private readonly boltPixels = new Float32Array(BOLT_TEX_W * 2 * 4);
+  private boltTex: THREE.DataTexture;
+  private detailTex: THREE.Data3DTexture;
+
+  private readonly light: ShaftLight;
+  private readonly bloom = new ShaftBloom();
+  /** Light volumes of the latest and the previous pack; they swap with the packs. */
+  private lightVol = ShaftLight.createTarget();
+  private lightVolPrev = ShaftLight.createTarget();
+  private lightStale = true;
+  private lightPrevStale = true;
+  private readonly lightSun = new THREE.Vector3();
+  private lightSunMs = -Infinity;
+  private readonly lightSpan = new THREE.Vector3();
+  /** Main cloud base of the latest pack, storm units, and its eased display value. */
+  private baseTarget = DEFAULT_BASE;
+  private baseShown = DEFAULT_BASE;
+
+  private tune = {
+    gain: 1,
+    sigmaLiquid: 0.012,
+    sigmaRain: 0.0028,
+    erosionLiquid: 1,
+    erosionIce: 0.48,
+    lodDistance: 28000,
+    /** Extra storm green, on top of the turquoise tint of deep shade. */
+    greenHue: 0,
+  };
+
+  private ro: ResizeObserver | null = null;
+  private readonly presentScene = new THREE.Scene();
+  private readonly presentCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private presentMesh: THREE.Mesh;
+  private presentMat: THREE.ShaderMaterial;
+
+  /** Local weather read from the volume, near-field particles and sound. */
+  private readonly lw = new LocalWeather();
+  private readonly fx = new NearFieldFX();
+  private readonly audio = new StormAudio({ medium: (a, b) => this.lw.medium(a, b) });
+  private fxOn = true;
+  /** Settings from the Precip (visual) group. */
+  private precip = {
+    rain: true,
+    hail: true,
+    wind: true,
+    density: 1,
+    streak: 1,
+    rainSize: 1,
+    opacity: 1,
+    windLean: 1,
+  };
+  private moveScale = 1;
+  private boltThick = 1;
+  private fovSetting = 68;
+  /** Called when the mouse wheel changes the field of view, so the setting can follow. */
+  onFovChange: ((fov: number) => void) | null = null;
+  private look = { haze: 1, hazeOn: true, wisp: 1, cirrus: 1, rag: 0.5, turq: 0.5 };
+  private dawn = 0;
+  private dawnShown = 0;
+  private walkPace = false;
+  private soundVol = 0.75;
+  /** Surface wind, m/s toward east and north (from the sounding). */
+  private surfE = 0;
+  private surfN = 0;
+  private wx: LocalWx = DRY;
+  private wxSmooth: LocalWx = { ...DRY };
+  private prevCamX = NaN;
+  private prevCamZ = NaN;
+  private prevCamY = NaN;
+  private camSpeed = 0;
+  private gustPhase = 0;
+  private stepDist = 0;
+  private audioMs = 0;
+  private lastThunderMs = 0;
+  private thunderAtMs = 0;
+  private fxShown = false;
+  private fxPrevX = NaN;
+  private fxPrevZ = NaN;
+  private readonly leanNow = new THREE.Vector2(0.12, 0);
+
+  private readonly camRight = new THREE.Vector3();
+  private readonly camUp = new THREE.Vector3();
+  private readonly camFwd = new THREE.Vector3();
+  private readonly basis = new THREE.Matrix3();
+  private readonly resVec = new THREE.Vector2(1, 1);
+
+  constructor(private container: HTMLElement) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false });
+    this.renderer.setPixelRatio(1);
+    this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.setClearColor(0xcfd8e3, 1);
+    const canvas = this.renderer.domElement;
+    canvas.style.display = "block";
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.style.touchAction = "none";
+    this.container.appendChild(canvas);
+
+    this.camera = new THREE.PerspectiveCamera(68, 1, 0.4, 250000);
+    this.camera.rotation.order = "YXZ";
+    this.camera.position.set(0, this.eyeM, 0);
+
+    const fallback = new THREE.Data3DTexture(new Uint8Array(4), 1, 1, 1);
+    fallback.format = THREE.RGBAFormat;
+    fallback.type = THREE.UnsignedByteType;
+    fallback.minFilter = THREE.LinearFilter;
+    fallback.magFilter = THREE.LinearFilter;
+    fallback.wrapS = fallback.wrapT = fallback.wrapR = THREE.ClampToEdgeWrapping;
+    fallback.needsUpdate = true;
+
+    const detail = createShaftDetail();
+    this.detailTex = detail.texture;
+    this.light = new ShaftLight(detail.erosion);
+
+    this.boltTex = new THREE.DataTexture(
+      this.boltPixels,
+      BOLT_TEX_W,
+      2,
+      THREE.RGBAFormat,
+      THREE.FloatType,
+    );
+    this.boltTex.minFilter = THREE.NearestFilter;
+    this.boltTex.magFilter = THREE.NearestFilter;
+    this.boltTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.boltTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.boltTex.flipY = false;
+    this.boltTex.needsUpdate = true;
+
+    for (let i = 0; i < FLASH_SLOTS; i++) {
+      this.flashOff[i] = i * BOLT_SEGS_PER_SLOT;
+    }
+
+    this.presentMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: shaftVertexShader,
+      fragmentShader: shaftFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uTex: { value: fallback },
+        uTexPrev: { value: fallback },
+        uVolumeMix: { value: 1 },
+        uDet: { value: this.detailTex },
+        uLV: { value: this.lightVol.texture },
+        uLVPrev: { value: this.lightVolPrev.texture },
+        uBolt: { value: this.boltTex },
+        uRes: { value: this.resVec },
+        uCam: { value: new THREE.Vector3() },
+        uSun: { value: this.sunDir.clone() },
+        uMoon: { value: this.sunDir.clone().multiplyScalar(-1) },
+        uB: { value: this.basis },
+        uBoxMin: { value: this.boxMin },
+        uBoxMax: { value: this.boxMax },
+        uUnit: { value: this.unit },
+        uTime: { value: 0 },
+        uFall: { value: 0 },
+        uStreak: { value: 0 },
+        uLean: { value: new THREE.Vector2(0.12, 0) },
+        uPaint: { value: 0 },
+        uBase: { value: DEFAULT_BASE },
+        uWisp: { value: 1 },
+        uRag: { value: 0.5 },
+        uTurq: { value: 0.5 },
+        uDens: { value: this.dens },
+        uRain: { value: this.rain },
+        uExp: { value: this.exposure },
+        uLtn: { value: 1 },
+        uFieldGain: { value: 2.4 },
+        uTanHalfFov: { value: Math.tan((68 * Math.PI) / 360) },
+        uSteps: { value: this.stepBudget },
+        uGreen: { value: this.tune.greenHue },
+        uHaze: { value: 1 },
+        uCirrus: { value: 1 },
+        uDawn: { value: 0 },
+        uFI: { value: this.flashFI },
+        uBW: { value: this.flashBW },
+        uBC: { value: this.flashBC },
+        uFB: { value: this.flashFB },
+        uLP: { value: this.flashLP },
+        uBoltBox: { value: this.flashBox },
+        uNSeg: { value: this.flashNSeg },
+        uSegOff: { value: this.flashOff },
+      },
+    });
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3),
+    );
+    this.presentMesh = new THREE.Mesh(geo, this.presentMat);
+    this.presentMesh.frustumCulled = false;
+    this.presentScene.add(this.presentMesh);
+
+    this.bindLook(canvas);
+    this.spawnPlayer();
+    this.audio.onThunder = () => {
+      this.thunderAtMs = performance.now();
+    };
+
+    this.ro = new ResizeObserver(() => this.resize());
+    this.ro.observe(this.container);
+    this.resize();
+  }
+
+  resize(): void {
+    const w = Math.max(2, this.container.clientWidth | 0);
+    const h = Math.max(2, this.container.clientHeight | 0);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2) * this.resScale;
+    const bw = Math.max(2, Math.floor(w * dpr));
+    const bh = Math.max(2, Math.floor(h * dpr));
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(bw, bh, false);
+    this.bloom.setSize(bw, bh);
+    const canvas = this.renderer.domElement;
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    this.camera.aspect = w / Math.max(1, h);
+    this.camera.updateProjectionMatrix();
+    this.resVec.set(bw, bh);
+  }
+
+  setVolumeVisible(on: boolean): void {
+    this.cloudsOn = on;
+  }
+
+  /** "Rain and snow" layer: the near-field drops, hail and splashes. */
+  setDropletsVisible(on: boolean): void {
+    this.fxOn = on;
+    if (!on) this.fx.clear();
+  }
+
+  /** Surface wind from the sounding, m/s toward east and north. Leans the rain and drives wind sound. */
+  setSurfaceWind(east: number, north: number): void {
+    this.surfE = Number.isFinite(east) ? east : 0;
+    this.surfN = Number.isFinite(north) ? north : 0;
+  }
+
+  /** Slow, steady pace with footsteps instead of the fast fly pace. */
+  setWalkMode(on: boolean): void {
+    this.walkPace = on;
+    this.stepDist = 0;
+  }
+  get walkMode(): boolean {
+    return this.walkPace;
+  }
+
+  /** Must be called from a click or key press the first time (browser autoplay rule). */
+  setSoundEnabled(on: boolean): boolean {
+    return this.audio.toggle(on);
+  }
+  get soundEnabled(): boolean {
+    return this.audio.on;
+  }
+  /** Removes deep bass small speakers cannot play and limits peaks. Turn off for headphones. */
+  setSpeakerSafe(on: boolean): void {
+    this.audio.setSafe(on);
+  }
+  get speakerSafe(): boolean {
+    return this.audio.safe;
+  }
+  setSoundVolume(v: number): void {
+    this.soundVol = clamp01(v);
+  }
+  setFreezingLevel(_zAboveGround: number | null): void {}
+  setRadarVisible(_on: boolean): void {}
+  setWindsVisible(_on: boolean): void {}
+  setGroundFrameOffset(_eastM: number, _northM: number): void {}
+  setRadarDetail(_scale: number): void {}
+  setFieldMode(_mode: OverlayField): void {}
+  getFieldMode(): OverlayField {
+    return "off";
+  }
+  setShowSwath(_on: boolean): void {}
+  setShowColdPool(_on: boolean): void {}
+  setShowFronts(_on: boolean): void {}
+  setShowVortex(_on: boolean): void {}
+  setEnvironmentWind(_east: number, _north: number): void {}
+  setCloudLook(_name: string): void {}
+  setSurface(
+    height: Float32Array | null,
+    _water: Float32Array | null,
+    nx: number,
+    ny: number,
+    _cover?: { kind: Float32Array; soil: Float32Array; veg: Float32Array } | null,
+  ): void {
+    if (height && nx > 0 && ny > 0 && height.length >= nx * ny) {
+      this.surfH = height;
+      this.surfNx = nx;
+      this.surfNy = ny;
+    } else {
+      this.surfH = null;
+      this.surfNx = 0;
+      this.surfNy = 0;
+    }
+  }
+
+  /** World Y of the ground or terrain under a bolt. */
+  private surfaceYAt(x: number, z: number): number {
+    if (!this.surfH || this.surfNx < 1 || this.surfNy < 1) return this.groundY;
+    const xn = this.spanX > 0 ? x / this.spanX + 0.5 : 0.5;
+    const yn = this.spanZ > 0 ? -z / this.spanZ + 0.5 : 0.5;
+    const i = Math.min(this.surfNx - 1, Math.max(0, Math.floor(xn * this.surfNx)));
+    const j = Math.min(this.surfNy - 1, Math.max(0, Math.floor(yn * this.surfNy)));
+    return this.groundY + Math.max(0, this.surfH[i + j * this.surfNx] ?? 0);
+  }
+  updateGroundCover(_bytes: Uint8Array): void {}
+  updateSwath(_pack: (out: Uint8Array) => void): void {}
+  updateColdPool(_pack: (out: Uint8Array) => void): void {}
+  updateFronts(_fronts: DrawnFront[]): void {}
+  updateVortex(_levels: VortexLevel[]): void {}
+  updateField(_pack: (out: Uint8Array) => void): void {}
+  updateRadar(_pack: (out: Uint8Array) => void): void {}
+  updateWinds(_samples: SurfaceWindSample[]): void {}
+
+  teleportTo(xn: number, yn: number, altitudeM: number): void {
+    const x = (Math.min(1, Math.max(0, xn)) - 0.5) * this.spanX;
+    const z = -((Math.min(1, Math.max(0, yn)) - 0.5) * this.spanZ);
+    const alt = Math.min(this.spanY - 2, Math.max(this.eyeM, altitudeM));
+    this.camera.position.set(x, this.groundY + alt, z);
+  }
+
+  playerState(): {
+    xn: number;
+    yn: number;
+    altitudeM: number;
+    eastM: number;
+    northM: number;
+  } {
+    const xn = this.spanX > 0 ? this.camera.position.x / this.spanX + 0.5 : 0.5;
+    const yn = this.spanZ > 0 ? -this.camera.position.z / this.spanZ + 0.5 : 0.5;
+    return {
+      xn: Math.min(1, Math.max(0, xn)),
+      yn: Math.min(1, Math.max(0, yn)),
+      altitudeM: this.camera.position.y - this.groundY,
+      eastM: this.camera.position.x,
+      northM: -this.camera.position.z,
+    };
+  }
+
+  setSunFrac(frac: number): void {
+    this.sunFrac = Math.min(1, Math.max(0, frac));
+  }
+
+  setSun(frac: number, dir: { x: number; y: number; z: number }): void {
+    this.setSunFrac(frac);
+    this.sunDir.set(dir.x, dir.y, dir.z).normalize();
+    (this.presentMat.uniforms.uSun.value as THREE.Vector3).copy(this.sunDir);
+  }
+
+  cloudTune(): {
+    gain: number;
+    sigmaLiquid: number;
+    sigmaRain: number;
+    erosionLiquid: number;
+    erosionIce: number;
+    lodDistance: number;
+    greenHue: number;
+  } {
+    return { ...this.tune };
+  }
+
+  setCloudTune(partial: {
+    gain?: number;
+    sigmaLiquid?: number;
+    sigmaRain?: number;
+    erosionLiquid?: number;
+    erosionIce?: number;
+    lodDistance?: number;
+    greenHue?: number;
+  }): void {
+    if (partial.gain != null) this.tune.gain = partial.gain;
+    if (partial.sigmaLiquid != null) {
+      this.tune.sigmaLiquid =
+        partial.sigmaLiquid > 0.01
+          ? partial.sigmaLiquid * (0.007 / 0.08)
+          : partial.sigmaLiquid;
+    }
+    if (partial.sigmaRain != null) {
+      this.tune.sigmaRain =
+        partial.sigmaRain > 0.02
+          ? partial.sigmaRain * (0.0016 / 0.18)
+          : partial.sigmaRain;
+    }
+    if (partial.erosionLiquid != null) this.tune.erosionLiquid = partial.erosionLiquid;
+    if (partial.erosionIce != null) this.tune.erosionIce = partial.erosionIce;
+    if (partial.lodDistance != null) {
+      this.tune.lodDistance = Math.max(4000, partial.lodDistance);
+    }
+    if (partial.greenHue != null) {
+      this.tune.greenHue = Math.min(1, Math.max(0, partial.greenHue));
+    }
+    this.syncLookUniforms();
+  }
+
+  applyAdvanced(
+    s: {
+      exposure: number;
+      cloudResScale: number;
+      cloudStepFloor: number;
+      shaftMax: number;
+      boltBrightness?: number;
+      boltDuration?: number;
+      boltThickness?: number;
+      fogStrength?: number;
+      cloudSoftness?: number;
+      cirrus?: number;
+      raggedBase?: number;
+      turquoise?: number;
+      bloom?: number;
+      fov?: number;
+      moveSpeed?: number;
+      hailMaxCm?: number;
+      precipSpawn?: number;
+      precipStreak?: number;
+      precipWindDrag?: number;
+      rainSize?: number;
+      dropletOpacity?: number;
+    },
+    t?: {
+      enableLightning?: boolean;
+      enableSkyHaze?: boolean;
+      enableRainParticles?: boolean;
+      enableHailParticles?: boolean;
+      enablePrecipWind?: boolean;
+      animateRain?: boolean;
+      autoResolution?: boolean;
+    },
+  ): void {
+    // HTML demo: exp 0.4–2.5, res 0.35–1, steps 40–160, rain 0–2.
+    this.exposure = Math.max(0.4, Math.min(2.5, s.exposure || 1));
+    this.resMax = Math.max(0.35, Math.min(1, s.cloudResScale || 0.5));
+    this.autoRes = t?.autoResolution === true;
+    // Auto resolution may sit below the setting, never above it; off means exactly the setting.
+    this.resScale = this.autoRes ? Math.min(this.resScale, this.resMax) : this.resMax;
+    this.stepBudget = Math.max(40, Math.min(160, (s.cloudStepFloor | 0) || 72));
+    if (s.shaftMax != null) {
+      this.rain = Math.max(0, Math.min(2, s.shaftMax / 7));
+    }
+    if (s.boltBrightness != null) this.boltBrightScale = s.boltBrightness;
+    if (s.boltDuration != null) this.boltLifeScale = s.boltDuration;
+    // Bolt thickness 1.25 is the long-standing look, so it counts as 1.
+    if (s.boltThickness != null) this.boltThick = s.boltThickness / 1.25;
+    if (t && t.enableLightning === false) {
+      this.lightningOn = false;
+      this.liveBolts.length = 0;
+    } else if (t && t.enableLightning === true) {
+      this.lightningOn = true;
+    }
+
+    // Look: haze, wispy edges, cirrus, base texture, turquoise, bloom.
+    const L = this.look;
+    if (s.fogStrength != null) L.haze = s.fogStrength;
+    if (t?.enableSkyHaze != null) L.hazeOn = t.enableSkyHaze;
+    if (s.cloudSoftness != null) L.wisp = s.cloudSoftness;
+    if (s.cirrus != null) L.cirrus = s.cirrus;
+    if (s.raggedBase != null) L.rag = s.raggedBase;
+    if (s.turquoise != null) L.turq = s.turquoise;
+    if (s.bloom != null) this.bloomAmt = s.bloom;
+
+    // Camera: the field of view only changes when its setting does, so the mouse wheel is not undone.
+    if (s.fov != null && s.fov !== this.fovSetting) {
+      this.fovSetting = s.fov;
+      this.camera.fov = Math.min(this.fovWide, Math.max(this.fovTight, s.fov));
+      this.camera.updateProjectionMatrix();
+    }
+    if (s.moveSpeed != null) this.moveScale = Math.max(0.05, s.moveSpeed);
+
+    // Rain and hail up close.
+    const P = this.precip;
+    if (t?.enableRainParticles != null) P.rain = t.enableRainParticles;
+    if (t?.enableHailParticles != null) P.hail = t.enableHailParticles;
+    if (t?.enablePrecipWind != null) P.wind = t.enablePrecipWind;
+    if (s.precipSpawn != null) P.density = s.precipSpawn;
+    if (s.precipStreak != null) P.streak = s.precipStreak;
+    if (s.precipWindDrag != null) P.windLean = s.precipWindDrag;
+    if (s.rainSize != null) P.rainSize = s.rainSize;
+    if (s.dropletOpacity != null) P.opacity = s.dropletOpacity;
+    if (s.hailMaxCm != null) this.lw.hailMaxCm = s.hailMaxCm;
+    if (t?.animateRain != null) this.animateRain = t.animateRain;
+
+    this.syncLookUniforms();
+    this.resize();
+  }
+
+  /** True once the latest volume pack has finished crossfading in. */
+  volumeSettled(): boolean {
+    return this.volumeMix >= 0.995;
+  }
+
+  /**
+   * Ask for the next pack about a third of the way through the current fade, so it is already
+   * waiting when the fade ends. Nothing is asked while one is already staged.
+   */
+  volumeWantsNext(): boolean {
+    return !this.nextPending && this.volumeMix >= 0.3;
+  }
+
+  /**
+   * Streak fall speed on screen in m/s. The app passes the rain's real fall
+   * speed times the sim rate, so the streaks keep pace with the falling rain
+   * in the volume, and 0 while paused.
+   */
+  setRainFallSpeed(mps: number): void {
+    this.rainFallMps = Math.max(0, mps);
+  }
+
+  /** Off while paused: the picture must hold the true state, not run ahead of it. */
+  setVolumeExtrapolation(on: boolean): void {
+    this.volumeExtrapolate = on;
+  }
+
+  setGrid(grid: Grid3D): void {
+    const height = Math.max(1, grid.zTop);
+    const sx = Math.max(1, grid.xExtent);
+    const sz = Math.max(1, grid.yExtent);
+    this.spanX = sx;
+    this.spanZ = sz;
+    this.spanY = height;
+    this.groundY = -height / 2;
+    this.domainSpan = Math.max(sx, sz);
+
+    this.boxMin.set(-sx / 2, this.groundY, -sz / 2);
+    this.boxMax.set(sx / 2, this.groundY + height, sz / 2);
+    this.unit = height / 14;
+    this.boltWidthScale = boltResolutionScale(grid.dx, grid.dy);
+    this.boltUnit = this.unit * this.boltWidthScale;
+    this.lw.setDomain(sx, sz, height);
+    this.fx.clear();
+    this.prevCamX = this.prevCamZ = this.prevCamY = NaN;
+
+    this.volumeTex?.dispose();
+    this.volumeTexPrev?.dispose();
+    this.volumeTex = null;
+    this.volumeTexPrev = null;
+
+    const disp = volumeDisplaySize(grid.nx, grid.ny, grid.nz);
+    const bytes = disp.nx * disp.ny * disp.nz * 4;
+    this.volumeData = new Uint8Array(new ArrayBuffer(bytes));
+    this.volumeDataPrev = new Uint8Array(new ArrayBuffer(bytes));
+    this.volumeDataNext = new Uint8Array(new ArrayBuffer(bytes));
+    this.nextPending = false;
+    this.volNx = disp.nx;
+    this.volNy = disp.ny;
+    this.volNz = disp.nz;
+    this.lw.setPack(this.volumeData, disp.nx, disp.nz, disp.ny);
+    // Texture axes: X east, Y up (nz), Z south (ny) — matches packVolumeRGBA layout.
+    this.volumeTex = this.makeVolumeTexture(this.volumeData, disp.nx, disp.nz, disp.ny);
+    this.volumeTexPrev = this.makeVolumeTexture(
+      this.volumeDataPrev,
+      disp.nx,
+      disp.nz,
+      disp.ny,
+    );
+    this.presentMat.uniforms.uTex.value = this.volumeTex;
+    this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
+    this.presentMat.uniforms.uVolumeMix.value = 1;
+    this.presentMat.uniforms.uBoxMin.value = this.boxMin;
+    this.presentMat.uniforms.uBoxMax.value = this.boxMax;
+    this.presentMat.uniforms.uUnit.value = this.unit;
+    this.volumeClear = false;
+    this.lightSpan.subVectors(this.boxMax, this.boxMin).divideScalar(this.unit);
+    this.lightStale = this.lightPrevStale = true;
+    this.baseTarget = this.baseShown = DEFAULT_BASE;
+    this.volumeIntervalMs = 180;
+    this.volumeMix = 1;
+    this.warnedEmpty = false;
+    this.liveBolts.length = 0;
+    this.uploadFlashes();
+    this.spawnPlayer();
+    this.syncLookUniforms();
+  }
+
+  updateVolume(
+    pack: (out: Uint8Array) => void,
+    cloudMax = 0,
+    rainMax = 0,
+    force = false,
+  ): void {
+    if (
+      !this.volumeData ||
+      !this.volumeTex ||
+      !this.volumeDataPrev ||
+      !this.volumeTexPrev
+    ) {
+      return;
+    }
+    const empty = cloudMax < 1e-6 && rainMax < 1e-6;
+    if (force) {
+      // Forced packs (reset, load, scrub) are a jump, not motion: show them as-is.
+      this.nextPending = false;
+      this.holdAtPack = true;
+      this.startFade(pack, empty, 1);
+    } else {
+      this.holdAtPack = false;
+      if (empty && this.volumeClear && !this.nextPending) return;
+
+      // Control loop: aim for each pack to land with ~25% of the fade still to
+      // run. Landing earlier shortens the fade, later lengthens it, so the
+      // fade length settles on the real arrival rhythm and motion never stalls.
+      const fade = this.volumeFadeSec();
+      const remaining = Math.max(-0.15, Math.min(0.5, (1 - this.volumeMix) * fade));
+      const err = remaining - 0.25 * fade;
+      this.volumeIntervalMs = Math.min(
+        VOLUME_FADE_MAX_MS,
+        Math.max(VOLUME_FADE_MIN_MS, this.volumeIntervalMs - 350 * err),
+      );
+
+      if (this.volumeMix < 1) {
+        // Mid-fade: hold the pack (CPU only) and start it the moment this fade ends.
+        if (empty) {
+          this.nextEmpty = true;
+        } else {
+          pack(this.volumeDataNext!);
+          this.nextEmpty = false;
+        }
+        this.nextPending = true;
+        return;
+      }
+      // Settled, or already carrying motion past the last pack: start at once,
+      // skipping ahead by however long we were already past it.
+      const over = (this.volumeMix - 1) * fade;
+      this.startFade(pack, empty, Math.min(0.5, over / this.volumeFadeSec()));
+    }
+
+    if (!this.warnedEmpty && !empty) {
+      let maxA = 0;
+      const vol = this.volumeData;
+      for (let i = 0; i < vol.length; i += 4) {
+        const m = Math.max(vol[i], vol[i + 1], vol[i + 2], vol[i + 3]);
+        if (m > maxA) maxA = m;
+      }
+      if (maxA === 0) {
+        console.warn(
+          "Stormforge: cloudMax > 0 but packed volume is empty — check pack gains.",
+        );
+        this.warnedEmpty = true;
+      }
+    }
+  }
+
+  private volumeFadeSec(): number {
+    return this.volumeIntervalMs / 1000;
+  }
+
+  /** The current pack becomes the fade-from; the new pack goes into the other buffer. */
+  private startFade(
+    fill: (out: Uint8Array) => void,
+    empty: boolean,
+    startMix: number,
+  ): void {
+    const prevData = this.volumeData!;
+    const prevTex = this.volumeTex!;
+    this.volumeData = this.volumeDataPrev;
+    this.volumeTex = this.volumeTexPrev;
+    this.volumeDataPrev = prevData;
+    this.volumeTexPrev = prevTex;
+    const prevLight = this.lightVol;
+    this.lightVol = this.lightVolPrev;
+    this.lightVolPrev = prevLight;
+    this.lightPrevStale = this.lightStale;
+    this.lightStale = true;
+
+    if (empty) {
+      this.volumeData!.fill(0);
+      this.volumeClear = true;
+    } else {
+      fill(this.volumeData!);
+      this.volumeClear = false;
+      this.baseTarget = this.findCloudBase(this.volumeData!) ?? this.baseTarget;
+      if (startMix >= 1) this.baseShown = this.baseTarget;
+    }
+    this.volumeTex!.needsUpdate = true;
+    this.lw.setPack(this.volumeData, this.volNx, this.volNz, this.volNy);
+    this.presentMat.uniforms.uTex.value = this.volumeTex;
+    this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
+    this.presentMat.uniforms.uLV.value = this.lightVol.texture;
+    this.presentMat.uniforms.uLVPrev.value = this.lightVolPrev.texture;
+    this.volumeMix = startMix;
+    this.presentMat.uniforms.uVolumeMix.value = startMix;
+  }
+
+  /**
+   * Height of the main cloud base in storm units: the lowest level where the
+   * cloud cover jumps up, so stray scud does not count. Null when clear.
+   */
+  private findCloudBase(vol: Uint8Array): number | null {
+    const nx = this.volNx;
+    const nUp = this.volNz;
+    const nz = this.volNy;
+    const cloudy = 0.15 * 255 / this.presentMat.uniforms.uFieldGain.value;
+    const counts = new Uint32Array(nUp);
+    let most = 0;
+    for (let j = 0; j < nUp; j++) {
+      let n = 0;
+      for (let k = 0; k < nz; k += 4) {
+        let o = (k * nUp + j) * nx * 4;
+        for (let i = 0; i < nx; i += 2, o += 8) {
+          if (vol[o] > cloudy || vol[o + 1] > cloudy) n++;
+        }
+      }
+      counts[j] = n;
+      if (n > most) most = n;
+    }
+    if (most === 0) return null;
+    // Cover gained over two levels, the smear a flat base has in the packed volume.
+    const gain = (j: number) => counts[j] - (j > 1 ? counts[j - 2] : 0);
+    let sharpest = 0;
+    for (let j = 0; j < nUp; j++) sharpest = Math.max(sharpest, gain(j));
+    let j = 0;
+    while (gain(j) < sharpest * 0.4) j++;
+    return (Math.max(0, j - 0.5) / nUp) * this.lightSpan.y;
+  }
+
+  /** Re-bakes the light volumes whose pack, sun or look settings changed. */
+  private updateLight(): void {
+    const u = this.presentMat.uniforms;
+    // Below the horizon only the overhead cloud matters, and that ignores the sun.
+    // Fast sims move the sun every frame, so those re-bakes are spaced out.
+    const now = performance.now();
+    if (
+      this.sunDir.y > -0.1 &&
+      now - this.lightSunMs > 150 &&
+      this.lightSun.distanceToSquared(this.sunDir) > 4e-6
+    ) {
+      this.lightSunMs = now;
+      this.lightSun.copy(this.sunDir);
+      this.lightStale = this.lightPrevStale = true;
+    }
+    const bake = (target: THREE.WebGL3DRenderTarget, volume: THREE.Data3DTexture | null) => {
+      if (!volume) return;
+      this.light.bake(this.renderer, target, {
+        volume,
+        span: this.lightSpan,
+        sun: this.lightSun,
+        dens: this.dens,
+        rain: this.rain,
+        fieldGain: u.uFieldGain.value,
+      });
+    };
+    if (this.lightStale) {
+      bake(this.lightVol, this.volumeTex);
+      this.lightStale = false;
+    }
+    // The previous pack only shows while a fade is running.
+    if (this.lightPrevStale && this.volumeMix < 1) {
+      bake(this.lightVolPrev, this.volumeTexPrev);
+      this.lightPrevStale = false;
+    }
+  }
+
+  render(): void {
+    const now = performance.now();
+    const frameMs = Math.min(200, Math.max(0, now - this.lastFrameMs));
+    const dt = Math.min(0.1, Math.max(0, frameMs / 1000));
+    this.lastFrameMs = now;
+    this.autoResolution(frameMs);
+    this.applyKeyboardMove();
+    if (this.animateRain) {
+      this.timeSeconds += dt;
+      this.rainFallUnits += (this.rainFallMps * dt) / Math.max(this.unit, 1);
+      // Drops right in front of the lens follow the rain's speed, capped so fast sims do not strobe.
+      this.streakPhase = (this.streakPhase + dt * Math.min(1.5, this.rainFallMps / 9)) % 1000;
+    }
+    this.dawnShown += (this.dawn - this.dawnShown) * (1 - Math.exp(-dt / 2));
+    this.baseShown += (this.baseTarget - this.baseShown) * (1 - Math.exp(-dt / 0.8));
+
+    {
+      // Constant-speed fade (no ease): easing would slow the motion to a stop at
+      // every pack. If the next pack is late the motion carries on a little past
+      // the last one instead of freezing.
+      const fadeSec = this.volumeFadeSec();
+      const maxMix =
+        this.volumeExtrapolate && !this.holdAtPack ? VOLUME_EXTRAP_MAX : 1;
+      this.volumeMix = Math.min(maxMix, this.volumeMix + dt / fadeSec);
+      if (this.volumeMix >= 1 && this.nextPending) {
+        // The staged pack takes over exactly as this fade ends, keeping the overshoot.
+        const over = (this.volumeMix - 1) * fadeSec;
+        this.nextPending = false;
+        const next = this.volumeDataNext!;
+        this.startFade(
+          (out) => out.set(next),
+          this.nextEmpty,
+          Math.min(0.5, over / this.volumeFadeSec()),
+        );
+      }
+      this.presentMat.uniforms.uVolumeMix.value = this.volumeMix;
+    }
+
+    this.camera.updateMatrixWorld(true);
+    this.camRight.setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+    this.camUp.setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
+    this.camFwd.setFromMatrixColumn(this.camera.matrixWorld, 2).normalize().negate();
+
+    // Column-major mat3: columns = right, up, forward (matches HTML uB).
+    this.basis.set(
+      this.camRight.x,
+      this.camUp.x,
+      this.camFwd.x,
+      this.camRight.y,
+      this.camUp.y,
+      this.camFwd.y,
+      this.camRight.z,
+      this.camUp.z,
+      this.camFwd.z,
+    );
+
+    const u = this.presentMat.uniforms;
+    (u.uCam.value as THREE.Vector3).copy(this.camera.position);
+    (u.uSun.value as THREE.Vector3).copy(this.sunDir);
+    (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
+    u.uB.value = this.basis;
+    u.uTime.value = this.timeSeconds;
+    u.uFall.value = this.rainFallUnits;
+    u.uStreak.value = this.streakPhase;
+    u.uBase.value = this.baseShown;
+    u.uDens.value = this.cloudsOn ? this.dens : 0;
+    u.uRain.value = this.cloudsOn ? this.rain : 0;
+    u.uExp.value = this.exposure;
+    u.uLtn.value = this.lightningOn ? 1 : 0;
+    u.uTanHalfFov.value = Math.tan((this.camera.fov * Math.PI) / 360);
+    u.uDawn.value = this.dawnShown;
+    u.uSteps.value = this.stepBudget | 0;
+    u.uUnit.value = this.unit;
+    u.uRes.value = this.resVec;
+    this.uploadFlashes();
+
+    this.updateLight();
+    this.updateNearField(dt);
+    this.renderer.setRenderTarget(this.bloom.scene);
+    this.renderer.render(this.presentScene, this.presentCam);
+    this.bloom.present(this.renderer, this.bloomAmt);
+    this.drawNearField(dt);
+  }
+
+  /**
+   * With "auto resolution" on, drops the render resolution when frames take too long and raises it
+   * again when there is room, never past the Cloud resolution setting.
+   */
+  private autoResolution(frameMs: number): void {
+    if (document.hidden || frameMs <= 0) return;
+    this.frameMsEma = this.frameMsEma * 0.93 + frameMs * 0.07;
+    this.frameCount++;
+    if (!this.autoRes || this.frameCount % 25 !== 0) return;
+    if (this.frameMsEma > 36 && this.resScale > 0.36) {
+      this.resScale = Math.max(0.35, this.resScale * 0.88);
+      this.frameMsEma = 24;
+      this.resize();
+    } else if (this.frameMsEma < 19 && this.resScale < this.resMax) {
+      this.resScale = Math.min(this.resMax, this.resScale * 1.06);
+      this.frameMsEma = 24;
+      this.resize();
+    }
+  }
+
+  /** Morning light has a slightly different warm tint than evening light. */
+  setSunPhase(morning: boolean): void {
+    this.dawn = morning ? 1 : 0;
+  }
+
+  /** Wind with gusts, m/s toward east and south (the world's +x and +z). */
+  private windNow(): { x: number; z: number; speed: number; gust: number } {
+    const t = this.gustPhase;
+    const w = Math.hypot(this.surfE, this.surfN);
+    const g =
+      1 +
+      (0.5 * Math.sin(0.63 * t + 1.1) + 0.3 * Math.sin(1.7 * t + 0.2) + 0.2 * Math.sin(4.3 * t + 2.2)) *
+        (0.12 + 0.3 * clamp01(w / 25));
+    return { x: this.surfE * g, z: -this.surfN * g, speed: w * g, gust: g };
+  }
+
+  /** The wind that pushes rain and hail: off when "wind leans the rain" is off, scaled by "wind lean". */
+  private precipWind(): { x: number; z: number } {
+    const w = this.windNow();
+    const k = this.precip.wind ? this.precip.windLean : 0;
+    return { x: w.x * k, z: w.z * k };
+  }
+
+  /** Samples the weather under the camera, eases the rain lean and keeps the sound going. */
+  private updateNearField(dt: number): void {
+    const cam = this.camera.position;
+    const agl = Math.max(0, cam.y - this.groundY);
+    this.gustPhase = (this.gustPhase + dt) % 4000;
+
+    // How fast the viewer is moving (smoothed); teleports do not count.
+    let speed = this.camSpeed;
+    if (Number.isFinite(this.prevCamX) && dt > 0) {
+      const step = Math.hypot(cam.x - this.prevCamX, cam.y - this.prevCamY, cam.z - this.prevCamZ);
+      const inst = step / dt;
+      speed = step > 400 ? 0 : speed + (inst - speed) * (1 - Math.exp(-dt / 0.12));
+    }
+    this.camSpeed = speed;
+
+    // Weather under the viewer, eased so pack changes never make drops pop in and out.
+    const raw = this.lw.sample(cam.x, cam.z, agl);
+    const k = 1 - Math.exp(-dt / 0.3);
+    const sm = this.wxSmooth;
+    sm.rr += (raw.rr - sm.rr) * k;
+    sm.dbz += (raw.dbz - sm.dbz) * k;
+    sm.rate += (raw.rate - sm.rate) * k;
+    sm.vis += (raw.vis - sm.vis) * k;
+    sm.hs += (raw.hs - sm.hs) * k;
+    sm.prox += (raw.prox - sm.prox) * k;
+    sm.hail = raw.hail > 0 ? raw.hail : sm.hs > 0.02 ? sm.hail : 0;
+    this.wx = sm;
+
+    // Rain in the shafts leans with the wind: wind speed over fall speed.
+    const wind = this.windNow();
+    const pw = this.precipWind();
+    const lx = Math.max(-1.7, Math.min(1.7, 0.12 + pw.x / LEAN_FALL_MPS));
+    const lz = Math.max(-1.7, Math.min(1.7, pw.z / LEAN_FALL_MPS));
+    const ke = 1 - Math.exp(-dt / 1.5);
+    this.leanNow.x += (lx - this.leanNow.x) * ke;
+    this.leanNow.y += (lz - this.leanNow.y) * ke;
+    const u = this.presentMat.uniforms;
+    (u.uLean.value as THREE.Vector2).copy(this.leanNow);
+    u.uPaint.value = 0;
+
+    // Footsteps while walking on the ground.
+    if (this.walkPace && agl < 4 && speed > 0.25 && speed < 12 && this.audio.on) {
+      this.stepDist += speed * dt;
+      const stride = speed > 4 ? 1.9 : 0.72;
+      if (this.stepDist >= stride) {
+        this.stepDist -= stride;
+        this.audio.step(visRate(this.wx.vis));
+      }
+    } else if (speed < 0.25) {
+      this.stepDist = 0;
+    }
+
+    // Ambient sound (rain, wind, hail) about 25 times a second.
+    const now = performance.now();
+    if (this.audio.on && now - this.audioMs > 40) {
+      this.audioMs = now;
+      const air = Math.exp(-agl / 60);
+      const rt = this.camRight;
+      const pan = -((wind.x / Math.max(wind.speed, 0.01)) * rt.x + (wind.z / Math.max(wind.speed, 0.01)) * rt.z) * 0.6;
+      const w: AudioWeather = {
+        rate: visRate(this.wx.vis) * air,
+        hs: this.wx.hs * air,
+        hailCm: this.wx.hail,
+        hr: this.wx.prox * air,
+        hailMax: this.wx.hail > 0 ? this.wx.hail : 3,
+        wind: wind.speed * (0.35 + 0.65 * Math.exp(-agl / 400)),
+        pan: wind.speed > 0.5 ? pan : 0,
+        air,
+        vol: this.soundVol,
+        walk: this.walkPace,
+      };
+      this.audio.update(w);
+    }
+    this.prevCamX = cam.x;
+    this.prevCamY = cam.y;
+    this.prevCamZ = cam.z;
+  }
+
+  /** Draws the near-field drops and stones over the finished picture. */
+  private drawNearField(dt: number): void {
+    const cam = this.camera.position;
+    const agl = Math.max(0, cam.y - this.groundY);
+    const wind = this.precipWind();
+    // Sun and flash light on the particles.
+    const sy = this.sunDir.y;
+    const amb = (0.05 + 0.75 * smooth(-0.14, 0.32, sy)) * 0.62;
+    let flash = 0;
+    for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i] * (this.lightningOn ? 1 : 0));
+    flash = Math.min(1, flash);
+    const lum: [number, number, number] = [
+      amb * 1.0 + flash * 0.85 * 0.9,
+      amb * 1.03 + flash * 0.85 * 0.92,
+      amb * 1.1 + flash * 0.85 * 1.0,
+    ];
+    const prevX = this.fxPrevX;
+    const prevZ = this.fxPrevZ;
+    const mx = Number.isFinite(prevX) ? cam.x - prevX : 0;
+    const mz = Number.isFinite(prevZ) ? cam.z - prevZ : 0;
+    this.fxPrevX = cam.x;
+    this.fxPrevZ = cam.z;
+    // Fades out while flying fast: the streaks only make sense at walking speed.
+    const opacity = 1 - smooth(14, 55, this.camSpeed);
+    const on = this.fxOn && this.cloudsOn && (this.precip.rain || this.precip.hail);
+    this.fxShown = on && opacity > 0.01 && this.wx.rr > 0.006;
+    const doHail = (Dcm: number, vin: number, ox: number, oz: number) => {
+      if (!this.audio.on) return;
+      const r = this.camRight;
+      const f = this.camFwd;
+      this.audio.hail(Dcm, vin, ox * r.x + oz * r.z, ox * f.x + oz * f.z);
+    };
+    this.fx.render(this.renderer, this.presentCam, {
+      dt: this.rainFallMps > 0 ? dt : 0,
+      moveX: mx,
+      moveZ: mz,
+      agl,
+      right: this.camRight,
+      up: this.camUp,
+      fwd: this.camFwd,
+      tanHalfFov: Math.tan((this.camera.fov * Math.PI) / 360),
+      viewH: this.resVec.y,
+      aspect: this.resVec.x / Math.max(1, this.resVec.y),
+      windX: Math.max(-28, Math.min(28, wind.x)),
+      windZ: Math.max(-28, Math.min(28, wind.z)),
+      wx: this.wx,
+      density: on ? this.precip.density : 0,
+      rainOn: this.precip.rain,
+      hailOn: this.precip.hail,
+      rainSize: this.precip.rainSize,
+      streak: this.precip.streak,
+      opacity: opacity * this.precip.opacity,
+      lum,
+      onHail: doHail,
+    });
+  }
+
+  /** Numbers for the weather read-out. */
+  weatherHud(): WeatherHud {
+    const wind = this.windNow();
+    const from = (Math.atan2(-this.surfE, -this.surfN) * 180) / Math.PI;
+    const th = this.audio.lastThunder;
+    return {
+      dbz: this.wx.dbz,
+      rate: this.wx.rate,
+      hailCm: this.wx.hs > 0.05 ? this.wx.hail : 0,
+      windMs: wind.speed,
+      windFromDeg: (from + 360) % 360,
+      aglM: Math.max(0, this.camera.position.y - this.groundY),
+      speedMs: this.camSpeed,
+      particles: this.fxShown,
+      vis: this.wx.vis,
+      nearRain: this.wx.vis < 0.03 ? this.nearRainNow() : null,
+      thunder: th && this.thunderAtMs ? { ...th, age: (performance.now() - this.thunderAtMs) / 1000 } : null,
+    };
+  }
+
+  private nearRainNow(): { km: number; deg: number } | null {
+    const c = this.camera.position;
+    const r = this.lw.nearestRain(c.x, c.z);
+    return r ? { km: r.dist / 1000, deg: r.deg } : null;
+  }
+
+  /** Where the strongest rain on the ground is, as normalised map position, or null when it is dry. */
+  rainCoreNormalised(): { xn: number; yn: number } | null {
+    const c = this.lw.findCore();
+    if (!c) return null;
+    return { xn: c[0] / this.spanX + 0.5, yn: -c[1] / this.spanZ + 0.5 };
+  }
+
+  clearLightning(): void {
+    this.liveBolts.length = 0;
+    this.uploadFlashes();
+  }
+
+  tickLightning(dt: number): void {
+    if (dt > 0) {
+      for (const bolt of this.liveBolts) bolt.age += dt;
+      this.liveBolts = this.liveBolts.filter((bolt) => bolt.age < bolt.life);
+    }
+  }
+
+  addLightning(hit: {
+    i: number;
+    j: number;
+    kind: LightningKind;
+    polarity?: 1 | -1;
+    x: number;
+    y: number;
+    z: number;
+    endX?: number;
+    endY?: number;
+    endZ?: number;
+    /** 0..1: how powerful the flash is (colour, thickness, brightness). Chosen at random when left out. */
+    strength?: number;
+  }): void {
+    if (!this.lightningOn) return;
+
+    const kind = hit.kind;
+    const polarity =
+      hit.polarity ?? (kind === "negcg" || kind === "bead" ? -1 : 1);
+    let seed = Math.random() * 20;
+    const rng = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return (seed >>> 0) / 0xffffffff;
+    };
+    const isCg = isCgKind(kind);
+    const endX = hit.endX ?? hit.x;
+    const endZ = hit.endZ ?? hit.z;
+    const strikeY = this.surfaceYAt(endX, endZ);
+    const endY = isCg
+      ? strikeY + 1
+      : (hit.endY ??
+        (kind === "sprite"
+          ? hit.y + Math.max(900, this.boltUnit * 8)
+          : hit.y));
+    const extent = Math.hypot(endX - hit.x, endY - hit.y, endZ - hit.z);
+    const flashKind =
+      kind === "spider" ? "SPIDER" : isCg ? "CG" : "IC";
+    const c = course(
+      {
+        kind: flashKind,
+        charge: polarity,
+        time: 0,
+        start: 0,
+        nodes: [],
+        parent: [],
+        ground: isCg ? 1 : 0,
+      },
+      rng,
+      extent,
+    );
+    if (kind === "bead") c.end += 180 + rng() * 160;
+    if (kind === "sprite") c.end += 220 + rng() * 280;
+    const life = Math.max(0.25, (c.end / 1000) * this.boltLifeScale);
+    const bright =
+      hit.strength != null
+        ? (0.55 + 0.95 * Math.min(1, Math.max(0, hit.strength))) * this.boltBrightScale
+        : (kind === "poscg" || kind === "anvil"
+        ? 1.2 + Math.random() * 0.4
+        : kind === "spider" || kind === "ca" || kind === "ribbon"
+          ? 1.1 + Math.random() * 0.35
+          : kind === "negcg" || kind === "bead"
+            ? 1.05 + Math.random() * 0.4
+            : kind === "sprite"
+              ? 0.45 + Math.random() * 0.25
+              : 0.85 + Math.random() * 0.3) * this.boltBrightScale;
+
+    this.liveBolts.push({
+      i: hit.i,
+      j: hit.j,
+      kind,
+      polarity,
+      x: hit.x,
+      y: hit.y,
+      z: hit.z,
+      endX,
+      endY,
+      endZ,
+      age: 0,
+      life,
+      seed: rng() * 1000,
+      brightness: bright,
+      course: c,
+      isCg,
+      tree: genBoltTree(
+        [hit.x, hit.y, hit.z],
+        [endX, endY, endZ],
+        hit.strength != null ? Math.min(1, Math.max(0, hit.strength)) : Math.min(1, bright / 1.4),
+        kind,
+        this.boltUnit,
+        isCg ? strikeY : this.groundY,
+        rng(),
+        this.boltWidthScale * this.boltThick,
+      ),
+    });
+    // Cap concurrent channels so the 4 GPU slots stay readable.
+    if (this.liveBolts.length > 12) {
+      this.liveBolts.splice(0, this.liveBolts.length - 12);
+    }
+    this.fireThunder(this.liveBolts[this.liveBolts.length - 1]);
+  }
+
+  /**
+   * Hands the bolt to the sound engine: every segment of the real channel, where
+   * it is, how high, and when it fired. The engine works out how long the sound
+   * takes to arrive and what the cloud, rain and distance do to it.
+   */
+  private fireThunder(b: LiveBolt | undefined): void {
+    if (!b || !this.audio.on) return;
+    const nowMs = performance.now();
+    // Very fast simulation speeds fire bolts faster than they can be heard; keep the loudest spacing.
+    if (nowMs - this.lastThunderMs < 160) return;
+    this.lastThunderMs = nowMs;
+
+    const g = this.groundY;
+    const km = (x: number, y: number, z: number): V3 => [x / 1000, Math.max(0, y - g) / 1000, z / 1000];
+    const span = Math.hypot(b.endX - b.x, b.endZ - b.z);
+    const rise = Math.abs(b.endY - b.y);
+    let type: ThunderType;
+    switch (b.kind) {
+      case "negcg":
+      case "bead":
+        type = "CG-";
+        break;
+      case "poscg":
+      case "anvil":
+        type = "CG+";
+        break;
+      case "ribbon":
+        type = "MCG";
+        break;
+      case "ca":
+        type = "CA";
+        break;
+      case "spider":
+        type = "CRAWL";
+        break;
+      case "sprite":
+        type = "SHEET";
+        break;
+      default:
+        type = span > 4000 && span > rise * 3 ? "CC" : "IC";
+    }
+    const ground = type === "CG-" || type === "CG+" || type === "MCG";
+    const tree = b.tree;
+    const [e0, e1, e2, e3] = tree.kindEdges;
+    const leader = Math.max(0.05, b.course.leader / 1000);
+    const o = tree.segs.length ? tree.segs[0] : null;
+    const ox = o ? o.ax : b.x;
+    const oy = o ? o.ay : b.y;
+    const oz = o ? o.az : b.z;
+    // Distance from the start of the channel, to time when each part of a spreading flash fires.
+    let far = 1;
+    for (const q of tree.segs) far = Math.max(far, Math.hypot(q.bx - ox, q.by - oy, q.bz - oz));
+    const segs: number[][] = [];
+    for (let i = 0; i < tree.segs.length; i++) {
+      const q = tree.segs[i];
+      const kind = i < e0 ? 0 : i < e1 ? 1 : i < e2 ? 3 : i < e3 ? 4 : 0;
+      const a = km(q.ax, q.ay, q.az);
+      const c = km(q.bx, q.by, q.bz);
+      const birth = ground ? 0 : (Math.hypot(q.ax - ox, q.ay - oy, q.az - oz) / far) * leader;
+      segs.push([a[0], a[1], a[2], q.bright, c[0], c[1], c[2], q.width, birth, kind, (i * 7919) % 1000]);
+    }
+    const ev: ThunderEvent = {
+      type,
+      s: tree.strength,
+      mid: km(tree.mid[0], tree.mid[1], tree.mid[2]),
+      A: km(ox, oy, oz),
+      segs,
+      strokes: b.course.strokes.map((k): [number, number] => [k.at / 1000, k.peak]),
+    };
+    const cam = this.camera.position;
+    this.camera.updateMatrixWorld(true);
+    this.camFwd.setFromMatrixColumn(this.camera.matrixWorld, 2).normalize().negate();
+    this.audio.thunder(ev, {
+      pos: [cam.x / 1000, Math.max(0, cam.y - g) / 1000, cam.z / 1000],
+      // Angle of the viewing direction in the pan formula's frame (right = positive pan).
+      yaw: Math.atan2(-this.camFwd.x, -this.camFwd.z),
+    });
+  }
+
+  /**
+   * A test flash of one kind at the storm: at the near edge of the heaviest rain (where the channel
+   * is in the clear), or a few km ahead when it is dry. Strength 0..1, or left out for a random one.
+   */
+  strikeNow(kind: LightningKind | "random", strength?: number): void {
+    const kinds: LightningKind[] = ["negcg", "poscg", "ic", "ca", "spider", "anvil", "ribbon", "bead", "sprite"];
+    const k = kind === "random" ? kinds[Math.floor(Math.random() * kinds.length)] : kind;
+    const core = this.lw.findCore();
+    const cam = this.camera.position;
+    this.camera.updateMatrixWorld(true);
+    this.camFwd.setFromMatrixColumn(this.camera.matrixWorld, 2).normalize().negate();
+    let cx: number;
+    let cz: number;
+    if (core) {
+      // The near edge of the rain, on the side facing the viewer, where the channel is not hidden behind the shaft.
+      const dx = cam.x - core[0];
+      const dz = cam.z - core[1];
+      const dist = Math.hypot(dx, dz);
+      let reach = 0;
+      if (dist > 1) {
+        for (let d = 0; d < dist - 800; d += 250) {
+          const w = this.lw.sample(core[0] + (dx / dist) * d, core[1] + (dz / dist) * d);
+          if (w.rr > 0.08) reach = d;
+        }
+      }
+      const ux = dist > 1 ? dx / dist : 0;
+      const uz = dist > 1 ? dz / dist : 1;
+      cx = core[0] + ux * reach + (Math.random() * 2 - 1) * 500 - uz * (Math.random() * 2 - 1) * 900;
+      cz = core[1] + uz * reach + (Math.random() * 2 - 1) * 500 + ux * (Math.random() * 2 - 1) * 900;
+    } else {
+      cx = cam.x + this.camFwd.x * 4000 + (Math.random() * 2 - 1) * 1500;
+      cz = cam.z + this.camFwd.z * 4000 + (Math.random() * 2 - 1) * 1500;
+    }
+    const base = this.groundY + Math.max(400, this.baseShown * this.unit);
+    const top = this.groundY + Math.min(this.spanY * 0.85, 11000);
+    const at = (x: number, z: number) => ({
+      x: Math.max(-this.spanX * 0.48, Math.min(this.spanX * 0.48, x)),
+      z: Math.max(-this.spanZ * 0.48, Math.min(this.spanZ * 0.48, z)),
+    });
+    const a = at(cx, cz);
+    const ang = Math.random() * Math.PI * 2;
+    const run = (d: number) => at(a.x + Math.cos(ang) * d, a.z + Math.sin(ang) * d);
+    let hit: Parameters<CloudRainRenderer["addLightning"]>[0];
+    if (k === "negcg" || k === "poscg" || k === "bead" || k === "ribbon") {
+      const e = run(500 + Math.random() * 900);
+      hit = { i: 0, j: 0, kind: k, x: a.x, y: base + Math.random() * 500, z: a.z, endX: e.x, endZ: e.z, endY: this.groundY };
+    } else if (k === "anvil") {
+      const e = run(2500 + Math.random() * 2500);
+      hit = { i: 0, j: 0, kind: k, x: a.x, y: top - Math.random() * 1500, z: a.z, endX: e.x, endZ: e.z, endY: this.groundY };
+    } else if (k === "spider") {
+      const e = run(5000 + Math.random() * 7000);
+      const y = top - Math.random() * 1200;
+      hit = { i: 0, j: 0, kind: k, x: a.x, y, z: a.z, endX: e.x, endY: y + 200, endZ: e.z };
+    } else if (k === "sprite") {
+      const y = this.groundY + this.spanY * 0.8;
+      hit = { i: 0, j: 0, kind: k, x: a.x, y, z: a.z };
+    } else {
+      // Intra-cloud and cloud-to-air: inside the tower, running sideways and up.
+      const e = run(2500 + Math.random() * 3500);
+      const y0 = base + 1500 + Math.random() * 4000;
+      hit = { i: 0, j: 0, kind: k, x: a.x, y: y0, z: a.z, endX: e.x, endY: Math.min(top, y0 + 500 + Math.random() * 2500), endZ: e.z };
+    }
+    hit.strength = strength;
+    this.addLightning(hit);
+  }
+
+  lightningMarks(): { i: number; j: number; alpha: number; kind: LightningKind }[] {
+    return this.liveBolts.map((b) => {
+      const pulse = brightness(b.course, b.isCg, b.age * 1000).main * b.brightness;
+      return {
+        i: b.i,
+        j: b.j,
+        alpha: Math.min(1, pulse),
+        kind: b.kind,
+      };
+    });
+  }
+
+  /** Push the strongest live bolts into the 4 shader flash slots. */
+  private uploadFlashes(): void {
+    const ranked = this.liveBolts
+      .map((b) => {
+        const pulse = brightness(b.course, b.isCg, b.age * 1000).main * b.brightness;
+        return { b, pulse };
+      })
+      .filter((x) => x.pulse > 0.02)
+      .sort((a, b) => b.pulse - a.pulse);
+
+    this.boltPixels.fill(0);
+    const cam = this.camera.position;
+    const tanH = Math.tan((this.camera.fov * Math.PI) / 360);
+
+    const project = (x: number, y: number, z: number): [number, number] | null => {
+      const vx = x - cam.x;
+      const vy = y - cam.y;
+      const vz = z - cam.z;
+      const depth = vx * this.camFwd.x + vy * this.camFwd.y + vz * this.camFwd.z;
+      if (depth < 0.5) return null;
+      const sx = (vx * this.camRight.x + vy * this.camRight.y + vz * this.camRight.z) / (depth * tanH);
+      const sy = (vx * this.camUp.x + vy * this.camUp.y + vz * this.camUp.z) / (depth * tanH);
+      return [sx, sy];
+    };
+
+    for (let i = 0; i < FLASH_SLOTS; i++) {
+      const slot = ranked[i];
+      this.flashOff[i] = i * BOLT_SEGS_PER_SLOT;
+      if (!slot) {
+        this.flashFI[i] = 0;
+        this.flashBW[i] = 1;
+        this.flashNSeg[i] = 0;
+        this.flashBC[i].set(1, 1, 1);
+        this.flashFB[i].set(0, 0, 0);
+        this.flashBox[i].set(1, 1, -1, -1);
+        for (let k = 0; k < 6; k++) this.flashLP[i * 6 + k].set(0, 0, 0, 0);
+        continue;
+      }
+      const { b, pulse } = slot;
+      const gain = 0.55 + 0.9 * b.tree.strength;
+      this.flashFI[i] = pulse * gain;
+      this.flashFB[i].set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2]);
+
+      const distKm = cam.distanceTo(this.flashFB[i]) * 0.001;
+      const base =
+        b.kind === "sprite"
+          ? ([1, 0.32, 0.42] as [number, number, number])
+          : b.kind === "anvil"
+            ? ([1, 0.92, 0.72] as [number, number, number])
+            : strikeColor(b.tree.strength);
+      this.flashBC[i].set(
+        base[0] * Math.exp(-BETA_KM[0] * distKm),
+        base[1] * Math.exp(-BETA_KM[1] * distKm),
+        base[2] * Math.exp(-BETA_KM[2] * distKm),
+      );
+      this.flashBW[i] =
+        Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) *
+        (0.9 + 0.2 * b.tree.strength);
+
+      for (let k = 0; k < 6; k++) {
+        const o = k * 4;
+        this.flashLP[i * 6 + k].set(
+          b.tree.lights[o],
+          b.tree.lights[o + 1],
+          b.tree.lights[o + 2],
+          b.tree.lights[o + 3],
+        );
+      }
+
+      let x0 = 1e9;
+      let y0 = 1e9;
+      let x1 = -1e9;
+      let y1 = -1e9;
+      let n = 0;
+      const off = this.flashOff[i];
+      for (const seg of b.tree.segs) {
+        if (n >= BOLT_SEGS_PER_SLOT) break;
+        const a = project(seg.ax, seg.ay, seg.az);
+        const c = project(seg.bx, seg.by, seg.bz);
+        const pix = (off + n) * 4;
+        const meta = (BOLT_TEX_W + off + n) * 4;
+        if (a && c) {
+          this.boltPixels[pix] = a[0];
+          this.boltPixels[pix + 1] = a[1];
+          this.boltPixels[pix + 2] = c[0];
+          this.boltPixels[pix + 3] = c[1];
+          this.boltPixels[meta] = seg.bright;
+          this.boltPixels[meta + 1] = seg.width;
+          x0 = Math.min(x0, a[0], c[0]);
+          y0 = Math.min(y0, a[1], c[1]);
+          x1 = Math.max(x1, a[0], c[0]);
+          y1 = Math.max(y1, a[1], c[1]);
+        }
+        n++;
+      }
+      this.flashNSeg[i] = n;
+      this.flashBox[i].set(x0 - 0.2, y0 - 0.2, x1 + 0.2, y1 + 0.2);
+    }
+
+    this.boltTex.needsUpdate = true;
+    const u = this.presentMat.uniforms;
+    u.uFI.value = this.flashFI;
+    u.uBW.value = this.flashBW;
+    u.uBC.value = this.flashBC;
+    u.uFB.value = this.flashFB;
+    u.uLP.value = this.flashLP;
+    u.uBoltBox.value = this.flashBox;
+    u.uNSeg.value = this.flashNSeg;
+    u.uSegOff.value = this.flashOff;
+    this.presentMat.uniformsNeedUpdate = true;
+  }
+
+  dispose(): void {
+    this.fx.dispose();
+    this.audio.dispose();
+    this.ro?.disconnect();
+    this.ro = null;
+    this.unbindLook?.();
+    this.unbindLook = null;
+    this.volumeTex?.dispose();
+    this.volumeTexPrev?.dispose();
+    this.volumeTex = null;
+    this.volumeTexPrev = null;
+    this.volumeData = null;
+    this.volumeDataPrev = null;
+    this.detailTex.dispose();
+    this.light.dispose();
+    this.lightVol.dispose();
+    this.lightVolPrev.dispose();
+    this.bloom.dispose();
+    this.boltTex.dispose();
+    this.presentMesh.geometry.dispose();
+    this.presentMat.dispose();
+    this.renderer.dispose();
+    const canvas = this.renderer.domElement;
+    if (canvas.parentElement === this.container) canvas.remove();
+  }
+
+  private syncLookUniforms(): void {
+    // Map legacy tune knobs onto HTML dens/rain/exposure.
+    this.dens = Math.max(0.4, Math.min(2, this.tune.gain * (this.tune.sigmaLiquid / 0.012)));
+    this.rain = Math.max(0, Math.min(2, this.tune.sigmaRain / 0.0028));
+    this.lightStale = this.lightPrevStale = true;
+    this.lw.dens = this.dens;
+    this.lw.rain = this.rain;
+    this.presentMat.uniforms.uDens.value = this.dens;
+    this.presentMat.uniforms.uRain.value = this.rain;
+    this.presentMat.uniforms.uExp.value = this.exposure;
+    this.presentMat.uniforms.uFieldGain.value = Math.max(
+      1.4,
+      Math.min(3.5, 2.4 * this.tune.gain),
+    );
+    this.presentMat.uniforms.uSteps.value = this.stepBudget;
+    this.presentMat.uniforms.uGreen.value = this.tune.greenHue;
+    const L = this.look;
+    this.presentMat.uniforms.uHaze.value = L.hazeOn ? L.haze : 0;
+    this.presentMat.uniforms.uWisp.value = L.wisp;
+    this.presentMat.uniforms.uCirrus.value = L.cirrus;
+    this.presentMat.uniforms.uRag.value = L.rag;
+    this.presentMat.uniforms.uTurq.value = L.turq;
+  }
+
+  private spawnPlayer(): void {
+    this.yaw = 0;
+    this.pitch = -0.22;
+    this.camera.position.set(0, this.groundY + this.eyeM, 0);
+    this.camera.rotation.set(this.pitch, this.yaw, 0);
+    this.camera.fov = Math.min(this.fovWide, Math.max(this.fovTight, this.fovSetting));
+    this.camera.updateProjectionMatrix();
+  }
+
+  private bindLook(canvas: HTMLCanvasElement): void {
+    const down = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      this.draggingLook = true;
+      this.lookX = e.clientX;
+      this.lookY = e.clientY;
+      canvas.setPointerCapture(e.pointerId);
+      canvas.style.cursor = "grabbing";
+    };
+    const move = (e: PointerEvent) => {
+      if (!this.draggingLook) return;
+      const dx = e.clientX - this.lookX;
+      const dy = e.clientY - this.lookY;
+      this.lookX = e.clientX;
+      this.lookY = e.clientY;
+      const sens = 0.0022;
+      this.yaw -= dx * sens;
+      this.pitch += dy * sens;
+      const limit = Math.PI / 2 - 0.04;
+      if (this.pitch > limit) this.pitch = limit;
+      if (this.pitch < -limit) this.pitch = -limit;
+      this.camera.rotation.set(this.pitch, this.yaw, 0);
+    };
+    const up = (e: PointerEvent) => {
+      if (!this.draggingLook) return;
+      this.draggingLook = false;
+      if (canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+      canvas.style.cursor = "grab";
+    };
+    const wheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const step = e.deltaY > 0 ? 3 : -3;
+      this.camera.fov = Math.min(
+        this.fovWide,
+        Math.max(this.fovTight, this.camera.fov + step),
+      );
+      this.camera.updateProjectionMatrix();
+      // Keep the Field of view setting in step with the wheel.
+      this.fovSetting = Math.round(this.camera.fov);
+      this.onFovChange?.(this.fovSetting);
+    };
+    const typingTarget = (t: EventTarget | null): boolean => {
+      if (!(t instanceof HTMLElement)) return false;
+      const tag = t.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        t.isContentEditable
+      );
+    };
+    const setMoveKey = (code: string, downKey: boolean): boolean => {
+      switch (code) {
+        case "KeyS":
+        case "ArrowUp":
+          this.moveKeys.forward = downKey;
+          return true;
+        case "KeyW":
+        case "ArrowDown":
+          this.moveKeys.back = downKey;
+          return true;
+        case "KeyA":
+        case "ArrowLeft":
+          this.moveKeys.left = downKey;
+          return true;
+        case "KeyD":
+        case "ArrowRight":
+          this.moveKeys.right = downKey;
+          return true;
+        case "ShiftLeft":
+        case "ShiftRight":
+          this.moveFast = downKey;
+          return false;
+        default:
+          return false;
+      }
+    };
+    const keyDown = (e: KeyboardEvent) => {
+      if (typingTarget(e.target)) return;
+      if (setMoveKey(e.code, true)) e.preventDefault();
+    };
+    const keyUp = (e: KeyboardEvent) => {
+      setMoveKey(e.code, false);
+    };
+    const blur = () => {
+      this.moveKeys.forward = false;
+      this.moveKeys.back = false;
+      this.moveKeys.left = false;
+      this.moveKeys.right = false;
+      this.moveFast = false;
+    };
+    canvas.style.cursor = "grab";
+    canvas.addEventListener("pointerdown", down);
+    canvas.addEventListener("pointermove", move);
+    canvas.addEventListener("pointerup", up);
+    canvas.addEventListener("pointercancel", up);
+    canvas.addEventListener("wheel", wheel, { passive: false });
+    window.addEventListener("keydown", keyDown);
+    window.addEventListener("keyup", keyUp);
+    window.addEventListener("blur", blur);
+    this.unbindLook = () => {
+      canvas.removeEventListener("pointerdown", down);
+      canvas.removeEventListener("pointermove", move);
+      canvas.removeEventListener("pointerup", up);
+      canvas.removeEventListener("pointercancel", up);
+      canvas.removeEventListener("wheel", wheel);
+      window.removeEventListener("keydown", keyDown);
+      window.removeEventListener("keyup", keyUp);
+      window.removeEventListener("blur", blur);
+    };
+  }
+
+  private applyKeyboardMove(): void {
+    const now = performance.now();
+    const last = this.moveLastMs || now;
+    this.moveLastMs = now;
+    let dt = (now - last) / 1000;
+    if (!(dt > 0) || dt > 0.1) dt = 0.016;
+
+    const k = this.moveKeys;
+    let ax = 0;
+    let az = 0;
+    if (k.forward) az -= 1;
+    if (k.back) az += 1;
+    if (k.left) ax -= 1;
+    if (k.right) ax += 1;
+    if (ax === 0 && az === 0) return;
+
+    const sy = Math.sin(this.yaw);
+    const cy = Math.cos(this.yaw);
+    this.moveFwd.set(-sy, 0, -cy);
+    this.moveRight.set(cy, 0, -sy);
+    const len = Math.hypot(ax, az) || 1;
+    const domainPace = Math.min(this.spanX, this.spanZ) * 0.005;
+    const base = this.walkPace ? WALK_MPS : Math.max(this.walkSpeed, domainPace);
+    const speed = base * this.moveScale * (this.moveFast ? 4.5 : 1) * dt;
+    const dx = ((this.moveRight.x * ax + this.moveFwd.x * az) / len) * speed;
+    const dz = ((this.moveRight.z * ax + this.moveFwd.z * az) / len) * speed;
+
+    const halfX = this.spanX * 0.48;
+    const halfZ = this.spanZ * 0.48;
+    const p = this.camera.position;
+    p.x = Math.min(halfX, Math.max(-halfX, p.x + dx));
+    p.z = Math.min(halfZ, Math.max(-halfZ, p.z + dz));
+    const floor = this.groundY + this.eyeM;
+    if (p.y < floor) p.y = floor;
+  }
+
+  private makeVolumeTexture(
+    data: Uint8Array,
+    nx: number,
+    ny: number,
+    nz: number,
+  ): THREE.Data3DTexture {
+    const tex = new THREE.Data3DTexture(
+      data as unknown as BufferSource,
+      nx,
+      ny,
+      nz,
+    );
+    tex.format = THREE.RGBAFormat;
+    tex.type = THREE.UnsignedByteType;
+    // Mips give the shader a coarse occupancy test for skipping empty air.
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = tex.wrapT = tex.wrapR = THREE.ClampToEdgeWrapping;
+    tex.unpackAlignment = 1;
+    tex.generateMipmaps = true;
+    tex.flipY = false;
+    if ("colorSpace" in tex) tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+}
