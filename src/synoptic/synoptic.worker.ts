@@ -66,7 +66,7 @@ const FRAME_EVERY = 900;
 const SLICE = 40;
 /** Fastest showing: weather time per real second, s. */
 const PLAY_RATE = 6 * 3600;
-const MAP_EVERY = 150;
+const MAP_EVERY = 120;
 
 const post = (m: FromModel, transfer: Transferable[] = []) =>
   (self as unknown as { postMessage(m: unknown, t: Transferable[]): void }).postMessage(m, transfer);

@@ -59,10 +59,10 @@ export const DEFAULT_LOOK: CloudLook = {
   // Smaller tiles → readable cauliflower lobes from afar.
   shapeTileMeters: 4800,
   detailTileMeters: 1400,
-  stepSize: 80,
+  stepSize: 90,
   // Characteristic visibility (~28 km) — mid decks stay opaque longer.
   lodDistance: 28000,
-  detailFade: [16000, 50000],
+  detailFade: [18000, 52000],
   mammatusDepth: 600,
   mammatusCell: 1600,
   shaftMax: 7,
@@ -120,15 +120,15 @@ export class VolumetricCloudMaterial extends THREE.ShaderMaterial {
       vertexShader: cloudVertexShader,
       fragmentShader: cloudFragmentShader,
       defines: {
-        MAX_STEPS: q.maxSteps ?? 140,
-        FINE_STEP: "70.0",
-        COARSE_STEP_MUL: "5.5",
+        MAX_STEPS: q.maxSteps ?? 120,
+        FINE_STEP: "80.0",
+        COARSE_STEP_MUL: "6.0",
       },
       uniforms: {
         uFields: { value: opts.fields },
         uFieldsPrev: { value: opts.fields },
         uVolumeMix: { value: 1 },
-        uStepBudget: { value: q.maxSteps ?? 140 },
+        uStepBudget: { value: q.maxSteps ?? 120 },
         uShapeNoise: { value: noise.shape },
         uDetailNoise: { value: noise.detail },
         uLightVol: { value: fallbackLight },

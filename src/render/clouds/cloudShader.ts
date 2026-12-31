@@ -20,13 +20,13 @@ void main() {
 
 export const cloudFragmentShader = /* glsl */ `
 #ifndef MAX_STEPS
-#define MAX_STEPS 140
+#define MAX_STEPS 120
 #endif
 #ifndef FINE_STEP
-#define FINE_STEP 70.0
+#define FINE_STEP 80.0
 #endif
 #ifndef COARSE_STEP_MUL
-#define COARSE_STEP_MUL 5.5
+#define COARSE_STEP_MUL 6.0
 #endif
 
 varying vec3 vWorldPos;
@@ -463,13 +463,14 @@ void main() {
   colCap = mix(colCap, vec3(1.45, 1.05, 0.7), twilight * 0.7);
 
   for (int i = 0; i < MAX_STEPS; i++) {
-    if (float(i) >= budget || t >= tFar || T < 0.025) break;
+    if (float(i) >= budget || t >= tFar || T < 0.03) break;
     // Hard invariant: remaining steps must be able to finish the ray, so far
     // decks / shafts are never dropped just because near air burned the budget.
     float left = max(budget - float(i), 1.0);
     float must = (tFar - t) / left;
     // Fine near the camera, coarser with range — still at least must-cover.
-    float lodMul = mix(1.0, 12.0, smoothstep(400.0, 14000.0, t));
+    // Ultra-aggressive LOD for extreme high-res sims.
+    float lodMul = mix(1.0, 15.0, smoothstep(300.0, 12000.0, t));
     float dtLod = max(dtFine * lodMul, must);
     float dtEmpty = max(dtLod * COARSE_STEP_MUL, must);
 
@@ -498,8 +499,8 @@ void main() {
     // Fine Worley detail near the camera; shape carve stays readable afar.
     float fadeFar = max(uDetailFade.y, uDetailFade.x + 1.0);
     float fineDetail = 1.0 - smoothstep(uDetailFade.x, fadeFar, t);
-    // Further optimize detail calculation - skip entirely beyond 16km (was 18km)
-    float shapeCarve = t < 16000.0 ? 1.0 : 0.8;
+    // Extreme optimization - skip detail even earlier for ultra high-res
+    float shapeCarve = t < 14000.0 ? 1.0 : (t < 20000.0 ? 0.75 : 0.6);
     vec3 sig = sampleSigma(p, shapeCarve, fineDetail);
     float cloudSig = sig.x + sig.y;
     float rainSig = sig.z;
@@ -530,9 +531,9 @@ void main() {
     powder = mix(1.0 - 0.4 * uPowder, 1.0, powder);
 
     float h = clamp((pRel.y - boxMin.y) / boxH * 1.25, 0.0, 1.0);
-    // Simplified baseDark for distant samples (> 8km for more aggressive).
+    // Ultra-simplified baseDark for extreme high-res (> 6km).
     float baseDark;
-    if (t < 8000.0) {
+    if (t < 6000.0) {
       baseDark = mix(0.62, 1.0, smoothstep(0.03, 0.48, h));
       baseDark = mix(mix(0.28, 0.72, smoothstep(0.05, 0.55, h)), baseDark, dayAmt);
       baseDark = mix(baseDark, mix(0.4, 0.9, smoothstep(0.04, 0.5, h)), twilight);
@@ -543,9 +544,9 @@ void main() {
     float sunAmt = sunThrough(odSun);
     float crevice = pow(clamp(1.0 - sunAmt, 0.0, 1.0), 1.25) * max(dayAmt, twilight * 0.85);
 
-    // Skip complex ambient calculation beyond 10km (was 12km).
+    // Skip complex ambient calculation beyond 8km (was 10km).
     vec3 ambient;
-    if (t < 10000.0) {
+    if (t < 8000.0) {
       vec3 ambientBottom = uGroundColor * mix(0.55, 0.85, dayAmt) + cloudAlbedo * mix(0.12, 0.28, dayAmt);
       vec3 ambientTop = mix(cloudAlbedo * mix(0.35, 0.72, dayAmt), uSkyColor * mix(0.55, 0.42, dayAmt), 0.28);
       ambient = mix(ambientBottom, ambientTop, h) * skyVis * uAmbientStrength * baseDark * ambBoost;
@@ -555,9 +556,9 @@ void main() {
       ambient = mix(uGroundColor, cloudAlbedo, h) * skyVis * uAmbientStrength * 0.9;
     }
 
-    // Skip expensive fill light calculations beyond 12km (was 14km).
+    // Skip expensive fill light calculations beyond 10km (was 12km).
     vec3 nightFill, dayFill, twilightFill, coreFill;
-    if (t < 12000.0) {
+    if (t < 10000.0) {
       // Faint cool night fill — visible decks, not daytime grey wash.
       nightFill = nightFillBase * (0.35 + 0.65 * h) * (0.5 + 0.5 * skyVis);
       // Daytime fill so shadowed faces stay bright cumulus grey, not soot.
@@ -587,9 +588,9 @@ void main() {
       + ambient * mix(0.95, 1.18, dayAmt)
       + coreFill + nightFill + dayFill + twilightFill;
 
-    // Angle-varying sun highlights (spotter realism) — skip for distant samples (> 10km for more aggressive).
+    // Angle-varying sun highlights (spotter realism) — skip for distant samples (> 8km for extreme perf).
     vec3 highlight = vec3(0.0);
-    if (t < 10000.0) {
+    if (t < 8000.0) {
       float thinRim = exp(-cloudSig * 90.0);
       float litEdge = sunAmt * mix(0.35, 1.0, powder);
       float silverLining = towardSun * litEdge * mix(0.45, 1.35, thinRim) * hiGate * elevGlow;
@@ -607,9 +608,9 @@ void main() {
     cloudCol = min(cloudCol, colCap);
 
     // Rain shafts: grey curtains + angle-dependent sun streak.
-    // Simplify rain lighting for distant samples (> 6km for more aggressive).
+    // Extreme simplification for high-res (> 5km).
     vec3 rainCol;
-    if (t < 6000.0) {
+    if (t < 5000.0) {
       float rainGrey = dot(ambient, vec3(0.3, 0.5, 0.2));
       rainCol = vec3(rainGrey) * mix(0.7, 1.05, dayAmt)
                    + uSunColor * sunAmt * powder * 0.18 * sunGate
@@ -637,8 +638,8 @@ void main() {
     }
 
     float midH = mix(ro.y, p.y, 0.5);
-    // Skip expensive aerial fog for close samples (< 10km for more aggressive).
-    if (t > 10000.0) {
+    // Skip expensive aerial fog for close samples (< 12km for extreme perf).
+    if (t > 12000.0) {
       S = aerialFog(S, rd, t, midH);
     }
 
