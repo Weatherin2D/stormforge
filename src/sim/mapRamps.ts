@@ -15,30 +15,37 @@ export const CLEAR: [number, number, number] = [10, 16, 28];
 const clear = (...stops: RampStop[]): RampStop[] => [[0, ...CLEAR], ...stops];
 
 export const RAMPS = {
-  /** Severe-weather indices, energies and gradients. */
+  /** Severe-weather indices, energies and gradients, with smooth progression. */
   scalar: clear(
-    [0.12, 67, 96, 117],
-    [0.28, 167, 200, 206],
-    [0.42, 232, 209, 134],
-    [0.55, 226, 123, 18],
-    [0.7, 220, 65, 16],
-    [0.85, 148, 15, 73],
-    [1, 195, 121, 210],
+    [0.1000, 65, 95, 115],        // Dark blue-gray (low values)
+    [0.2000, 110, 145, 170],      // Medium blue
+    [0.3000, 160, 195, 205],      // Light cyan (moderate)
+    [0.4000, 215, 205, 150],      // Pale yellow
+    [0.5000, 230, 165, 80],       // Yellow-orange
+    [0.6000, 225, 110, 35],       // Orange (high)
+    [0.7500, 200, 60, 25],        // Red-orange
+    [0.8750, 165, 30, 60],        // Deep red-purple (severe)
+    [1.0000, 185, 110, 195],      // Purple (extreme)
   ),
+  /** Diverging scale with smooth gradation through neutral point. */
   diverging: [
-    [0, 28, 76, 154],
-    [0.25, 104, 158, 212],
-    [0.5, 240, 240, 240],
-    [0.75, 232, 126, 88],
-    [1, 176, 22, 42],
+    [0.0000, 28, 76, 154],        // Deep blue (strong negative)
+    [0.1667, 70, 118, 180],       // Medium blue
+    [0.3333, 130, 165, 210],      // Light blue
+    [0.5000, 240, 240, 240],      // White (neutral/zero)
+    [0.6667, 235, 150, 100],      // Light orange
+    [0.8333, 210, 90, 60],        // Medium orange-red
+    [1.0000, 176, 22, 42],        // Deep red (strong positive)
   ],
-  /** Warm colours at the low end, for indices that are unstable below zero. */
+  /** Warm colours at the low end, for indices that are unstable below zero (inverted diverging). */
   unstable: [
-    [0, 176, 22, 42],
-    [0.25, 232, 126, 88],
-    [0.5, 240, 240, 240],
-    [0.75, 104, 158, 212],
-    [1, 28, 76, 154],
+    [0.0000, 176, 22, 42],        // Deep red (strong negative/unstable)
+    [0.1667, 210, 90, 60],        // Medium orange-red
+    [0.3333, 235, 150, 100],      // Light orange
+    [0.5000, 240, 240, 240],      // White (neutral/zero)
+    [0.6667, 130, 165, 210],      // Light blue
+    [0.8333, 70, 118, 180],       // Medium blue
+    [1.0000, 28, 76, 154],        // Deep blue (strong positive/stable)
   ],
   /** Cloud-top temperature, cold tops brightest. */
   cold: [
@@ -88,45 +95,49 @@ export const RAMPS = {
     [0.7, 200, 142, 78],
     [1, 122, 60, 30],
   ),
-  /** The 2 m temperature scale, −30 to 45 °C over 0..1. */
+  /** The 2 m temperature scale, −30 to 45 °C over 0..1, with stops every 5°C. */
   temp: [
-    [0, 116, 169, 176],
-    [0.1333, 163, 190, 216],
-    [0.2667, 151, 149, 196],
-    [0.3733, 139, 97, 187],
-    [0.4667, 35, 85, 166],
-    [0.5333, 56, 92, 89],
-    [0.5867, 122, 150, 124],
-    [0.64, 169, 175, 126],
-    [0.6933, 248, 238, 162],
-    [0.7467, 201, 163, 111],
-    [0.8, 146, 103, 71],
-    [0.8533, 131, 50, 34],
-    [0.9067, 89, 11, 11],
-    [1, 142, 92, 82],
+    [0.0000, 116, 169, 176],      // -30°C: deep cyan (very cold)
+    [0.0667, 138, 180, 196],      // -25°C
+    [0.1333, 158, 185, 212],      // -20°C: light cyan-blue
+    [0.2000, 165, 170, 210],      // -15°C
+    [0.2667, 155, 150, 200],      // -10°C: blue-purple
+    [0.3333, 142, 120, 190],      // -5°C
+    [0.4000, 115, 100, 175],      // 0°C: purple (freezing point)
+    [0.4667, 75, 95, 140],        // 5°C: dark blue-gray
+    [0.5333, 90, 125, 110],       // 10°C: teal-gray
+    [0.6000, 140, 165, 130],      // 15°C: sage green (mild)
+    [0.6667, 185, 195, 140],      // 20°C: yellow-green
+    [0.7333, 230, 220, 150],      // 25°C: pale yellow (warm)
+    [0.8000, 220, 180, 110],      // 30°C: tan
+    [0.8667, 190, 130, 80],       // 35°C: orange-brown (hot)
+    [0.9333, 155, 75, 50],        // 40°C: burnt orange
+    [1.0000, 130, 50, 40],        // 45°C: deep red-brown (very hot)
   ],
-  /** Temperatures and heights on upper-air charts: violet low, red high. */
+  /** Temperatures and heights on upper-air charts: violet low, red high, with smooth gradation. */
   spectral: [
-    [0, 92, 66, 156],
-    [0.17, 58, 104, 188],
-    [0.34, 78, 172, 200],
-    [0.48, 138, 204, 150],
-    [0.62, 234, 224, 134],
-    [0.76, 232, 150, 70],
-    [0.9, 196, 62, 50],
-    [1, 124, 22, 44],
+    [0.0000, 92, 66, 156],        // Deep violet (coldest/lowest)
+    [0.1429, 68, 95, 180],        // Blue-violet
+    [0.2857, 60, 140, 200],       // Cyan-blue
+    [0.4286, 100, 180, 180],      // Teal
+    [0.5714, 165, 210, 145],      // Light green
+    [0.7143, 230, 215, 125],      // Yellow
+    [0.8571, 220, 130, 65],       // Orange
+    [1.0000, 180, 50, 45],        // Deep red (warmest/highest)
   ],
-  /** Wind speed. */
+  /** Wind speed with smooth gradation from calm to extreme. */
   wind: clear(
-    [0.08, 62, 86, 106],
-    [0.18, 98, 146, 184],
-    [0.28, 126, 182, 232],
-    [0.4, 128, 112, 212],
-    [0.52, 214, 128, 208],
-    [0.64, 188, 58, 150],
-    [0.74, 183, 3, 39],
-    [0.88, 246, 160, 82],
-    [1, 250, 240, 100],
+    [0.0667, 65, 85, 105],        // Dark blue-gray (light winds)
+    [0.1333, 95, 135, 170],       // Medium blue
+    [0.2000, 115, 170, 210],      // Light blue
+    [0.3000, 125, 145, 220],      // Blue-purple (moderate)
+    [0.4000, 180, 125, 215],      // Purple
+    [0.5000, 210, 110, 195],      // Purple-pink
+    [0.6000, 195, 70, 155],       // Magenta (strong)
+    [0.7000, 185, 30, 90],        // Deep magenta-red
+    [0.8000, 220, 90, 50],        // Orange-red (severe)
+    [0.9000, 245, 170, 80],       // Orange-yellow
+    [1.0000, 250, 235, 100],      // Bright yellow (extreme)
   ),
   /** Rain and hail reaching the ground. */
   rain: clear(
