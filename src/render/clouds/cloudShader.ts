@@ -20,13 +20,13 @@ void main() {
 
 export const cloudFragmentShader = /* glsl */ `
 #ifndef MAX_STEPS
-#define MAX_STEPS 256
+#define MAX_STEPS 192
 #endif
 #ifndef FINE_STEP
-#define FINE_STEP 40.0
+#define FINE_STEP 50.0
 #endif
 #ifndef COARSE_STEP_MUL
-#define COARSE_STEP_MUL 3.5
+#define COARSE_STEP_MUL 4.5
 #endif
 
 varying vec3 vWorldPos;
@@ -427,7 +427,7 @@ void main() {
   bool fromSkip = false;
 
   for (int i = 0; i < MAX_STEPS; i++) {
-    if (float(i) >= budget || t >= tFar || T < 0.01) break;
+    if (float(i) >= budget || t >= tFar || T < 0.015) break;
     // Hard invariant: remaining steps must be able to finish the ray, so far
     // decks / shafts are never dropped just because near air burned the budget.
     float left = max(budget - float(i), 1.0);
