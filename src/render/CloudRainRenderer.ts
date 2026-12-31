@@ -983,6 +983,17 @@ export class CloudRainRenderer {
     return true;
   }
 
+  /** Stand in a street near the edge of the largest city on the map, looking at its middle. */
+  goToTown(): void {
+    const at = this.town?.active ? this.town.outskirts(this.spanX, this.spanZ) : null;
+    if (!at) return;
+    this.teleportTo(at.x / this.spanX + 0.5, 0.5 - at.z / this.spanZ, this.eyeM);
+    const p = this.camera.position;
+    this.yaw = Math.atan2(p.x - at.midX, p.z - at.midZ);
+    this.pitch = 0.1;
+    this.camera.rotation.set(this.pitch, this.yaw, 0);
+  }
+
   /** Largest hailstone per column, from the simulation. */
   updateHailSize(map: { nx: number; ny: number; mm: Float32Array } | null): void {
     this.lw.setHail(map);
@@ -1054,6 +1065,7 @@ export class CloudRainRenderer {
       spanZ: this.spanZ,
       ground: { height: this.landHeight, wet: (x, z) => land?.isWater(x, z) ?? false },
       turf,
+      shape: spec?.terrain ?? spec?.kind ?? null,
     });
   }
 

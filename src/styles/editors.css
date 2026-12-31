@@ -459,6 +459,142 @@
   color: var(--text);
 }
 
+.build-panel,
+.town-menu__suburb {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#sf-build[hidden],
+#sf-brush-row[hidden] {
+  display: none;
+}
+
+.build-panel .surface-field > input[type="text"],
+.town-menu .surface-field > input[type="text"] {
+  flex: 1;
+}
+
+button.danger {
+  color: var(--danger);
+}
+
+.town-menu {
+  width: min(1240px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.town-menu[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.town-menu::backdrop {
+  background: rgba(12, 13, 14, 0.72);
+}
+
+.town-menu__body {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr) 270px;
+  gap: 24px;
+  min-height: 0;
+  padding: 20px;
+  overflow: auto;
+}
+
+.town-menu__settings {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.town-menu__plan {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  width: min(100%, calc(100vh - 190px));
+  margin: 0 auto;
+}
+
+.town-menu__plan canvas {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: var(--radius);
+  touch-action: none;
+}
+
+.town-menu__facts {
+  margin-top: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.town-menu__suburbs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.town-menu__suburbs button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+}
+
+.town-menu__suburbs button > span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.town-menu__suburbs small {
+  opacity: 0.75;
+}
+
+.town-menu__suburbs i {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 3px;
+}
+
+.town-menu__foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+}
+
+.town-menu__foot > :first-child {
+  margin-right: auto;
+}
+
+@media (max-width: 1100px) {
+  .town-menu__body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .town-menu__plan {
+    position: static;
+    grid-column: 1 / -1;
+    order: -1;
+    width: min(100%, 60vh);
+  }
+}
+
 @media (max-width: 1150px) {
   .sc-main,
   .synoptic {

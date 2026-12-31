@@ -102,6 +102,8 @@ export interface TownSite {
   ground: Ground;
   /** Grass colour. */
   turf: [number, number, number];
+  /** The painted heights, to tell whether they are still the same. */
+  shape: unknown;
 }
 
 export class TownView {
@@ -110,6 +112,8 @@ export class TownView {
   plan: RoadPlan | null = null;
   private towns: readonly TownSpec[] = [];
   private roads: readonly RoadSpec[] = [];
+  private site: TownSite | null = null;
+  private key = "";
   private ground: Ground = { height: () => 0, wet: () => false };
   private readonly pieces = new Map<string, Piece>();
   private readonly chunks = new Map<string, Chunk>();
@@ -222,13 +226,23 @@ export class TownView {
 
   /** Other towns and roads, or another part of the map. */
   set(towns: readonly TownSpec[], roads: readonly RoadSpec[], site: TownSite | null): void {
+    const key = site ? JSON.stringify([towns, roads, site.mapW, site.mapH, site.offX, site.offZ, site.spanX, site.spanZ]) : "";
+    if (site && this.plan && key === this.key && site.shape === this.site?.shape) {
+      // Only the climate is another one.
+      this.site = site;
+      this.ground = site.ground;
+      this.own.uTurf.value.set(...site.turf);
+      return;
+    }
     this.clear();
+    this.key = key;
     if (!site || (!towns.length && !roads.length)) return;
     // The plan counts from the middle of the view, so all of it lies where the land does.
     const shift = <T extends { x: number; y: number }>(p: T): T => ({ ...p, x: p.x - site.offX / site.mapW, y: p.y + site.offZ / site.mapH });
     this.towns = towns.map(shift);
     this.roads = roads.map((r) => ({ ...r, points: r.points.map(shift) }));
     this.ground = site.ground;
+    this.site = site;
     this.own.uTurf.value.set(...site.turf);
     // Streets past the edge of the view are left out below; the plan itself needs the whole map.
     const plan = planRoads(this.towns, this.roads, site.mapW, site.mapH, site.ground);
@@ -333,6 +347,29 @@ export class TownView {
         for (const t of b.trees) if (t.x >= x && t.x < x + side && t.z >= z && t.z < z + side) out.push(t);
       }
     return out;
+  }
+
+  /** A street at the rim of the largest town in view; null when there is no town. */
+  outskirts(spanX: number, spanZ: number): { x: number; z: number; midX: number; midZ: number } | null {
+    const { site } = this;
+    if (!site) return null;
+    let best: { x: number; z: number; midX: number; midZ: number } | null = null;
+    let most = 0;
+    this.towns.forEach((t, k) => {
+      const midX = (t.x - 0.5) * site.mapW;
+      const midZ = (0.5 - t.y) * site.mapH;
+      if (t.radius <= most || Math.abs(midX) > spanX / 2 || Math.abs(midZ) > spanZ / 2) return;
+      let off = Infinity;
+      for (const n of this.plan!.nodes) {
+        // Some way out, where the towers in the middle show over the houses.
+        const d = Math.hypot(n.x - midX, n.z - (midZ + t.radius * 0.72));
+        if (n.town !== k || n.arms.length < 3 || d >= off || Math.abs(n.x) > spanX / 2 || Math.abs(n.z) > spanZ / 2) continue;
+        off = d;
+        best = { x: n.x, z: n.z, midX, midZ };
+        most = t.radius;
+      }
+    });
+    return best;
   }
 
   /** The nearest place outside a building. */

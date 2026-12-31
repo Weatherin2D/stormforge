@@ -752,7 +752,7 @@ export class SetupScreen {
       hydrostatic,
       wrapEdges: this.checkbox("#sf-wrap-edges").checked,
       // Painted land does not move, so a map with land on it cannot either.
-      followStorm: this.checkbox("#sf-follow-storm").checked && !this.terrain.isPainted(),
+      followStorm: this.checkbox("#sf-follow-storm").checked && !this.terrain.isFixed(),
       ...this.detail?.read(),
       ...this.terrain.exportSurface(),
     };
@@ -1054,7 +1054,7 @@ export class SetupScreen {
       const xKm = v.extentXKm ?? 64;
       const yKm = v.extentYKm ?? 64;
       const { width: w, height: h } = map;
-      drawMapBase(ctx, w, h, this.terrain.exportSurface(), xKm * 1000, null);
+      drawMapBase(ctx, w, h, this.terrain.exportSurface(), xKm * 1000, null, null, [xKm * 1000, yKm * 1000]);
       const at = this.bubbleAt ?? { x: 0.5, y: 0.5 };
       if (v.bubbleStrength > 0) {
         const { bubbleR } = bubbleGeometry(runGrid(v), BUBBLE_RADIUS_FRAC, at);
@@ -1104,8 +1104,12 @@ export class SetupScreen {
       : "The run starts with your own sounding, inside the weather of the synoptic model.";
     const painted = this.terrain.isPainted();
     this.detail?.sync(grid.lv, Math.min(grid.dx, grid.dy), v.hydrostatic === true, painted);
-    (this.root.querySelector("#sf-land-hint") as HTMLElement).hidden = !painted;
-    this.checkbox("#sf-follow-storm").disabled = painted;
+    const landHint = this.root.querySelector("#sf-land-hint") as HTMLElement;
+    landHint.hidden = !this.terrain.isFixed();
+    landHint.textContent = painted
+      ? "Painted land stays put, so the map cannot move with the storm. The run also uses the processor instead of the graphics card, which is slower."
+      : "Cities and roads stay put, so the map cannot move with the storm.";
+    this.checkbox("#sf-follow-storm").disabled = this.terrain.isFixed();
     this.terrain.setExtent(v.extentXKm ?? 64, v.extentYKm ?? 64);
 
     const batchHint = this.root.querySelector(

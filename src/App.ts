@@ -1865,7 +1865,7 @@ export class App {
     const w = map.width;
     const h = map.height;
     const spanM = (this.pendingSetup?.extentXKm ?? 64) * 1000;
-    drawMapBase(ctx, w, h, this.surfaceOf(this.pendingSetup), spanM, this.landPart);
+    drawMapBase(ctx, w, h, this.surfaceOf(this.pendingSetup), spanM, this.landPart, null, [spanM, (this.pendingSetup?.extentYKm ?? 64) * 1000]);
     const p = this.renderer.playerState();
     drawViewer(ctx, p.xn * w, (1 - p.yn) * h);
   }
@@ -2293,7 +2293,8 @@ export class App {
       this.renderer.resize();
     }
     this.syncLand(nest);
-    this.radar2d?.setLand(this.surfaceOf(values));
+    this.renderer?.goToTown();
+    this.radar2d?.setLand(this.surfaceOf(values), parent.xExtent, parent.yExtent);
     this.radar2d?.setDomains(
       {
         nx: parent.nx,
