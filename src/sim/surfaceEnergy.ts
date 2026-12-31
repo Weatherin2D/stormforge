@@ -365,6 +365,17 @@ function energyStep(
 
 const flux: FluxOut = { h: 0, e: 0, cdU: 0, chU: 0, rnet: 0, ts: 0, melt: 0 };
 
+/** Exner function of each level, kept for as long as the level's pressure stays the same. */
+const levelP: number[] = [];
+const levelExner: number[] = [];
+function exnerAt(k: number, p: number): number {
+  if (levelP[k] !== p) {
+    levelP[k] = p;
+    levelExner[k] = exnerFromP(p);
+  }
+  return levelExner[k];
+}
+
 /**
  * Cloud in one column: sunlight let through, cloud longwave at the ground,
  * and the longwave cooling and solar warming inside the cloud itself.
@@ -394,7 +405,7 @@ function cloudColumn(
     const m = f.rho0[k] * thick[k] * 1000;
     tau += (0.15 * liq + 0.055 * ice) * m;
     const e = 1 - Math.exp(-(0.158 * liq + 0.05 * ice) * m);
-    const T = f.theta[id] * exnerFromP(f.p0[k]);
+    const T = f.theta[id] * exnerAt(k, f.p0[k]);
     const eps = clearEmissivity(f.qv[id], f.p0[k], T);
     lwCloud += trBot * e * (1 - eps) * SIGMA * T * T * T * T;
     if (dt > 0) {
@@ -422,7 +433,7 @@ function cloudColumn(
     const m = f.rho0[k] * thick[k] * 1000;
     const e = 1 - Math.exp(-(0.158 * liq + 0.05 * ice) * m);
     if (e < 1e-4) continue;
-    const ex = exnerFromP(f.p0[k]);
+    const ex = exnerAt(k, f.p0[k]);
     const T = f.theta[id] * ex;
     const eps = clearEmissivity(f.qv[id], f.p0[k], T);
     const em = SIGMA * T * T * T * T;
@@ -474,7 +485,7 @@ function fillColumn(
   c.veg = c.water ? 0 : effectiveVeg(ctx.veg ? ctx.veg[s] : 0);
   const h = ctx.height ? ctx.height[s] : 0;
   c.z1 = Math.max(0.25 * lv.h[k0], lv.zc[k0] - h);
-  c.ex1 = exnerFromP(f.p0[k0]);
+  c.ex1 = exnerAt(k0, f.p0[k0]);
   c.exS = c.ex1 + (G * c.z1) / (CP * f.theta[id]);
   c.ps = P0 * Math.pow(c.exS, CP / RD);
   c.rho = c.ps / (RD * f.theta[id] * c.exS);

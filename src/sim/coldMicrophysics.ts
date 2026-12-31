@@ -428,14 +428,8 @@ function graupelProcesses(
   const qg = graupel[i];
   if (qg <= 1e-9) return 0;
 
-  const lambda = graupelSlope(qg, rho);
-  const a = fallCoefficient(rho, RHO_G);
-  const sweep = ((Math.PI * N0G * a * GAMMA_35) / (4 * lambda ** 3.5));
-  const vent =
-    N0G *
-    (0.78 / (lambda * lambda) +
-      ((0.31 * SC ** (1 / 3) * GAMMA_275 * Math.sqrt(a / NU)) /
-        lambda ** 2.75));
+  rimerKernels(qg, rho, N0G, RHO_G);
+  const { sweep, vent } = rimer;
 
   if (tc < 0) {
     const gacw = Math.min(cloud[i], sweep * cloud[i] * dt);
@@ -482,22 +476,20 @@ function graupelProcesses(
   return cooling;
 }
 
-/** Sweep-out kernel and ventilated diffusion factor for a rimer class. */
-function rimerKernels(
-  q: number,
-  rho: number,
-  n0: number,
-  rhoX: number,
-): { lambda: number; a: number; sweep: number; vent: number } {
+/** Ventilation of falling graupel and hail, the part that never changes. */
+const RIMER_VENT = 0.31 * SC ** (1 / 3) * GAMMA_275;
+
+/** Sweep-out kernel and ventilated diffusion factor for a rimer class, left in `rimer`. */
+const rimer = { sweep: 0, vent: 0 };
+function rimerKernels(q: number, rho: number, n0: number, rhoX: number): void {
   const lambda = (Math.PI * rhoX * n0 / (rho * q)) ** 0.25;
   const a = fallCoefficient(rho, rhoX);
-  const sweep = ((Math.PI * n0 * a * GAMMA_35) / (4 * lambda ** 3.5));
-  const vent =
+  rimer.sweep = ((Math.PI * n0 * a * GAMMA_35) / (4 * lambda ** 3.5));
+  rimer.vent =
     n0 *
     (0.78 / (lambda * lambda) +
-      ((0.31 * SC ** (1 / 3) * GAMMA_275 * Math.sqrt(a / NU)) /
+      ((RIMER_VENT * Math.sqrt(a / NU)) /
         lambda ** 2.75));
-  return { lambda, a, sweep, vent };
 }
 
 function wetGrowing(
@@ -514,7 +506,10 @@ function wetGrowing(
   snow: number,
 ): boolean {
   if (tc >= 0 || q <= 1e-9) return false;
-  const { sweep, vent } = rimerKernels(q, rho, n0, rhoX);
+  // Without liquid there is nothing to freeze. (The heat balance holds down to -79 C.)
+  if (cloud + rain === 0 && tc > -75) return false;
+  rimerKernels(q, rho, n0, rhoX);
+  const { sweep, vent } = rimer;
   const heat = KA * -tc + LV * PSI * rho * (qsatLiquid(0, p) - qv);
   const freezeCapacity = Math.max(
     0,
@@ -586,7 +581,8 @@ function hailProcesses(
   const qh = hail[i];
   if (qh <= 1e-9) return 0;
 
-  const { sweep, vent } = rimerKernels(qh, rho, N0H, RHO_H);
+  rimerKernels(qh, rho, N0H, RHO_H);
+  const { sweep, vent } = rimer;
 
   if (tc < 0) {
     const hacw = Math.min(cloud[i], sweep * cloud[i] * dt * pace);
@@ -756,6 +752,7 @@ export function stepColdMicrophysics(
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
   const rhoGround = f.rho0[0];
+  const { qc, qr, qi, qs, qg, qh } = f;
 
   for (let k = 0; k < nz; k++) {
     const p = f.p0[k];
@@ -767,7 +764,7 @@ export function stepColdMicrophysics(
       for (let i = 0; i < nx; i++) {
         const id = jBase + i;
         const hydrometeor =
-          f.qc[id] + f.qr[id] + f.qi[id] + f.qs[id] + f.qg[id] + f.qh[id];
+          qc[id] + qr[id] + qi[id] + qs[id] + qg[id] + qh[id];
         // Skip clear air. Cooper nucleation on bare ice supersaturation paints
         // a domain-wide cirrus sheet on any moist mid-level sounding; ice
         // forms from liquid (freezing / riming) once a cloud already exists.

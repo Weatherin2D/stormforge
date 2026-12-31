@@ -8,8 +8,11 @@ import { Grid3D, joinFaces, nearIdx } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import { G, RD } from "./thermo";
 import { getAdvanced } from "./AdvancedSettings";
-import { musclFace, clampIdx } from "./advection";
+import { clampIdx } from "./advection";
 import { applyCoriolis } from "./turbulence";
+
+/** One running sum for each column. */
+let sums = new Float64Array(0);
 
 /** Synoptic diagnosed |w| cap (m/s). Keeps a PGF transient from lifting the lid. */
 const W_CAP = 1.5;
@@ -27,20 +30,26 @@ export function diagnoseW(
   const nxny = nx * ny;
   const nu = nx + 1;
   const nv = ny + 1;
-  f.w.fill(0);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const kFloor = openK ? openK[i + j * nx] : 0;
-      let mass = 0;
-      for (let k = kFloor; k < nz; k++) {
-        const rho = f.rho0[k];
-        const ku = k * nu * ny + j * nu;
-        const kv = k * nx * nv + j * nx;
-        const kv1 = k * nx * nv + (j + 1) * nx;
-        const du = (f.u[ku + i + 1] - f.u[ku + i]) / dx;
-        const dv = (f.v[kv1 + i] - f.v[kv + i]) / dy;
-        mass -= rho * (du + dv) * lv.h[k];
-        const rhowT = f.rho0w[k + 1];
+  const { u, v, w: up } = f;
+  up.fill(0);
+  if (sums.length < nxny) sums = new Float64Array(nxny);
+  sums.fill(0);
+  // Level by level, as the fields lie in memory; `sums` carries each column's mass flux up.
+  for (let k = 0; k < nz - 1; k++) {
+    const rho = f.rho0[k];
+    const h = lv.h[k];
+    const rhowT = f.rho0w[k + 1];
+    for (let j = 0; j < ny; j++) {
+      const ku = (k * ny + j) * nu;
+      const kv = (k * nv + j) * nx;
+      const kv1 = kv + nx;
+      const row = j * nx;
+      const top = row + (k + 1) * nxny;
+      for (let i = 0; i < nx; i++) {
+        if (openK && k < openK[row + i]) continue;
+        const du = (u[ku + i + 1] - u[ku + i]) / dx;
+        const dv = (v[kv1 + i] - v[kv + i]) / dy;
+        let mass = sums[row + i] - rho * (du + dv) * h;
         let w = rhowT > 1e-6 ? mass / rhowT : 0;
         if (w > W_CAP) {
           w = W_CAP;
@@ -49,10 +58,9 @@ export function diagnoseW(
           w = -W_CAP;
           mass = w * rhowT;
         }
-        f.w[i + j * nx + (k + 1) * nxny] = w;
+        sums[row + i] = mass;
+        up[top + i] = w;
       }
-      f.w[i + j * nx + nz * nxny] = 0;
-      if (kFloor === 0) f.w[i + j * nx] = 0;
     }
   }
 }
@@ -77,26 +85,26 @@ export function hydrostaticPressure(
   const nxny = nx * ny;
   const useEnv = !!(thetaEnv && qvEnv && thetaEnv.length >= nxny * nz);
   // Top-down: dπ/dz = g (θv - θv_ref) / θv_ref² proxy. Store π' in f.p.
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const kFloor = openK ? openK[i + j * nx] : 0;
-      let pi = 0;
-      f.p[i + j * nx + (nz - 1) * nxny] = 0;
-      for (let k = nz - 1; k >= kFloor; k--) {
-        const id = i + j * nx + k * nxny;
-        const thv = f.theta[id] * (1 + 0.608 * f.qv[id]);
-        const thRef = useEnv ? thetaEnv![id] : f.theta0[k];
-        const qRef = useEnv ? qvEnv![id] : f.qv0[k];
+  // Level by level, as the fields lie in memory; `sums` carries each column's integral down.
+  if (sums.length < nxny) sums = new Float64Array(nxny);
+  sums.fill(0);
+  const { p, theta, qv } = f;
+  for (let k = nz - 1; k >= 0; k--) {
+    const base = k * nxny;
+    const thick = k < nz - 1 ? lv.hw[k + 1] : 0;
+    const th0 = f.theta0[k];
+    const q0 = f.qv0[k];
+    for (let s = 0; s < nxny; s++) {
+      const id = base + s;
+      if (k < nz - 1 && !(openK && k < openK[s])) {
+        const thv = theta[id] * (1 + 0.608 * qv[id]);
+        const thRef = useEnv ? thetaEnv![id] : th0;
+        const qRef = useEnv ? qvEnv![id] : q0;
         const thv0 = thRef * (1 + 0.608 * qRef);
-        const buoy = (thv - thv0) / Math.max(thv0, 1);
-        if (k < nz - 1) {
-          pi += (G * buoy * lv.hw[k + 1]) / Math.max(thRef, 1);
-        }
-        f.p[id] = pi;
+        const buoy = (thv - thv0) / (thv0 > 1 ? thv0 : 1);
+        sums[s] += (G * buoy * thick) / (thRef > 1 ? thRef : 1);
       }
-      for (let k = 0; k < kFloor; k++) {
-        f.p[i + j * nx + k * nxny] = pi;
-      }
+      p[id] = sums[s];
     }
   }
 }
@@ -150,7 +158,7 @@ export function applyHydrostaticPGF(
 }
 
 /**
- * Horizontal MUSCL advection of u,v (no vertical wind advection — w is
+ * Horizontal upwind advection of u,v (no vertical wind advection — w is
  * diagnostic). Scalars are advanced by the caller's shared advectScalars.
  */
 export function advectHorizontalWinds(
@@ -162,95 +170,63 @@ export function advectHorizontalWinds(
   openK?: Uint16Array | null,
 ): void {
   const { nx, ny, nz, dx, dy } = grid;
+  const nu = nx + 1;
+  const { u, v } = f;
   // Wrapped, a row of faces repeats after nx, not nx + 1.
   const faceI = (i: number) => (grid.wrap ? nearIdx(i, nx, true) : clampIdx(i, nx + 1));
   const faceJ = (j: number) => (grid.wrap ? nearIdx(j, ny, true) : clampIdx(j, ny + 1));
-  // --- u ---
+  // Upwind differences: the wind at the face, and the mean of the four cross winds round it.
   for (let k = 0; k < nz; k++) {
+    const uPlane = nu * ny * k;
+    const vPlane = nx * (ny + 1) * k;
     for (let j = 0; j < ny; j++) {
+      const row = uPlane + nu * j;
+      const rowB = uPlane + nu * grid.nearJ(j - 1);
+      const rowT = uPlane + nu * grid.nearJ(j + 1);
+      const vB = vPlane + nx * j;
+      const vT = vB + nx;
       for (let i = 0; i <= nx; i++) {
-        const id = grid.uIdx(i, j, k);
-        const iL = grid.nearI(i - 1);
-        const iR = grid.nearI(i);
-        if (openK) {
-          if (k < openK[iL + j * nx] || k < openK[iR + j * nx]) {
-            tmpU[id] = 0;
-            continue;
-          }
+        const inner = i > 0 && i < nx;
+        const iL = inner ? i - 1 : grid.nearI(i - 1);
+        const iR = inner ? i : grid.nearI(i);
+        const id = row + i;
+        if (openK && (k < openK[iL + j * nx] || k < openK[iR + j * nx])) {
+          tmpU[id] = 0;
+          continue;
         }
-        const uc = f.u[id];
-        // Advect u with itself (x) and interpolated v (y).
-        const i0 = faceI(i - 1);
-        const i1 = faceI(i + 1);
-        const i00 = faceI(i - 2);
-        const i11 = faceI(i + 2);
-        // Reconstruct at staggered half-index using neighbouring u faces.
-        const uL = musclFace(
-          f.u[grid.uIdx(i00, j, k)],
-          f.u[grid.uIdx(i0, j, k)],
-          f.u[id],
-          f.u[grid.uIdx(i1, j, k)],
-          uc,
-        );
-        // Simple donor-cell y-flux
-        const vc =
-          0.25 *
-          (f.v[grid.vIdx(iL, j, k)] +
-            f.v[grid.vIdx(iR, j, k)] +
-            f.v[grid.vIdx(iL, j + 1, k)] +
-            f.v[grid.vIdx(iR, j + 1, k)]);
-        const j0 = grid.nearJ(j - 1);
-        const j1 = grid.nearJ(j + 1);
-        const uFromY = musclFace(
-          f.u[grid.uIdx(i, j0 === j ? j : j0, k)],
-          f.u[grid.uIdx(i, j, k)],
-          f.u[grid.uIdx(i, j1, k)],
-          f.u[grid.uIdx(i, grid.nearJ(j1 + 1), k)],
-          vc,
-        );
-        // Tendency form: ∂u/∂t = -u∂u/∂x - v∂u/∂y (approx via upwind faces)
+        const uc = u[id];
+        const vc = 0.25 * (v[vB + iL] + v[vB + iR] + v[vT + iL] + v[vT + iR]);
         const du =
-          -((uc >= 0 ? uc * (f.u[id] - f.u[grid.uIdx(i0, j, k)]) : uc * (f.u[grid.uIdx(i1, j, k)] - f.u[id])) /
-            dx) -
-          ((vc >= 0 ? vc * (f.u[id] - f.u[grid.uIdx(i, j0, k)]) : vc * (f.u[grid.uIdx(i, j1, k)] - f.u[id])) /
-            dy);
-        void uL;
-        void uFromY;
-        void i11;
-        tmpU[id] = f.u[id] + du * dt;
+          -((uc >= 0
+            ? uc * (uc - u[inner ? id - 1 : row + faceI(i - 1)])
+            : uc * (u[inner ? id + 1 : row + faceI(i + 1)] - uc)) / dx) -
+          ((vc >= 0 ? vc * (uc - u[rowB + i]) : vc * (u[rowT + i] - uc)) / dy);
+        tmpU[id] = uc + du * dt;
       }
     }
-  }
-  // --- v ---
-  for (let k = 0; k < nz; k++) {
     for (let j = 0; j <= ny; j++) {
+      const jB = grid.nearJ(j - 1);
+      const jT = grid.nearJ(j);
+      const row = vPlane + nx * j;
+      const rowB = vPlane + nx * faceJ(j - 1);
+      const rowT = vPlane + nx * faceJ(j + 1);
+      const uB = uPlane + nu * jB;
+      const uT = uPlane + nu * jT;
       for (let i = 0; i < nx; i++) {
-        const id = grid.vIdx(i, j, k);
-        const jB = grid.nearJ(j - 1);
-        const jT = grid.nearJ(j);
-        if (openK) {
-          if (k < openK[i + jB * nx] || k < openK[i + jT * nx]) {
-            tmpV[id] = 0;
-            continue;
-          }
+        const id = row + i;
+        if (openK && (k < openK[i + jB * nx] || k < openK[i + jT * nx])) {
+          tmpV[id] = 0;
+          continue;
         }
-        const vc = f.v[id];
-        const j0 = faceJ(j - 1);
-        const j1 = faceJ(j + 1);
-        const uc =
-          0.25 *
-          (f.u[grid.uIdx(i, jB, k)] +
-            f.u[grid.uIdx(i + 1, jB, k)] +
-            f.u[grid.uIdx(i, jT, k)] +
-            f.u[grid.uIdx(i + 1, jT, k)]);
-        const i0 = grid.nearI(i - 1);
-        const i1 = grid.nearI(i + 1);
+        const vc = v[id];
+        const uc = 0.25 * (u[uB + i] + u[uB + i + 1] + u[uT + i] + u[uT + i + 1]);
+        const inner = i > 0 && i < nx - 1;
         const dv =
-          -((uc >= 0 ? uc * (f.v[id] - f.v[grid.vIdx(i0, j, k)]) : uc * (f.v[grid.vIdx(i1, j, k)] - f.v[id])) /
-            dx) -
-          ((vc >= 0 ? vc * (f.v[id] - f.v[grid.vIdx(i, j0, k)]) : vc * (f.v[grid.vIdx(i, j1, k)] - f.v[id])) /
-            dy);
-        tmpV[id] = f.v[id] + dv * dt;
+          -((uc >= 0
+            ? uc * (vc - v[inner ? id - 1 : row + grid.nearI(i - 1)])
+            : uc * (v[inner ? id + 1 : row + grid.nearI(i + 1)] - vc)) / dx) -
+          ((vc >= 0 ? vc * (vc - v[rowB + i]) : vc * (v[rowT + i] - vc)) / dy);
+        tmpV[id] = vc + dv * dt;
       }
     }
   }
@@ -279,30 +255,33 @@ export function dampDivergence(
   openK?: Uint16Array | null,
 ): void {
   const { nx, ny, nz, dx, dy } = grid;
-  const nxny = nx * ny;
   // Diffusion-like coefficient on divergence (m²/s), scaled by dt.
   const nu = Math.min(0.2 * dx * dx / Math.max(dt, 1), 0.15 * dx * dx);
   const fx = (nu * dt) / (dx * dx);
   const fy = (nu * dt) / (dy * dy);
   if (fx <= 0 && fy <= 0) return;
 
+  const { u, v } = f;
+  const { wrap } = grid;
   for (let k = 0; k < nz; k++) {
-    const base = k * nxny;
     for (let j = 0; j < ny; j++) {
+      const row = (nx + 1) * (j + ny * k);
+      const south = nx * (j + (ny + 1) * k);
+      const north = south + nx;
       for (let i = 0; i < nx; i++) {
         if (openK && k < openK[i + j * nx]) continue;
-        const ij = base + j * nx + i;
-        const du = (f.u[grid.uIdx(i + 1, j, k)] - f.u[grid.uIdx(i, j, k)]) / dx;
-        const dv = (f.v[grid.vIdx(i, j + 1, k)] - f.v[grid.vIdx(i, j, k)]) / dy;
+        const du = (u[row + i + 1] - u[row + i]) / dx;
+        const dv = (v[north + i] - v[south + i]) / dy;
         const div = du + dv;
         // Nudge the four faces outward/inward to cancel a slice of div.
-        if (i > 0 || grid.wrap) f.u[grid.uIdx(i, j, k)] += fx * div * dx;
-        if (i < nx - 1) f.u[grid.uIdx(i + 1, j, k)] -= fx * div * dx;
-        else if (grid.wrap) f.u[grid.uIdx(0, j, k)] -= fx * div * dx;
-        if (j > 0 || grid.wrap) f.v[grid.vIdx(i, j, k)] += fy * div * dy;
-        if (j < ny - 1) f.v[grid.vIdx(i, j + 1, k)] -= fy * div * dy;
-        else if (grid.wrap) f.v[grid.vIdx(i, 0, k)] -= fy * div * dy;
-        void ij;
+        const pushX = fx * div * dx;
+        const pushY = fy * div * dy;
+        if (i > 0 || wrap) u[row + i] += pushX;
+        if (i < nx - 1) u[row + i + 1] -= pushX;
+        else if (wrap) u[row] -= pushX;
+        if (j > 0 || wrap) v[south + i] += pushY;
+        if (j < ny - 1) v[north + i] -= pushY;
+        else if (wrap) v[nx * (ny + 1) * k + i] -= pushY;
       }
     }
   }
@@ -338,29 +317,33 @@ export function balanceColumns(grid: Grid3D, f: SimFields, openK?: Uint16Array |
   sum.fill(0);
   west.fill(0);
   south.fill(0);
+  const { u, v } = f;
   // Air above each face, and the net outflow of each column.
   for (let k = 0; k < nz; k++) {
     const m = f.rho0[k] * lv.h[k];
     for (let j = 0; j < ny; j++) {
+      const row = j * nx;
+      const face = j * (nx + 1);
+      const from = (nx + 1) * (j + ny * k);
       for (let i = 0; i <= nx; i++) {
-        const a = grid.nearI(i - 1) + j * nx;
-        const b = grid.nearI(i) + j * nx;
-        if (openK && (k < openK[a] || k < openK[b])) continue;
-        west[i + j * (nx + 1)] += m;
-        const flow = (m * f.u[grid.uIdx(i, j, k)]) / dx;
-        if (i < nx) sum[i + j * nx] -= flow;
-        if (i > 0) sum[i - 1 + j * nx] += flow;
+        if (openK && (k < openK[grid.nearI(i - 1) + row] || k < openK[grid.nearI(i) + row])) continue;
+        west[i + face] += m;
+        const flow = (m * u[from + i]) / dx;
+        if (i < nx) sum[i + row] -= flow;
+        if (i > 0) sum[i - 1 + row] += flow;
       }
     }
     for (let j = 0; j <= ny; j++) {
+      const row = j * nx;
+      const rowB = grid.nearJ(j - 1) * nx;
+      const rowT = grid.nearJ(j) * nx;
+      const from = nx * (j + (ny + 1) * k);
       for (let i = 0; i < nx; i++) {
-        const a = i + grid.nearJ(j - 1) * nx;
-        const b = i + grid.nearJ(j) * nx;
-        if (openK && (k < openK[a] || k < openK[b])) continue;
-        south[i + j * nx] += m;
-        const flow = (m * f.v[grid.vIdx(i, j, k)]) / dy;
-        if (j < ny) sum[i + j * nx] -= flow;
-        if (j > 0) sum[i + (j - 1) * nx] += flow;
+        if (openK && (k < openK[i + rowB] || k < openK[i + rowT])) continue;
+        south[i + row] += m;
+        const flow = (m * v[from + i]) / dy;
+        if (j < ny) sum[i + row] -= flow;
+        if (j > 0) sum[i + row - nx] += flow;
       }
     }
   }
@@ -380,22 +363,29 @@ export function balanceColumns(grid: Grid3D, f: SimFields, openK?: Uint16Array |
     // Red and black cells in turn, so the answer has no preferred direction.
     for (let colour = 0; colour < 2; colour++) {
       for (let j = 0; j < ny; j++) {
+        const row = j * nx;
+        const face = j * (nx + 1);
+        // Beyond an open edge the pressure is that of the surroundings: 0.
+        const hasS = j > 0 || wrap;
+        const hasN = j < ny - 1 || wrap;
+        const rowS = grid.nearJ(j - 1) * nx;
+        const rowN = grid.nearJ(j + 1) * nx;
         for (let i = (j + colour) & 1; i < nx; i += 2) {
-          const s = i + j * nx;
-          const wW = west[i + j * (nx + 1)] * ax;
-          const wE = west[i + 1 + j * (nx + 1)] * ax;
+          const s = i + row;
+          const wW = west[i + face] * ax;
+          const wE = west[i + 1 + face] * ax;
           const wS = south[s] * ay;
           const wN = south[s + nx] * ay;
           const own = wW + wE + wS + wN;
           if (!(own > 0)) continue;
-          // Beyond an open edge the pressure is that of the surroundings: 0.
           const pull =
-            (i > 0 || wrap ? wW * phi[grid.nearI(i - 1) + j * nx] : 0) +
-            (i < nx - 1 || wrap ? wE * phi[grid.nearI(i + 1) + j * nx] : 0) +
-            (j > 0 || wrap ? wS * phi[i + grid.nearJ(j - 1) * nx] : 0) +
-            (j < ny - 1 || wrap ? wN * phi[i + grid.nearJ(j + 1) * nx] : 0);
+            (i > 0 ? wW * phi[s - 1] : wrap ? wW * phi[row + nx - 1] : 0) +
+            (i < nx - 1 ? wE * phi[s + 1] : wrap ? wE * phi[row] : 0) +
+            (hasS ? wS * phi[i + rowS] : 0) +
+            (hasN ? wN * phi[i + rowN] : 0);
           const off = pull - own * phi[s] - sum[s];
-          worst = Math.max(worst, Math.abs(off));
+          const size = Math.abs(off);
+          if (size > worst) worst = size;
           phi[s] += (over * off) / own;
         }
       }
@@ -404,17 +394,29 @@ export function balanceColumns(grid: Grid3D, f: SimFields, openK?: Uint16Array |
   }
   const at = (i: number, j: number) =>
     !wrap && (i < 0 || i >= nx || j < 0 || j >= ny) ? 0 : phi[grid.nearI(i) + grid.nearJ(j) * nx];
+  // The push is the same at every height, so it is worked out once for each face.
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i <= nx; i++) west[i + j * (nx + 1)] = (at(i, j) - at(i - 1, j)) / dx;
+  }
+  for (let j = 0; j <= ny; j++) {
+    for (let i = 0; i < nx; i++) south[i + j * nx] = (at(i, j) - at(i, j - 1)) / dy;
+  }
   for (let k = 0; k < nz; k++) {
     for (let j = 0; j < ny; j++) {
+      const face = j * (nx + 1);
+      const to = (nx + 1) * (j + ny * k);
       for (let i = 0; i <= nx; i++) {
         if (openK && (k < openK[grid.nearI(i - 1) + j * nx] || k < openK[grid.nearI(i) + j * nx])) continue;
-        f.u[grid.uIdx(i, j, k)] -= (at(i, j) - at(i - 1, j)) / dx;
+        u[to + i] -= west[i + face];
       }
     }
     for (let j = 0; j <= ny; j++) {
+      const rowB = grid.nearJ(j - 1) * nx;
+      const rowT = grid.nearJ(j) * nx;
+      const to = nx * (j + (ny + 1) * k);
       for (let i = 0; i < nx; i++) {
-        if (openK && (k < openK[i + grid.nearJ(j - 1) * nx] || k < openK[i + grid.nearJ(j) * nx])) continue;
-        f.v[grid.vIdx(i, j, k)] -= (at(i, j) - at(i, j - 1)) / dy;
+        if (openK && (k < openK[i + rowB] || k < openK[i + rowT])) continue;
+        v[to + i] -= south[i + j * nx];
       }
     }
   }

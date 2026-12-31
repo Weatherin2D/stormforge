@@ -80,6 +80,18 @@ function broadenCells(
   const k1 = wFaces ? nz - 1 : nz;
   for (let k = k0; k < k1; k++) {
     const base = k * nxy;
+    if (!openK && !env) {
+      // A level without any excess to hand on stays as it is.
+      let calm = true;
+      for (let id = base, end = base + nxy; id < end; id++) {
+        const v = field[id];
+        if (v >= eps || v < 0) {
+          calm = false;
+          break;
+        }
+      }
+      if (calm) continue;
+    }
     for (let s = 0; s < nxy; s++) {
       const buried = openK
         ? wFaces
@@ -109,6 +121,13 @@ function broadenCells(
         let count = 0;
         let lowN = 0;
         let extremum = true;
+        if (!openK && i > 0 && i < nx - 1 && j > 0 && j < ny - 1) {
+          // Nearly every cell has a stronger neighbour, and most show it at once.
+          const a = src[s - nx - 1], b = src[s - nx], d = src[s - nx + 1], e = src[s - 1];
+          const g = src[s + 1], h = src[s + nx - 1], l = src[s + nx], m = src[s + nx + 1];
+          if (c > 0 ? a > c || b > c || d > c || e > c || g > c || h > c || l > c || m > c
+            : a < c || b < c || d < c || e < c || g < c || h < c || l < c || m < c) continue;
+        }
         for (let dj = -1; dj <= 1; dj++) {
           const jj = wrap ? nearIdx(j + dj, ny, true) : j + dj;
           if (jj < 0 || jj >= ny) continue;
