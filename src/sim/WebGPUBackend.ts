@@ -37,7 +37,9 @@ import {
   SolarStatus,
   buildLandMask,
   advanceSolarHour,
-  sunDirection,
+  columnPlace,
+  sunHeights,
+  sunOverCentre,
 } from "./SurfaceRadiation";
 import { radarHail } from "./reflectivity";
 import { TFromTheta, exnerFromP, interpolateProfile, qsat } from "./thermo";
@@ -2088,12 +2090,12 @@ export class WebGPUBackend implements SimBackend {
 
     this.slowClock += h * sub;
     // On a shortened day the sun moves further between two updates of the ground, so they come sooner.
-    const groundEvery = 120 / Math.min(4, Math.max(1, this.radiation.diurnalSpeed));
+    const groundEvery = 120 / (this.clockPaused ? 1 : Math.min(4, Math.max(1, this.radiation.diurnalSpeed)));
     if (tog.enableRadiation && this.slowClock >= groundEvery) {
       const slowDt = this.slowClock;
       this.slowClock = 0;
       this.upstream?.step(
-        slowDt, { landMask: this.edgeLand, radiation: this.radiation }, tog.enableProfileNudge,
+        slowDt, { landMask: this.edgeLand, radiation: this.radiation, sunHeld: this.clockPaused }, tog.enableProfileNudge,
       );
       if (g.wrap) this.writeBuffer(b.freshAir, freshAirTable(g, this.fields, this.upstream?.mean ?? null, slowDt));
       else this.uploadEdgeWinds(b);
@@ -2102,7 +2104,7 @@ export class WebGPUBackend implements SimBackend {
       this.writeBuffer(
         b.surfUniforms,
         packSurfaceUniforms(
-          g, surfaceForcing(this.radiation), slowDt,
+          g, surfaceForcing(this.radiation, this.clockPaused), slowDt,
           Math.max(0, adv.clearSkyCooling), this.frameU, this.frameV,
           this.thermalTick++, this.tables.lev,
         ),
@@ -2621,15 +2623,14 @@ export class WebGPUBackend implements SimBackend {
     }
     if (isPlannedProduct(id)) {
       packPlannedProduct(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
-        sunFrac: this.getSolarStatus().sunFrac,
+        sunFrac: sunHeights(this.radiation, columnPlace(this.grid)),
         flash: this.flashField(),
       });
       return;
     }
-    const { latitudeDeg, month, solarHour } = this.radiation;
     packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
       time: this.time,
-      sun: sunDirection(latitudeDeg, month, solarHour),
+      sun: sunOverCentre(this.radiation),
       frame: this.frameOffset(),
     });
   }
