@@ -309,6 +309,117 @@ export function dampDivergence(
   joinFaces(grid, f.u, f.v);
 }
 
+const lid = {
+  sum: new Float64Array(0),
+  west: new Float64Array(0),
+  south: new Float64Array(0),
+};
+/** The lid pressure of the last step, a good first guess for the next one. */
+const lidGuess = new WeakMap<SimFields, Float64Array>();
+
+/**
+ * Under a rigid lid as much air must leave a column as enters it. The pressure integrated down from
+ * the lid cannot see to that, so warm columns drew air in below with nothing going out above, and the
+ * sinking that filled the gap carried the hot air from under the lid down to the ground. This finds
+ * the pressure at the lid that closes the balance, the same push at every height. Air may still pass
+ * through open edges.
+ */
+export function balanceColumns(grid: Grid3D, f: SimFields, openK?: Uint16Array | null): void {
+  const { nx, ny, nz, dx, dy, lv, wrap } = grid;
+  const n = nx * ny;
+  let phi = lidGuess.get(f);
+  if (!phi || phi.length !== n) lidGuess.set(f, (phi = new Float64Array(n)));
+  if (lid.sum.length !== n) {
+    lid.sum = new Float64Array(n);
+    lid.west = new Float64Array((nx + 1) * ny);
+    lid.south = new Float64Array(nx * (ny + 1));
+  }
+  const { sum, west, south } = lid;
+  sum.fill(0);
+  west.fill(0);
+  south.fill(0);
+  // Air above each face, and the net outflow of each column.
+  for (let k = 0; k < nz; k++) {
+    const m = f.rho0[k] * lv.h[k];
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i <= nx; i++) {
+        const a = grid.nearI(i - 1) + j * nx;
+        const b = grid.nearI(i) + j * nx;
+        if (openK && (k < openK[a] || k < openK[b])) continue;
+        west[i + j * (nx + 1)] += m;
+        const flow = (m * f.u[grid.uIdx(i, j, k)]) / dx;
+        if (i < nx) sum[i + j * nx] -= flow;
+        if (i > 0) sum[i - 1 + j * nx] += flow;
+      }
+    }
+    for (let j = 0; j <= ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const a = i + grid.nearJ(j - 1) * nx;
+        const b = i + grid.nearJ(j) * nx;
+        if (openK && (k < openK[a] || k < openK[b])) continue;
+        south[i + j * nx] += m;
+        const flow = (m * f.v[grid.vIdx(i, j, k)]) / dy;
+        if (j < ny) sum[i + j * nx] -= flow;
+        if (j > 0) sum[i + (j - 1) * nx] += flow;
+      }
+    }
+  }
+  const ax = 1 / (dx * dx);
+  const ay = 1 / (dy * dy);
+  let most = 0;
+  let mean = 0;
+  for (let s = 0; s < n; s++) mean += sum[s] / n;
+  // Without edges nothing can leave the map as a whole.
+  if (wrap) for (let s = 0; s < n; s++) sum[s] -= mean;
+  for (let s = 0; s < n; s++) most = Math.max(most, Math.abs(sum[s]));
+  // A column of 10 t/m² out of balance by this much makes a draft of a tenth of a millimetre a second.
+  const enough = Math.max(1e-4, 1e-3 * most);
+  const over = 2 / (1 + Math.sin(Math.PI / Math.max(nx, ny)));
+  for (let round = 0; round < 200; round++) {
+    let worst = 0;
+    // Red and black cells in turn, so the answer has no preferred direction.
+    for (let colour = 0; colour < 2; colour++) {
+      for (let j = 0; j < ny; j++) {
+        for (let i = (j + colour) & 1; i < nx; i += 2) {
+          const s = i + j * nx;
+          const wW = west[i + j * (nx + 1)] * ax;
+          const wE = west[i + 1 + j * (nx + 1)] * ax;
+          const wS = south[s] * ay;
+          const wN = south[s + nx] * ay;
+          const own = wW + wE + wS + wN;
+          if (!(own > 0)) continue;
+          // Beyond an open edge the pressure is that of the surroundings: 0.
+          const pull =
+            (i > 0 || wrap ? wW * phi[grid.nearI(i - 1) + j * nx] : 0) +
+            (i < nx - 1 || wrap ? wE * phi[grid.nearI(i + 1) + j * nx] : 0) +
+            (j > 0 || wrap ? wS * phi[i + grid.nearJ(j - 1) * nx] : 0) +
+            (j < ny - 1 || wrap ? wN * phi[i + grid.nearJ(j + 1) * nx] : 0);
+          const off = pull - own * phi[s] - sum[s];
+          worst = Math.max(worst, Math.abs(off));
+          phi[s] += (over * off) / own;
+        }
+      }
+    }
+    if (worst < enough) break;
+  }
+  const at = (i: number, j: number) =>
+    !wrap && (i < 0 || i >= nx || j < 0 || j >= ny) ? 0 : phi[grid.nearI(i) + grid.nearJ(j) * nx];
+  for (let k = 0; k < nz; k++) {
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i <= nx; i++) {
+        if (openK && (k < openK[grid.nearI(i - 1) + j * nx] || k < openK[grid.nearI(i) + j * nx])) continue;
+        f.u[grid.uIdx(i, j, k)] -= (at(i, j) - at(i - 1, j)) / dx;
+      }
+    }
+    for (let j = 0; j <= ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        if (openK && (k < openK[i + grid.nearJ(j - 1) * nx] || k < openK[i + grid.nearJ(j) * nx])) continue;
+        f.v[grid.vIdx(i, j, k)] -= (at(i, j) - at(i, j - 1)) / dy;
+      }
+    }
+  }
+}
+
 /**
  * One hydrostatic substep: PGF → Coriolis → horizontal wind advection →
  * diagnose w. Scalar advection is left to the caller.
@@ -331,6 +442,7 @@ export function stepHydrostaticDynamics(
   applyCoriolis(grid, f, dt, radiationLatDeg, openK);
   advectHorizontalWinds(grid, f, dt, tmpU, tmpV, openK);
   dampDivergence(grid, f, dt, openK);
+  balanceColumns(grid, f, openK);
   diagnoseW(grid, f, openK);
   // Clear non-finite w.
   for (let i = 0; i < f.w.length; i++) {

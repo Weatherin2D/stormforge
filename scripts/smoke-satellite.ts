@@ -10,7 +10,7 @@ import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { packMapProduct } from "../src/sim/mapProducts";
 import { DEPTH_FULL, SCENE_PLANES, SCENE_TAIL, mapBytes, type SkyState } from "../src/sim/satelliteScene";
-import { sunDirection } from "../src/sim/SurfaceRadiation";
+import { sunOverCentre } from "../src/sim/SurfaceRadiation";
 import { weismanKlemp } from "./weisman-klemp";
 
 let failed = 0;
@@ -36,7 +36,7 @@ const highTop = put(f.qi, 15, 12, 11000, 200);
 
 const sky = (time: number): SkyState => ({
   time,
-  sun: sunDirection(40, 6, 9),
+  sun: sunOverCentre({ enabled: true, latitudeDeg: 40, month: 6, solarHour: 9, diurnalSpeed: 1 }),
   frame: { east: 3000, north: -2000 },
 });
 const out = new Uint8Array(mapBytes("vis", g.nx, g.ny));

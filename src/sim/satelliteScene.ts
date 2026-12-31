@@ -11,10 +11,12 @@ import type { SimFields } from "./InitFromSounding";
 import type { MapProductId } from "./mapProducts";
 import { visibleDepth } from "./cloudOptics";
 import { drawnGround, waterShare } from "./surface";
+import type { SunVector } from "./SurfaceRadiation";
+import { EARTH_RADIUS } from "./SurfaceRadiation";
 import { TFromTheta, qsat } from "./thermo";
 
 export const SCENE_PLANES = 5;
-export const SCENE_TAIL = 16;
+export const SCENE_TAIL = 20;
 /** Optical depth at the top of its byte, which counts ln(1 + depth). */
 export const DEPTH_FULL = Math.log(1 + 600);
 /** Metres per step of the cloud-base byte. */
@@ -25,8 +27,10 @@ export const LIFT_FULL = 40;
 export interface SkyState {
   /** Simulation seconds. */
   time: number;
-  /** Towards the sun: x east, y up, z south. */
-  sun: { x: number; y: number; z: number };
+  /** The sun over the middle of the whole map. */
+  sun: SunVector;
+  /** Of a nest: its middle, in metres from there. */
+  middle?: { x: number; y: number };
   /** Distance the map has travelled over the ground, m. */
   frame: { east: number; north: number };
 }
@@ -130,7 +134,7 @@ export function packScene(grid: Grid3D, f: SimFields, sky: SkyState, out: Uint8A
 
   const tail = new Float32Array(SCENE_TAIL);
   tail.set([
-    sky.sun.x, -sky.sun.z, sky.sun.y,
+    sky.sun.east, sky.sun.north, sky.sun.up,
     drift.highE, drift.highN, drift.lowE, drift.lowN,
     drift.streakE, drift.streakN,
     sky.time,
@@ -138,6 +142,9 @@ export function packScene(grid: Grid3D, f: SimFields, sky: SkyState, out: Uint8A
     tempC, humidity,
     grid.wrap ? 1 : 0,
     highest,
+    // How far the sun shifts per km from the middle, radians; a map with joined edges has one sun.
+    grid.wrap ? 0 : 1000 / EARTH_RADIUS,
+    (sky.middle?.x ?? 0) / 1000, (sky.middle?.y ?? 0) / 1000,
   ]);
   out.set(new Uint8Array(tail.buffer), n * 4 * SCENE_PLANES);
 }

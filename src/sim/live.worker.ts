@@ -5,7 +5,7 @@ import { FluidSolver, type LightningStrike } from "./FluidSolver";
 import type { AirPack, HydrostaticMode, SimBackend } from "./SimBackend";
 import { SoundingLevel } from "./thermo";
 import { BUBBLE_RADIUS_FRAC, InitOptions, type MapSpot } from "./InitFromSounding";
-import { RadiationOptions } from "./SurfaceRadiation";
+import { columnPlace, sunHeights, type RadiationOptions } from "./SurfaceRadiation";
 import { MapProductId } from "./mapProducts";
 import { mapBytes } from "./satelliteScene";
 import { sampleLevelWinds, sampleSurfaceWinds, windLevelOf, SurfaceWindSample } from "./surfaceWinds";
@@ -235,9 +235,14 @@ function watchStorms(): void {
   const live = asLive(solver);
   load = precipLoad(grid, fields, live.displayOpenK);
   const frame = shownFrame(solver);
-  const { sunFrac } = solver.getSolarStatus();
+  const { xExtent, yExtent } = solver.grid;
+  const sun = sunHeights(solver.radiation, columnPlace(
+    grid,
+    frame.east + (grid.xExtent - xExtent) / 2,
+    frame.north + (grid.yExtent - yExtent) / 2,
+  ));
   lying.observe(
-    grid, fields, hail.mm, solver.time, sunFrac,
+    grid, fields, hail.mm, solver.time, sun,
     frame.east + frame.groundEast, frame.north + frame.groundNorth, live.displayOpenK,
   );
   fields.hailLying = lying.mass;
@@ -249,7 +254,8 @@ function watchStorms(): void {
   if (around === fields) return;
   const wide = live.viewGrid;
   lyingAround.observe(
-    wide, around, largestHail(wide, around, updraftHelicity(wide, around)), solver.time, sunFrac,
+    wide, around, largestHail(wide, around, updraftHelicity(wide, around)), solver.time,
+    sunHeights(solver.radiation, columnPlace(wide)),
     frame.groundEast, frame.groundNorth, live.viewOpenK,
   );
   around.hailLying = lyingAround.mass;

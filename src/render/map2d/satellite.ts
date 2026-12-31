@@ -222,7 +222,8 @@ export class SatelliteImage {
     gl.uniform4f(light.at("uMap"), f.mapX - f.x, f.mapY - f.y, f.mapW, f.mapH);
     gl.uniform1f(light.at("uHeight"), f.h);
     gl.uniform1i(light.at("uMode"), look === "colour" ? 0 : look === "grey" ? 1 : 2);
-    gl.uniform3f(light.at("uSun"), t[0], t[1], t[2]);
+    gl.uniform3f(light.at("uSunMid"), t[0], t[1], t[2]);
+    gl.uniform3f(light.at("uLean"), t[16], t[17], t[18]);
     gl.uniform1f(light.at("uCeiling"), t[15] / 1000 + 0.6);
     gl.uniform1f(light.at("uFloor"), this.floor);
     gl.uniform2f(light.at("uGroundAt"), t[10], t[11]);
