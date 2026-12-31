@@ -6,6 +6,7 @@
 import { Grid3D, gridFromExtentAndResolution, nearIdx } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import type { Levels } from "./levels";
+import { TEMP_STOPS } from "./mapRamps";
 import { TFromTheta } from "./thermo";
 
 export const SURFACE_N = 128;
@@ -675,13 +676,6 @@ const W_STOPS: Stop[] = [
   [-5, 43, 108, 179],
   [0, 238, 238, 238],
   [5, 220, 65, 16],
-];
-const TEMP_STOPS: Stop[] = [
-  [-5, 43, 108, 179],
-  [5, 167, 200, 206],
-  [15, 232, 209, 134],
-  [25, 226, 123, 18],
-  [35, 180, 40, 30],
 ];
 const CONTRAST_STOPS: Stop[] = [
   [-12, 43, 108, 179],
