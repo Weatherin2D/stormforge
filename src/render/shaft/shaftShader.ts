@@ -397,6 +397,8 @@ uniform int uN5;
 uniform int uN6;
 
 const float SC = 4.5;
+/** Denser than this a sample needs no help to be seen. */
+const float KEEP_MOST = 0.075;
 const float SR = 2.4;
 const float EARTH_R = 6371000.0;
 
@@ -411,6 +413,8 @@ float gSn = 0.0;
 float gUp = 0.0;
 /** 0..1: the last cloud sample was high ice, cirrus or anvil. */
 float gIce = 0.0;
+/** The last sample is only the faint veil that keeps thin cloud in sight. */
+bool gVeil = false;
 
 /** This pixel's place in the whole picture. */
 vec2 wholePixel() {
@@ -548,6 +552,12 @@ vec2 iceThreads(vec3 p) {
   return vec2(smoothstep(0.2, 0.7, a.g * 0.6 + a.b * 0.4) * (0.6 + 0.4 * full_), smoothstep(0.2, 0.7, b.g * 0.6 + b.b * 0.4));
 }
 
+/** 0 where only thin cloud is round about, 1 where there is a solid body of it. */
+float bodyAt(vec3 uv) {
+  vec2 about = textureLod(uTex, uv, 1.5).rg;
+  return smoothstep(0.03, 0.3, max(about.r, about.g) * uFieldGain);
+}
+
 /** p: place. fine: full detail; otherwise the air history of the last full sample is close enough. */
 void dens(vec3 p, bool fine, out float c, out float r) {
   vec3 uv = (p - uBoxMin) / (uBoxMax - uBoxMin);
@@ -556,6 +566,7 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   gB = 0.0;
   gUp = 0.0;
   gIce = 0.0;
+  gVeil = false;
   if (any(lessThan(uv, vec3(0.0))) || any(greaterThan(uv, vec3(1.0)))) return;
 
   vec3 pl = toLocal(p);
@@ -619,6 +630,10 @@ void dens(vec3 p, bool fine, out float c, out float r) {
   t.g *= 1.0 - sp;
   float cloud = cloudOf(t);
   float rain = clamp(t.b * uFieldGain, 0.0, 1.0);
+  // How thick the cloud of drops is round about. The shaping below would eat thin cloud whole, so it goes gently
+  // there. Thin ice and snow reach for tens of kilometres, where even a little adds up to a wall: they keep theirs.
+  float body = t.r > 0.0 && t.r >= t.g ? bodyAt(clamp(wuv, 0.0, 1.0)) : 1.0;
+  float held = cloud;
 
   // Moisture of the sheet of air here, about -0.5..0.5.
   float sheetM = 0.0;
@@ -641,6 +656,7 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     float moist = sheetM * mix(0.25 - 0.2 * storm, 1.1, smooth_) * (1.0 - 0.7 * smoothstep(0.8, 2.4, gTight)) * (1.0 - neck);
     float wet = clamp((2.0 * ed.x - 1.0 + moist) * 2.9, 0.0, 1.0);
     cloud = max(wet * smoothstep(0.0, 0.03, t.r + t.g), clamp(t.g * uFieldGain, 0.0, 1.0));
+    cloud = max(cloud, held * (1.0 - body));
   }
 
   if (cloud > 0.004) {
@@ -728,9 +744,10 @@ void dens(vec3 p, bool fine, out float c, out float r) {
     }
     // Smooth cloud has no puffs to shade it: its light and dark come from the sheets.
     gE = aired ? mix(e, clamp(0.62 - 1.1 * sheetM, 0.0, 1.0), smooth_) : e;
-    c = clamp((cloud * dn - e * 0.62) / max(1.0 - e * 0.62, 1e-3), 0.0, 1.0);
+    float cut = e * 0.62 * mix(0.15, 1.0, body);
+    c = clamp((cloud * dn - cut) / max(1.0 - cut, 1e-3), 0.0, 1.0);
     // Sharper, rounder puffs.
-    c = mix(c, c * c * (3.0 - 2.0 * c), 0.8);
+    c = mix(c, c * c * (3.0 - 2.0 * c), 0.8 * body);
     if (fine && silk * bz > 0.02) {
       // Silky base: faint laminar sheets.
       float sheet = textureLod(uDet, vec3(pl.x * 0.035 + w.x * 0.4, pl.y * 1.9, pl.z * 0.42), max(gLod - 1.0, 0.0)).g;
@@ -762,6 +779,32 @@ void dens(vec3 p, bool fine, out float c, out float r) {
       gE = mix(gE, 0.8 - 0.65 * th, hiIce);
       gB *= 1.0 - 0.8 * hiIce;
       gIce = hiIce;
+    }
+  }
+  // Puffs, grooves, layers and sagging undersides still leave gaps. Whatever the grid holds at this very spot is
+  // drawn all the same, at least as a faint veil.
+  if (fine && c < KEEP_MOST) {
+    vec4 g = textureLod(uTex, uv, 0.0);
+    if (uVolumeMix < 0.999) g = mix(textureLod(uTexPrev, uv, 0.0), g, max(uVolumeMix, 0.0));
+    float cold = g.g * (1.0 - snowPart(g, pl.y));
+    // Cloud of drops from the first trace; ice and snow from where there is more than a few flakes of it.
+    bool drops = g.r > 0.0 && g.r >= cold;
+    float there = drops ? smoothstep(0.0, 0.012, g.r) : smoothstep(0.02, 0.14, cold);
+    if (there > 0.0) {
+      // Fainter beside thick cloud, so the puffs keep their outline.
+      float solid = bodyAt(uv);
+      float keep = there * (drops ? mix(0.05, 0.024, solid) : 0.022);
+      // Not a flat fog: the detail that shapes the puffs, carried along with the air. One pattern for every ray, not
+      // the lot the shaping draws from, which would show as a weave through so thin a veil.
+      gPuff = false;
+      keep *= 0.55 + 0.9 * smoothstep(0.25, 0.75, det(pl + w, vec3(1.0), 0.31, 0.37, max(gLod - 2.1, 0.0)).g);
+      if (keep > c) {
+        c = keep;
+        gE = 0.45;
+        gB = 0.0;
+        gIce = drops ? 0.0 : 1.0;
+        gVeil = true;
+      }
     }
   }
   rain = rainOf(t.b, cloud);
@@ -1313,7 +1356,7 @@ void main() {
     // Rainbow: only possible with the sun behind the viewer and lower than about 42 deg.
     vec3 bow = vec3(0.0);
     if (uBow > 0.01 && cs < -0.55 && uSun.y > -0.01) bow = bowAt(degrees(acos(clamp(-cs, -1.0, 1.0)))) * uBow * 0.14;
-    // The last sample was empty, so a coarse look ahead is worth it.
+    // The last sample was empty (or only a veil), so a coarse look ahead is worth it.
     bool emp = true;
     float tPrev = -1.0;
     // Hop over empty air by at most one coarse texel, so thin cloud is never jumped.
@@ -1376,7 +1419,7 @@ void main() {
         sr = r * SR;
         ext = sc + sr;
         if (full) {
-          if (k > 0 || !(emp && ext > 0.12 && T > 0.85 && tPrev >= 0.0)) break;
+          if (k > 0 || !(emp && ext > 0.12 && !gVeil && T > 0.75 && tPrev >= 0.0)) break;
         } else {
           if (ext > 0.05) hi = m;
           else lo = m;
@@ -1392,7 +1435,8 @@ void main() {
       float upv = gUp;
       float icy = gIce;
       // Thin ice is soft: it needs neither the short steps nor a light probe of its own at every one.
-      bool veil = icy > 0.9 && ext < 0.35;
+      bool faint = gVeil;
+      bool veil = (icy > 0.9 || faint) && ext < 0.35;
       float dts = dt * ((ext > 0.05 && T > 0.4 && !veil) ? 0.5 : 1.0);
       float dtU = dts / U;
       col += T * air * dtU;
@@ -1402,11 +1446,17 @@ void main() {
         // the last probe was then far away or not taken at all, and rain in deep shade would shine like metal.
         // Deep in a cloud, where most of the view is already filled, and in soft ice every second one is enough too.
         bool rr = !emp && ((sr > sc * 1.5 && (i % 3) != 0) || ((icy > 0.9 || T < 0.5) && (i & 1) != 0));
-        if (!rr) {
+        float tau = tauP;
+        if (faint) {
+          // A veil is too thin to show its shadows finely: the light volume alone is enough.
+          vec3 lv = lightVol((p - uBoxMin) / span);
+          tau = lv.x;
+          tuP = lv.yz;
+        } else if (!rr) {
           tauP = ltau(p);
+          tau = tauP;
           tuP = lightVol((p - uBoxMin) / span).yz;
         }
-        float tau = tauP;
         float v = vis(p.y);
         float hU = max(p.y - uBoxMin.y, 0.0) / U;
         vec3 Lc = vec3(0.0);
@@ -1477,7 +1527,8 @@ void main() {
           break;
         }
       }
-      emp = ext <= 0.002;
+      // Nothing solid here: cloud entered next gets a closer look at where it starts, and a light probe of its own.
+      emp = ext <= 0.002 || faint;
       tPrev = t;
       t += dts;
     }
