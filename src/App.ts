@@ -2252,7 +2252,8 @@ export class App {
 
   /** Painted land stays where it is, so the 3D area cannot travel with the storm over it. */
   private landIsPainted(): boolean {
-    return setupNeedsCpu(this.surfaceOf(this.pendingSetup));
+    const s = this.pendingSetup;
+    return !!s?.towns?.length || !!s?.roads?.length || setupNeedsCpu(this.surfaceOf(s));
   }
 
   private surfaceOf(values: SetupValues | null): SurfaceSpec | null {
@@ -2263,7 +2264,9 @@ export class App {
       !values.kind &&
       !values.soil &&
       !values.veg &&
-      !values.nest
+      !values.nest &&
+      !values.towns?.length &&
+      !values.roads?.length
     ) {
       return null;
     }
@@ -2276,6 +2279,8 @@ export class App {
       veg: values.veg,
       sstC: values.sstC,
       nest: values.nest ?? null,
+      towns: values.towns,
+      roads: values.roads,
     };
   }
 

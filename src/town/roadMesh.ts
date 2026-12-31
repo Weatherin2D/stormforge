@@ -348,7 +348,7 @@ export function layNode(plan: RoadPlan, id: number, o: RoadParts): void {
   const best = n.arms.reduce((a, b) => (plan.edges[b.edge].style.rank > plan.edges[a.edge].style.rank ? b : a));
   const st = plan.edges[best.edge].style;
   const surface = st.paved ? ROAD_SURFACE.joint : ROAD_SURFACE.loose;
-  mesh.look = [st.half, st.lanes, 0, st.quality, st.laneWidth, 0, 0, 2 + seed * 0.98];
+  mesh.look = [st.half, st.lanes, 0, st.quality, st.laneWidth, st.lights === "none" ? 0 : FLAG.lampR, 0, 2 + seed * 0.98];
   const top = n.y + UP;
   if (m === 1) {
     const e = plan.edges[n.arms[0].edge];

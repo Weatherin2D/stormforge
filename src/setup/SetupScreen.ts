@@ -25,6 +25,7 @@ import { SynopticSetup } from "../sim/synoptic";
 import { readWorld, type SavedWorld, type SynopticModel } from "../synoptic/SynopticModel";
 import { SynopticPanel } from "../synoptic/SynopticPanel";
 import type { NestRect } from "../sim/surface";
+import type { RoadSpec, TownSpec } from "../town/specs";
 import {
   defaultBoundarySoundings,
   isDomainEdge,
@@ -148,6 +149,9 @@ export interface SetupValues {
   sstC?: number;
   /** One refinement rectangle in normalized parent coordinates. */
   nest?: NestRect | null;
+  /** Towns and roads on the map. Absent on older saves. */
+  towns?: TownSpec[];
+  roads?: RoadSpec[];
 }
 
 /** The grid a run with these values gets. */
@@ -907,6 +911,8 @@ export class SetupScreen {
         veg: v.veg,
         sstC: v.sstC,
         nest: v.nest,
+        towns: v.towns,
+        roads: v.roads,
       },
       { syncMarine: false },
     );

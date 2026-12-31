@@ -168,7 +168,7 @@ export function addCar(parts: Built["parts"], x: number, y: number, z: number, y
   const len = van ? 5.1 : 4.1 + ((r * 91) % 1) * 0.7;
   const c = Math.cos(yaw);
   const s = Math.sin(yaw);
-  parts.box.push(x, y + 0.28, z, yaw, len, van ? 0.95 : 0.62, 1.82, M.car, color, r, 0, 0.28);
+  parts.box.push(x, y + 0.03, z, yaw, len, van ? 1.2 : 0.87, 1.82, M.car, color, r, 0, 0.03);
   const back = van ? -0.25 : -0.2;
   parts.taper.push(x + back * c, y + (van ? 1.23 : 0.9), z + back * s, yaw, len * (van ? 0.86 : 0.58), van ? 0.85 : 0.56, 1.7, M.carGlass, color, r, 0, 0.9);
 }
@@ -345,8 +345,15 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
       if (rnd() < 0.8) p.add("box", lx + uw / 2 - 0.35, front + d * 0.5, 0.6, h * 0.12 + 2.9, 1.1, h, M.mill, pack([0.27, 0.13, 0.09]), rnd());
       p.add("box", lx + uw / 2, front / 2, 0.12, 0.95, front, 0, M.mill, pack(wall, 0.8), rnd());
       out.homes++;
+      // A narrow yard behind each house.
+      const yard = deep - front - d;
+      if (yard > 5) {
+        p.add("box", lx + uw / 2, front + d + yard / 2, 0.1, 1.8, yard - 0.2, 0, M.plain, pack([0.22, 0.15, 0.11], 0.8 + 0.4 * rnd()), 0.5);
+        if (yard > 12 && rnd() < 0.55) p.add("box", lx + uw * 0.15, deep - 2.2, uw * 0.55, 2.3, 3, 0, M.shed, pack(GREY, 0.8 + 0.6 * rnd()), rnd());
+      }
       if (rnd() < lush * 0.6) p.tree(lx, between(front + d + 5, deep - 1), between(3, 7), rnd());
     }
+    p.add("box", 0, deep - 0.1, w, 1.8, 0.1, 0, M.plain, pack([0.22, 0.15, 0.11]), 0.5);
     p.add("gable", 0, front + d / 2, w + 0.1, d * 0.25, d + 0.7, h, M.tiles, roof, seed);
     p.footprint(0, front + d / 2, w, d);
   };

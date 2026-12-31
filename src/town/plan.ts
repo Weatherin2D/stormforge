@@ -970,6 +970,14 @@ export function planRoads(towns: readonly TownSpec[], roads: readonly RoadSpec[]
       else e.trimA = t;
     }
   }
+  // No scrap of road between two junctions that nearly touch: they meet halfway.
+  for (const e of edges) {
+    const left = e.length - e.trimA - e.trimB;
+    if (left <= 0 || left > 9 || nodes[e.a].arms.length < 3 || nodes[e.b].arms.length < 3) continue;
+    e.trimA += left / 2 - 0.05;
+    e.trimB += left / 2 - 0.05;
+    for (const n of [e.a, e.b]) for (const a of nodes[n].arms) if (edges[a.edge] === e) a.trim = a.end ? e.trimB : e.trimA;
+  }
 
   const drawn = new SegmentHash();
   const segs: [RoadEdge, number][] = [];
