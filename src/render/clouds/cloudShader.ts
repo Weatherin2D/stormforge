@@ -20,13 +20,13 @@ void main() {
 
 export const cloudFragmentShader = /* glsl */ `
 #ifndef MAX_STEPS
-#define MAX_STEPS 192
+#define MAX_STEPS 160
 #endif
 #ifndef FINE_STEP
-#define FINE_STEP 50.0
+#define FINE_STEP 60.0
 #endif
 #ifndef COARSE_STEP_MUL
-#define COARSE_STEP_MUL 4.5
+#define COARSE_STEP_MUL 5.0
 #endif
 
 varying vec3 vWorldPos;
@@ -310,20 +310,31 @@ vec3 sampleSigma(vec3 p, float shapeCarve, float fineDetail) {
     float hNorm = clamp((p.y - uBoxMin.y) / max(uBoxMax.y - uBoxMin.y, 1.0), 0.0, 1.0);
     float heightGrad = smoothstep(0.015, 0.1, hNorm) * (1.0 - 0.28 * smoothstep(0.68, 0.98, hNorm));
 
-    // Coarse lobes (~2× tile) readable from afar + mid shape for towers.
-    vec4 shapeLo = shapeSample(pk * 0.45);
-    vec4 shape = shapeSample(pk);
-    float lobes = shapeLo.g * 0.5 + shapeLo.b * 0.3 + shapeLo.a * 0.2;
-    float sn = mix(shapeFbm(shape), lobes, 0.55);
-    // Cauliflower billows — stronger on liquid towers.
-    float billow = shape.g * 0.5 + shape.b * 0.32 + shape.a * 0.18;
-    sn = mix(sn, max(sn, billow), mix(0.35, 0.85, vigor));
-    if (vigor > 0.04) {
-      float rise = fract(uTime * 0.0035 + pk.x * 0.06 + pk.z * 0.04);
-      sn = mix(sn, billow, vigor * (0.55 + 0.25 * sin(rise * 6.28318)));
+    // Optimize shape sampling - skip coarse lobes when shapeCarve is reduced (distant)
+    float sn;
+    if (shapeCarve > 0.9) {
+      // Full quality: Coarse lobes (~2× tile) readable from afar + mid shape for towers.
+      vec4 shapeLo = shapeSample(pk * 0.45);
+      vec4 shape = shapeSample(pk);
+      float lobes = shapeLo.g * 0.5 + shapeLo.b * 0.3 + shapeLo.a * 0.2;
+      sn = mix(shapeFbm(shape), lobes, 0.55);
+      // Cauliflower billows — stronger on liquid towers.
+      float billow = shape.g * 0.5 + shape.b * 0.32 + shape.a * 0.18;
+      sn = mix(sn, max(sn, billow), mix(0.35, 0.85, vigor));
+      if (vigor > 0.04) {
+        float rise = fract(uTime * 0.0035 + pk.x * 0.06 + pk.z * 0.04);
+        sn = mix(sn, billow, vigor * (0.55 + 0.25 * sin(rise * 6.28318)));
+      }
+    } else {
+      // Simplified distant shape: skip the coarse lobes texture read
+      vec4 shape = shapeSample(pk);
+      sn = shapeFbm(shape);
+      float billow = shape.g * 0.5 + shape.b * 0.32 + shape.a * 0.18;
+      sn = mix(sn, max(sn, billow), mix(0.35, 0.75, vigor));
     }
+    
     // Fibrous ice / anvil striations — skip when ice fraction is too low to matter
-    if (iceFrac > 0.15) {
+    if (iceFrac > 0.15 && shapeCarve > 0.9) {
       vec3 iceUv = pk * uIceStretch + vec3(uTime * 0.00035, 0.0, 0.0);
       vec4 iceShape = shapeSample(iceUv);
       float fibrous = iceShape.r * 0.4 + iceShape.g * 0.35 + iceShape.b * 0.25;
@@ -456,13 +467,13 @@ void main() {
   colCap = mix(colCap, vec3(1.45, 1.05, 0.7), twilight * 0.7);
 
   for (int i = 0; i < MAX_STEPS; i++) {
-    if (float(i) >= budget || t >= tFar || T < 0.015) break;
+    if (float(i) >= budget || t >= tFar || T < 0.02) break;
     // Hard invariant: remaining steps must be able to finish the ray, so far
     // decks / shafts are never dropped just because near air burned the budget.
     float left = max(budget - float(i), 1.0);
     float must = (tFar - t) / left;
     // Fine near the camera, coarser with range — still at least must-cover.
-    float lodMul = mix(1.0, 8.0, smoothstep(600.0, 18000.0, t));
+    float lodMul = mix(1.0, 10.0, smoothstep(500.0, 16000.0, t));
     float dtLod = max(dtFine * lodMul, must);
     float dtEmpty = max(dtLod * COARSE_STEP_MUL, must);
 
@@ -491,7 +502,9 @@ void main() {
     // Fine Worley detail near the camera; shape carve stays readable afar.
     float fadeFar = max(uDetailFade.y, uDetailFade.x + 1.0);
     float fineDetail = 1.0 - smoothstep(uDetailFade.x, fadeFar, t);
-    vec3 sig = sampleSigma(p, 1.0, fineDetail);
+    // Further optimize detail calculation - skip entirely beyond 18km
+    float shapeCarve = t < 18000.0 ? 1.0 : 0.85;
+    vec3 sig = sampleSigma(p, shapeCarve, fineDetail);
     float cloudSig = sig.x + sig.y;
     float rainSig = sig.z;
     // Skip expensive hail calculation when field value is negligible.
@@ -521,9 +534,9 @@ void main() {
     powder = mix(1.0 - 0.4 * uPowder, 1.0, powder);
 
     float h = clamp((pRel.y - boxMin.y) / boxH * 1.25, 0.0, 1.0);
-    // Simplified baseDark for distant samples (> 12km) where subtlety doesn't matter.
+    // Simplified baseDark for distant samples (> 10km for more aggressive optimization).
     float baseDark;
-    if (t < 12000.0) {
+    if (t < 10000.0) {
       baseDark = mix(0.62, 1.0, smoothstep(0.03, 0.48, h));
       baseDark = mix(mix(0.28, 0.72, smoothstep(0.05, 0.55, h)), baseDark, dayAmt);
       baseDark = mix(baseDark, mix(0.4, 0.9, smoothstep(0.04, 0.5, h)), twilight);
@@ -534,25 +547,42 @@ void main() {
     float sunAmt = sunThrough(odSun);
     float crevice = pow(clamp(1.0 - sunAmt, 0.0, 1.0), 1.25) * max(dayAmt, twilight * 0.85);
 
-    vec3 ambientBottom = uGroundColor * mix(0.55, 0.85, dayAmt) + cloudAlbedo * mix(0.12, 0.28, dayAmt);
-    vec3 ambientTop = mix(cloudAlbedo * mix(0.35, 0.72, dayAmt), uSkyColor * mix(0.55, 0.42, dayAmt), 0.28);
-    vec3 ambient = mix(ambientBottom, ambientTop, h) * skyVis * uAmbientStrength * baseDark * ambBoost;
-    ambient *= mix(1.0, 0.88, crevice);
+    // Skip complex ambient calculation beyond 12km.
+    vec3 ambient;
+    if (t < 12000.0) {
+      vec3 ambientBottom = uGroundColor * mix(0.55, 0.85, dayAmt) + cloudAlbedo * mix(0.12, 0.28, dayAmt);
+      vec3 ambientTop = mix(cloudAlbedo * mix(0.35, 0.72, dayAmt), uSkyColor * mix(0.55, 0.42, dayAmt), 0.28);
+      ambient = mix(ambientBottom, ambientTop, h) * skyVis * uAmbientStrength * baseDark * ambBoost;
+      ambient *= mix(1.0, 0.88, crevice);
+    } else {
+      // Simplified distant ambient
+      ambient = mix(uGroundColor, cloudAlbedo, h) * skyVis * uAmbientStrength * 0.9;
+    }
 
-    // Faint cool night fill — visible decks, not daytime grey wash.
-    vec3 nightFill = nightFillBase * (0.35 + 0.65 * h) * (0.5 + 0.5 * skyVis);
-    // Daytime fill so shadowed faces stay bright cumulus grey, not soot.
-    vec3 dayFill = dayFillBase * (0.1 + 0.08 * skyVis);
-    // Twilight underglow — warm horizon bounce into bases.
-    vec3 twilightFill = twilightFillBase * (0.12 + 0.2 * (1.0 - h));
+    // Skip expensive fill light calculations beyond 14km.
+    vec3 nightFill, dayFill, twilightFill, coreFill;
+    if (t < 14000.0) {
+      // Faint cool night fill — visible decks, not daytime grey wash.
+      nightFill = nightFillBase * (0.35 + 0.65 * h) * (0.5 + 0.5 * skyVis);
+      // Daytime fill so shadowed faces stay bright cumulus grey, not soot.
+      dayFill = dayFillBase * (0.1 + 0.08 * skyVis);
+      // Twilight underglow — warm horizon bounce into bases.
+      twilightFill = twilightFillBase * (0.12 + 0.2 * (1.0 - h));
 
-    // Multi-scatter fill scales with optical depth so close interiors stay lit
-    // like the afar silhouette (Hillaire-style cheap approximation).
-    float ms = clamp(sunThrough(odSun * 0.4), 0.0, 1.0);
-    float deep = clamp(1.0 - sunAmt, 0.0, 1.0);
-    float coreScale = mix(0.35, 1.0, dayAmt) + twilight * 0.45;
-    vec3 coreFill = (cloudAlbedo * (0.14 + 0.18 * ms) + uSunColor * 0.07 * ms) * coreScale;
-    coreFill += (uSkyColor * 0.4 + cloudAlbedo * 0.55 + uSunColor * 0.18 * ms) * deep * 0.32 * coreScale;
+      // Multi-scatter fill scales with optical depth so close interiors stay lit
+      // like the afar silhouette (Hillaire-style cheap approximation).
+      float ms = clamp(sunThrough(odSun * 0.4), 0.0, 1.0);
+      float deep = clamp(1.0 - sunAmt, 0.0, 1.0);
+      float coreScale = mix(0.35, 1.0, dayAmt) + twilight * 0.45;
+      coreFill = (cloudAlbedo * (0.14 + 0.18 * ms) + uSunColor * 0.07 * ms) * coreScale;
+      coreFill += (uSkyColor * 0.4 + cloudAlbedo * 0.55 + uSunColor * 0.18 * ms) * deep * 0.32 * coreScale;
+    } else {
+      // Simplified distant fill - just basic ambient-based values
+      nightFill = nightFillBase * 0.5;
+      dayFill = dayFillBase * 0.1;
+      twilightFill = twilightFillBase * 0.15;
+      coreFill = cloudAlbedo * 0.25;
+    }
 
     // Direct diffuse — phase already angle-dependent via dual HG lobe.
     float sunLit = min(sunAmt * phase * powder, 1.0);
@@ -561,9 +591,9 @@ void main() {
       + ambient * mix(0.95, 1.18, dayAmt)
       + coreFill + nightFill + dayFill + twilightFill;
 
-    // Angle-varying sun highlights (spotter realism) — skip for distant samples (> 15km).
+    // Angle-varying sun highlights (spotter realism) — skip for distant samples (> 12km for more aggressive).
     vec3 highlight = vec3(0.0);
-    if (t < 15000.0) {
+    if (t < 12000.0) {
       float thinRim = exp(-cloudSig * 90.0);
       float litEdge = sunAmt * mix(0.35, 1.0, powder);
       float silverLining = towardSun * litEdge * mix(0.45, 1.35, thinRim) * hiGate * elevGlow;
@@ -581,9 +611,9 @@ void main() {
     cloudCol = min(cloudCol, colCap);
 
     // Rain shafts: grey curtains + angle-dependent sun streak.
-    // Simplify rain lighting for distant samples (> 10km).
+    // Simplify rain lighting for distant samples (> 8km for more aggressive).
     vec3 rainCol;
-    if (t < 10000.0) {
+    if (t < 8000.0) {
       float rainGrey = dot(ambient, vec3(0.3, 0.5, 0.2));
       rainCol = vec3(rainGrey) * mix(0.7, 1.05, dayAmt)
                    + uSunColor * sunAmt * powder * 0.18 * sunGate
@@ -611,8 +641,8 @@ void main() {
     }
 
     float midH = mix(ro.y, p.y, 0.5);
-    // Skip expensive aerial fog for close samples (< 6km).
-    if (t > 6000.0) {
+    // Skip expensive aerial fog for close samples (< 8km for more aggressive).
+    if (t > 8000.0) {
       S = aerialFog(S, rd, t, midH);
     }
 
