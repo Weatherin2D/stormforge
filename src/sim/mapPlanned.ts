@@ -141,7 +141,7 @@ export function isPlannedProduct(id: string): id is PlannedProductId {
 
 export interface PlannedExtras {
   /** Height of the sun: cosine of its angle from overhead. */
-  sunFrac?: number | ((s: number) => number);
+  sunFrac?: number;
   /** Lightning activity of every column. */
   flash?: Float32Array;
 }
@@ -430,12 +430,11 @@ export function plannedField(id: PlannedProductId, grid: Grid3D, f: SimFields, e
     case "optdepth":
       return cloudDepth(grid, f).depth;
     case "solarinc": {
-      const sun = extras.sunFrac ?? 0.6;
+      const mu = extras.sunFrac ?? 0.6;
+      if (mu <= 0.01) return out;
+      const clear = 1098 * mu * Math.exp(-0.057 / mu);
       const { depth } = cloudDepth(grid, f);
-      return each((_i, _j, _k, _n, c) => {
-        const mu = typeof sun === "number" ? sun : sun(c);
-        return mu <= 0.01 ? 0 : 1098 * mu * Math.exp(-0.057 / mu) * (1 - cloudAlbedo(depth[c]));
-      });
+      return each((_i, _j, _k, _n, c) => clear * (1 - cloudAlbedo(depth[c])));
     }
     case "olr": {
       const seen = brightnessTemperature(grid, f);

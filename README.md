@@ -100,9 +100,7 @@ Two regimes share the same fields and maps:
 
 Drawn highs, lows, and fronts set the **initial** air mass and a geostrophic / steering wind. They are not relaxed back onto the fields every step. Nested grids always run in storm mode inside the parent.
 
-Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave cooling from liquid/ice water path run on a slow clock (~2 minutes of simulated time). The sun runs on simulated time too: **Day length** sets how many storm hours a full day takes (2 h to start with, 24 h for a true day), and on short days the graphics solver updates the ground up to four times as often. Heating, evaporation and boundary-layer mixing over land run on the sun's clock, so a short day warms the air as much as a true one; sea, wind and cloud keep to storm time, and with the clock paused so does the land.
-
-The Earth is round for the sun: latitude and time belong to the middle of the map, and every other place gets the sun of its own true distance and direction from there (`sunAt` in `SurfaceRadiation.ts`), so on a 10,000 km map morning and evening happen side by side. Maps with wrapped edges have one sun. In synoptic mode `balanceColumns` finds the pressure at the lid that lets as much air leave a column as enters it; without it, coarse maps draw hot air down from the lid. `smoke-daylight` checks all of this.
+Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave cooling from liquid/ice water path run on a slow clock (~2 minutes of simulated time). The sun runs on simulated time too: **Day length** sets how many storm hours a full day takes (2 h to start with, 24 h for a true day), and on short days the graphics solver updates the ground up to four times as often.
 
 ### Synoptic model
 

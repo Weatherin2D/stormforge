@@ -544,21 +544,21 @@ export function musclAdvectScalars(
             below[col + i] = up;
           }
         } else {
-          // Fluxes of the difference from the cell's own value, weighted by air mass: what leaves one cell
-          // enters the next, and leftover divergence in the wind makes no heat or water. The mean wind
-          // times the difference across the cell does make heat wherever the wind varies between faces.
+          // Advective form −u·∇φ, so residual divergence cannot source θ/qv.
           for (let i = 0; i < nx; i++) {
             if (openK && k < openK[col + i]) {
               dst[row + i] = base;
               continue;
             }
-            const own = src[row + i];
+            const uu = 0.5 * (u[uRow + i] + u[uRow + i + 1]);
+            const vv = 0.5 * (v[vRow + i] + v[vRow + nx + i]);
+            const ww = 0.5 * (w[wRow + i] + w[wRow + nxny + i]);
             const up = fz[i];
             const tend =
-              -((u[uRow + i + 1] * (fx[i + 1] - own) - u[uRow + i] * (fx[i] - own)) / dx +
-                (v[vRow + nx + i] * (fy[upper + i] - own) - v[vRow + i] * (fy[lower + i] - own)) / dy +
-                (rU * w[wRow + nxny + i] * (up - own) - rD * w[wRow + i] * (below[col + i] - own)) / dz);
-            const next = own + tend * dt;
+              -(uu * (fx[i + 1] - fx[i]) / dx +
+                vv * (fy[upper + i] - fy[lower + i]) / dy +
+                ww * (up - below[col + i]) / dz);
+            const next = src[row + i] + tend * dt;
             dst[row + i] = isQv && next <= 0 ? 0 : next;
             below[col + i] = up;
           }

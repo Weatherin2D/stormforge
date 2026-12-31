@@ -21,7 +21,6 @@ import {
 } from "./boundarySoundings";
 import { restoreProfile } from "./profileRestore";
 import { initSurfaceState, type SurfaceContext, type SurfaceState } from "./surfaceEnergy";
-import { columnPlace, type ColumnPlace } from "./SurfaceRadiation";
 import { THERMAL_MAX_DX, thermalKick } from "./thermals";
 import { applyCoriolis } from "./turbulence";
 
@@ -39,15 +38,12 @@ export class UpstreamAir {
   mean: { theta: Float32Array; qv: Float32Array; u: Float32Array; v: Float32Array } | null = null;
   private strips = new Map<DomainEdge, Strip>();
   private grid: Grid3D;
-  /** Where the columns of the map lie on the Earth. */
-  private place: ColumnPlace;
 
   constructor(private map: Grid3D, private base: SimFields) {
     this.grid = new Grid3D({
       nx: N, ny: N, nz: map.nz, zTop: map.zTop,
       xExtent: N * map.dx, yExtent: N * map.dy, layers: map.lv.plan,
     });
-    this.place = columnPlace(map);
     for (const edge of DOMAIN_EDGES) this.restart(edge);
   }
 
@@ -136,11 +132,6 @@ export class UpstreamAir {
       kind: pick(c.kind, new Float32Array(N * N)),
       waterTemp: pick(c.waterTemp, new Float32Array(N * N)),
       radiation: c.radiation,
-      place: {
-        x: pick(this.place.x, new Float32Array(N * N))!,
-        y: pick(this.place.y, new Float32Array(N * N))!,
-      },
-      sunHeld: c.sunHeld,
     };
   }
 }

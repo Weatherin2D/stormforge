@@ -37,7 +37,6 @@
     "smoke-lightning": "tsx scripts/smoke-lightning.ts",
     "smoke-sky": "tsx scripts/smoke-sky.ts",
     "smoke-day-length": "tsx scripts/smoke-day-length.ts",
-    "smoke-daylight": "tsx scripts/smoke-daylight.ts",
     "smoke-pacing": "tsx scripts/smoke-pacing.ts",
     "smoke-storm-placement": "tsx scripts/smoke-storm-placement.ts",
     "smoke-storm-exit": "tsx scripts/smoke-storm-exit.ts",

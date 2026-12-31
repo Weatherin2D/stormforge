@@ -22,14 +22,10 @@ import { CP, G, LV, P0, RD, RV, exnerFromP, qsat } from "./thermo";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
 import { coverAlbedo, coverRoughness } from "./surface";
 import {
-  columnPlace,
   cosZenith,
   dayOfYear,
-  sunAt,
-  sunOverCentre,
-  type ColumnPlace,
+  sunDirection,
   type RadiationOptions,
-  type SunVector,
 } from "./SurfaceRadiation";
 import { updateNearSurface } from "./nearSurface";
 
@@ -46,10 +42,8 @@ export const OCEAN_MIX_DEPTH = 30;
 export const LAKE_MIX_DEPTH = 4;
 /** Rain (mm) that takes the evaporating soil layer from dry to saturated. */
 const SOIL_BUCKET_MM = 40;
-/** Longest storm time between two looks at sky and sun (s). */
+/** Longest single energy-balance step (s). */
 const MAX_SUBSTEP = 300;
-/** Longest single energy-balance step, in seconds of the ground's own clock. */
-export const MAX_GROUND_STEP = 600;
 /** Levels the boundary-layer solve can span. The GPU arrays share this. */
 export const PBL_MAX_LEVELS = 64;
 export const PBL_MAX_DEPTH = 4500;
@@ -99,10 +93,6 @@ export interface SurfaceContext {
   /** Painted water temperature (°C). */
   waterTemp?: Float32Array | null;
   radiation: RadiationOptions;
-  /** Where the columns lie on the Earth. Left out: this grid is the whole map. */
-  place?: ColumnPlace | null;
-  /** The sun is held still while the storm goes on. Its heat then flows at the natural rate. */
-  sunHeld?: boolean;
   /** Velocity of the grid over the ground, when the domain follows a storm. */
   frameU?: number;
   frameV?: number;
@@ -110,15 +100,17 @@ export interface SurfaceContext {
 
 /** Domain-wide forcing for one pass. Shared by both solvers. */
 export interface SurfaceForcing {
-  /** The sun over the middle of the map. */
-  sun: SunVector;
+  cosZ: number;
   /** Clear-sky sunlight coefficient: SW = swTop · μ · exp(−swDepth · p/p₀ / μ). */
   swTop: number;
   swDepth: number;
+  /** Diffuse share of clear-sky sunlight. */
+  diffuse: number;
+  sunX: number;
+  sunY: number;
+  sunZ: number;
   lwLand: number;
   lwWater: number;
-  /** Multiplier on longwave where the sun is down. */
-  lwNight: number;
   evapLand: number;
   evapVeg: number;
   evapWater: number;
@@ -131,7 +123,7 @@ export interface SurfaceForcing {
   drag: number;
   mix: number;
   landWater: boolean;
-  /** Seconds of the sun's clock per physics second, for land and the air mixed by it. */
+  /** Ground seconds per physics second. */
   pace: number;
 }
 
@@ -159,40 +151,24 @@ export function earthSunFactor(month: number): number {
   return 1 + 0.033 * Math.cos((2 * Math.PI * dayOfYear(month)) / 365);
 }
 
-/** The sun over one column. */
-interface LocalSun {
-  dir: SunVector;
-  /** Sine of the sun's height. */
-  mu: number;
-  /** Diffuse share of clear-sky sunlight. */
-  diffuse: number;
-  /** Longwave multiplier: `lwNight` after dark. */
-  lw: number;
-}
-
-export function diffuseShare(mu: number): number {
-  return clamp(0.1 + 0.5 * Math.exp(-Math.max(mu, 0) / 0.15), 0, 1);
-}
-
-const local: LocalSun = { dir: { east: 0, north: 0, up: 0 }, mu: 0, diffuse: 0, lw: 1 };
-
-function findSun(F: SurfaceForcing, x: number, y: number): void {
-  local.mu = sunAt(F.sun, x, y, local.dir).up;
-  local.diffuse = diffuseShare(local.mu);
-  local.lw = local.mu < 0.02 ? F.lwNight : 1;
-}
-
-export function surfaceForcing(rad: RadiationOptions, sunHeld = false): SurfaceForcing {
+export function surfaceForcing(rad: RadiationOptions): SurfaceForcing {
   const S = getAdvanced();
   const T = getToggles();
+  const cosZ = cosZenith(rad.latitudeDeg, rad.month, rad.solarHour);
+  const sun = sunDirection(rad.latitudeDeg, rad.month, rad.solarHour);
+  const dark = cosZ < 0.02;
+  const lw = dark ? (T.enableNightCooling ? S.nightCoolBoost : 0) : 1;
   const bowen = T.enableBowenSplit ? 1 : 0;
   return {
-    sun: sunOverCentre(rad),
-    swTop: 1098 * earthSunFactor(rad.month) * S.swHeating,
+    cosZ,
+    swTop: cosZ > 0.005 ? 1098 * earthSunFactor(rad.month) * S.swHeating : 0,
     swDepth: 0.057 * (S.airMassSoft / 0.12),
-    lwLand: S.lwLandCooling,
-    lwWater: S.lwWaterCooling,
-    lwNight: T.enableNightCooling ? S.nightCoolBoost : 0,
+    diffuse: clamp(0.1 + 0.5 * Math.exp(-Math.max(cosZ, 0) / 0.15), 0, 1),
+    sunX: sun.x,
+    sunY: sun.y,
+    sunZ: sun.z,
+    lwLand: S.lwLandCooling * lw,
+    lwWater: S.lwWaterCooling * lw,
     evapLand: bowen * S.evaporativeLand * (T.enableSoilMoisture ? S.soilMoistureFlux : 1),
     evapVeg: S.vegMoistureFlux,
     evapWater: bowen * S.evaporativeWater,
@@ -204,7 +180,7 @@ export function surfaceForcing(rad: RadiationOptions, sunHeld = false): SurfaceF
     drag: T.enableTerrainDrag ? S.terrainDrag : 0,
     mix: S.heatDepth * S.vertMixing,
     landWater: T.enableLandWaterContrast,
-    pace: (sunHeld ? 1 : Math.max(1, rad.diurnalSpeed)) * Math.max(0.2, S.radiationPace),
+    pace: Math.max(1, rad.diurnalSpeed) * Math.max(0.2, S.radiationPace),
   };
 }
 
@@ -280,9 +256,8 @@ interface FluxOut {
 }
 
 /**
- * One implicit energy-balance step of `dt` seconds on the ground's clock. Fluxes
- * are linear in the new skin temperature, so the air gets exactly what the
- * ground loses.
+ * One implicit energy-balance step. Fluxes are linear in the new skin
+ * temperature, so the air gets exactly what the ground loses.
  */
 function energyStep(
   c: Column,
@@ -343,9 +318,10 @@ function energyStep(
   const dRn = (-4 * c.lwScale * up) / ts;
   const g0 = rn0 - h0 - LV * e0;
   const dG = dRn - dH - LV * dE;
+  const dtG = dt * F.pace;
   let dTs =
-    (dt * (c.ct * g0 - c.omega * (ts - t2))) /
-    (1 + dt * (c.omega - c.ct * dG));
+    (dtG * (c.ct * g0 - c.omega * (ts - t2))) /
+    (1 + dtG * (c.omega - c.ct * dG));
   out.melt = 0;
   if (c.snow > 0 && ts + dTs > 273.15) {
     // Melting snow stays at 0 °C; what is left over melts it.
@@ -399,19 +375,19 @@ function cloudColumn(
     lwCloud += trBot * e * (1 - eps) * SIGMA * T * T * T * T;
     if (dt > 0) {
       // Warmth from the ground caught at cloud base, thinned by clear air.
-      const up = 0.2 * trBot * e * SIGMA * (tGround ** 4 - T ** 4) * F.lwLand * local.lw;
+      const up = 0.2 * trBot * e * SIGMA * (tGround ** 4 - T ** 4) * F.lwLand;
       f.theta[id] += clamp((up * dt * 1000) / (m * CP * (T / f.theta[id])), -0.5, 0.5);
     }
     trBot *= 1 - e;
   }
-  const mu = Math.max(local.mu, 0.05);
+  const mu = Math.max(F.cosZ, 0.05);
   sky.trans = 1 / (1 + 0.1125 * tau);
   sky.beam = Math.min(1, Math.exp(-tau / mu) / sky.trans);
   sky.lwCloud = lwCloud;
   if (!any || dt <= 0) return;
 
   // Net flux absorbed by each cloudy layer, seen from above and below.
-  const swIn = local.mu > 0.005 ? F.swTop * local.mu * Math.exp(-F.swDepth / local.mu) : 0;
+  const swIn = F.cosZ > 0.005 ? F.swTop * F.cosZ * Math.exp(-F.swDepth / F.cosZ) : 0;
   const swAbs = 0.1 * (1 - sky.trans) * swIn;
   let trTop = 1;
   for (let k = nz - 1; k >= k0; k--) {
@@ -426,7 +402,7 @@ function cloudColumn(
     const T = f.theta[id] * ex;
     const eps = clearEmissivity(f.qv[id], f.p0[k], T);
     const em = SIGMA * T * T * T * T;
-    const net = trTop * e * ((eps - 1) * em * F.lwLand * local.lw + swAbs);
+    const net = trTop * e * ((eps - 1) * em * F.lwLand + swAbs);
     f.theta[id] += clamp((net * dt) / (f.rho0[k] * CP * thick[k] * ex), -1.5, 1.5);
     trTop *= 1 - e;
   }
@@ -444,15 +420,6 @@ const col = {} as Column;
 function isWaterAt(ctx: SurfaceContext, s: number, F: SurfaceForcing): boolean {
   if (!F.landWater) return false;
   return ctx.kind ? ctx.kind[s] >= 0.5 : ctx.landMask[s] < 0.2;
-}
-
-const wholeMaps = new WeakMap<Grid3D, ColumnPlace>();
-
-function placeOf(grid: Grid3D, ctx: SurfaceContext): ColumnPlace {
-  if (ctx.place) return ctx.place;
-  let p = wholeMaps.get(grid);
-  if (!p) wholeMaps.set(grid, (p = columnPlace(grid)));
-  return p;
 }
 
 function fillColumn(
@@ -494,11 +461,11 @@ function fillColumn(
     c.snow = f.snowDepth[s] > 0.002 ? f.snowDepth[s] : 0;
   }
 
-  const mu = local.mu;
+  const mu = F.cosZ;
   const clear = mu > 0.005
     ? F.swTop * mu * Math.exp((-F.swDepth * (c.ps / P0)) / mu)
     : 0;
-  const beam = (1 - local.diffuse) * sky.beam;
+  const beam = (1 - F.diffuse) * sky.beam;
   c.slopeBeam = 1;
   if (F.slope > 0 && ctx.height && mu > 0.01) {
     const H = ctx.height;
@@ -506,8 +473,8 @@ function fillColumn(
       H[grid.nearI(ii) + nx * grid.nearJ(jj)];
     const hx = (at(i + 1, j) - at(i - 1, j)) / (2 * dx);
     const hy = (at(i, j + 1) - at(i, j - 1)) / (2 * dy);
-    // Sunlight per horizontal area on the tilted ground.
-    const facing = Math.max(0, mu - local.dir.east * hx - local.dir.north * hy);
+    // Sunlight per horizontal area on the tilted ground (north is −Z).
+    const facing = Math.max(0, F.sunY - F.sunX * hx + F.sunZ * hy);
     c.slopeBeam = clamp(1 + F.slope * (facing / Math.max(mu, 0.05) - 1), 0, 4);
   }
   let alb: number;
@@ -525,7 +492,7 @@ function fillColumn(
   const T1 = f.theta[id] * c.exS;
   const eps = clearEmissivity(f.qv[id], c.ps, T1);
   c.lwClear = eps * SIGMA * T1 * T1 * T1 * T1 + sky.lwCloud;
-  c.lwScale = (c.water ? F.lwWater : F.lwLand) * local.lw;
+  c.lwScale = c.water ? F.lwWater : F.lwLand;
   c.evap = c.water ? F.evapWater : F.evapLand;
   const u =
     0.5 * (f.u[grid.uIdx(i, j, k0)] + f.u[grid.uIdx(i + 1, j, k0)]) +
@@ -547,8 +514,7 @@ export function initSurfaceState(
 ): SurfaceState {
   const { nx, ny, nz, lv } = grid;
   const st = createSurfaceState(nx * ny, grid.nz);
-  const F = surfaceForcing(ctx.radiation, ctx.sunHeld);
-  const place = placeOf(grid, ctx);
+  const F = surfaceForcing(ctx.radiation);
   st.rain.set(f.rainAccum);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
@@ -556,7 +522,6 @@ export function initSurfaceState(
       const k0 = ctx.openK ? Math.min(nz - 1, ctx.openK[s]) : 0;
       st.soil[s] = effectiveSoil(ctx.soil ? ctx.soil[s] : 0);
       st.zi[s] = 500;
-      findSun(F, place.x[s], place.y[s]);
       cloudColumn(f, s, k0, nz, nx * ny, lv.h, F, 290, 0, sky);
       fillColumn(grid, f, ctx, F, s, i, j, k0, st.soil[s]);
       const id = grid.idx(i, j, k0);
@@ -569,7 +534,7 @@ export function initSurfaceState(
       let ts = tAir;
       let h = 0;
       for (let n = 0; n < 20; n++) {
-        energyStep(col, F, ts, tAir, st.soil[s], f.theta[id], f.qv[id], h, 500, 1800 * F.pace, 0, flux);
+        energyStep(col, F, ts, tAir, st.soil[s], f.theta[id], f.qv[id], h, 500, 1800, 0, flux);
         ts = 0.5 * (ts + flux.ts);
         h = flux.h;
       }
@@ -728,60 +693,44 @@ export function stepSurfaceEnergy(
 ): void {
   if (dt <= 0) return;
   const { nx, ny, nz, lv } = grid;
-  const place = placeOf(grid, ctx);
+  const F = surfaceForcing(ctx.radiation);
   const n = Math.max(1, Math.ceil(dt / MAX_SUBSTEP));
   const h = dt / n;
   for (let sub = 0; sub < n; sub++) {
-    // In a long pass on a short day the sun moves on noticeably.
-    const F = surfaceForcing(
-      ctx.sunHeld ? ctx.radiation : {
-        ...ctx.radiation,
-        solarHour: ctx.radiation.solarHour + (sub * h * ctx.radiation.diurnalSpeed) / 3600,
-      },
-      ctx.sunHeld,
-    );
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const s = i + j * nx;
         const k0 = ctx.openK ? Math.min(nz - 1, ctx.openK[s]) : 0;
         const id = grid.idx(i, j, k0);
-        findSun(F, place.x[s], place.y[s]);
         cloudColumn(f, s, k0, nz, nx * ny, lv.h, F, st.ts[s], h, sky);
-        const mass = f.rho0[k0] * lv.h[k0];
-        const rain = Math.max(0, f.rainAccum[s] - st.rain[s]);
-        st.rain[s] = f.rainAccum[s];
-        // Heat, evaporation and mixing over land all run on the sun's clock, so that a
-        // short day passes through the same temperatures and mixed layers as a true one.
-        const clock = h * (isWaterAt(ctx, s, F) ? 1 : F.pace);
-        const parts = Math.max(1, Math.ceil(clock / MAX_GROUND_STEP));
-        const step = clock / parts;
-        for (let part = 0; part < parts; part++) {
-          const soil = st.soil[s];
-          fillColumn(grid, f, ctx, F, s, i, j, k0, soil);
-          energyStep(
-            col, F, st.ts[s], st.t2[s], soil,
-            f.theta[id], f.qv[id], st.sh[s], st.zi[s], step, step / lv.h[k0], flux,
-          );
-          if (!col.water) {
-            st.t2[s] += ((st.ts[s] - st.t2[s]) * step) / 86400;
-            st.soil[s] = clamp(soil + (rain / parts - flux.e * step) / SOIL_BUCKET_MM, 0, 1);
-            if (flux.melt > 0) {
-              f.snowDepth[s] = Math.max(0, f.snowDepth[s] - flux.melt / (LF * RHO_SNOW));
-            }
+        const soil = st.soil[s];
+        fillColumn(grid, f, ctx, F, s, i, j, k0, soil);
+        energyStep(
+          col, F, st.ts[s], st.t2[s], soil,
+          f.theta[id], f.qv[id], st.sh[s], st.zi[s], h, h / lv.h[k0], flux,
+        );
+        if (!col.water) {
+          st.t2[s] += ((st.ts[s] - st.t2[s]) * h * F.pace) / 86400;
+          const rain = Math.max(0, f.rainAccum[s] - st.rain[s]);
+          st.soil[s] = clamp(soil + (rain - flux.e * h) / SOIL_BUCKET_MM, 0, 1);
+          if (flux.melt > 0) {
+            f.snowDepth[s] = Math.max(0, f.snowDepth[s] - flux.melt / (LF * RHO_SNOW));
           }
-          st.ts[s] = flux.ts;
-          st.sh[s] = flux.h;
-          st.lh[s] = LV * flux.e;
-          st.rnet[s] = flux.rnet;
-          st.swDown[s] = col.sw;
-          st.cdU[s] = flux.cdU * F.drag;
-          f.theta[id] += (flux.h * step) / (CP * mass * col.ex1);
-          f.qv[id] = Math.max(0, f.qv[id] + (flux.e * step) / mass);
-          st.zi[s] = mixColumn(
-            grid, f, i, j, k0, flux.h, flux.e, col.rho, flux.cdU,
-            Math.sqrt(col.wind2), col.z1, step, F.mix, st.km,
-          );
         }
+        st.rain[s] = f.rainAccum[s];
+        st.ts[s] = flux.ts;
+        st.sh[s] = flux.h;
+        st.lh[s] = LV * flux.e;
+        st.rnet[s] = flux.rnet;
+        st.swDown[s] = col.sw;
+        st.cdU[s] = flux.cdU * F.drag;
+        const mass = f.rho0[k0] * lv.h[k0];
+        f.theta[id] += (flux.h * h) / (CP * mass * col.ex1);
+        f.qv[id] = Math.max(0, f.qv[id] + (flux.e * h) / mass);
+        st.zi[s] = mixColumn(
+          grid, f, i, j, k0, flux.h, flux.e, col.rho, flux.cdU,
+          Math.sqrt(col.wind2), col.z1, h, F.mix, st.km,
+        );
       }
     }
   }

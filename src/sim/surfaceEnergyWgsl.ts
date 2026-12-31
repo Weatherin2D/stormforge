@@ -11,9 +11,7 @@
 import type { Grid3D } from "./Grid3D";
 import { LEVEL_ROWS, levelTable } from "./levelsWgsl";
 import { THERMAL_MAX_DX, THERMAL_SPREAD } from "./thermals";
-import { EARTH_RADIUS } from "./SurfaceRadiation";
 import {
-  MAX_GROUND_STEP,
   OCEAN_MIX_DEPTH,
   PBL_MAX_DEPTH,
   PBL_MAX_LEVELS,
@@ -26,9 +24,7 @@ export const GROUND_STRIDE = 8;
 /** Floats per column in the ground buffer: the state, then K for the wind. */
 export const GROUND_FLOATS = GROUND_STRIDE + PBL_MAX_LEVELS;
 
-/** Floats ahead of the level table in the uniform block of both surface kernels. */
-const HEAD = 40;
-
+/** Uniform block for both surface kernels (32 floats). */
 export function packSurfaceUniforms(
   g: Grid3D,
   F: SurfaceForcing,
@@ -39,12 +35,12 @@ export function packSurfaceUniforms(
   tick = 0,
   lev = levelTable(g),
 ): Float32Array {
-  const u = new Float32Array(HEAD + 4 * LEVEL_ROWS);
-  u.set(lev, HEAD);
+  const u = new Float32Array(32 + 4 * LEVEL_ROWS);
+  u.set(lev, 32);
   u.set([
     g.nx, g.ny, g.nz, g.dz,
-    Math.min(g.dx, g.dy), dt, F.sun.up, F.swTop,
-    F.swDepth, F.lwNight, F.lwLand, F.lwWater,
+    Math.min(g.dx, g.dy), dt, F.cosZ, F.swTop,
+    F.swDepth, F.diffuse, F.lwLand, F.lwWater,
     F.evapLand, F.evapVeg, F.evapWater, F.waterExch,
     F.albLand, F.albWater, F.roughVeg, F.drag,
     F.mix, F.landWater ? 1 : 0, F.pace, frameU,
@@ -53,9 +49,6 @@ export function packSurfaceUniforms(
     // Layers the ground mixes, and the first that cools as clear air (stepClearSkyRelaxation).
     Math.min(g.nz, PBL_MAX_LEVELS, Math.ceil(g.lv.span(0, PBL_MAX_DEPTH)) + 1),
     Math.max(2, Math.ceil(g.lv.span(0, 1500))),
-    // The sun over the middle, and how fast the vertical leans away from there (sunAt). A map with
-    // joined edges has one sun.
-    F.sun.east, F.sun.north, g.dx, g.dy, g.wrap ? 0 : 1 / EARTH_RADIUS,
   ]);
   return u;
 }
@@ -63,15 +56,13 @@ export function packSurfaceUniforms(
 const params = /* wgsl */ `
 struct Surf {
   nx: f32, ny: f32, nz: f32, dz: f32,
-  dxMin: f32, dt: f32, sunUp: f32, swTop: f32,
-  swDepth: f32, lwNight: f32, lwLand: f32, lwWater: f32,
+  dxMin: f32, dt: f32, cosZ: f32, swTop: f32,
+  swDepth: f32, diffuse: f32, lwLand: f32, lwWater: f32,
   evapLand: f32, evapVeg: f32, evapWater: f32, waterExch: f32,
   albLand: f32, albWater: f32, roughVeg: f32, drag: f32,
   mixAmt: f32, landWater: f32, pace: f32, frameU: f32,
   frameV: f32, soil0: f32, veg0: f32, clearRate: f32,
   tick: f32, wrap: f32, mixed: f32, coolFrom: f32,
-  sunEast: f32, sunNorth: f32, dx: f32, dy: f32,
-  lean: f32, pad0: f32, pad1: f32, pad2: f32,
   lev: array<vec4<f32>, ${LEVEL_ROWS}>,
 };
 @group(0) @binding(0) var<uniform> sp: Surf;
@@ -109,20 +100,6 @@ struct Col {
 };
 struct Flux { h: f32, e: f32, cdU: f32, ts: f32 };
 struct Sky { trans: f32, beam: f32, lw: f32 };
-
-/** The sun over this column: sine of its height, diffuse share, longwave multiplier (findSun on the CPU). */
-var<private> mu: f32;
-var<private> diffuse: f32;
-var<private> lwHere: f32;
-
-fn findSun(i: i32, j: i32) {
-  let at = vec2<f32>((f32(i) + 0.5 - 0.5 * sp.nx) * sp.dx, (f32(j) + 0.5 - 0.5 * sp.ny) * sp.dy);
-  let r = length(at);
-  let outward = dot(vec2<f32>(sp.sunEast, sp.sunNorth), at) / max(r, 1.0);
-  mu = sp.sunUp * cos(r * sp.lean) + outward * sin(r * sp.lean);
-  diffuse = clamp(0.1 + 0.5 * exp(-max(mu, 0.0) / 0.15), 0.0, 1.0);
-  lwHere = select(1.0, sp.lwNight, mu < 0.02);
-}
 
 fn cbrt(x: f32) -> f32 { return pow(max(x, 0.0), 1.0 / 3.0); }
 fn p4(x: f32) -> f32 { let s = x * x; return s * s; }
@@ -179,7 +156,7 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
     let T = ww.x * th.y;
     lw = lw + trBot * e * (1.0 - clearEps(ww.y, th.x, T)) * SIGMA * p4(T);
     if (dt > 0.0) {
-      let up = 0.2 * trBot * e * SIGMA * (p4(tGround) - p4(T)) * sp.lwLand * lwHere;
+      let up = 0.2 * trBot * e * SIGMA * (p4(tGround) - p4(T)) * sp.lwLand;
       ww.x = ww.x + clamp(up * dt * 1000.0 / (m * CP * th.y), -0.5, 0.5);
       warm[id] = ww;
     }
@@ -187,11 +164,11 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
   }
   var s: Sky;
   s.trans = 1.0 / (1.0 + 0.1125 * tau);
-  s.beam = min(1.0, exp(-tau / max(mu, 0.05)) / s.trans);
+  s.beam = min(1.0, exp(-tau / max(sp.cosZ, 0.05)) / s.trans);
   s.lw = lw;
   if (!hasCloud || dt <= 0.0) { return s; }
   var swIn = 0.0;
-  if (mu > 0.005) { swIn = sp.swTop * mu * exp(-sp.swDepth / mu); }
+  if (sp.cosZ > 0.005) { swIn = sp.swTop * sp.cosZ * exp(-sp.swDepth / sp.cosZ); }
   let swAbs = 0.1 * (1.0 - s.trans) * swIn;
   var trTop = 1.0;
   for (var k = nz - 1; k >= 0; k = k - 1) {
@@ -205,7 +182,7 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
     let e = 1.0 - exp(-(0.158 * liq + 0.05 * ice) * m);
     if (e < 1e-4) { continue; }
     let T = ww.x * th.y;
-    let net = trTop * e * ((clearEps(ww.y, th.x, T) - 1.0) * SIGMA * p4(T) * sp.lwLand * lwHere + swAbs);
+    let net = trTop * e * ((clearEps(ww.y, th.x, T) - 1.0) * SIGMA * p4(T) * sp.lwLand + swAbs);
     ww.x = ww.x + clamp(net * dt / (th.z * CP * sp.lev[k].x * th.y), -1.5, 1.5);
     warm[id] = ww;
     trTop = trTop * (1.0 - e);
@@ -223,7 +200,8 @@ fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
   c.exS = c.ex1 + G * c.z1 / (CP * a.x);
   c.ps = P0 * pow(c.exS, CP / RD);
   c.rho = c.ps / (RD * a.x * c.exS);
-  let beam = (1.0 - diffuse) * sky.beam;
+  let mu = sp.cosZ;
+  let beam = (1.0 - sp.diffuse) * sky.beam;
   var alb = 0.0;
   if (c.water) {
     c.z0 = 2e-4;
@@ -232,7 +210,7 @@ fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
     c.omega = 0.0;
     let direct = 0.037 / (1.1 * pow(max(mu, 0.0), 1.4) + 0.15);
     alb = sp.albWater * (beam * direct + (1.0 - beam) * 0.06);
-    c.lwScale = sp.lwWater * lwHere;
+    c.lwScale = sp.lwWater;
     c.evap = sp.evapWater;
   } else {
     let rv = clamp(c.veg * sp.roughVeg, 0.0, 1.0);
@@ -242,7 +220,7 @@ fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
     c.omega = OMEGA_DAY;
     let bare = 0.3 - 0.14 * soil;
     alb = sp.albLand * (bare + (0.12 - bare) * c.veg);
-    c.lwScale = sp.lwLand * lwHere;
+    c.lwScale = sp.lwLand;
     c.evap = sp.evapLand;
   }
   c.albedo = clamp(alb, 0.02, 0.9);
@@ -299,7 +277,8 @@ fn energyStep(
   let dRn = -4.0 * c.lwScale * up / ts;
   let g0 = rn0 - h0 - LV * e0;
   let dG = dRn - dH - LV * dE;
-  let dTs = dt * (c.ct * g0 - c.omega * (ts - t2)) / (1.0 + dt * (c.omega - c.ct * dG));
+  let dtG = dt * sp.pace;
+  let dTs = dtG * (c.ct * g0 - c.omega * (ts - t2)) / (1.0 + dtG * (c.omega - c.ct * dG));
   out.ts = ts + dTs;
   out.h = h0 + dH * dTs;
   out.e = e0 + dE * dTs;
@@ -403,7 +382,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= nx || j >= ny) { return; }
   let ij = i + j * nx;
   let o = ij * ${GROUND_STRIDE};
-  findSun(i, j);
   if (ground[o] < 1.0) {
     let soil = sp.soil0;
     let c = fillColumn(i, j, ij, soil, cloudColumn(ij, 290.0, 0.0));
@@ -412,7 +390,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var h = 0.0;
     if (!c.water) {
       for (var n = 0; n < 20; n = n + 1) {
-        let fx = energyStep(c, ts, tAir, soil, warm[ij].x, warm[ij].y, h, 500.0, 1800.0 * sp.pace, 0.0);
+        let fx = energyStep(c, ts, tAir, soil, warm[ij].x, warm[ij].y, h, 500.0, 1800.0, 0.0);
         ts = 0.5 * (ts + fx.ts);
         h = fx.h;
       }
@@ -428,35 +406,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let h = sp.dt / f32(subs);
   for (var q = 0; q < subs; q = q + 1) {
     let sky = cloudColumn(ij, ground[o], h);
-    let rain = max(0.0, rainAccum[ij] - ground[o + 3]);
-    ground[o + 3] = rainAccum[ij];
-    let mass = colThermo[0].z * sp.lev[0].x;
-    // Heat, evaporation and mixing over land all run on the sun's clock (stepSurfaceEnergy).
-    let water = sp.landWater > 0.5 && landMask[ij] < 0.2;
-    let clock = h * select(sp.pace, 1.0, water);
-    let parts = max(1, i32(ceil(clock / ${MAX_GROUND_STEP.toFixed(1)})));
-    let span = clock / f32(parts);
-    for (var part = 0; part < parts; part = part + 1) {
-      let soil = ground[o + 2];
-      let c = fillColumn(i, j, ij, soil, sky);
-      let fx = energyStep(
-        c, ground[o], ground[o + 1], soil, warm[ij].x, warm[ij].y,
-        ground[o + 4], ground[o + 5], span, span * sp.lev[0].y,
-      );
-      if (!c.water) {
-        ground[o + 1] = ground[o + 1] + (ground[o] - ground[o + 1]) * span / 86400.0;
-        ground[o + 2] = clamp(soil + (rain / f32(parts) - fx.e * span) / 40.0, 0.0, 1.0);
-      }
-      ground[o] = fx.ts;
-      ground[o + 4] = fx.h;
-      ground[o + 6] = fx.cdU * sp.drag;
-      ground[o + 7] = LV * fx.e;
-      var ww = warm[ij];
-      ww.x = ww.x + fx.h * span / (CP * mass * c.ex1);
-      ww.y = max(0.0, ww.y + fx.e * span / mass);
-      warm[ij] = ww;
-      ground[o + 5] = mixColumn(i, j, ij, fx, c, span);
+    let soil = ground[o + 2];
+    let c = fillColumn(i, j, ij, soil, sky);
+    let fx = energyStep(
+      c, ground[o], ground[o + 1], soil, warm[ij].x, warm[ij].y,
+      ground[o + 4], ground[o + 5], h, h * sp.lev[0].y,
+    );
+    if (!c.water) {
+      ground[o + 1] = ground[o + 1] + (ground[o] - ground[o + 1]) * h * sp.pace / 86400.0;
+      let rain = max(0.0, rainAccum[ij] - ground[o + 3]);
+      ground[o + 2] = clamp(soil + (rain - fx.e * h) / 40.0, 0.0, 1.0);
     }
+    ground[o + 3] = rainAccum[ij];
+    ground[o] = fx.ts;
+    ground[o + 4] = fx.h;
+    ground[o + 6] = fx.cdU * sp.drag;
+    ground[o + 7] = LV * fx.e;
+    let mass = colThermo[0].z * sp.lev[0].x;
+    var ww = warm[ij];
+    ww.x = ww.x + fx.h * h / (CP * mass * c.ex1);
+    ww.y = max(0.0, ww.y + fx.e * h / mass);
+    warm[ij] = ww;
+    ground[o + 5] = mixColumn(i, j, ij, fx, c, h);
   }
   // Thermals: same kick and random value as stirThermals() on the CPU.
   let flux = ground[o + 4] / (colThermo[0].z * CP);

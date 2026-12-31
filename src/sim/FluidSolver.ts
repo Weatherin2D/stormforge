@@ -54,10 +54,7 @@ import {
   SolarStatus,
   buildLandMask,
   reseedLandMask,
-  columnPlace,
-  sunHeights,
-  sunOverCentre,
-  type ColumnPlace,
+  sunDirection,
 } from "./SurfaceRadiation";
 import { mixGridScale } from "./stepDynamics";
 import { graupelFallSpeed, stepColdMicrophysics } from "./coldMicrophysics";
@@ -225,22 +222,6 @@ export class FluidSolver implements SimBackend {
   radiation: RadiationOptions = { ...DEFAULT_RADIATION };
   /** When true, solar hour stays fixed while physics still advances. */
   clockPaused = false;
-  /** Of a nest: its parent's clock is paused. (A nest never runs the clock itself.) */
-  private sunHeld = false;
-  /** Of a nest: its middle, in metres from the middle of the parent. */
-  private midX = 0;
-  private midY = 0;
-  private placed: { grid: Grid3D; midX: number; midY: number; place: ColumnPlace } | null = null;
-
-  /** Where the columns lie on the Earth. */
-  private get place(): ColumnPlace {
-    const { grid, midX, midY } = this;
-    const had = this.placed;
-    if (had && had.grid === grid && had.midX === midX && had.midY === midY) return had.place;
-    const place = columnPlace(grid, midX, midY);
-    this.placed = { grid, midX, midY, place };
-    return place;
-  }
   time = 0;
   stepCount = 0;
   private vortScratch: Float32Array = new Float32Array(0);
@@ -824,7 +805,7 @@ export class FluidSolver implements SimBackend {
       // dynamics step — that sheets ice and rain on continental grids.
       const MICRO_MAX = 8;
       let microLeft = h;
-      const sunFrac = sunHeights(this.radiation, this.place);
+      const sunFrac = this.getSolarStatus().sunFrac;
       while (microLeft > 1e-6) {
         const mh = microLeft > MICRO_MAX ? MICRO_MAX : microLeft;
         stepSaturationAdjustment(
@@ -937,8 +918,6 @@ export class FluidSolver implements SimBackend {
       kind: this.kindGrid,
       waterTemp: this.tempGrid,
       radiation: this.radiation,
-      place: this.place,
-      sunHeld: this.nestChild ? this.sunHeld : this.clockPaused,
       frameU: this.frameU,
       frameV: this.frameV,
     };
@@ -3145,9 +3124,7 @@ export class FluidSolver implements SimBackend {
     // Nest is always storm-mode (nonhydrostatic), even if the parent is synoptic.
     child.hydrostatic = "off";
     child.clockPaused = true;
-    child.sunHeld = this.clockPaused;
-    Object.assign(child.radiation, this.radiation);
-    child.placeIn(this.grid, nest);
+    child.radiation.solarHour = this.radiation.solarHour;
     child.frameU = this.frameU;
     child.frameV = this.frameV;
     const n = nest.refinement >= 3 ? 3 : 2;
@@ -3157,11 +3134,6 @@ export class FluidSolver implements SimBackend {
       child.step(h);
     }
     this.blendChild(false);
-  }
-
-  private placeIn(parent: Grid3D, nest: NestRect): void {
-    this.midX = ((nest.x0 + nest.x1) / 2 - 0.5) * parent.xExtent;
-    this.midY = ((nest.y0 + nest.y1) / 2 - 0.5) * parent.yExtent;
   }
 
   /** One-way sponge: the child's outer cells follow the parent. */
@@ -3274,15 +3246,15 @@ export class FluidSolver implements SimBackend {
     }
     if (isPlannedProduct(id)) {
       packPlannedProduct(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
-        sunFrac: sunHeights(this.radiation, this.place),
+        sunFrac: this.getSolarStatus().sunFrac,
         flash: this.flash,
       });
       return;
     }
+    const { latitudeDeg, month, solarHour } = this.radiation;
     packMapProductRGBA(id, this.grid, overGround(this.fields, this.frameVelocity()), out, {
       time: this.time,
-      sun: sunOverCentre(this.radiation),
-      middle: { x: this.midX, y: this.midY },
+      sun: sunDirection(latitudeDeg, month, solarHour),
       frame: this.frameOffset(),
     });
   }

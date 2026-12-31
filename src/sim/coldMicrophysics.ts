@@ -750,8 +750,7 @@ export function stepColdMicrophysics(
   dt: number,
   exner: Float32Array,
   scratch: Float32Array,
-  /** Sine of the sun's height over a column, 0 at night. */
-  sunFrac: (s: number) => number = () => 0,
+  sunFrac = 0,
 ): void {
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
@@ -918,11 +917,12 @@ function meltSnowCover(
   f: SimFields,
   dt: number,
   exner0: number,
-  sunFrac: (s: number) => number,
+  sunFrac: number,
 ): void {
   if (!(dt > 0) || !(exner0 > 0)) return;
   const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
+  const sun = Math.max(0, Math.min(1, sunFrac));
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const ij = i + j * nx;
@@ -936,7 +936,7 @@ function meltSnowCover(
           f.rho0[k] *
           lv.h[k];
       }
-      const direct = Math.min(1, sunFrac(ij)) * Math.exp(-waterPath / 0.2);
+      const direct = sun * Math.exp(-waterPath / 0.2);
       const tC = f.theta[ij] * exner0 - T0;
       const warm = Math.max(0, tC) / 6;
       const solar = direct * (tC > -3 ? 1 : 0.25);

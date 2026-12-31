@@ -10,9 +10,8 @@ export interface RadiationOptions {
   solarHour: number;
   /**
    * How many solar seconds advance per physics second: 24 h over the chosen
-   * day length (`diurnalSpeedFor`). 1 is a true day. Land and the mixed layer
-   * over it live on this clock, so a short day warms the air as much as a true
-   * one. Sea, wind, and cloud keep to storm time.
+   * day length (`diurnalSpeedFor`). 1 is a true day. The ground's heat storage
+   * keeps up with it; fluxes into the air stay at their natural rate.
    */
   diurnalSpeed: number;
 }
@@ -117,93 +116,6 @@ export function cosZenith(
     Math.sin(phi) * Math.sin(delta) +
     Math.cos(phi) * Math.cos(delta) * Math.cos(h)
   );
-}
-
-/** Mean radius of the Earth, m. */
-export const EARTH_RADIUS = 6.371e6;
-
-/** Where the sun stands over the middle of the map: unit vector towards it, east, north and up. */
-export interface SunVector {
-  east: number;
-  north: number;
-  up: number;
-}
-
-export function sunOverCentre(rad: RadiationOptions): SunVector {
-  const phi = rad.latitudeDeg * DEG2RAD;
-  const delta = solarDeclination(rad.month);
-  const h = (rad.solarHour - 12) * 15 * DEG2RAD;
-  return {
-    east: -Math.sin(h) * Math.cos(delta),
-    north: Math.sin(delta) * Math.cos(phi) - Math.cos(delta) * Math.sin(phi) * Math.cos(h),
-    up: Math.sin(phi) * Math.sin(delta) + Math.cos(phi) * Math.cos(delta) * Math.cos(h),
-  };
-}
-
-/**
- * The sun as seen `x` m east and `y` m north of the middle of the map. The Earth is round, so on
- * a map thousands of km wide noon, dusk and winter happen side by side. Distance and direction
- * from the middle are true (an azimuthal equidistant map): the vertical there leans by distance / radius.
- */
-export function sunAt(centre: SunVector, x: number, y: number, out: SunVector): SunVector {
-  const r = Math.sqrt(x * x + y * y);
-  if (r < 1) {
-    out.east = centre.east;
-    out.north = centre.north;
-    out.up = centre.up;
-    return out;
-  }
-  const c = Math.cos(r / EARTH_RADIUS);
-  const s = Math.sin(r / EARTH_RADIUS);
-  const { east, north, up } = centre;
-  const px = x / r;
-  const py = y / r;
-  const outward = east * px + north * py;
-  const turned = outward * c - up * s - outward;
-  out.up = up * c + outward * s;
-  out.east = east + turned * px;
-  out.north = north + turned * py;
-  return out;
-}
-
-/** The part of a grid that decides where its columns lie on the Earth. */
-interface Placed {
-  nx: number;
-  ny: number;
-  dx: number;
-  dy: number;
-  xExtent: number;
-  yExtent: number;
-  wrap: boolean;
-}
-
-/** Column positions in metres from the middle of the whole map. */
-export interface ColumnPlace {
-  x: Float32Array;
-  y: Float32Array;
-}
-
-/**
- * Where each column of a grid lies. A nest passes its own middle. A map with joined edges
- * repeats for ever, so it has one sun: otherwise its edge would put night next to day.
- */
-export function columnPlace(g: Placed, midX = 0, midY = 0): ColumnPlace {
-  const n = g.nx * g.ny;
-  const place = { x: new Float32Array(n), y: new Float32Array(n) };
-  if (g.wrap) return place;
-  for (let s = 0; s < n; s++) {
-    const i = s % g.nx;
-    place.x[s] = (i + 0.5) * g.dx - g.xExtent / 2 + midX;
-    place.y[s] = ((s - i) / g.nx + 0.5) * g.dy - g.yExtent / 2 + midY;
-  }
-  return place;
-}
-
-/** Sine of the sun's height over each column, 0 at night. */
-export function sunHeights(rad: RadiationOptions, place: ColumnPlace): (s: number) => number {
-  const centre = sunOverCentre(rad);
-  const at: SunVector = { east: 0, north: 0, up: 0 };
-  return (s) => Math.max(0, sunAt(centre, place.x[s], place.y[s], at).up);
 }
 
 /** Per-run seed so heating mottling is not the same tattoo every launch. */
