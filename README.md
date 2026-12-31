@@ -88,8 +88,14 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 7. **Damage** (Layers, under Ground) — off to start with. While it is on, storms harm the land; turning it off makes everything whole again.
    - Gusts strip, uproot and snap trees by the tree wind speeds of the enhanced Fujita scale, each tree a little firmer or weaker than the next. Large hail shreds leaves.
    - Tornadoes flatten grass and crops, tear off bark, leave only stubs, and from EF3 on scour the soil itself, with the looping marks of suction vortices. Trees fall the way the wind blew there.
-   - Plain farmland gets woods, windbreaks and lone trees while it is on. Single trees are drawn up to 1.3 km away and while you are lower than 1.1 km.
+   - Plain farmland gets woods, windbreaks and lone trees while it is on, or when the map has a city or road. Single trees are drawn up to 1.3 km away and while you are lower than 1.1 km.
    - `src/sim/damage.ts` holds the rules, `src/render/land/treeHarms.ts` the state of every tree near the viewer, and `damageAt` in `src/render/shaft/tornadoShader.ts` the ground.
+8. **Cities and roads** (setup, Land and water, under Build) — neither changes the weather, and storms do not damage buildings.
+   - **City or town**: click empty land to place one, and its menu opens. Set its size, street layout, tallest tower, building style, trees, cars, street lights, sidewalks and road condition. Drag suburbs on the plan, pull their rim to resize them, and give each its own kind and height. Click a city to open its menu again, or drag it to move it.
+   - **Road**: pick one of eight types from motorway to walking path, click its points, and press Enter. Curve, lanes, condition, street lights, sidewalks, median, guard rails and trees can be changed at any time under **Change**. Intersections, traffic lights, bridges and motorway ramps are made where roads meet.
+   - Scroll to enlarge the map, and drag with the right mouse button to move it. Saved maps (`.sft`) and setups keep cities and roads.
+   - A run with a city starts in one of its streets. Its map cannot follow the storm.
+   - `src/town` turns the settings into streets (`plan.ts`), houses (`buildings.ts`) and road surfaces (`roadMesh.ts`). `src/render/town` builds them in pieces round the viewer and draws them between the land and the clouds, so rain, haze and lightning cover them too. Test: `npm run smoke-towns`.
 
 ## Dynamics
 
@@ -139,3 +145,4 @@ Two switches under **Resolution** in setup, each with settings of its own and re
 - `src/skewt/` — Skew-T editor
 - `src/render/` — Three.js volume renderer
 - `src/setup/` — setup screen
+- `src/town/` — cities and roads

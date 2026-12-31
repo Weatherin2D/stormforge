@@ -328,6 +328,8 @@ vec3 grassy(vec2 p, float foot, float kept) {
   float g2 = grm(p, 4.1, foot).a;
   float g3 = grm(p.yx, 0.7, foot).b;
   vec3 c = mix(uTurf, vec3(dot(uTurf, vec3(0.3, 0.6, 0.1))) * vec3(1.06, 1.02, 0.72), 0.42 - 0.12 * kept) * mix(vec3(1.0), vec3(0.80, 0.92, 0.80), kept);
+  // Outside towns nobody waters it.
+  if (!has(${n(FLAG.town)}) && vKind.y < 19.5) c = mix(c, vec3(0.225, 0.205, 0.112), 0.72);
   return c * (0.72 + 0.5 * g1) * (0.62 + 0.38 * g2 + 0.38 * g3) * mix(vec3(1.14, 1.0, 0.92), vec3(0.88, 0.98, 0.96), smoothstep(0.35, 0.65, grm(p.yx, 13.0, foot).r));
 }
 vec3 slabs(vec2 q, vec2 size, vec2 p, float foot, vec3 c) {
@@ -407,7 +409,7 @@ void main() {
     float edge = 1.9 + 0.18 * (grm(p, 1.9, foot).a - 0.5) * (1.6 - good);
     alb = mix(path, grassy(p, foot, 0.5), max(1.0 - smoothstep(edge - 0.05, edge + 0.05, a), smoothstep(3.35, 3.45, a)));
   } else if (kind == ${n(ROAD_SURFACE.bank)}) {
-    vec3 stones = vec3(0.17, 0.15, 0.125) * (0.6 + 0.8 * grm(p, 0.5, foot).b);
+    vec3 stones = mix(vec3(0.175, 0.15, 0.115) * (0.8 + 0.4 * grm(p, 0.5, foot).b), grassy(p, foot, 0.0), 0.45);
     alb = mix(stones, grassy(p, foot, 0.0), smoothstep(0.1, 0.9, a + 0.9 * (grm(p, 2.7, foot).g - 0.5)));
   } else if (kind == ${n(ROAD_SURFACE.bridge)}) {
     alb = vec3(0.30, 0.292, 0.275) * (0.72 + 0.3 * grm(vec2(s, a), 9.0, foot).g + 0.2 * grm(vec2(s * 4.0, a * 0.4), 5.0, foot).a);

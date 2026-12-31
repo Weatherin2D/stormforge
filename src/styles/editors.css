@@ -323,6 +323,8 @@
 }
 
 .terrain-map {
+  position: sticky;
+  top: 0;
   min-width: 0;
 }
 
@@ -611,5 +613,9 @@ button.danger {
 @media (max-width: 1020px) {
   .terrain-editor {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .terrain-map {
+    position: static;
   }
 }

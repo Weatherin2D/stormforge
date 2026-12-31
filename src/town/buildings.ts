@@ -150,6 +150,20 @@ class Plot {
     this.out.patches.push({ kind, pts, across: cols, w, d, layer, seed });
   }
 
+  /** A fence along the longer of its two sides, in steps where the ground slopes. */
+  fence(lx: number, lz: number, w: number, h: number, d: number, color: number): void {
+    const along = w > d;
+    const long = along ? w : d;
+    const at = (q: number): [number, number] => (along ? [lx + q * long, lz] : [lx, lz + q * long]);
+    const high = (q: number) => this.ground.height(...this.spot(...at(q)));
+    const n = Math.min(12, Math.max(1, Math.ceil((Math.abs(high(-0.5) - high(0)) + Math.abs(high(0.5) - high(0))) / 0.4)));
+    for (let k = 0; k < n; k++) {
+      const [x, z] = this.spot(...at((k + 0.5) / n - 0.5));
+      const y = high((k + 0.5) / n - 0.5);
+      this.out.parts.box.push(x, y - 0.4, z, this.yaw, along ? long / n : w, h + 0.4, along ? d : long / n, M.plain, color, 0.5, 0.4, 0);
+    }
+  }
+
   tree(lx: number, lz: number, h: number, seed: number): void {
     const [x, z] = this.spot(lx, lz);
     this.out.trees.push({ x, z, h, seed });
@@ -245,7 +259,8 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
           tz = -tz;
         }
         const [mx, mz] = spot(mid, deep * 0.4);
-        if (o.clear(mx, mz, 40) < Math.max(own, deep * 0.7) * 0.5 + 1) continue;
+        const need = Math.max(own, deep * 0.7) * 0.5 + 1;
+        if (o.clear(mx, mz, need + 1) < need) continue;
         f(new Plot(out, x, z, Math.atan2(tz, tx), ground), own, deep, corner);
       }
     }
@@ -319,8 +334,8 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     }
     // Paling fences to the neighbour and at the back.
     const fence = pack([0.24, 0.18, 0.13], between(0.8, 1.2));
-    if (rnd() < 0.85) p.add("box", w / 2, front + (deep - front) / 2, 0.09, 1.7, deep - front - 0.4, 0, M.plain, fence, 0.5);
-    if (rnd() < 0.85) p.add("box", 0, deep - 0.1, w, 1.7, 0.09, 0, M.plain, fence, 0.5);
+    if (rnd() < 0.85) p.fence(w / 2, front + (deep - front) / 2, 0.09, 1.7, deep - front - 0.4, fence);
+    if (rnd() < 0.85) p.fence(0, deep - 0.1, w, 1.7, 0.09, fence);
     for (let k = 0; k < 4; k++) {
       if (rnd() > lush) continue;
       const rear = k > 0;
@@ -348,12 +363,12 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
       // A narrow yard behind each house.
       const yard = deep - front - d;
       if (yard > 5) {
-        p.add("box", lx + uw / 2, front + d + yard / 2, 0.1, 1.8, yard - 0.2, 0, M.plain, pack([0.22, 0.15, 0.11], 0.8 + 0.4 * rnd()), 0.5);
+        p.fence(lx + uw / 2, front + d + yard / 2, 0.1, 1.8, yard - 0.2, pack([0.22, 0.15, 0.11], 0.8 + 0.4 * rnd()));
         if (yard > 12 && rnd() < 0.55) p.add("box", lx + uw * 0.15, deep - 2.2, uw * 0.55, 2.3, 3, 0, M.shed, pack(GREY, 0.8 + 0.6 * rnd()), rnd());
       }
       if (rnd() < lush * 0.6) p.tree(lx, between(front + d + 5, deep - 1), between(3, 7), rnd());
     }
-    p.add("box", 0, deep - 0.1, w, 1.8, 0.1, 0, M.plain, pack([0.22, 0.15, 0.11]), 0.5);
+    p.fence(0, deep - 0.1, w, 1.8, 0.1, pack([0.22, 0.15, 0.11]));
     p.add("gable", 0, front + d / 2, w + 0.1, d * 0.25, d + 0.7, h, M.tiles, roof, seed);
     p.footprint(0, front + d / 2, w, d);
   };
