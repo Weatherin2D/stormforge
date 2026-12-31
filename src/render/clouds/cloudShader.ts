@@ -427,6 +427,34 @@ void main() {
   // Only rewind after a real empty skip — not on the first cloudy sample.
   bool fromSkip = false;
 
+  // Pre-compute albedo colors (same for all steps).
+  vec3 dayAlbedo = vec3(0.94, 0.96, 0.98);
+  vec3 twilightAlbedo = vec3(0.82, 0.68, 0.55);
+  vec3 nightAlbedo = vec3(0.42, 0.5, 0.68);
+  vec3 cloudAlbedo = mix(nightAlbedo, dayAlbedo, dayAmt);
+  cloudAlbedo = mix(cloudAlbedo, twilightAlbedo, twilight * 0.65);
+
+  // Pre-compute sun-dependent highlight color and gates.
+  float elevGlow = mix(0.55, 1.0, clamp(uSunDir.y * 1.2 + 0.15, 0.0, 1.0));
+  elevGlow = max(elevGlow, twilight * 1.35);
+  float hiGate = max(dayAmt, twilight * 1.4);
+  vec3 hiCol = uSunColor * mix(vec3(1.05, 1.0, 0.94), vec3(1.35, 0.85, 0.45), twilight);
+  float sunGate = max(dayAmt, twilight * 1.15);
+  vec3 litFace = cloudAlbedo * uSunColor;
+
+  // Pre-compute fill light terms.
+  vec3 nightFillBase = vec3(0.035, 0.05, 0.09) * nightAmt + uSkyColor * nightAmt * 0.22;
+  vec3 dayFillBase = dayAlbedo * dayAmt;
+  vec3 twilightFillBase = uSunColor * vec3(1.15, 0.75, 0.45) * twilight;
+  float ambBoost = mix(0.62, 1.55, dayAmt);
+  ambBoost = mix(ambBoost, 1.05, twilight);
+
+  // Shadow tint and color cap.
+  vec3 shadowTint = mix(vec3(0.72, 0.8, 0.95), vec3(0.9, 0.93, 0.97), dayAmt);
+  shadowTint = mix(shadowTint, vec3(0.55, 0.48, 0.7), twilight * 0.55);
+  vec3 colCap = mix(vec3(0.55, 0.6, 0.75), vec3(1.35, 1.36, 1.38), dayAmt);
+  colCap = mix(colCap, vec3(1.45, 1.05, 0.7), twilight * 0.7);
+
   for (int i = 0; i < MAX_STEPS; i++) {
     if (float(i) >= budget || t >= tFar || T < 0.015) break;
     // Hard invariant: remaining steps must be able to finish the ray, so far
@@ -499,28 +527,17 @@ void main() {
     float sunAmt = sunThrough(odSun);
     float crevice = pow(clamp(1.0 - sunAmt, 0.0, 1.0), 1.25) * max(dayAmt, twilight * 0.85);
 
-    // Day: bright grey. Twilight: warm peach body. Night: cool blue-grey.
-    vec3 dayAlbedo = vec3(0.94, 0.96, 0.98);
-    vec3 twilightAlbedo = vec3(0.82, 0.68, 0.55);
-    vec3 nightAlbedo = vec3(0.42, 0.5, 0.68);
-    vec3 cloudAlbedo = mix(nightAlbedo, dayAlbedo, dayAmt);
-    cloudAlbedo = mix(cloudAlbedo, twilightAlbedo, twilight * 0.65);
-
     vec3 ambientBottom = uGroundColor * mix(0.55, 0.85, dayAmt) + cloudAlbedo * mix(0.12, 0.28, dayAmt);
     vec3 ambientTop = mix(cloudAlbedo * mix(0.35, 0.72, dayAmt), uSkyColor * mix(0.55, 0.42, dayAmt), 0.28);
-    // Night ambient is dim airglow; day stays strong so dense towers aren't soot.
-    float ambBoost = mix(0.62, 1.55, dayAmt);
-    ambBoost = mix(ambBoost, 1.05, twilight);
     vec3 ambient = mix(ambientBottom, ambientTop, h) * skyVis * uAmbientStrength * baseDark * ambBoost;
     ambient *= mix(1.0, 0.88, crevice);
 
     // Faint cool night fill — visible decks, not daytime grey wash.
-    vec3 nightFill = vec3(0.035, 0.05, 0.09) * nightAmt * (0.35 + 0.65 * h) * (0.5 + 0.5 * skyVis);
-    nightFill += uSkyColor * nightAmt * 0.22;
+    vec3 nightFill = nightFillBase * (0.35 + 0.65 * h) * (0.5 + 0.5 * skyVis);
     // Daytime fill so shadowed faces stay bright cumulus grey, not soot.
-    vec3 dayFill = dayAlbedo * (0.1 + 0.08 * skyVis) * dayAmt;
+    vec3 dayFill = dayFillBase * (0.1 + 0.08 * skyVis);
     // Twilight underglow — warm horizon bounce into bases.
-    vec3 twilightFill = uSunColor * vec3(1.15, 0.75, 0.45) * twilight * (0.12 + 0.2 * (1.0 - h));
+    vec3 twilightFill = twilightFillBase * (0.12 + 0.2 * (1.0 - h));
 
     // Multi-scatter fill scales with optical depth so close interiors stay lit
     // like the afar silhouette (Hillaire-style cheap approximation).
@@ -532,42 +549,28 @@ void main() {
 
     // Direct diffuse — phase already angle-dependent via dual HG lobe.
     float sunLit = min(sunAmt * phase * powder, 1.0);
-    // Twilight keeps warm direct light even as dayAmt falls.
-    float sunGate = max(dayAmt, twilight * 1.15);
-    vec3 litFace = cloudAlbedo * uSunColor;
     vec3 cloudCol =
       litFace * sunLit * mix(0.55, 0.82, dayAmt) * sunGate
       + ambient * mix(0.95, 1.18, dayAmt)
       + coreFill + nightFill + dayFill + twilightFill;
 
-    // Angle-varying sun highlights (spotter realism):
-    //  - towardSun: silver lining / glory on thin rims looking into the sun
-    //  - sideSun: bright cauliflower faces when the sun is to the side
-    //  - withSun: soft sheen when the sun is behind the camera
-    // Twilight boosts these — that is when rims go gold/pink.
-    float thinRim = exp(-cloudSig * 90.0);
-    float litEdge = sunAmt * mix(0.35, 1.0, powder);
-    float elevGlow = mix(0.55, 1.0, clamp(uSunDir.y * 1.2 + 0.15, 0.0, 1.0));
-    elevGlow = max(elevGlow, twilight * 1.35);
-    float hiGate = max(dayAmt, twilight * 1.4);
-    float silverLining = towardSun * litEdge * mix(0.45, 1.35, thinRim) * hiGate * elevGlow;
-    float sideGlint = sideSun * sunAmt * powder * hiGate * elevGlow;
-    float backSheen = withSun * sunAmt * powder * 0.45 * hiGate;
-    // Warm sun highlight — hotter still in twilight.
-    vec3 hiCol = uSunColor * mix(vec3(1.05, 1.0, 0.94), vec3(1.35, 0.85, 0.45), twilight);
-    vec3 highlight =
-      hiCol * (silverLining * 0.95 + sideGlint * 0.48 + backSheen * 0.28);
-    // Extra forward bloom on very thin edges looking at the sun.
-    highlight += hiCol * towardSun * thinRim * sunThrough(odSun * 0.5) * 0.55 * hiGate;
+    // Angle-varying sun highlights (spotter realism) — skip for distant samples (> 15km).
+    vec3 highlight = vec3(0.0);
+    if (t < 15000.0) {
+      float thinRim = exp(-cloudSig * 90.0);
+      float litEdge = sunAmt * mix(0.35, 1.0, powder);
+      float silverLining = towardSun * litEdge * mix(0.45, 1.35, thinRim) * hiGate * elevGlow;
+      float sideGlint = sideSun * sunAmt * powder * hiGate * elevGlow;
+      float backSheen = withSun * sunAmt * powder * 0.45 * hiGate;
+      highlight =
+        hiCol * (silverLining * 0.95 + sideGlint * 0.48 + backSheen * 0.28);
+      // Extra forward bloom on very thin edges looking at the sun.
+      highlight += hiCol * towardSun * thinRim * sunThrough(odSun * 0.5) * 0.55 * hiGate;
+    }
     cloudCol += highlight;
 
     // Cool shift in shadow — stronger at night, mild by day.
-    vec3 shadowTint = mix(vec3(0.72, 0.8, 0.95), vec3(0.9, 0.93, 0.97), dayAmt);
-    shadowTint = mix(shadowTint, vec3(0.55, 0.48, 0.7), twilight * 0.55);
     cloudCol = mix(cloudCol, cloudCol * shadowTint, crevice * mix(0.45, 0.28, dayAmt));
-    // Night luminance cap is low; twilight allows warm peaks.
-    vec3 colCap = mix(vec3(0.55, 0.6, 0.75), vec3(1.35, 1.36, 1.38), dayAmt);
-    colCap = mix(colCap, vec3(1.45, 1.05, 0.7), twilight * 0.7);
     cloudCol = min(cloudCol, colCap);
 
     // Rain shafts: grey curtains + angle-dependent sun streak.
@@ -583,7 +586,8 @@ void main() {
     rainCol += flash * 0.45;
 
     vec3 S = mix(cloudCol, rainCol, rainSig / max(sigT, 1e-6));
-    if (hSig > 1e-4) {
+    // Skip expensive hail blending when hail contribution is negligible.
+    if (hSig > 0.001) {
       vec3 hailCol =
         uSunColor * (sunAmt * 0.28) * vec3(0.78, 0.82, 0.88)
         + ambient * vec3(0.65, 0.7, 0.78)
@@ -592,8 +596,8 @@ void main() {
     }
 
     float midH = mix(ro.y, p.y, 0.5);
-    // Skip expensive aerial fog for close samples (< 4km)
-    if (t > 4000.0) {
+    // Skip expensive aerial fog for close samples (< 6km).
+    if (t > 6000.0) {
       S = aerialFog(S, rd, t, midH);
     }
 
