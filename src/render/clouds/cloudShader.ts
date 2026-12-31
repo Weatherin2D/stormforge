@@ -494,7 +494,8 @@ void main() {
     vec3 sig = sampleSigma(p, 1.0, fineDetail);
     float cloudSig = sig.x + sig.y;
     float rainSig = sig.z;
-    float hSig = hailHere * hailHere * 3.2;
+    // Skip expensive hail calculation when field value is negligible.
+    float hSig = hailHere > 0.02 ? hailHere * hailHere * 3.2 : 0.0;
     float sigT = cloudSig + rainSig + hSig;
 
     // Carved-away density: treat as clear so we do not stall within ~1 km.
@@ -520,10 +521,16 @@ void main() {
     powder = mix(1.0 - 0.4 * uPowder, 1.0, powder);
 
     float h = clamp((pRel.y - boxMin.y) / boxH * 1.25, 0.0, 1.0);
-    // Daytime bases stay soft grey; night bases go nearly black.
-    float baseDark = mix(0.62, 1.0, smoothstep(0.03, 0.48, h));
-    baseDark = mix(mix(0.28, 0.72, smoothstep(0.05, 0.55, h)), baseDark, dayAmt);
-    baseDark = mix(baseDark, mix(0.4, 0.9, smoothstep(0.04, 0.5, h)), twilight);
+    // Simplified baseDark for distant samples (> 12km) where subtlety doesn't matter.
+    float baseDark;
+    if (t < 12000.0) {
+      baseDark = mix(0.62, 1.0, smoothstep(0.03, 0.48, h));
+      baseDark = mix(mix(0.28, 0.72, smoothstep(0.05, 0.55, h)), baseDark, dayAmt);
+      baseDark = mix(baseDark, mix(0.4, 0.9, smoothstep(0.04, 0.5, h)), twilight);
+    } else {
+      // Simplified calculation for distant samples.
+      baseDark = mix(0.6, 1.0, h);
+    }
     float sunAmt = sunThrough(odSun);
     float crevice = pow(clamp(1.0 - sunAmt, 0.0, 1.0), 1.25) * max(dayAmt, twilight * 0.85);
 
@@ -574,12 +581,20 @@ void main() {
     cloudCol = min(cloudCol, colCap);
 
     // Rain shafts: grey curtains + angle-dependent sun streak.
-    float rainGrey = dot(ambient, vec3(0.3, 0.5, 0.2));
-    vec3 rainCol = vec3(rainGrey) * mix(0.7, 1.05, dayAmt)
-                 + uSunColor * sunAmt * powder * 0.18 * sunGate
-                 + coreFill * 0.4 + nightFill * 0.55 + dayFill * 0.6 + twilightFill * 0.5;
-    rainCol += hiCol * (towardSun * 0.35 + sideSun * 0.18) * sunAmt * powder * hiGate;
-    rainCol *= mix(1.0, 0.9, crevice);
+    // Simplify rain lighting for distant samples (> 10km).
+    vec3 rainCol;
+    if (t < 10000.0) {
+      float rainGrey = dot(ambient, vec3(0.3, 0.5, 0.2));
+      rainCol = vec3(rainGrey) * mix(0.7, 1.05, dayAmt)
+                   + uSunColor * sunAmt * powder * 0.18 * sunGate
+                   + coreFill * 0.4 + nightFill * 0.55 + dayFill * 0.6 + twilightFill * 0.5;
+      rainCol += hiCol * (towardSun * 0.35 + sideSun * 0.18) * sunAmt * powder * hiGate;
+      rainCol *= mix(1.0, 0.9, crevice);
+    } else {
+      // Simplified distant rain: just ambient-based grey.
+      float rainGrey = dot(ambient, vec3(0.3, 0.5, 0.2));
+      rainCol = vec3(rainGrey) * mix(0.75, 1.0, dayAmt);
+    }
 
     vec3 flash = flashLight(p);
     cloudCol += flash;
