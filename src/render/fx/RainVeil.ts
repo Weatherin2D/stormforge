@@ -7,12 +7,12 @@
  * in a blizzard a white-out that hides everything.
  *
  * One full-screen pass over the finished picture. Each pixel walks outward in a few steps, through curtains that
- * stand still in the drifting air (curtains.ts) and not around the viewer. How thick the rain is comes from the
+ * hang still in the drifting air (curtains.ts) and not around the viewer. How thick the rain is comes from the
  * simulated rain, hail, snow and wind, sampled around the viewer, so the wall of a core can be seen coming from
  * the side it is on.
  */
 import * as THREE from "three";
-import { CURTAIN_GLSL } from "./curtains";
+import { CURTAIN_GLSL, sinkSpeed } from "./curtains";
 import type { LocalWx } from "./localWeather";
 import { PLANT_MASK_GLSL, type PlantMask } from "./plantMask";
 import { TONES_GLSL, type Tones } from "./tones";
@@ -87,17 +87,19 @@ float streaks(vec4 pc,float m,float cols,float len,float seed){
   // Bright at the drop and trailing off behind it, and no two alike.
   return smoothstep(.45,1.,r)*smoothstep(.5,.08,g)*smoothstep(0.,.12,f)*smoothstep(.35+.6*fract(r*17.),.1,f)*pc.w;
 }
-/** Further off the drops run together into strands that hang from the cloud and slide down, -.5...5. */
-float strands(vec4 pc,float m,float n,float len){
-  float al=m*pc.y/pc.z-uFall;
-  return (textureLod(uCurtain,vec2(pc.x*n,al/len),0.).b-.5)*pc.w;
+/**
+ * Further off the drops run together: into soft veils (x) and, in those, strands (y), both -.5...5. They drift along
+ * with the sheets and sink. size: metres the pattern covers. side: how far the view runs along x, so that they are
+ * looked at from the front.
+ */
+vec2 strands(vec2 w,float h,float size,float side){
+  vec2 q=(w+uDrift)/size;float y=(h+uSunk)/(2.*size);
+  return mix(textureLod(uCurtain,vec2(q.x,y),0.).gb,textureLod(uCurtain,vec2(q.y+.5,y),0.).gb,side)-.5;
 }
-/** Where rain seen at q lands, falling along F[2]: a curtain leans the way its rain does. */
-vec2 lands(mat3 F,vec3 q){return q.xz-F[2].xz/min(F[2].y,-.35)*(q.y+uAgl);}
 vec4 around(mat3 F,vec3 rd){
   // Every streak runs toward the same vanishing point, as in life. Near it they would shrink to dots.
   float ca=dot(rd,F[2]),si=sqrt(max(1.-ca*ca,1e-5));
-  return vec4(atan(dot(rd,F[0]),dot(rd,F[1]))/6.2831853+.5,ca,si,smoothstep(.16,.62,si));
+  return vec4(atan(dot(rd,F[0]),dot(rd,F[1]))/6.2831853+.5,ca,si,smoothstep(.3,.85,si));
 }
 void main(){
   vec3 rd=normalize(uB*vec3(vN*uTan,1.));
@@ -109,31 +111,28 @@ void main(){
   vec3 lit=veilLight(vN,rd);
   // The side of a curtain toward the light is bright, the far side dark.
   vec2 sunny=uSunD.xz/max(length(uSunD.xz),.2);
+  vec2 ar=abs(rd.xz);float side=smoothstep(.3,.7,ar.x/max(ar.x+ar.y,1e-4)),level=smoothstep(.1,.5,length(rd.xz));
   float T=1.,Tp=1.,a=0.,b=9.;vec3 C=vec3(0.),Cp=vec3(0.);
   for(int k=0;k<uN;k++){
     float e1=min(b,tg);if(e1<=a||T<.004)break;
-    float m=mix(a,e1,.5),blur=(b-a)*.3;vec3 q=rd*m;
-    vec2 w=lands(uF,q);
-    // The wind has turned: fade over to rain falling the new way.
-    if(uMix>0.)w=mix(w,lands(uF2,q),uMix);
+    float m=mix(a,e1,.5),blur=(b-a)*.42;vec3 q=rd*m;
+    float h=q.y+uAgl;vec2 w=footAt(q.xz,h);
     float cu=sheetAt(w,blur),toward=sheetAt(w+sunny*(3.+blur),blur);
     float e=clamp(uE+dot(uG,q.xz),0.,uEmax)*mix(1.,.06+.94*cu,uCurt),st;
     // Near by there are streaks, far off strands.
     if(k<3){
       float cols=k==0?1100.:k==1?1900.:2700.,len=k==0?1.:k==1?1.28:1.6;
       st=streaks(p1,m,cols,len,float(k));
+      // The wind has turned: fade over to rain falling the new way.
       if(uMix>0.)st=mix(st,streaks(p2,m,cols,len,float(k)),uMix);
-      st=(st-.08)*(.5+.5*min(cu,2.))*(k==0?1.3:1.7-.3*float(k));
+      st=(st-.08)*(.2+.8*min(cu,2.))*(k==0?.9:1.25-.2*float(k));
     }else{
-      float n=k<5?3.:5.,len=k<5?128.:k<7?256.:512.;
-      st=strands(p1,m,n,len);
-      if(uMix>0.)st=mix(st,strands(p2,m,n,len),uMix);
-      st*=1.5;
+      st=level*dot(strands(w,h,exp2(floor(log2(a)+1.5)),side),vec2(1.9,.32));
     }
     st*=1.-.7*uSnow;
     float s=1.-exp(-e*(e1-a)*max(1.+1.3*st,.1));
     // Thick sheets are paler than the gaps between them.
-    vec3 L=soften(lit*max(.8+uCurt*(.2*(min(cu,2.2)-1.)+.3*clamp(cu-toward,-1.,1.))+.42*st+.12,.3));
+    vec3 L=soften(lit*max(.8+uCurt*(.2*(min(cu,2.2)-1.)+.12*clamp(cu-toward,-1.,1.))+.42*st+.12,.3));
     if(pa>0.&&pd>a){float sp=1.-exp(-e*(min(e1,pd)-a)*max(1.+1.3*st,.1));Cp=C+T*sp*L;Tp=T*(1.-sp);}
     C+=T*s*L;T*=1.-s;
     if(pa>.98&&pd<=b)break;
@@ -149,7 +148,7 @@ void main(){
     float D=uMist*n*min(1.1/max(-rd.y,.01),30.)*smoothstep(1.,7.,tf),s=1.-exp(-D);
     // The spray is a metre deep: a plant hides the part of it that lies behind.
     float t1=max(uAgl-1.1,0.)/max(-rd.y,1e-4),sp=1.-exp(-D*clamp((pd-t1)/max(tf-t1,.01),0.,1.));
-    vec3 L=mix(lit,asLight(skyTone())*1.15,.5);
+    vec3 L=soften(lit*1.04);
     Cp+=Tp*sp*L;Tp*=1.-sp;
     C+=T*s*L;T*=1.-s;
   }
@@ -242,10 +241,10 @@ export class RainVeil {
   render(renderer: THREE.WebGLRenderer, cam: THREE.Camera, f: VeilFrame): void {
     const wsp = Math.hypot(f.windX, f.windZ);
     const wrap = (v: number, n: number) => ((v % n) + n) % n;
-    const drop = 9 - 7.4 * f.snow;
+    const drop = sinkSpeed(f.snow);
     this.fall = wrap(this.fall + Math.hypot(wsp, drop) * f.dt, FALL_WRAP);
-    // The pattern hangs around the fall line, so turning that line would swing the whole view. It is
-    // held still instead, and once the wind has changed enough the rain fades over to the new slant.
+    // The streaks close by lie around the fall line, so turning that line would swing them all across the view.
+    // It is held still instead, and once the wind has changed enough the rain fades over to the new slant.
     const { ax, ax2, want } = this;
     want.set(f.windX, -drop, f.windZ).normalize();
     const hidden = f.opacity < 0.01 || f.extMax < 4e-5;

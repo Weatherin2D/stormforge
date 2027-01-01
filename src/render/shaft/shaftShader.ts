@@ -1546,8 +1546,13 @@ void main() {
         // from the cloud overhead: rain is a grey veil, paler toward the ground, and takes the colour of the sky there.
         float under = 1.0 - smoothstep(uBase, uBase + 1.6, hU);
         vec3 side = horizon * under * mix(0.44, 0.26, clamp(hU / max(uBase, 0.5), 0.0, 1.0));
-        vec3 Lrn = (Sv * exp(-tau * 0.8) * mix(rph * 0.8, 0.075 + 0.35 * hg(cs, 0.5), snw) * v + am * mix(0.6, 1.3, snw) + side * mix(1.0, 0.5, snw))
-          * mix(vec3(1.0), vec3(0.9, 1.03, 0.9), G) * mix(1.0, 0.68 + 0.75 * gFall, 1.0 - snw);
+        vec3 Lrn = (Sv * exp(-tau * 0.8) * mix(rph * 0.8, 0.075 + 0.35 * hg(cs, 0.5), snw) * v + am * mix(0.6, 1.3, snw) + side * mix(1.0, 0.5, snw));
+        // Between the drops light bounces about until the blue of the sky has evened out to grey. Warm light is
+        // stronger than that and stays, and far rain is seen through blue air.
+        float grey = dot(Lrn, vec3(0.3, 0.59, 0.11));
+        Lrn = mix(Lrn, grey * vec3(0.97, 1.0, 1.04), (1.0 - snw) * mix(0.8, 0.4, smoothstep(1.5, 8.0, t / U))
+          * smoothstep(0.0, 0.3, (Lrn.b - Lrn.r) / max(grey, 1e-4)));
+        Lrn *= mix(vec3(1.0), vec3(0.9, 1.03, 0.9), G) * mix(1.0, 0.68 + 0.75 * gFall, 1.0 - snw);
         // Each sunlit drop sends its colour back, so the bow stands only in real, sunlit rain.
         Lrn += (1.0 - snw) * Sv * bow * exp(-tau * 1.1) * v;
         // Patchy: drifting regions of the storm take the turquoise tint.

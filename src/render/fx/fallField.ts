@@ -97,7 +97,7 @@ void main(){
   float q=mod(id-uCur,uN)/uN,e=max(abs(at.x),abs(at.y))/R;
   float a=smoothstep(0.,.03,q)*smoothstep(1.,.97,q)*(1.-smoothstep(.8,1.,e))*through(p+vec3(0.,uFloor,0.),fract(id*.618034));
   // Gusts drive the rain in sheets: in a curtain nearly every drop is there, between two of them only a few.
-  float lot=fract(id*.7548777),thick=sheetAt(at+v.xz/aV.y*(p.y+uFloor),2.);
+  float lot=fract(id*.7548777),thick=sheetAt(footAt(at,p.y+uFloor),2.);
   a*=mix(1.,smoothstep(lot-.12,lot+.12,.1+.62*thick)*(.85+.25*min(thick,2.)),uSheet);
   // In a white-out all but the nearest melt into the white.
   a*=uAl*aR.x*hazed(p,1.,6.,.05)*(1.-.55*uMurk*smoothstep(3.,12.,length(p-uC)));

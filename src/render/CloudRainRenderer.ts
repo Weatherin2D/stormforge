@@ -17,7 +17,7 @@ import {
 import { NearFieldFX, surplus } from "./fx/NearFieldFX";
 import { Overlays3D } from "./Overlays3D";
 import { plantMask } from "./fx/plantMask";
-import { Curtains } from "./fx/curtains";
+import { Curtains, sinkSpeed } from "./fx/curtains";
 import { RainVeil, murk } from "./fx/RainVeil";
 import { SceneTones } from "./fx/tones";
 import type { PrecipLoad } from "../sim/precipLoad";
@@ -2561,7 +2561,7 @@ export class CloudRainRenderer {
       this.tones.read(this.renderer, this.bloom.picture, this.camRight, this.camUp, this.camFwd, tanY * aspect, tanY);
       const t = this.tones.uniforms;
       t.uLum.value.set(lum[0], lum[1], lum[2]);
-      t.uVeil.value.set(amb * veilLum + near * 0.84, amb * 1.03 * veilLum + near * 0.92, amb * 1.1 * veilLum + near * 1.12);
+      t.uVeil.value.set(amb * veilLum + near * 0.84, amb * 1.015 * veilLum + near * 0.92, amb * 1.04 * veilLum + near * 1.12);
       t.uMurk.value = (1 - Math.exp(-45 * M.ext * thick)) * Math.min(1, P.opacity);
       t.uIce.value = P.hail ? this.wx.hs * this.wx.prox * smooth(0.1, 1.2, this.wx.hailAll) : 0;
       t.uSunD.value.copy(this.sunDir);
@@ -2569,7 +2569,7 @@ export class CloudRainRenderer {
       const low = 1 - smooth(0.02, 0.42, sy);
       t.uSunL.value.set(1, 0.95 - 0.42 * low, 0.88 - 0.68 * low).multiplyScalar(0.62 * M.sun);
     }
-    this.curtains.step(fdt, windX, windZ, mx, mz, on && this.wx.rainAll > 0);
+    this.curtains.step(fdt, windX, windZ, mx, mz, sinkSpeed(flaky), on && this.wx.rainAll > 0);
     this.veil.render(this.renderer, this.presentCam, {
       dt: fdt,
       agl,
@@ -2585,7 +2585,7 @@ export class CloudRainRenderer {
       gradZ: M.gz * thick,
       extMax: M.max * thick,
       snow: flaky,
-      mist: 0.42 * (1 + 0.35 * Math.log2(hard)) * (1 - 0.9 * shelter) * smooth(0.0012, 0.012, M.ext) * (0.35 + 0.65 * smooth(6, 24, Math.hypot(windX, windZ))),
+      mist: 0.42 * (1 + 0.35 * Math.log2(hard)) * (1 - 0.9 * shelter) * smooth(0.0012, 0.012, M.ext) * (0.55 + 0.45 * smooth(6, 24, Math.hypot(windX, windZ))),
       opacity: on ? P.opacity : 0,
     });
     this.fx.render(this.renderer, this.presentCam, {
