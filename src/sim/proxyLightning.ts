@@ -24,6 +24,8 @@ export function sampleProxyLightning(
   grid: Grid3D,
   fields: SimFields,
   memory: StormLightningMemory[] = [],
+  /** Rates of these fields, if they are known already. */
+  rates: Float32Array | null = null,
 ): { candidates: LightningCandidate[]; product: Float32Array; memory: StormLightningMemory[] } {
   const tog = getToggles();
   if (!tog.enableLightning) {
@@ -37,7 +39,7 @@ export function sampleProxyLightning(
   const { nx, ny, nz, dx, dy, lv } = grid;
   const nxny = nx * ny;
   const hits: LightningCandidate[] = [];
-  const flashRate = thunderstormFlashRates(grid, fields);
+  const flashRate = rates ?? thunderstormFlashRates(grid, fields);
   const stride = nxny > 40_000 ? 2 : 1;
   const stepAway = (i: number, j: number, minCells: number, extra: number) =>
     stepBoltAway(i, j, nx, ny, dx, dy, minCells, extra);
@@ -210,11 +212,12 @@ export function rollProxyLightning(
   grid: Grid3D,
   fields: SimFields,
   dt: number,
+  rates: Float32Array | null = null,
 ): LightningStrike[] {
   if (dt <= 0) return [];
   const tog = getToggles();
   const { nz } = grid;
-  const hits = rollStormFlashes(sampleProxyLightning(grid, fields).candidates, dt);
+  const hits = rollStormFlashes(sampleProxyLightning(grid, fields, [], rates).candidates, dt);
   const out: LightningStrike[] = [];
   for (const hit of hits) {
     out.push({

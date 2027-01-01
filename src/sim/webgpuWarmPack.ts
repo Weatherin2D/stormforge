@@ -67,8 +67,8 @@ ${packedParams}
 @group(1) @binding(4) var<storage, read_write> warm: array<vec4<f32>>;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+  let i = i32(id.x + 256u * groups.x * id.y);
   let n = i32(arrayLength(&warm));
   if (i >= n) { return; }
   warm[i] = vec4<f32>(theta[i], qv[i], qc[i], qr[i]);
@@ -84,8 +84,8 @@ ${packedParams}
 @group(1) @binding(4) var<storage, read_write> qr: array<f32>;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+  let i = i32(id.x + 256u * groups.x * id.y);
   let n = i32(arrayLength(&warm));
   if (i >= n) { return; }
   let w = warm[i];
@@ -105,8 +105,8 @@ ${packedParams}
 @group(1) @binding(4) var<storage, read_write> cold: array<vec4<f32>>;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+  let i = i32(id.x + 256u * groups.x * id.y);
   let n = i32(arrayLength(&cold));
   if (i >= n) { return; }
   cold[i] = vec4<f32>(qi[i], qs[i], qg[i], qh[i]);
@@ -122,8 +122,8 @@ ${packedParams}
 @group(1) @binding(4) var<storage, read_write> qh: array<f32>;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x);
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+  let i = i32(id.x + 256u * groups.x * id.y);
   let n = i32(arrayLength(&cold));
   if (i >= n) { return; }
   let c = cold[i];
@@ -146,10 +146,8 @@ struct Params {
 @group(0) @binding(0) var<uniform> par: Params;
 @group(1) @binding(0) var<storage, read> p0: array<f32>;
 @group(1) @binding(1) var<storage, read> exner: array<f32>;
-@group(1) @binding(2) var<storage, read_write> theta: array<f32>;
-@group(1) @binding(3) var<storage, read_write> qv: array<f32>;
-@group(1) @binding(4) var<storage, read_write> qc: array<f32>;
-${landWgsl(5)}
+@group(1) @binding(2) var<storage, read_write> warm: array<vec4<f32>>;
+${landWgsl(3)}
 fn esat(T: f32) -> f32 {
   let Tc = T - 273.15;
   return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
@@ -170,9 +168,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let CP = 1004.0;
   for (var k: i32 = floorAt(i + nx * j); k < nz; k = k + 1) {
     let idc = i + nx * (j + ny * k);
-    var th = theta[idc];
-    var q = max(0.0, qv[idc]);
-    var c = max(0.0, qc[idc]);
+    let air = warm[idc];
+    var th = air.x;
+    var q = max(0.0, air.y);
+    var c = max(0.0, air.z);
     let p = p0[k];
     let ex = exner[k];
     let T = th * ex;
@@ -195,9 +194,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       c = c - evap;
       th = th - (LV / CP) * evap * (th / max(T, 1.0));
     }
-    theta[idc] = th;
-    qv[idc] = max(0.0, q);
-    qc[idc] = max(0.0, c);
+    warm[idc] = vec4<f32>(th, max(0.0, q), max(0.0, c), air.w);
   }
 }
 `;
@@ -207,11 +204,8 @@ ${packedParams}
 @group(1) @binding(0) var<storage, read> p0: array<f32>;
 @group(1) @binding(1) var<storage, read> exner: array<f32>;
 @group(1) @binding(2) var<storage, read> rho0: array<f32>;
-@group(1) @binding(3) var<storage, read_write> theta: array<f32>;
-@group(1) @binding(4) var<storage, read_write> qv: array<f32>;
-@group(1) @binding(5) var<storage, read_write> qc: array<f32>;
-@group(1) @binding(6) var<storage, read_write> qr: array<f32>;
-${landWgsl(7)}
+@group(1) @binding(3) var<storage, read_write> warm: array<vec4<f32>>;
+${landWgsl(4)}
 fn esat(T: f32) -> f32 {
   let Tc = T - 273.15;
   return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
@@ -238,10 +232,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let ground = floorAt(i + nx * j);
   for (var k: i32 = ground; k < nz; k = k + 1) {
     let idc = i + nx * (j + ny * k);
-    var q = max(0.0, qv[idc]);
-    var c = max(0.0, qc[idc]);
-    var r = max(0.0, qr[idc]);
-    var th = theta[idc];
+    let air = warm[idc];
+    var q = max(0.0, air.y);
+    var c = max(0.0, air.z);
+    var r = max(0.0, air.w);
+    var th = air.x;
     if (c < 1e-10 && r < 1e-10) { continue; }
     let p = p0[k];
     let ex = exner[k];
@@ -274,10 +269,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       q = q + ev;
       th = th - (LV / CP) * ev * (th / max(T, 1.0));
     }
-    qv[idc] = max(0.0, q);
-    qc[idc] = max(0.0, c);
-    qr[idc] = max(0.0, r);
-    theta[idc] = th;
+    warm[idc] = vec4<f32>(th, max(0.0, q), max(0.0, c), max(0.0, r));
   }
   if (par.even < 0.5) {
     // Layer by layer from the top, as fallThrough() on the CPU. What leaves the lowest is what precipGround lands.
@@ -285,14 +277,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var above = 0.0;
     for (var k: i32 = nz - 1; k >= ground; k = k - 1) {
       let idc = i + nx * (j + ny * k);
-      let r = max(0.0, qr[idc]);
+      let r = max(0.0, warm[idc].w);
       if (r <= 0.0 && coming <= 0.0) { continue; }
       let rho = rho0[k];
       let vt = 36.34 * par.rainFall * pow(1e-3 * max(rho * r, above) + 1e-15, 0.1364) * sqrt(1.2 / rho);
       let all = r * rho * par.lev[k].x + coming;
       let left = all / (1.0 + vt * dt * par.lev[k].y);
       above = left * par.lev[k].y;
-      qr[idc] = above / rho;
+      warm[idc].w = above / rho;
       coming = max(0.0, all - left);
     }
     return;
@@ -302,31 +294,31 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   // each cell it reached). No minimum fall: a slow shaft still has to move.
   for (var kFall: i32 = ground; kFall < nz; kFall = kFall + 1) {
     let idc = i + nx * (j + ny * kFall);
-    var r = max(0.0, qr[idc]);
+    var r = max(0.0, warm[idc].w);
     if (r < 1e-9) { continue; }
     let rho = rho0[kFall];
     let vt = 36.34 * par.rainFall * pow(1e-3 * rho * r, 0.1364) * sqrt(1.2 / rho);
     let fall = min(48.0, vt * dt / max(par.dz, 1.0));
     let kDest = f32(kFall) - fall;
-    qr[idc] = 0.0;
+    warm[idc].w = 0.0;
     if (kFall == ground) {
       // Lowest cell: rain leaves through the ground at vt/dz instead of piling up
       // there forever. What is left is what precipGround reads as the surface rate.
-      qr[idc] = r * (1.0 - min(1.0, fall));
+      warm[idc].w = r * (1.0 - min(1.0, fall));
     } else if (kDest <= f32(ground)) {
       // Falls through to the ground this step: lands in the lowest cell.
       let lowest = i + nx * (j + ny * ground);
-      qr[lowest] = qr[lowest] + r * rho / rho0[ground];
+      warm[lowest].w = warm[lowest].w + r * rho / rho0[ground];
     } else {
       let k0 = i32(floor(kDest));
       let k1 = min(nz - 1, k0 + 1);
       let fz = kDest - f32(k0);
       let id0 = i + nx * (j + ny * k0);
       // Same mass in denser air is a smaller ratio.
-      qr[id0] = qr[id0] + r * (1.0 - fz) * rho / rho0[k0];
+      warm[id0].w = warm[id0].w + r * (1.0 - fz) * rho / rho0[k0];
       if (k1 != k0) {
         let id1 = i + nx * (j + ny * k1);
-        qr[id1] = qr[id1] + r * fz * rho / rho0[k1];
+        warm[id1].w = warm[id1].w + r * fz * rho / rho0[k1];
       }
     }
   }
@@ -924,7 +916,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 export const precipGroundWgsl = /* wgsl */ `
 ${packedParams}
-@group(1) @binding(0) var<storage, read> qr: array<f32>;
+@group(1) @binding(0) var<storage, read> warm: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read> rho0: array<f32>;
 @group(1) @binding(2) var<storage, read_write> rainAccum: array<f32>;
 @group(1) @binding(3) var<storage, read_write> precipRate: array<f32>;
@@ -938,7 +930,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= nx || j >= ny) { return; }
   let ground = floorAt(i + nx * j);
   let cid = i + nx * (j + ny * ground);
-  let r = max(0.0, qr[cid]);
+  let r = max(0.0, warm[cid].w);
   let rho = rho0[ground];
   // Landed rain is the flux through the ground, ρ·qr·v (kg/m²/s = mm/s).
   let flux = rho * r * 36.34 * par.rainFall * pow(1e-3 * rho * r, 0.1364) * sqrt(1.2 / rho);
@@ -1138,19 +1130,5 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   // nonzero residual at the Jacobi solution and the coarse correction
   // kept adding pressure back into the wind.
   resid[idc] = rhs[idc] - sum + diag * p[idc];
-}
-`;
-
-export const copyPWgsl = /* wgsl */ `
-${packedParams}
-@group(1) @binding(0) var<storage, read> src: array<f32>;
-@group(1) @binding(1) var<storage, read_write> dst: array<f32>;
-
-@compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let idx = i32(id.x);
-  let n = i32(arrayLength(&src));
-  if (idx >= n) { return; }
-  dst[idx] = src[idx];
 }
 `;

@@ -1777,21 +1777,31 @@ export class CloudRainRenderer {
     if (!empty && vol) {
       const dy = this.spanY / Math.max(1, nUp);
       const thick = 80 / this.presentMat.uniforms.uFieldGain.value;
+      // Row by row, as the volume lies in memory: going up one column at a time is several times slower.
+      const run = new Int32Array(nx);
+      const most = new Int32Array(nx);
+      const rooted = new Int32Array(nx);
       for (let l = 0; l < nz; l++) {
-        for (let i = 0; i < nx; i++) {
-          let run = 0;
-          let most = 0;
-          let rooted = 0;
-          for (let j = 0; j < nUp; j++) {
-            const o = ((l * nUp + j) * nx + i) * 4;
-            run = vol[o] >= thick || vol[o + 1] >= thick ? run + 1 : 0;
-            if (run > most) most = run;
+        run.fill(0);
+        most.fill(0);
+        rooted.fill(0);
+        let o = l * nUp * nx * 4;
+        for (let j = 0; j < nUp; j++) {
+          for (let i = 0; i < nx; i++, o += 4) {
+            if (vol[o] < thick && vol[o + 1] < thick) {
+              run[i] = 0;
+              continue;
+            }
+            const r = ++run[i];
+            if (r > most[i]) most[i] = r;
             // Cloud that reaches up from low down. A thick anvil hangs over clear air instead.
-            if (run > rooted && (j + 1 - run) * dy < TOWER_ROOT) rooted = run;
+            if (r > rooted[i] && (j + 1 - r) * dy < TOWER_ROOT) rooted[i] = r;
           }
-          deep[l * nx + i] = smooth(3000, 5000, most * dy);
-          tower[l * nx + i] = smooth(3000, 5000, rooted * dy);
-          bulk[l * nx + i] = smooth(1200, 2600, most * dy);
+        }
+        for (let i = 0; i < nx; i++) {
+          deep[l * nx + i] = smooth(3000, 5000, most[i] * dy);
+          tower[l * nx + i] = smooth(3000, 5000, rooted[i] * dy);
+          bulk[l * nx + i] = smooth(1200, 2600, most[i] * dy);
         }
       }
     }
@@ -1836,24 +1846,28 @@ export class CloudRainRenderer {
     const nx = this.volNx;
     const nz = this.volNy;
     const nUp = this.volNz;
+    const boils = new Float64Array(nx);
+    const slice = nUp * nx * 4;
     for (let l = 0; l < nz; l++) {
       for (let i = 0; i < nx; i++) {
-        const tower = storm[(l * nx + i) * 4] / 255;
-        const boils = Math.max(tower, 0.74 * massive[l * nx + i]);
-        // Averaged over a few cells: a storm-wide turn stays, the thin lines of shear at cloud edges cancel.
-        const w = Math.max(i - 1, 0);
-        const e = Math.min(i + 1, nx - 1);
-        const n = Math.max(l - 1, 0);
-        const s = Math.min(l + 1, nz - 1);
-        for (let j = 0; j < nUp; j++) {
-          const at = (a: number, b: number) => ((b * nUp + j) * nx + a) * 4 + 2;
-          const o = at(i, l);
-          let turn = 1;
-          if (boils > 0) {
-            const sum = 2 * edge[o] + edge[at(w, n)] + edge[at(e, n)] + edge[at(w, s)] + edge[at(e, s)];
-            turn = smooth(TURN_LO, TURN_HI, Math.abs(sum / 6 - 128));
+        boils[i] = Math.max(storm[(l * nx + i) * 4] / 255, 0.74 * massive[l * nx + i]);
+      }
+      // Averaged over a few cells: a storm-wide turn stays, the thin lines of shear at cloud edges cancel.
+      const north = l > 0 ? -slice : 0;
+      const south = l < nz - 1 ? slice : 0;
+      let o = l * slice + 2;
+      for (let j = 0; j < nUp; j++) {
+        for (let i = 0; i < nx; i++, o += 4) {
+          const boil = boils[i];
+          if (!(boil > 0)) {
+            edge[o + 1] = 255;
+            continue;
           }
-          edge[o + 1] = Math.round(255 * (1 - boils * (1 - turn)));
+          const w = i > 0 ? o - 4 : o;
+          const e = i < nx - 1 ? o + 4 : o;
+          const sum = 2 * edge[o] + edge[w + north] + edge[e + north] + edge[w + south] + edge[e + south];
+          const turn = smooth(TURN_LO, TURN_HI, Math.abs(sum / 6 - 128));
+          edge[o + 1] = Math.round(255 * (1 - boil * (1 - turn)));
         }
       }
     }

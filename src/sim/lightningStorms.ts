@@ -3,7 +3,7 @@ import type { Grid3D } from "./Grid3D";
 import type { LightningCandidate } from "./FluidSolver";
 import type { SimFields } from "./InitFromSounding";
 import { columnBaseK } from "./surface";
-import { TFromTheta } from "./thermo";
+import { exnerFromP } from "./thermo";
 
 export interface StormLightningMemory {
   x: number;
@@ -37,22 +37,32 @@ export function thunderstormFlashRates(grid: Grid3D, f: SimFields): Float32Array
   const nxny = nx * ny;
   const threat = new Float32Array(nxny);
   const graupel = new Float32Array(nxny);
-  for (let ij = 0; ij < nxny; ij++) {
-    let ice = 0;
-    let flux = -1;
-    for (let k = columnBaseK(nx, ij % nx, Math.floor(ij / nx)); k < nz; k++) {
-      const id = ij + k * nxny;
-      const rimer = f.qg[id] + f.qh[id];
-      const crystals = f.qi[id] + f.qs[id];
-      ice += f.rho0[k] * (rimer + crystals) * lv.h[k];
-      const tc = TFromTheta(f.theta[id], f.p0[k]) - 273.15;
-      if (flux < 0 && tc <= -15) {
-        flux = Math.max(0, 0.5 * (f.w[id] + f.w[id + nxny])) * rimer * 1000;
+  // Layer by layer, as the fields lie in memory: going up one column at a time is several times slower.
+  const ice = new Float64Array(nxny);
+  const flux = new Float64Array(nxny).fill(-1);
+  const floor = Int32Array.from({ length: nxny }, (_, ij) => columnBaseK(nx, ij % nx, Math.floor(ij / nx)));
+  const { qg, qh, qi, qs, w, theta } = f;
+  for (let k = 0; k < nz; k++) {
+    const exner = exnerFromP(f.p0[k]);
+    const rho = f.rho0[k];
+    const h = lv.h[k];
+    const row = k * nxny;
+    for (let ij = 0; ij < nxny; ij++) {
+      if (k < floor[ij]) continue;
+      const id = ij + row;
+      const rimer = qg[id] + qh[id];
+      const crystals = qi[id] + qs[id];
+      ice[ij] += rho * (rimer + crystals) * h;
+      const tc = theta[id] * exner - 273.15;
+      if (flux[ij] < 0 && tc <= -15) {
+        flux[ij] = Math.max(0, 0.5 * (w[id] + w[id + nxny])) * rimer * 1000;
       }
       if (tc <= -10 && tc >= -25 && crystals > 1e-5 && rimer > graupel[ij]) graupel[ij] = rimer;
     }
-    // Flashes per 5 minutes and km2.
-    threat[ij] = 0.95 * 0.042 * Math.max(0, flux) + 0.05 * 0.2 * ice;
+  }
+  // Flashes per 5 minutes and km2.
+  for (let ij = 0; ij < nxny; ij++) {
+    threat[ij] = 0.95 * 0.042 * Math.max(0, flux[ij]) + 0.05 * 0.2 * ice[ij];
   }
 
   const out = new Float32Array(nxny);
