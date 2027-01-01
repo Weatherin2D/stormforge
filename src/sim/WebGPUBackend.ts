@@ -72,7 +72,7 @@ import {
   type BoundarySoundingSetup,
 } from "./boundarySoundings";
 import { applySynopticPattern } from "./synopticForcing";
-import { WebGPUDevice } from "./WebGPUDevice";
+import { WebGPUDevice, withPatience } from "./WebGPUDevice";
 import type { LightningStrike } from "./FluidSolver";
 import { stableOuterDt } from "./FluidSolver";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
@@ -1002,6 +1002,7 @@ export class WebGPUBackend implements SimBackend {
   private ready = false;
   private initError: string | null = null;
   private shaderError: string | null = null;
+  private gaveUp = false;
   private uncapturedErrors: string[] = [];
   private shadersReady: Promise<void> = Promise.resolve();
   /** Kernels do not depend on the grid, so one build serves every run. */
@@ -1059,6 +1060,8 @@ export class WebGPUBackend implements SimBackend {
   get available(): boolean {
     return this.ready && this.device !== null && !this.shaderError;
   }
+  /** A graphics card is there, but this run cannot use it. */
+  get failedOnCard(): boolean { return this.gaveUp || this.device !== null && !this.available; }
   get initFailure(): string | null { return this.initError ?? this.shaderError; }
   didGpuStep(): boolean { return this.gpuStepped || this.stepCount > 0; }
   hasDisplayPack(): boolean { return !!this.packCache; }
@@ -1080,7 +1083,15 @@ export class WebGPUBackend implements SimBackend {
   }
 
   private async init(): Promise<void> {
-    const dev = await WebGPUDevice.request();
+    let dev: WebGPUDevice | null = null;
+    try {
+      dev = await withPatience(WebGPUDevice.request(), 15, "The graphics card's start");
+    } catch (err) {
+      this.initError = err instanceof Error ? err.message : String(err);
+      this.gaveUp = true;
+      this.readyResolve();
+      return;
+    }
     if (!dev) { this.initError = "WebGPU not available"; this.ready = false; this.readyResolve(); return; }
     this.device = dev;
     this.ready = true;
@@ -1542,7 +1553,13 @@ export class WebGPUBackend implements SimBackend {
           ),
       );
     }
-    return (await Promise.all(jobs)).find((e) => e !== null) ?? null;
+    try {
+      // Other programs being built at the same time can hold these up for most of a minute.
+      const errors = await withPatience(Promise.all(jobs), 60, "Building the physics programs", () => this.pipe.size);
+      return errors.find((e) => e !== null) ?? null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
   }
 
   private bindGroup(storageBuffers: GPUBuffer[], layout: GPUBindGroupLayout): GPUBindGroup {

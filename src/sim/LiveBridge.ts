@@ -109,6 +109,10 @@ export class LiveBridge {
   booted = false;
   /** Last failure from the worker, if it reported one. */
   failed: string | null = null;
+  /** The graphics card failed, so runs stay on the processor until the page is loaded again. */
+  cardFailed = false;
+  /** The worker script itself did not load or broke, so it takes no more messages. */
+  private dead = false;
   state: LiveState | null = null;
   onState: ((state: LiveState) => void) | null = null;
   /** Wall-clock strikes, independent of step/view replies. */
@@ -147,6 +151,8 @@ export class LiveBridge {
         kind?: "cpu" | "gpu";
         solverKind?: "cpu" | "gpu";
         volumeCaps?: { nx: number; ny: number; nz: number };
+        cardFailure?: string | null;
+        cardFailed?: boolean;
       };
       if (data?.type === "hello") {
         this.booted = true;
@@ -158,6 +164,7 @@ export class LiveBridge {
       }
       if (data?.type === "solver" && (data.kind === "cpu" || data.kind === "gpu")) {
         this.solverKind = data.kind;
+        if (data.cardFailure) this.cardFailed = true;
         this.onSolverKind?.(data.kind, data.volumeCaps);
         return;
       }
@@ -213,6 +220,7 @@ export class LiveBridge {
         this.busy = false;
         this.ready = true;
         this.failed = data.message || "Physics worker failed";
+        if (data.cardFailed) this.cardFailed = true;
         console.error("Stormforge physics:", this.failed);
         return;
       }
@@ -231,6 +239,7 @@ export class LiveBridge {
       this.busy = false;
       this.ready = false;
       this.failed = ev.message || "Physics worker failed";
+      if (!this.booted) this.dead = true;
     };
     return worker;
   }
@@ -241,6 +250,7 @@ export class LiveBridge {
     this.busy = false;
     this.ready = false;
     this.booted = false;
+    this.dead = false;
     this.failed = null;
     this.state = null;
     this.worker = this.open();
@@ -265,10 +275,12 @@ export class LiveBridge {
     /** Match the setup hydrostatic switch on the live worker. */
     hydrostatic?: "on" | "off" | "auto";
   }): void {
+    // A worker that never loaded would leave the run waiting for good.
+    if (this.dead) this.reboot();
     this.ready = false;
     this.busy = true;
     this.stormSettings();
-    this.worker.postMessage({ type: "rebuild", ...payload });
+    this.worker.postMessage({ type: "rebuild", ...payload, noGpu: this.cardFailed });
   }
 
   private onWarmed: (() => void) | null = null;
