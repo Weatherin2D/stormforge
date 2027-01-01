@@ -2,6 +2,7 @@
 import { parseTerrainFile, toTerrainFile } from "../src/sim/TerrainFile";
 import { setupNeedsCpu } from "../src/sim/surface";
 import { buildCell, emptyBuilt } from "../src/town/buildings";
+import { LINE, MASS, SHEET, masses, roadLines, sheets } from "../src/town/farShapes";
 import { planRoads, type Ground } from "../src/town/plan";
 import { GROUND_VERTEX, GroundMesh, layEdge, layNode, sections } from "../src/town/roadMesh";
 import { ROAD_KINDS, newRoad, newTown, readRoads, readTowns } from "../src/town/specs";
@@ -54,6 +55,23 @@ for (const layout of ["grid", "organic", "radial"] as const) {
   check(wet === 0, `${layout}: ${wet} buildings in water`);
   const numbers = [...Object.values(built.parts).flat(), ...built.trees.flatMap((t) => [t.x, t.z, t.h, t.seed])];
   check(numbers.every(Number.isFinite), `${layout}: ${numbers.length} numbers, all finite`);
+
+  // Seen from afar.
+  const boxes: number[] = [];
+  masses(built, 3, boxes);
+  const feet = new Set<string>();
+  for (let k = 0; k < boxes.length; k += MASS) feet.add(`${boxes[k + 12]},${boxes[k + 13]}`);
+  const parts = Object.values(built.parts).reduce((a, p) => a + p.length / 16, 0);
+  check(boxes.every(Number.isFinite) && feet.size > 0.9 * count * 0.8 && boxes.length / MASS < 0.3 * parts, `${layout}: ${boxes.length / MASS} boxes stand for ${parts} solids from afar`);
+  const flat = { v: [] as number[], index: [] as number[] };
+  for (const c of plan.cells) sheets(c, 0, hills, flat);
+  check(flat.v.every(Number.isFinite) && Math.max(...flat.index) < flat.v.length / SHEET, `${layout}: the ground of its blocks is ${flat.index.length / 3} triangles`);
+  const lines: number[] = [];
+  plan.edges.forEach((_, k) => roadLines(plan, k, () => lines));
+  let far = 0;
+  for (let k = 0; k < lines.length; k += LINE) far += Math.hypot(lines[k + 4] - lines[k], lines[k + 6] - lines[k + 2]);
+  const near = plan.edges.reduce((a, e) => a + e.length, 0);
+  check(lines.every(Number.isFinite) && Math.abs(far / near - 1) < 0.03, `${layout}: ${(far / 1000).toFixed(1)} of ${(near / 1000).toFixed(1)} km of road in ${lines.length / LINE} straight stretches`);
 
   const mesh = new GroundMesh(0, 0);
   const o = { mesh, built, glows: [], ground: hills };
