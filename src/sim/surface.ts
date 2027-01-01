@@ -6,6 +6,7 @@
 import { Grid3D, gridFromExtentAndResolution, nearIdx } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import type { Levels } from "./levels";
+import type { RoadSpec, TownSpec } from "../town/specs";
 import { TFromTheta } from "./thermo";
 
 export const SURFACE_N = 128;
@@ -44,6 +45,9 @@ export interface SurfaceSpec {
   veg?: ArrayLike<number> | null;
   sstC?: number;
   nest?: NestRect | null;
+  /** Towns and roads. The air does not feel them; the 3D view draws them. */
+  towns?: TownSpec[] | null;
+  roads?: RoadSpec[] | null;
 }
 
 export interface ResolvedCover {

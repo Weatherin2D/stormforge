@@ -2,6 +2,8 @@
  * Land and water map: one relief map that always shows everything on it, one
  * set of brushes, ready-made landscapes, and undo.
  */
+import { BuildTools, type BuildTool } from "./BuildTools";
+import { readRoads, readTowns } from "../town/specs";
 import { drawEditorGrid } from "./editorGrid";
 import { drawLandRelief, legendCss, type LandView } from "./landRelief";
 import {
@@ -27,6 +29,7 @@ type Tool =
   | "raise" | "lower" | "smooth" | "level"
   | "sea" | "lake" | "land" | "temp"
   | "veg" | "soil"
+  | BuildTool
   | "nest";
 
 interface MapPoint {
@@ -71,6 +74,8 @@ const TOOL_HINTS: Record<Tool, string> = {
   temp: "Drag over water to change its temperature.",
   veg: "Drag to plant grass, scrub or forest. 100% is dense forest.",
   soil: "Drag to set how wet the soil is. Wet soil makes the air above it moister and cooler.",
+  town: "Click empty land to place a city. Click a city to open its menu, or drag it to move it.",
+  road: "",
   nest: "Drag a box around the area that should get finer detail.",
 };
 
@@ -78,6 +83,7 @@ const TOOL_GROUPS: { name: string; tools: [Tool, string][] }[] = [
   { name: "Height", tools: [["raise", "Raise"], ["lower", "Lower"], ["smooth", "Smooth"], ["level", "Level"]] },
   { name: "Water", tools: [["sea", "Ocean"], ["lake", "Lake"], ["temp", "Warmth"], ["land", "Remove"]] },
   { name: "Ground", tools: [["veg", "Plants"], ["soil", "Soil moisture"]] },
+  { name: "Build", tools: [["town", "City or town"], ["road", "Road"]] },
 ];
 
 const LANDSCAPES: [LandscapeId, string][] = [
@@ -90,6 +96,16 @@ const LANDSCAPES: [LandscapeId, string][] = [
   ["lakes", "Lakes"],
   ["forest", "Forest"],
 ];
+
+const isBuild = (t: Tool): t is BuildTool => t === "town" || t === "road";
+/** How far the map can be enlarged. */
+const MOST_ZOOM = 60;
+
+/** What undo goes back to. */
+interface Moment {
+  land: LandFields;
+  build: ReturnType<BuildTools["copy"]>;
+}
 
 const VIEWS: [LandView, string][] = [
   ["land", "Land"],
@@ -134,10 +150,17 @@ export class TerrainEditor {
   private ceiling = 4800;
   private spanKm = 64;
   private painted = false;
+  private fixed = false;
   private seed = 1;
 
-  private readonly undoStack: LandFields[] = [];
-  private readonly redoStack: LandFields[] = [];
+  private readonly undoStack: Moment[] = [];
+  private readonly redoStack: Moment[] = [];
+  /** Cities and roads. */
+  private readonly build: BuildTools;
+  /** Enlarged so many times, with this place in the top left corner. */
+  private zoom = 1;
+  private corner: MapPoint = { x: 0, y: 1 };
+  private pan: { x: number; y: number; corner: MapPoint } | null = null;
 
   private stroke: { at: MapPoint; to: MapPoint; ms: number; flip: boolean; level: number } | null = null;
   private lakeCells: Uint8Array | null = null;
@@ -159,6 +182,9 @@ export class TerrainEditor {
             ${VIEWS.map(([id, name]) => `<button type="button" data-view="${id}">${name}</button>`).join("")}
           </div>
           <div class="land-bar__actions">
+            <button type="button" id="sf-land-out" title="Show more of the map" aria-label="Zoom out">−</button>
+            <button type="button" id="sf-land-fit" title="Show the whole map">Whole map</button>
+            <button type="button" id="sf-land-in" title="Enlarge the map. Or scroll on it, and drag with the right mouse button to move it" aria-label="Zoom in">+</button>
             <button type="button" id="sf-land-undo" title="Undo (Ctrl+Z)">Undo</button>
             <button type="button" id="sf-land-redo" title="Redo (Ctrl+Y)">Redo</button>
             <button type="button" id="sf-land-clear">Clear map</button>
@@ -179,7 +205,7 @@ export class TerrainEditor {
           <p class="hint">Replaces the map. Press again for a different one.</p>
         </section>
         <section class="land-group" id="sf-surface-tools">
-          <h2>Brush</h2>
+          <h2>Tools</h2>
           ${TOOL_GROUPS.map(
             (g) => `<div class="land-tools" role="group" aria-label="${g.name}"><span>${g.name}</span><div>${g.tools
               .map(([id, name]) => `<button type="button" data-tool="${id}">${name}</button>`)
@@ -191,7 +217,8 @@ export class TerrainEditor {
             <span class="slide__val" id="sf-sst-val"></span>
             <input id="sf-sst" type="range" />
           </label>
-          <label class="slide">
+          <div id="sf-build" hidden></div>
+          <label class="slide" id="sf-brush-row">
             <span class="slide__name">Brush width</span>
             <span class="slide__val" id="sf-brush-val"></span>
             <input id="sf-brush" type="range" min="1.5" max="40" step="0.5" value="10" />
@@ -235,6 +262,7 @@ export class TerrainEditor {
     this.refineInput = this.el<HTMLSelectElement>("#sf-nest-refine");
     this.followInput = this.el<HTMLInputElement>("#sf-nest-follow");
     this.fields.waterTemp.fill(this.sstC);
+    this.build = new BuildTools({ remember: () => this.remember(), changed: () => this.changed(), draw: () => this.draw() });
 
     this.root.addEventListener("click", (e) => {
       const btn = (e.target as HTMLElement).closest("button");
@@ -248,6 +276,7 @@ export class TerrainEditor {
     this.el("#sf-land-clear").addEventListener("click", () => {
       this.remember();
       clearLand(this.fields, this.sstC);
+      this.build.set([], []);
       this.changed();
     });
     this.amountInput.addEventListener("input", () => {
@@ -295,16 +324,31 @@ export class TerrainEditor {
     this.canvas.addEventListener("pointermove", (e) => this.onMove(e));
     this.canvas.addEventListener("pointerup", (e) => this.onUp(e));
     this.canvas.addEventListener("pointercancel", (e) => this.onUp(e));
+    this.el("#sf-land-in").addEventListener("click", () => this.zoomBy(1.8));
+    this.el("#sf-land-out").addEventListener("click", () => this.zoomBy(1 / 1.8));
+    this.el("#sf-land-fit").addEventListener("click", () => this.zoomBy(0));
+    this.canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const r = this.canvas.getBoundingClientRect();
+      this.zoomBy(Math.exp(-Math.sign(e.deltaY) * Math.min(0.4, Math.abs(e.deltaY) * 0.0025)), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+    }, { passive: false });
+    this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     this.canvas.addEventListener("pointerleave", () => {
       this.hover = null;
+      this.build.move(null, this.wide());
       this.syncReadout();
       this.draw();
     });
     window.addEventListener("keydown", (e) => {
-      if (!(e.ctrlKey || e.metaKey) || this.root.offsetParent === null) return;
+      if (this.root.offsetParent === null || document.querySelector("dialog[open]")) return;
       const t = e.target;
       // Text boxes have an undo of their own.
       if (t instanceof HTMLTextAreaElement || (t instanceof HTMLInputElement && t.type !== "range" && t.type !== "checkbox")) return;
+      if (!(e.ctrlKey || e.metaKey)) {
+        const onButton = t instanceof HTMLButtonElement && e.key === "Enter";
+        if (isBuild(this.tool) && !onButton && !(t instanceof HTMLSelectElement) && this.build.key(this.tool, e.key)) e.preventDefault();
+        return;
+      }
       const key = e.key.toLowerCase();
       if (key === "z" && !e.shiftKey) this.step(this.undoStack, this.redoStack);
       else if (key === "y" || key === "z") this.step(this.redoStack, this.undoStack);
@@ -328,7 +372,11 @@ export class TerrainEditor {
   /** Real size of the map, so the brush and the slopes are in true sizes. */
   setExtent(eastKm: number, northKm: number): void {
     const km = Math.sqrt(Math.max(1, eastKm) * Math.max(1, northKm));
-    if (km === this.spanKm) return;
+    this.build.setExtent(Math.max(1, eastKm) * 1000, Math.max(1, northKm) * 1000);
+    if (km === this.spanKm) {
+      if (this.build.any) this.draw();
+      return;
+    }
     this.spanKm = km;
     this.syncBrush();
     this.redrawLand();
@@ -371,6 +419,11 @@ export class TerrainEditor {
     return false;
   }
 
+  /** Whether the ground has to stay where it is while the storm moves. */
+  isFixed(): boolean {
+    return this.build.any || this.isPainted();
+  }
+
   exportSurface(): SurfaceExport {
     const f = this.fields;
     const out: SurfaceExport = {};
@@ -384,6 +437,9 @@ export class TerrainEditor {
     if (f.soil.some((v) => v > 0.02)) out.soil = Array.from(f.soil);
     if (f.veg.some((v) => v > 0.02)) out.veg = Array.from(f.veg);
     if (this.nest) out.nest = { ...this.nest };
+    const { towns, roads } = this.build.copy();
+    if (towns.length) out.towns = towns;
+    if (roads.length) out.roads = roads;
     return out;
   }
 
@@ -401,6 +457,7 @@ export class TerrainEditor {
     copyField(f.waterTemp, data.waterTemp);
     copyField(f.soil, data.soil);
     copyField(f.veg, data.veg);
+    this.build.set(readTowns(data.towns), readRoads(data.roads));
     for (let i = 0; i < CELLS; i++) {
       // Maps from before there were lakes have only a water share, which meant ocean.
       if (!data.kind && f.water[i] > 0.5) f.kind[i] = COVER_OCEAN;
@@ -424,6 +481,7 @@ export class TerrainEditor {
   // Tools -------------------------------------------------------------------
 
   private setTool(tool: Tool): void {
+    if (isBuild(this.tool) && tool !== this.tool) this.build.leave();
     this.tool = tool;
     this.stroke = null;
     this.nestDrag = false;
@@ -431,7 +489,13 @@ export class TerrainEditor {
       b.classList.toggle("active", b.dataset.tool === tool);
       b.setAttribute("aria-pressed", String(b.dataset.tool === tool));
     }
-    this.el("#sf-tool-hint").textContent = TOOL_HINTS[tool];
+    const hint = this.el("#sf-tool-hint");
+    hint.textContent = TOOL_HINTS[tool];
+    hint.hidden = !TOOL_HINTS[tool];
+    const options = this.el("#sf-build");
+    options.hidden = !isBuild(tool);
+    options.replaceChildren(...(tool === "town" ? [this.build.townPanel] : tool === "road" ? [this.build.panel] : []));
+    this.el("#sf-brush-row").hidden = isBuild(tool) || tool === "nest";
     // Show what the brush changes where the landscape alone would hide it.
     this.setView(tool === "temp" ? "temp" : tool === "soil" ? "soil" : "land");
     this.syncAmount();
@@ -495,18 +559,19 @@ export class TerrainEditor {
 
   /** Call before a change, so it can be undone. */
   private remember(): void {
-    this.undoStack.push(this.copyFields());
+    this.undoStack.push({ land: this.copyFields(), build: this.build.copy() });
     if (this.undoStack.length > UNDO_STEPS) this.undoStack.shift();
     this.redoStack.length = 0;
     this.syncHistory();
   }
 
-  private step(from: LandFields[], to: LandFields[]): void {
+  private step(from: Moment[], to: Moment[]): void {
     if (this.stroke) return;
     const f = from.pop();
     if (!f) return;
-    to.push(this.copyFields());
-    for (const k of FIELD_KEYS) this.fields[k].set(f[k]);
+    to.push({ land: this.copyFields(), build: this.build.copy() });
+    for (const k of FIELD_KEYS) this.fields[k].set(f.land[k]);
+    this.build.set(f.build.towns, f.build.roads);
     this.syncHistory();
     this.changed();
   }
@@ -519,9 +584,10 @@ export class TerrainEditor {
   /** After a finished change: redraw, and tell the rest of the setup screen. */
   private changed(syncMarine = true): void {
     if (syncMarine) this.onMarine?.(this.hasOcean());
-    const painted = this.isPainted();
-    if (painted !== this.painted) {
-      this.painted = painted;
+    this.painted = this.isPainted();
+    const painted = this.isFixed();
+    if (painted !== this.fixed) {
+      this.fixed = painted;
       this.onPainted?.(painted);
     }
     this.syncReadout();
@@ -561,9 +627,27 @@ export class TerrainEditor {
     const r = this.canvas.getBoundingClientRect();
     const clip = (v: number) => Math.min(1, Math.max(0, v));
     return {
-      x: clip((e.clientX - r.left) / Math.max(1, r.width)),
-      y: clip(1 - (e.clientY - r.top) / Math.max(1, r.height)),
+      x: clip(this.corner.x + (e.clientX - r.left) / Math.max(1, r.width) / this.zoom),
+      y: clip(this.corner.y - (e.clientY - r.top) / Math.max(1, r.height) / this.zoom),
     };
+  }
+
+  /** Width the whole map would have at this enlargement, pixels. */
+  private wide(): number {
+    return Math.max(1, this.canvas.clientWidth) * this.zoom;
+  }
+
+  /** Enlarges round a place of the picture, in shares of it from its top left; 0 shows the whole map. */
+  private zoomBy(by: number, u = 0.5, v = 0.5): void {
+    const z = Math.min(MOST_ZOOM, Math.max(1, this.zoom * by));
+    this.moveTo({ x: this.corner.x + u / this.zoom - u / z, y: this.corner.y - v / this.zoom + v / z }, z);
+  }
+
+  private moveTo(corner: MapPoint, zoom = this.zoom): void {
+    this.zoom = zoom;
+    const part = 1 / zoom;
+    this.corner = { x: Math.min(1 - part, Math.max(0, corner.x)), y: Math.min(1, Math.max(part, corner.y)) };
+    this.draw();
   }
 
   private cellAt(p: MapPoint): number {
@@ -571,10 +655,19 @@ export class TerrainEditor {
   }
 
   private onDown(e: PointerEvent): void {
-    if (e.button !== 0) return;
+    if (this.stroke || this.pan) return;
     this.canvas.setPointerCapture(e.pointerId);
+    if (e.button !== 0) {
+      this.pan = { x: e.clientX, y: e.clientY, corner: { ...this.corner } };
+      return;
+    }
     const p = this.norm(e);
     this.hover = p;
+    if (isBuild(this.tool)) {
+      this.build.move(p, this.wide());
+      this.build.down(this.tool, p, this.wide());
+      return;
+    }
     if (this.tool === "nest") {
       this.nestDrag = true;
       this.nest = { x0: p.x, y0: p.y, x1: p.x, y1: p.y, refinement: this.refinement(), follow: this.followInput.checked };
@@ -596,8 +689,14 @@ export class TerrainEditor {
   }
 
   private onMove(e: PointerEvent): void {
+    if (this.pan) {
+      const w = this.wide();
+      this.moveTo({ x: this.pan.corner.x - (e.clientX - this.pan.x) / w, y: this.pan.corner.y + (e.clientY - this.pan.y) / w });
+      return;
+    }
     const p = this.norm(e);
     this.hover = p;
+    if (isBuild(this.tool)) this.build.move(p, this.wide());
     if (this.stroke) this.stroke.to = p;
     if (this.nestDrag && this.nest) {
       this.nest.x1 = p.x;
@@ -609,6 +708,11 @@ export class TerrainEditor {
 
   private onUp(e: PointerEvent): void {
     if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+    if (this.pan) {
+      this.pan = null;
+      return;
+    }
+    if (isBuild(this.tool)) this.build.up();
     if (this.stroke) {
       this.advanceStroke();
       this.stroke = null;
@@ -793,11 +897,16 @@ export class TerrainEditor {
     }
     const ctx = this.ctx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(this.relief, 0, 0);
+    const wide = css * this.zoom;
+    const left = -this.corner.x * wide;
+    const top = -(1 - this.corner.y) * wide;
+    ctx.drawImage(this.relief, left * dpr, top * dpr, w * this.zoom, w * this.zoom);
+    ctx.setTransform(dpr, 0, 0, dpr, left * dpr, top * dpr);
+    drawEditorGrid(ctx, wide, wide);
+    this.build.paint(ctx, wide, isBuild(this.tool) ? this.tool : null);
+    this.paintNest(wide);
+    this.paintBrush(wide);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawEditorGrid(ctx, css, css);
-    this.paintNest(css);
-    this.paintBrush(css);
     this.paintCompass(css);
   }
 
@@ -813,7 +922,7 @@ export class TerrainEditor {
   }
 
   private paintBrush(w: number): void {
-    if (!this.hover || this.tool === "nest") return;
+    if (!this.hover || this.tool === "nest" || isBuild(this.tool)) return;
     const ctx = this.ctx;
     ctx.beginPath();
     ctx.arc(this.hover.x * w, (1 - this.hover.y) * w, Math.max(3, (this.brush / (SURFACE_N - 1)) * w), 0, Math.PI * 2);

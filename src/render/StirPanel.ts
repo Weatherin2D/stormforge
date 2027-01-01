@@ -395,7 +395,7 @@ export class StirPanel {
       this.baseMs = now;
       this.base.width = w;
       this.base.height = h;
-      drawMapBase(this.base.getContext("2d")!, w, h, s.land(), s.grid.xExtent, s.part, s.part ? null : s.echoes());
+      drawMapBase(this.base.getContext("2d")!, w, h, s.land(), s.grid.xExtent, s.part, s.part ? null : s.echoes(), s.part ? null : [s.grid.xExtent, s.grid.yExtent]);
     }
     ctx.drawImage(this.base, 0, 0);
     const me = s.renderer.playerState();

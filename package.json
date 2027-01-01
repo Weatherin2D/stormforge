@@ -62,6 +62,8 @@
     "smoke-point-air": "tsx scripts/smoke-point-air.ts",
     "smoke-surface": "tsx scripts/smoke-surface.ts",
     "smoke-land": "tsx scripts/smoke-land.ts",
+    "smoke-towns": "tsx scripts/smoke-towns.ts",
+    "smoke-town-damage": "tsx scripts/smoke-town-damage.ts",
     "smoke-sea": "tsx scripts/smoke-sea.ts",
     "smoke-surface-energy": "tsx scripts/smoke-surface-energy.ts",
     "smoke-wind-transport": "tsx scripts/smoke-wind-transport.ts",
