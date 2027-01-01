@@ -94,7 +94,7 @@ import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale 
 import { exchangeAir, freshAirTable } from "./freshAir";
 import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
-import { bubbleOverLand, bubbleWaitsForLand, fillHillAir, fillHillWind } from "./terrain";
+import { bubbleOverLand, bubbleWaitsForLand, fillHillAir, fillHillWind, slopeWindPush } from "./terrain";
 import { stirThermals } from "./thermals";
 import {
   initSurfaceState,
@@ -2973,7 +2973,7 @@ export class FluidSolver implements SimBackend {
 
   /**
    * How painted hills act on the air after the pressure:
-   *  - warm slopes draw air up, cold ones let it drain
+   *  - slope winds are made stronger or weaker than they come by themselves, if the settings ask for it
    *  - the wind through the sloping ground follows the painted height
    *  - cells inside the hills are made to fit the air above them (terrain.ts)
    * Friction, heat, and moisture exchange with the ground live in surfaceEnergy.ts.
@@ -2988,13 +2988,13 @@ export class FluidSolver implements SimBackend {
     const { nx, ny, dx, dy } = g;
     const S = getAdvanced();
     const T = getToggles();
-    const push = T.enableSlopeWinds ? S.slopeWind * Math.min(1, dt) : 0;
+    const push = slopeWindPush(dt);
     const at = (i: number, j: number) => g.nearI(i) + nx * g.nearJ(j);
     const east = (i: number, j: number) => (height[at(i + 1, j)] - height[at(i - 1, j)]) / (2 * dx);
     const north = (i: number, j: number) => (height[at(i, j + 1)] - height[at(i, j - 1)]) / (2 * dy);
-    const warmth = (s: number) => f.theta[s + nx * ny * open[s]] - f.theta0[open[s]];
+    const warmth = (s: number) => Math.max(-20, Math.min(20, f.theta[s + nx * ny * open[s]] - f.theta0[open[s]]));
 
-    for (let j = 0; push > 0 && j < ny; j++) {
+    for (let j = 0; push !== 0 && j < ny; j++) {
       const jN = g.wrap ? g.nearJ(j + 1) : j + 1;
       for (let i = 0; i < nx; i++) {
         const iE = g.wrap ? g.nearI(i + 1) : i + 1;
@@ -3004,7 +3004,7 @@ export class FluidSolver implements SimBackend {
         const hy = north(i, j);
         if (Math.hypot(hx, hy) <= 1e-4) continue;
         // Warmer than the surroundings: uphill. Cold pools drain downhill. Half for each face.
-        const force = Math.max(-4, Math.min(4, warmth(s) * 0.085)) * G * push * 0.5;
+        const force = (warmth(s) / f.theta0[k]) * push * 0.5;
         // Not into a neighbour that stands higher.
         const free = (ii: number, jj: number) => k >= open[at(ii, jj)];
         if (free(i - 1, j)) f.u[g.uIdx(i, j, k)] += hx * force;
@@ -3024,10 +3024,8 @@ export class FluidSolver implements SimBackend {
         const lift = T.enableOrographic
           ? (g.uCenter(f.u, i, j, k) * hx + g.vCenter(f.v, i, j, k) * hy) * S.orographicLift
           : 0;
-        // Air that climbs a warm slope lifts at the ground.
-        const up = lift + Math.max(0, warmth(s)) * Math.hypot(hx, hy) * 0.15 * push;
-        f.w[s + nx * ny * k] = up;
-        for (let q = 0; q < k; q++) f.w[s + nx * ny * q] = this.stillHills ? 0 : up;
+        f.w[s + nx * ny * k] = lift;
+        for (let q = 0; q < k; q++) f.w[s + nx * ny * q] = this.stillHills ? 0 : lift;
       }
     }
     fillHillAir(g, f, open, this.stillHills);
