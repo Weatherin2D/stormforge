@@ -116,7 +116,7 @@ function environmentStamp(g: Grid3D, f: SimFields, setup: SynopticSetup | null):
   s.push(setup.latitudeDeg, setup.marine ? 1 : 0, paintedSeaVersion(), ...patternScaleStamp());
   for (const front of setup.fronts) {
     if (!front.enabled || front.points.length < 2) continue;
-    s.push(-1, FRONT_KINDS.indexOf(front.kind), front.points.length, front.strength ?? 1, front.weight ?? 1);
+    s.push(-1, FRONT_KINDS.indexOf(front.kind), front.points.length, front.strength ?? 1, front.weight ?? 1, front.force ?? 1);
     for (const p of front.points) s.push(p.x, p.y);
   }
   for (const c of setup.centers) {

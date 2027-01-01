@@ -682,8 +682,8 @@ export class PatternSampler {
     const w = backgroundWeights(this.setup, xn, yn, this.weights);
     for (let k = 0; k < nz; k++) {
       const bg = w.dTheta1400 * h.z1400[k] + w.dTheta450 * h.z450[k];
-      dTheta[k] = Math.max(-14, Math.min(8, dTheta[k] + bg));
-      heldTheta[k] = Math.max(-14, Math.min(8, heldTheta[k] + bg));
+      dTheta[k] = Math.max(-18, Math.min(8, dTheta[k] + bg));
+      heldTheta[k] = Math.max(-18, Math.min(8, heldTheta[k] + bg));
       du[k] += w.du1600 * h.z1600[k] + w.du450 * h.z450[k] + w.duJet * h.zJet[k];
       dv[k] += w.dv1600 * h.z1600[k] + w.dv450 * h.z450[k] + w.dvJet * h.zJet[k];
       // The marine layer pulls the combined vapor ratio back toward saturation.

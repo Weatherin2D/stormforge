@@ -20,7 +20,7 @@ const check = (ok: boolean, message: string) => {
 const g = new Grid3D({ nx: 48, ny: 16, nz: 16, zTop: 12000, xExtent: 96e3, yExtent: 32e3 });
 const synoptic: SynopticSetup = {
   marine: false, latitudeDeg: 40, enabled: true, jetstream: false, move: true, moveSpeed: 36, centers: [],
-  fronts: [{ id: "a", kind: "cold", enabled: true, points: [{ x: 0.25, y: -0.5 }, { x: 0.3, y: 0.5 }, { x: 0.25, y: 1.5 }] }],
+  fronts: [{ id: "a", kind: "cold", enabled: true, force: 1.5, points: [{ x: 0.25, y: -0.5 }, { x: 0.3, y: 0.5 }, { x: 0.25, y: 1.5 }] }],
 };
 const sounding = defaultSounding(12000, 25).map((l) => ({ ...l, Td: l.Td - 12 }));
 setToggles({ enableRadiation: false });
