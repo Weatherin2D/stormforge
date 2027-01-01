@@ -1920,12 +1920,13 @@ export class App {
     const spanM = (this.pendingSetup?.extentXKm ?? 64) * 1000;
     drawMapBase(ctx, w, h, this.surfaceOf(this.pendingSetup), spanM, this.landPart, null, [spanM, (this.pendingSetup?.extentYKm ?? 64) * 1000]);
     const p = this.renderer.playerState();
-    drawViewer(ctx, p.xn * w, (1 - p.yn) * h);
+    drawViewer(ctx, p.xn * w, (1 - p.yn) * h, p.facingDeg);
   }
 
   private refreshPlayerHud(): void {
     if (!this.renderer) return;
     const p = this.renderer.playerState();
+    this.radar2d?.setViewer(p.xn, p.yn, p.facingDeg);
     const east = p.eastM / 1000;
     const north = p.northM / 1000;
     const fmt = (km: number, pos: string, neg: string) =>
