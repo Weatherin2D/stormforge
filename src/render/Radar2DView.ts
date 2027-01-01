@@ -28,7 +28,7 @@ import { SectionView } from "./map2d/SectionView";
 import { ViewBrowser, cleanUnits } from "./map2d/ViewBrowser";
 
 type Tool = "pan" | "probe" | "section" | "bubble";
-type Layer = "grid" | "contours" | "winds" | "showFronts" | "showLightning" | "showTornadoes";
+type Layer = "grid" | "contours" | "winds" | "showFronts" | "showLightning" | "showTornadoes" | "showViewer";
 type PaneCount = 1 | 2 | 4;
 
 interface GridInfo {
@@ -51,6 +51,7 @@ interface Prefs {
   showFronts: boolean;
   showLightning: boolean;
   showTornadoes: boolean;
+  showViewer: boolean;
 }
 
 const PREFS_KEY = "stormforge.map2d.view.v1";
@@ -129,6 +130,8 @@ export class Radar2DView {
       showFronts: this.prefs.showFronts,
       showLightning: this.prefs.showLightning,
       showTornadoes: this.prefs.showTornadoes,
+      viewer: null,
+      showViewer: this.prefs.showViewer,
       south: false,
       pointer: null,
       pin: null,
@@ -183,6 +186,7 @@ export class Radar2DView {
           <button type="button" data-layer="showLightning">Lightning</button>
           <button type="button" data-layer="showTornadoes" title="Tornadoes and their paths, coloured by EF class">Tornadoes</button>
           <button type="button" data-layer="grid">Grid</button>
+          <button type="button" data-layer="showViewer" title="A dot where you stand in the 3D view, with a beam to the side you face">${LOCATION}</button>
         </div>
         <div class="seg hidden" id="map2d-domain" role="group" aria-label="Map area">
           <button type="button" class="active" data-domain="parent">Whole area</button>
@@ -790,6 +794,16 @@ export class Radar2DView {
     this.schedule();
   }
 
+  /** Where the viewer stands in the 3D view: 0..1 from the west and south of its area, and the compass bearing they face. */
+  setViewer(xn: number, yn: number, facingDeg: number): void {
+    const old = this.shared.viewer;
+    const y = 1 - yn;
+    if (old && old.x === xn && old.y === y && old.facingDeg === facingDeg) return;
+    this.shared.viewer = { x: xn, y, facingDeg };
+    this.dirtyTop = true;
+    this.schedule();
+  }
+
   setTornadoes(overlay: TornadoOverlay): void {
     const old = this.shared.tornadoes;
     this.shared.tornadoes = overlay;
@@ -1137,6 +1151,7 @@ export class Radar2DView {
       showFronts: s.showFronts,
       showLightning: s.showLightning,
       showTornadoes: s.showTornadoes,
+      showViewer: s.showViewer,
     };
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
@@ -1157,6 +1172,8 @@ export class Radar2DView {
 
 const PLAY =
   '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>';
+const LOCATION =
+  '<svg class="line" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 14.2s4.8-4.6 4.8-8a4.8 4.8 0 0 0-9.6 0c0 3.4 4.8 8 4.8 8z"/><circle cx="8" cy="6.2" r="1.6"/></svg><span class="sr-only">My location</span>';
 const PAUSE =
   '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z"/></svg>';
 
@@ -1188,6 +1205,7 @@ function loadPrefs(): Prefs {
     showFronts: true,
     showLightning: true,
     showTornadoes: true,
+    showViewer: true,
   };
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "null") as Partial<Prefs> | null;
@@ -1204,7 +1222,7 @@ function loadPrefs(): Prefs {
       saved.products?.forEach?.((id, i) => {
         if (i < 4 && MAP_PRODUCTS[id]) prefs.products[i] = id;
       });
-      for (const k of ["grid", "contours", "showFronts", "showLightning", "showTornadoes"] as const) {
+      for (const k of ["grid", "contours", "showFronts", "showLightning", "showTornadoes", "showViewer"] as const) {
         if (typeof saved[k] === "boolean") prefs[k] = saved[k];
       }
     }

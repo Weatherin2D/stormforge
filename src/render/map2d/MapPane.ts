@@ -33,7 +33,7 @@ import {
   type MapBox,
   type TornadoOverlay,
 } from "./overlays";
-import { drawBubble } from "../spotMap";
+import { drawBubble, drawViewer } from "../spotMap";
 import { Palette, formatValue } from "./palette";
 import { SatelliteImage } from "./satellite";
 import { RadarScan, isRadarProduct, needsEcho, type ScanVortex } from "./radarScan";
@@ -78,6 +78,9 @@ export interface MapShared {
   /** Pointer position in map coordinates, 0..1 from the west and north. */
   pointer: { x: number; y: number } | null;
   pin: Cell | null;
+  /** Where the viewer of the 3D view stands, 0..1 from the west and north of the area shown in 3D, and the way they face. */
+  viewer: { x: number; y: number; facingDeg: number } | null;
+  showViewer: boolean;
   secA: Cell | null;
   secB: Cell | null;
   /** Placing warm bubbles: the pointer carries the outline of one. */
@@ -746,6 +749,14 @@ export class MapPane {
       drawTornadoes(ctx, (x, y) => this.parentPx(box, x, y), s.tornadoes, s.replay, Math.min(this.w, box.x + box.w), needsEcho(this.product));
       ctx.restore();
     }
+    if (s.viewer && s.showViewer) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(box.x, box.y, box.w, box.h);
+      ctx.clip();
+      drawViewer(ctx, ...this.viewerPx(box, s.viewer), s.viewer.facingDeg);
+      ctx.restore();
+    }
     if (s.secA) drawSectionLine(ctx, at(s.secA), s.secB ? at(s.secB) : null);
     if (s.pin) drawPin(ctx, ...at(s.pin));
     const rx = (s.bubbleRadius / s.extentX) * box.w;
@@ -805,6 +816,13 @@ export class MapPane {
     const label = this.markEl.firstElementChild as HTMLElement;
     label.textContent = paletteFor(this.product).format(t);
     label.style.transform = `translateX(${-p * 100}%)`;
+  }
+
+  /** The 3D view covers the nest when there is one, whichever area the map shows. */
+  private viewerPx(box: MapBox, at: { x: number; y: number }): [number, number] {
+    const n = this.shared.nestBox;
+    if (!n) return this.parentPx(box, at.x, at.y);
+    return this.parentPx(box, n.x0 + at.x * (n.x1 - n.x0), 1 - n.y1 + at.y * (n.y1 - n.y0));
   }
 
   /** Parent-domain coordinates (y from the north) to canvas pixels. */
