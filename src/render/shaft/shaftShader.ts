@@ -192,7 +192,11 @@ vec3 starField(vec3 rd, float cells, float rare) {
   return tint * core * (0.12 + 0.88 * m * m * m) * (0.82 + 0.18 * sin(uTime * 2.5 + h * 6000.0));
 }
 
-vec3 sky(vec3 rd) {
+/**
+ * The sky in direction rd. clear_ is 1 for a look at the sky itself or its mirror image, and 0 for haze and fog, which
+ * take the colour just above the horizon: a low moon or sun in it would be drawn as a strip down everything below.
+ */
+vec3 sky(vec3 rd, float clear_) {
   float es = uSun.y;
   float e = clamp(rd.y, 0.0, 1.0);
   float tw = exp(-pow(es * 4.5, 2.0));
@@ -207,7 +211,7 @@ vec3 sky(vec3 rd) {
   // Night: the faint glow of the air itself, deep blue, a little paler toward the horizon.
   c += mix(vec3(0.0045, 0.0062, 0.0112), vec3(0.0021, 0.0033, 0.0082), pow(e, 0.4)) * (1.0 - smoothstep(-0.1, 0.05, es));
   // The bright air close round the sun.
-  c += sunC() * (exp(-(1.0 - s) * 2500.0) * 0.045 + exp(-(1.0 - s) * 260.0) * 0.006) * smoothstep(-0.03, 0.06, es);
+  c += sunC() * (exp(-(1.0 - s) * 2500.0) * 0.045 * clear_ + exp(-(1.0 - s) * 260.0) * 0.006) * smoothstep(-0.03, 0.06, es);
 #else
   float day = dayK(es);
   // Day / twilight use the demo zenith–horizon; night stays Stormforge-dark.
@@ -236,8 +240,8 @@ vec3 sky(vec3 rd) {
     c += vec3(0.085, 0.045, 0.05) * exp(-pow((e - top - 0.10) / 0.10, 2.0)) * ev;
   }
   // Aureole: forward-scattering haze makes the sky glow white-gold around the sun.
-  c += sunC() * (0.012 * exp(-(1.0 - s) * 90.0) + 0.02 * exp(-(1.0 - s) * 900.0)) * smoothstep(-0.03, 0.06, es);
-  c += sunC() * (smoothstep(0.99985, 0.99995, s) * 0.15 + pow(s, 48.0) * 0.04 + pow(s, 5.0) * 0.004)
+  c += sunC() * (0.012 * exp(-(1.0 - s) * 90.0) + 0.02 * exp(-(1.0 - s) * 900.0) * clear_) * smoothstep(-0.03, 0.06, es);
+  c += sunC() * (smoothstep(0.99985, 0.99995, s) * 0.15 * clear_ + pow(s, 48.0) * 0.04 + pow(s, 5.0) * 0.004)
     * vis(uBoxMin.y);
 #endif
   // The moon stands opposite the sun, so it is full: a pale disc with its darker seas, and a soft halo.
@@ -245,7 +249,7 @@ vec3 sky(vec3 rd) {
   float md = max(dot(rd, uMoon), 0.0);
   float nS = 1.0 - smoothstep(-0.2, 0.0, es);
   float d = smoothstep(-0.08, 0.28, es);
-  float disc = smoothstep(0.999745, 0.999775, md);
+  float disc = smoothstep(0.999745, 0.999775, md) * clear_;
   vec3 face = vec3(0.0);
   if (disc > 0.0) {
     vec3 mr = normalize(cross(uMoon, vec3(0.0, 1.0, 0.0)) + 1e-4);
@@ -254,7 +258,7 @@ vec3 sky(vec3 rd) {
     face = vec3(0.90, 0.92, 0.95) * (1.0 - 0.5 * seas) * (0.6 + 0.4 * sqrt(max(1.0 - dot(q, q), 0.0)));
   }
   // Kept well under the sun's brightness so nights stay dark.
-  c += (face * disc * 0.8 + vec3(0.55, 0.66, 0.95) * (pow(md, 3000.0) * 0.05 + pow(md, 150.0) * 0.012))
+  c += (face * disc * 0.8 + vec3(0.55, 0.66, 0.95) * (pow(md, 3000.0) * 0.05 * clear_ + pow(md, 150.0) * 0.012))
     * mu * (1.0 - 0.85 * d);
   // Not in the haze and fog colours taken just above the horizon (0.02 and 0.03 up).
   if (nS > 0.01 && rd.y > 0.035) {
@@ -1182,7 +1186,7 @@ ${packedMain(`void main() {
       d.y = abs(d.y) + 0.10 * smoothstep(0.0, 8.0, length(uWind.xy)) * smoothstep(0.05, 0.0, -rd.y);
       d = normalize(d);
     }
-    skyC[i] = sky(d);
+    skyC[i] = sky(d, i == 1 ? 1.0 : 0.0);
   }
 
   vec3 back;
