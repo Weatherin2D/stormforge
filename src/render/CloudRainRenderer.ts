@@ -168,6 +168,8 @@ interface LiveBolt {
   force: number;
   /** Share of its light that comes through to the eye, worked out when it is first drawn without a slot. */
   through?: number;
+  /** Height at which it comes out of the underside of the cloud, where it does, m. */
+  outY?: number;
   /** Its own colour, before any air. */
   tint?: Rgb;
 }
@@ -2784,6 +2786,7 @@ export class CloudRainRenderer {
       high,
       power,
       force,
+      outY: isCg && hit.hidden ? hit.via?.[0][1] : undefined,
       inside: hit.inside,
       i: hit.i,
       j: hit.j,
@@ -3294,6 +3297,13 @@ export class CloudRainRenderer {
     return m.base[c] >= 0 && h <= m.top[c] ? Math.max(0, h - m.base[c]) : 0;
   };
 
+  /** The same for the channel of one flash. Above the place where it came out of the cloud it stays hidden, whatever the coarse cloud map says. */
+  private sunkFor(b: LiveBolt): (x: number, y: number, z: number) => number {
+    if (b.high) return this.sunkInAnvil;
+    const out = b.outY;
+    return out === undefined ? this.sunkInCloud : (x, y, z) => Math.max(this.sunkInCloud(x, y, z), y - out);
+  }
+
   /**
    * Where a strike from above this column comes out of the cloud: a place under the same low base, mostly close by, now
    * and then out at the edge of the rain or under the updraft, where it stands in the clear.
@@ -3728,7 +3738,7 @@ export class CloudRainRenderer {
         flat: b.kind === "spider" || b.kind === "ic",
         ground: (x, z) => this.surfaceYAt(x, z),
         inCloud: b.high ? this.inAnvil : this.inCloud,
-        sunk: b.high ? this.sunkInAnvil : this.sunkInCloud,
+        sunk: this.sunkFor(b),
         blown: b.kind === "ribbon" ? [Math.cos(b.seed) * 13, Math.sin(b.seed) * 13] : undefined,
       });
       const show = (this.boltShows[i] ??= { detail: b.detail, fi: 0, reveal: 1, lit: [1, 1, 1, 1], hue: new THREE.Vector3(), cool: 0, bead: 0, width: 1, reach: 1 });
@@ -3841,7 +3851,7 @@ export class CloudRainRenderer {
       const sideK = br.main > 1e-3 ? Math.min(1, br.branch / br.main) : 1;
       crowd.show(
         b,
-        () => (b.lite ??= quickBolt(b.tree, b.seed, b.high ? this.sunkInAnvil : this.sunkInCloud)),
+        () => (b.lite ??= quickBolt(b.tree, b.seed, this.sunkFor(b))),
         {
           fi: FI,
           reveal: br.reveal,
