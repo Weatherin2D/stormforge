@@ -3308,14 +3308,9 @@ export class App {
     if (st.volume && !this.showRadar2d) {
       this.liveVolumeSeen = true;
       const vol = st.volume;
+      const g = this.solver.grid;
       this.renderer.updateVolume(
-        (out) => {
-          if (out.length === vol.length) out.set(vol);
-          else if (this.solver) {
-            const g = this.solver.grid;
-            copyFullVolumeToDisplay(vol, g.nx, g.ny, g.nz, out, g.lv);
-          }
-        },
+        this.renderer.packFits(vol) ? vol : (out) => copyFullVolumeToDisplay(vol, g.nx, g.ny, g.nz, out, g.lv),
         st.cloudMax,
         st.rainMax,
         false,

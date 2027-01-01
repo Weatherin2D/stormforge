@@ -2,6 +2,8 @@ import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
+import { CloudColumns, StormMarks2D, TopLayers, type PackSize } from "./packShapes";
+import { VolumeUpload } from "./volumeUpload";
 import { SKY_STOPS_ROUND, SKY_STOPS_UP, skyColours } from "./skyColours";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
@@ -49,7 +51,7 @@ import {
   tornadoFragmentShader,
 } from "./shaft/shaftShader";
 import { HAIL_TILE } from "./shaft/hailShader";
-import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget } from "./shaft/shaftPasses";
+import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget, type LightInputs } from "./shaft/shaftPasses";
 import { drawStrength } from "../sim/stormCharacter";
 import { airLoss, strikeColour, throughAir, type Rgb } from "./shaft/boltColour";
 import { BOLT_SLOTS, genBoltTree, type BoltTree, type P3 } from "./shaft/boltTree";
@@ -60,7 +62,12 @@ const FLASH_SLOTS = BOLT_SLOTS;
 /** Furthest the crossfade may run past the latest pack (1 = the pack itself). */
 const VOLUME_EXTRAP_MAX = 1.5;
 const VOLUME_FADE_MIN_MS = 90;
-const VOLUME_FADE_MAX_MS = 700;
+/** Large grids take a second or more from one pack to the next. A shorter fade would stand still in between. */
+const VOLUME_FADE_MAX_MS = 2500;
+/** Work on a new pack that fits into one frame; see `Staged`. Packs of small grids need less than this in all. */
+const PACK_FRAME = 4;
+/** Frames over which a pack that came late is got ready. */
+const LATE_FRAMES = 6;
 /** Bloom / glare strength. */
 const BLOOM = 0.3;
 /** Cloud base height (storm units) assumed until a pack shows a real one. */
@@ -74,11 +81,6 @@ const LEAN_FALL_MPS = 9;
 /** A storm anvil has its underside above, and its top above, these heights over the ground (m). */
 const ANVIL_UNDER = 4500;
 const ANVIL_TOP = 7500;
-/** Rotation, in steps of the edge pack, where plates begin to show and where they are full: 0.0025 and 0.007 per second. */
-const TURN_LO = 8;
-const TURN_HI = 22.4;
-/** Deep cloud that starts below this height, m, is the tower of a storm and not its anvil. */
-const TOWER_ROOT = 4500;
 /**
  * How far under the lowest full cell of the anvil a crawler runs, m. The cloud as drawn hangs about that much
  * lower, with its pouches, so the channel shows along the underside and dips into the cloud here and there.
@@ -135,6 +137,39 @@ interface AirShown {
   pack: AirPack;
   /** How far the high air as a whole has come, m: see highCarry. */
   carry: [number, number, number, number];
+}
+
+interface Anvils {
+  /** Height of the underside per column (-1 = none), and of the top, m. */
+  under: Float32Array;
+  top: Float32Array;
+  cells: number[];
+  /** How far each column of anvil or tower lies inside the edge of cloud that hides the sky, m. */
+  room: Float32Array;
+  nx: number;
+  nz: number;
+}
+
+/**
+ * A pack on its way to the screen. Getting one of a large grid ready (looking for storms in it, a hundred
+ * megabytes for the graphics card, its light) takes several frames' time. So it is done in small steps, as many
+ * in each frame as it takes to be ready when the fade that is running ends.
+ */
+interface Staged {
+  empty: boolean;
+  bytes: Uint8Array;
+  wrap: PlacedRain | null;
+  air: AirShown | null;
+  base: number | null;
+  marks: StormMarks2D | null;
+  columns: CloudColumns | null;
+  anvils: Anvils | null;
+  /** The look settings its light was worked out for. */
+  lookRev: number;
+  /** What is left to do, and how much each counts: about a millisecond, or a megabyte to send. */
+  steps: { cost: number; run: () => void }[];
+  left: number;
+  total: number;
 }
 
 interface LiveBolt {
@@ -234,6 +269,7 @@ const LEADER_STEPS = 16;
  */
 export class CloudRainRenderer {
   readonly renderer: THREE.WebGLRenderer;
+  private readonly upload: VolumeUpload;
   /** Kept for App compatibility; not used as a scene graph. */
   readonly scene = new THREE.Scene();
   readonly camera: THREE.PerspectiveCamera;
@@ -243,25 +279,23 @@ export class CloudRainRenderer {
   /** Air history and cloud edge of the pack shown and the one before it, and of the staged pack. */
   private air: AirShown | null = null;
   private airPrev: AirShown | null = null;
-  private airNext: AirPack | null = null;
   private readonly rainWrap = new RainWrapView();
-  private wrapNext: PlacedRain | null = null;
   private volumeData: Uint8Array | null = null;
-  private volumeDataPrev: Uint8Array | null = null;
   private volumeClear = false;
   /** Cloud base and top per column of the pack on screen; worked out when lightning first needs it. */
-  private columns: { base: Float32Array; top: Float32Array; nx: number; nz: number; floors: Map<number, number> } | null = null;
+  private columns: CloudColumns | null = null;
   private stormTex: THREE.DataTexture | null = null;
   private highWindSet = false;
-  /**
-   * Storm anvils in the pack on screen: height of the underside per column (-1 = none), the list of those
-   * columns, and room: how far each column of anvil or tower lies inside the edge of cloud that hides the sky, m.
-   */
-  private anvils: { under: Float32Array; top: Float32Array; cells: number[]; room: Float32Array; nx: number; nz: number } | null = null;
-  /** A pack that arrived mid-fade waits here (CPU only) and starts the instant the fade ends. */
-  private volumeDataNext: Uint8Array | null = null;
-  private nextPending = false;
-  private nextEmpty = false;
+  /** Storm anvils in the pack on screen. */
+  private anvils: Anvils | null = null;
+  /** The pack that takes over when the running fade ends. */
+  private next: Staged | null = null;
+  /** Textures the next pack goes into: no frame reads them until it is shown. */
+  private volumeTexSpare: THREE.Data3DTexture | null = null;
+  private airSpare: AirShown | null = null;
+  private bytesSpare: Uint8Array | null = null;
+  /** Counts changes of the settings that light in the clouds depends on. */
+  private lookRev = 0;
   /**
    * Crossfade length in ms. A small control loop keeps it just long enough that
    * the next pack lands slightly before the fade ends, so motion never pauses.
@@ -394,6 +428,7 @@ export class CloudRainRenderer {
   /** Light volumes of the latest and the previous pack; they swap with the packs. */
   private lightVol = ShaftLight.createTarget();
   private lightVolPrev = ShaftLight.createTarget();
+  private lightVolSpare = ShaftLight.createTarget();
   private lightStale = true;
   private lightPrevStale = true;
   private readonly lightSun = new THREE.Vector3();
@@ -567,6 +602,7 @@ export class CloudRainRenderer {
    */
   constructor() {
     this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false });
+    this.upload = new VolumeUpload(this.renderer);
     this.renderer.setPixelRatio(1);
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
     this.renderer.toneMapping = THREE.NoToneMapping;
@@ -880,6 +916,7 @@ export class CloudRainRenderer {
     if (m === this.lw.freezeM) return;
     this.lw.freezeM = m;
     this.presentMat.uniforms.uFreeze.value = this.freezeUnits();
+    this.lookRev++;
     this.lightStale = this.lightPrevStale = true;
   }
 
@@ -1003,7 +1040,7 @@ export class CloudRainRenderer {
     this.town?.calm();
     this.growAgain();
     this.rainWrap.clear();
-    this.wrapNext = null;
+    if (this.next) this.next.wrap = null;
     this.presentMat.uniforms.uWrapN.value = 0;
   }
 
@@ -1542,11 +1579,21 @@ export class CloudRainRenderer {
 
   /**
    * Ask for the next pack about a third of the way through the current fade, so it is already
-   * waiting when the fade ends. Nothing is asked while one is already staged. With `soon`, the
+   * waiting when the fade ends. Large packs take a while to get ready, so those are asked for sooner.
+   * Nothing is asked while one is already staged. With `soon`, the
    * simulation is waiting for this picture before it moves on, so it is asked for right away.
    */
   volumeWantsNext(soon = false): boolean {
-    return !this.nextPending && (soon || this.volumeMix >= 0.3);
+    return !this.next && (soon || this.volumeMix >= (this.packIsLarge() ? 0.05 : 0.3));
+  }
+
+  /** These bytes are a whole pack at the size that is drawn. */
+  packFits(bytes: Uint8Array): boolean {
+    return bytes.length === this.volNx * this.volNy * this.volNz * 4;
+  }
+
+  private packIsLarge(): boolean {
+    return this.volNx * this.volNy * this.volNz > 1_500_000;
   }
 
   /**
@@ -1603,19 +1650,19 @@ export class CloudRainRenderer {
 
     this.volumeTex?.dispose();
     this.volumeTexPrev?.dispose();
+    this.volumeTexSpare?.dispose();
     this.volumeTex = null;
     this.volumeTexPrev = null;
+    this.volumeTexSpare = null;
+    this.next = null;
     this.dropAir();
     this.rainWrap.clear();
-    this.wrapNext = null;
     this.presentMat.uniforms.uWrapN.value = 0;
 
     const disp = volumeDisplaySize(grid.nx, grid.ny, grid.nz, grid.lv);
     const bytes = disp.nx * disp.ny * disp.nz * 4;
     this.volumeData = new Uint8Array(new ArrayBuffer(bytes));
-    this.volumeDataPrev = new Uint8Array(new ArrayBuffer(bytes));
-    this.volumeDataNext = new Uint8Array(new ArrayBuffer(bytes));
-    this.nextPending = false;
+    this.bytesSpare = null;
     this.columns = null;
     this.anvils = null;
     this.volNx = disp.nx;
@@ -1624,13 +1671,10 @@ export class CloudRainRenderer {
     this.lw.setPack(this.volumeData, disp.nx, disp.nz, disp.ny);
     this.ensureCover();
     // Texture axes: X east, Y up (nz), Z south (ny) — matches packVolumeRGBA layout.
-    this.volumeTex = this.makeVolumeTexture(this.volumeData, disp.nx, disp.nz, disp.ny);
-    this.volumeTexPrev = this.makeVolumeTexture(
-      this.volumeDataPrev,
-      disp.nx,
-      disp.nz,
-      disp.ny,
-    );
+    const room = () => this.upload.create(disp.nx, disp.nz, disp.ny, THREE.UnsignedByteType, true);
+    this.volumeTex = room();
+    this.volumeTexPrev = room();
+    this.volumeTexSpare = room();
     this.presentMat.uniforms.uTex.value = this.volumeTex;
     this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
     this.presentMat.uniforms.uVolumeMix.value = 1;
@@ -1651,75 +1695,54 @@ export class CloudRainRenderer {
     this.syncLookUniforms();
   }
 
+  /** pack: the bytes of the volume, which then belong to this view, or what fills them in. */
   updateVolume(
-    pack: (out: Uint8Array) => void,
+    pack: Uint8Array | ((out: Uint8Array) => void),
     cloudMax = 0,
     rainMax = 0,
     force = false,
     air: AirPack | null = null,
     wrap: PlacedRain | null = null,
   ): void {
-    if (
-      !this.volumeData ||
-      !this.volumeTex ||
-      !this.volumeDataPrev ||
-      !this.volumeTexPrev
-    ) {
-      return;
-    }
+    if (!this.volumeData || !this.volumeTex) return;
     const empty = cloudMax < 1e-6 && rainMax < 1e-6;
     if (force) {
       // Forced packs (reset, load, scrub) are a jump, not motion: show them as-is.
-      this.nextPending = false;
       this.holdAtPack = true;
-      this.startFade(pack, empty, 1, air, wrap);
+      this.next = this.stage(pack, empty, air, wrap);
+      this.workOnPack(Infinity);
+      this.showNext(1);
     } else {
       this.holdAtPack = false;
-      if (empty && this.volumeClear && !this.nextPending) return;
+      if (empty && this.volumeClear && !this.next) return;
 
-      // Control loop: aim for each pack to land with ~25% of the fade still to
-      // run. Landing earlier shortens the fade, later lengthens it, so the
+      // Control loop: aim for each pack to land with ~25% of the fade still to run, half of it for
+      // large ones. Landing earlier shortens the fade, later lengthens it, so the
       // fade length settles on the real arrival rhythm and motion never stalls.
       const fade = this.volumeFadeSec();
-      const remaining = Math.max(-0.15, Math.min(0.5, (1 - this.volumeMix) * fade));
-      const err = remaining - 0.25 * fade;
+      const remaining = Math.max(-0.15 - 0.3 * fade, Math.min(0.5 + fade * 0.3, (1 - this.volumeMix) * fade));
+      const err = remaining - (this.packIsLarge() ? 0.5 : 0.25) * fade;
       this.volumeIntervalMs = Math.min(
         VOLUME_FADE_MAX_MS,
         Math.max(VOLUME_FADE_MIN_MS, this.volumeIntervalMs - 350 * err),
       );
 
-      if (this.volumeMix < 1) {
-        // Mid-fade: hold the pack (CPU only) and start it the moment this fade ends.
-        if (empty) {
-          this.nextEmpty = true;
-        } else {
-          pack(this.volumeDataNext!);
-          this.nextEmpty = false;
-        }
-        this.airNext = air;
-        this.wrapNext = wrap;
-        this.nextPending = true;
-        return;
+      this.next = this.stage(pack, empty, air, wrap);
+      // Settled, or already carrying motion past the last pack: start at once if it can be ready at once.
+      if (this.volumeMix >= 1 && this.next.left <= PACK_FRAME) {
+        this.workOnPack(Infinity);
+        this.showNext();
       }
-      // Settled, or already carrying motion past the last pack: start at once,
-      // skipping ahead by however long we were already past it.
-      const over = (this.volumeMix - 1) * fade;
-      this.startFade(pack, empty, Math.min(0.5, over / this.volumeFadeSec()), air, wrap);
     }
 
     if (!this.warnedEmpty && !empty) {
-      let maxA = 0;
-      const vol = this.volumeData;
-      for (let i = 0; i < vol.length; i += 4) {
-        const m = Math.max(vol[i], vol[i + 1], vol[i + 2], vol[i + 3]);
-        if (m > maxA) maxA = m;
-      }
-      if (maxA === 0) {
+      const vol = this.next?.bytes ?? this.volumeData;
+      if (vol.every((v) => v === 0)) {
         console.warn(
           "Stormforge: cloudMax > 0 but packed volume is empty — check pack gains.",
         );
-        this.warnedEmpty = true;
       }
+      this.warnedEmpty = true;
     }
   }
 
@@ -1727,62 +1750,154 @@ export class CloudRainRenderer {
     return this.volumeIntervalMs / 1000;
   }
 
-  /** The current pack becomes the fade-from; the new pack goes into the other buffer. */
-  private startFade(
-    fill: (out: Uint8Array) => void,
+  private stage(
+    pack: Uint8Array | ((out: Uint8Array) => void),
     empty: boolean,
-    startMix: number,
     air: AirPack | null,
     wrap: PlacedRain | null,
-  ): void {
-    const prevData = this.volumeData!;
-    const prevTex = this.volumeTex!;
-    this.volumeData = this.volumeDataPrev;
-    this.volumeTex = this.volumeTexPrev;
-    this.volumeDataPrev = prevData;
-    this.volumeTexPrev = prevTex;
-    const prevLight = this.lightVol;
-    this.lightVol = this.lightVolPrev;
-    this.lightVolPrev = prevLight;
-    this.lightPrevStale = this.lightStale;
-    this.lightStale = true;
-
-    if (empty) {
-      this.volumeData!.fill(0);
-      this.volumeClear = true;
-    } else {
-      fill(this.volumeData!);
-      if (wrap) {
-        RainWrapView.intoPack(wrap, this.volumeData!, this.volNx, this.volNz, this.volNy, this.spanX, this.spanZ, this.spanY);
-      }
-      this.volumeClear = false;
-      this.baseTarget = this.findCloudBase(this.volumeData!) ?? this.baseTarget;
-      if (startMix >= 1) this.baseShown = this.baseTarget;
+  ): Staged {
+    const size: PackSize = { nx: this.volNx, nUp: this.volNz, nz: this.volNy };
+    const { nx, nUp, nz } = size;
+    const texels = nx * nUp * nz;
+    let bytes: Uint8Array;
+    if (!empty && pack instanceof Uint8Array && pack.length === texels * 4) bytes = pack;
+    else {
+      bytes = this.bytesSpare?.length === texels * 4 ? this.bytesSpare : new Uint8Array(texels * 4);
+      this.bytesSpare = null;
+      if (empty) bytes.fill(0);
+      else if (pack instanceof Uint8Array) bytes.set(pack.subarray(0, bytes.length));
+      else pack(bytes);
     }
-    this.volumeTex!.needsUpdate = true;
-    this.showAir(empty ? null : air);
-    this.rainWrap.show(empty ? null : wrap, this.spanX, this.spanZ, this.spanY, startMix >= 1);
-    this.presentMat.uniforms.uWrapN.value = this.rainWrap.count;
-    this.columns = null;
-    this.anvils = null;
+    // One that was never shown makes room.
+    if (this.next?.air) {
+      this.dropSpareAir();
+      this.airSpare = this.next.air;
+    }
+    const steps: Staged["steps"] = [];
+    const s: Staged = {
+      empty, bytes, wrap: empty ? null : wrap, air: null, base: null, marks: null, columns: null, anvils: null, lookRev: -1, steps, left: 0, total: 0,
+    };
+    const add = (cost: number, run: () => void) => {
+      steps.push({ cost, run });
+      s.left += cost;
+    };
+    /** In pieces of about 1 (a millisecond or a megabyte each). */
+    const pieces = (n: number, cost: number, run: (from: number, to: number) => void) => {
+      const parts = Math.min(n, Math.max(1, Math.ceil(cost)));
+      for (let k = 0; k < parts; k++) add(cost / parts, () => run(Math.floor((k * n) / parts), Math.floor(((k + 1) * n) / parts)));
+    };
+    const fits = !empty && air
+      && air.edge.length === texels * 4
+      && air.air.length === air.nx * air.ny * air.nz * 8;
+    const u = this.presentMat.uniforms;
+    if (!empty) {
+      const dy = this.spanY / Math.max(1, nUp);
+      const gain = u.uFieldGain.value as number;
+      const marks = (s.marks = new StormMarks2D(size, dy, 80 / gain));
+      add(0.1, () => {
+        if (s.wrap) RainWrapView.intoPack(s.wrap, bytes, nx, nUp, nz, this.spanX, this.spanZ, this.spanY);
+        s.base = this.findCloudBase(bytes);
+      });
+      pieces(nz, texels / 250_000, (a, b) => marks.measure(bytes, a, b));
+      add(nx * nz / 60_000, () => marks.widen());
+      if (fits) pieces(nz, texels / 250_000, (a, b) => marks.markTurning(air.edge, a, b));
+      // Lightning looks these up. Worked out here if it did so for the pack on screen, or else when it first asks.
+      if (this.columns) {
+        const columns = this.newColumns();
+        pieces(nz, texels / 400_000, (a, b) => columns.measure(bytes, a, b));
+        add(0, () => (s.columns = columns));
+      }
+      if (this.anvils) {
+        const layers = this.newLayers();
+        pieces(nz, texels / 400_000, (a, b) => layers.measure(bytes, a, b));
+        add(nx * nz / 30_000, () => (s.anvils = this.findAnvils(layers)));
+      }
+    }
+    const MB = 1e6;
+    pieces(nz, (texels * 4) / MB, (a, b) => this.upload.slices(this.volumeTexSpare!, bytes, a, b));
+    add(0.2, () => this.upload.mips(this.volumeTexSpare!));
+    if (fits) {
+      const shown = (s.air = this.airRoom(air));
+      pieces(nz, (texels * 4) / MB, (a, b) => this.upload.slices(shown.edge, air.edge, a, b));
+      pieces(air.ny * 2, (air.air.length * 2) / MB, (a, b) => this.upload.slices(shown.air, air.air, a, b));
+      add(0.1, () => (shown.carry = this.highCarry(air)));
+    }
+    pieces(this.lightVolSpare.depth, 2, (a, b) => {
+      // While the shaders are still being built the light has to wait: drawing would hold up the page.
+      if (!this.ready) return;
+      if (a === 0) s.lookRev = this.lookRev;
+      this.light.bake(this.renderer, this.lightVolSpare, this.lightInputs(this.volumeTexSpare!, s.base ?? this.baseTarget), a, b);
+    });
+    s.total = s.left;
+    return s;
+  }
+
+  /** Does up to `most` of the work on the staged pack. */
+  private workOnPack(most: number): void {
+    const s = this.next;
+    if (!s) return;
+    let done = 0;
+    while (s.steps.length && done < most) {
+      const step = s.steps.shift()!;
+      step.run();
+      done += step.cost;
+    }
+    s.left = s.steps.length ? s.left - done : 0;
+  }
+
+  /** The staged pack is shown; the current one becomes the fade-from. startMix: where the fade begins. */
+  private showNext(startMix?: number): void {
+    const s = this.next;
+    if (!s) return;
+    this.next = null;
+    // The fade that ends may have run over a little: the new one begins as much later.
+    const from = startMix ?? Math.min(0.5, this.volumeMix - 1);
+
+    const tex = this.volumeTexSpare;
+    this.volumeTexSpare = this.volumeTexPrev;
+    this.volumeTexPrev = this.volumeTex;
+    this.volumeTex = tex;
+    const light = this.lightVolSpare;
+    this.lightVolSpare = this.lightVolPrev;
+    this.lightVolPrev = this.lightVol;
+    this.lightVol = light;
+    this.lightPrevStale = this.lightStale;
+    this.lightStale = s.lookRev !== this.lookRev;
+    if (this.airPrev) {
+      this.dropSpareAir();
+      this.airSpare = this.airPrev;
+    }
+    this.airPrev = this.air;
+    this.air = s.air;
+    if (this.bytesSpare === null) this.bytesSpare = this.volumeData;
+    this.volumeData = s.bytes;
+    this.volumeClear = s.empty;
+    if (!s.empty) {
+      this.baseTarget = s.base ?? this.baseTarget;
+      if (from >= 1) this.baseShown = this.baseTarget;
+    }
+    this.rainWrap.show(s.wrap, this.spanX, this.spanZ, this.spanY, from >= 1);
+    this.columns = s.columns;
+    this.anvils = s.anvils;
     this.lw.setPack(this.volumeData, this.volNx, this.volNz, this.volNy);
-    this.showStorms(empty);
-    this.presentMat.uniforms.uTex.value = this.volumeTex;
-    this.presentMat.uniforms.uTexPrev.value = this.volumeTexPrev;
-    this.presentMat.uniforms.uLV.value = this.lightVol.texture;
-    this.presentMat.uniforms.uLVPrev.value = this.lightVolPrev.texture;
-    this.volumeMix = startMix;
-    this.presentMat.uniforms.uVolumeMix.value = startMix;
+    this.showStorms(s.marks);
+    const u = this.presentMat.uniforms;
+    u.uWrapN.value = this.rainWrap.count;
+    u.uTex.value = this.volumeTex;
+    u.uTexPrev.value = this.volumeTexPrev;
+    u.uLV.value = this.lightVol.texture;
+    u.uLVPrev.value = this.lightVolPrev.texture;
+    this.volumeMix = from;
+    u.uVolumeMix.value = from;
   }
 
   /**
    * Marks where storms stand, for the picture: cloud kilometres deep, not a sheet. Four values each: storm
    * now and before, then its tower alone now and before, without the anvil that spreads away from it.
    */
-  private showStorms(empty: boolean): void {
+  private showStorms(marks: StormMarks2D | null): void {
     const nx = this.volNx;
     const nz = this.volNy;
-    const nUp = this.volNz;
     let tex = this.stormTex;
     if (!tex || tex.image.width !== nx || tex.image.height !== nz) {
       tex?.dispose();
@@ -1793,151 +1908,37 @@ export class CloudRainRenderer {
       this.presentMat.uniforms.uStorm.value = tex;
     }
     const out = tex.image.data as Uint8Array;
-    const deep = new Float32Array(nx * nz);
-    const tower = new Float32Array(nx * nz);
-    const bulk = new Float32Array(nx * nz);
-    const vol = this.volumeData;
-    if (!empty && vol) {
-      const dy = this.spanY / Math.max(1, nUp);
-      const thick = 80 / this.presentMat.uniforms.uFieldGain.value;
-      // Row by row, as the volume lies in memory: going up one column at a time is several times slower.
-      const run = new Int32Array(nx);
-      const most = new Int32Array(nx);
-      const rooted = new Int32Array(nx);
-      for (let l = 0; l < nz; l++) {
-        run.fill(0);
-        most.fill(0);
-        rooted.fill(0);
-        let o = l * nUp * nx * 4;
-        for (let j = 0; j < nUp; j++) {
-          for (let i = 0; i < nx; i++, o += 4) {
-            if (vol[o] < thick && vol[o + 1] < thick) {
-              run[i] = 0;
-              continue;
-            }
-            const r = ++run[i];
-            if (r > most[i]) most[i] = r;
-            // Cloud that reaches up from low down. A thick anvil hangs over clear air instead.
-            if (r > rooted[i] && (j + 1 - r) * dy < TOWER_ROOT) rooted[i] = r;
-          }
-        }
-        for (let i = 0; i < nx; i++) {
-          deep[l * nx + i] = smooth(3000, 5000, most[i] * dy);
-          tower[l * nx + i] = smooth(3000, 5000, rooted[i] * dy);
-          bulk[l * nx + i] = smooth(1200, 2600, most[i] * dy);
-        }
-      }
-    }
-    const massive = new Float32Array(nx * nz);
-    for (let l = 0; l < nz; l++) {
-      for (let i = 0; i < nx; i++) {
-        // A tower's leaning sides and its low base belong to it too.
-        let near = 0;
-        let trunk = 0;
-        let mass = 0;
-        for (let q = -1; q <= 1; q++) {
-          for (let p = -1; p <= 1; p++) {
-            const a = i + p;
-            const b = l + q;
-            if (a < 0 || b < 0 || a >= nx || b >= nz) continue;
-            near = Math.max(near, deep[b * nx + a]);
-            trunk = Math.max(trunk, tower[b * nx + a]);
-            mass = Math.max(mass, bulk[b * nx + a]);
-          }
-        }
-        const o = (l * nx + i) * 4;
-        out[o + 1] = out[o];
-        out[o + 3] = out[o + 2];
-        out[o] = Math.round(near * 255);
-        out[o + 2] = Math.round(trunk * 255);
-        massive[l * nx + i] = mass;
-      }
+    for (let c = 0, o = 0; c < nx * nz; c++, o += 4) {
+      out[o + 1] = out[o];
+      out[o + 3] = out[o + 2];
+      out[o] = marks ? marks.near[c] : 0;
+      out[o + 2] = marks ? marks.trunk[c] : 0;
     }
     tex.needsUpdate = true;
-    this.markTurning(out, massive);
   }
 
-  /**
-   * How far each place may be drawn in smooth stacked plates, in the free fourth slot of the edge pack.
-   * Inside a storm tower only air that turns about the vertical has them, as in the mesocyclone of a
-   * supercell. Stratus and other sheets keep them everywhere, but cloud a few kilometres thick (massive, 0..1 for
-   * each column) is no sheet: drawn quite smooth it looks like plastic, so it is let boil a little.
-   */
-  private markTurning(storm: Uint8Array, massive: Float32Array): void {
-    const edge = this.air?.pack.edge;
-    if (!edge) return;
-    const nx = this.volNx;
-    const nz = this.volNy;
-    const nUp = this.volNz;
-    const boils = new Float64Array(nx);
-    const slice = nUp * nx * 4;
-    for (let l = 0; l < nz; l++) {
-      for (let i = 0; i < nx; i++) {
-        boils[i] = Math.max(storm[(l * nx + i) * 4] / 255, 0.74 * massive[l * nx + i]);
-      }
-      // Averaged over a few cells: a storm-wide turn stays, the thin lines of shear at cloud edges cancel.
-      const north = l > 0 ? -slice : 0;
-      const south = l < nz - 1 ? slice : 0;
-      let o = l * slice + 2;
-      for (let j = 0; j < nUp; j++) {
-        for (let i = 0; i < nx; i++, o += 4) {
-          const boil = boils[i];
-          if (!(boil > 0)) {
-            edge[o + 1] = 255;
-            continue;
-          }
-          const w = i > 0 ? o - 4 : o;
-          const e = i < nx - 1 ? o + 4 : o;
-          const sum = 2 * edge[o] + edge[w + north] + edge[e + north] + edge[w + south] + edge[e + south];
-          const turn = smooth(TURN_LO, TURN_HI, Math.abs(sum / 6 - 128));
-          edge[o + 1] = Math.round(255 * (1 - boil * (1 - turn)));
-        }
-      }
-    }
-  }
-
-  /** The air shown becomes the one to fade from. Its textures are used again for the new one. */
-  private showAir(pack: AirPack | null): void {
-    const old = this.airPrev;
-    this.airPrev = this.air;
-    this.air = null;
-    const fits = pack
-      && pack.edge.length === this.volNx * this.volNy * this.volNz * 4
-      && pack.air.length === pack.nx * pack.ny * pack.nz * 8;
-    if (!fits) {
-      old?.air.dispose();
-      old?.edge.dispose();
-      return;
-    }
-    const carry = this.highCarry(pack);
-    if (old && old.air.image.width === pack.nx && old.air.image.height === pack.nz) {
-      old.air.image.data = pack.air as unknown as Uint8ClampedArray;
-      old.edge.image.data = pack.edge as unknown as Uint8ClampedArray;
-      old.air.needsUpdate = old.edge.needsUpdate = true;
-      old.time = pack.time;
-      old.pack = pack;
-      old.carry = carry;
-      this.air = old;
-      return;
+  /** Textures for the air of a staged pack: those no longer shown, if they are of the right size. */
+  private airRoom(pack: AirPack): AirShown {
+    const old = this.airSpare;
+    this.airSpare = null;
+    if (old && old.air.image.width === pack.nx && old.air.image.height === pack.nz && old.air.image.depth === pack.ny * 2) {
+      return { ...old, time: pack.time, pack };
     }
     old?.air.dispose();
     old?.edge.dispose();
-    const make = (data: BufferSource, nx: number, ny: number, nz: number, type: THREE.TextureDataType) => {
-      const tex = new THREE.Data3DTexture(data, nx, ny, nz);
-      tex.format = THREE.RGBAFormat;
-      tex.type = type;
-      tex.minFilter = tex.magFilter = THREE.LinearFilter;
-      tex.unpackAlignment = 1;
-      tex.needsUpdate = true;
-      return tex;
-    };
-    this.air = {
-      air: make(pack.air as unknown as BufferSource, pack.nx, pack.nz, pack.ny * 2, THREE.HalfFloatType),
-      edge: make(pack.edge as unknown as BufferSource, this.volNx, this.volNz, this.volNy, THREE.UnsignedByteType),
+    return {
+      air: this.upload.create(pack.nx, pack.nz, pack.ny * 2, THREE.HalfFloatType, false),
+      edge: this.upload.create(this.volNx, this.volNz, this.volNy, THREE.UnsignedByteType, false),
       time: pack.time,
       pack,
-      carry,
+      carry: [0, 0, 0, 0],
     };
+  }
+
+  private dropSpareAir(): void {
+    this.airSpare?.air.dispose();
+    this.airSpare?.edge.dispose();
+    this.airSpare = null;
   }
 
   /**
@@ -1993,11 +1994,11 @@ export class CloudRainRenderer {
   }
 
   private dropAir(): void {
-    for (const a of [this.air, this.airPrev]) {
+    for (const a of [this.air, this.airPrev, this.airSpare, this.next?.air]) {
       a?.air.dispose();
       a?.edge.dispose();
     }
-    this.air = this.airPrev = this.airNext = null;
+    this.air = this.airPrev = this.airSpare = null;
   }
 
   /** The drawn cloud a funnel near a world point hangs from, m, or null when there is only clear air. */
@@ -2064,9 +2065,22 @@ export class CloudRainRenderer {
     return (Math.max(0, j - 0.5) / nUp) * this.lightSpan.y;
   }
 
+  private lightInputs(volume: THREE.Data3DTexture, base: number): LightInputs {
+    const u = this.presentMat.uniforms;
+    return {
+      volume,
+      span: this.lightSpan,
+      sun: this.lightSun,
+      dens: this.dens,
+      rain: this.rain,
+      fieldGain: u.uFieldGain.value,
+      freeze: u.uFreeze.value,
+      base,
+    };
+  }
+
   /** Re-bakes the light volumes whose pack, sun or look settings changed. */
   private updateLight(): void {
-    const u = this.presentMat.uniforms;
     // Below the horizon only the overhead cloud matters, and that ignores the sun.
     // Fast sims move the sun every frame, so those re-bakes are spaced out.
     const now = performance.now();
@@ -2080,17 +2094,7 @@ export class CloudRainRenderer {
       this.lightStale = this.lightPrevStale = true;
     }
     const bake = (target: THREE.WebGL3DRenderTarget, volume: THREE.Data3DTexture | null) => {
-      if (!volume) return;
-      this.light.bake(this.renderer, target, {
-        volume,
-        span: this.lightSpan,
-        sun: this.lightSun,
-        dens: this.dens,
-        rain: this.rain,
-        fieldGain: u.uFieldGain.value,
-        freeze: u.uFreeze.value,
-        base: this.baseTarget,
-      });
+      if (volume) this.light.bake(this.renderer, target, this.lightInputs(volume, this.baseTarget));
     };
     if (this.lightStale) {
       bake(this.lightVol, this.volumeTex);
@@ -2127,19 +2131,14 @@ export class CloudRainRenderer {
       const maxMix =
         this.volumeExtrapolate && !this.holdAtPack ? VOLUME_EXTRAP_MAX : 1;
       this.volumeMix = Math.min(maxMix, this.volumeMix + dt / fadeSec);
-      if (this.volumeMix >= 1 && this.nextPending) {
-        // The staged pack takes over exactly as this fade ends, keeping the overshoot.
-        const over = (this.volumeMix - 1) * fadeSec;
-        this.nextPending = false;
-        const next = this.volumeDataNext!;
-        this.startFade(
-          (out) => out.set(next),
-          this.nextEmpty,
-          Math.min(0.5, over / this.volumeFadeSec()),
-          this.airNext,
-          this.wrapNext,
-        );
+      if (this.next && this.ready) {
+        // Spread over the frames until this fade ends, less one to spare.
+        const frames = ((1 - this.volumeMix) * fadeSec) / Math.max(dt, 1e-3) - 1;
+        const due = this.volumeMix < 1 ? this.next.left / Math.max(1, frames) : Infinity;
+        this.workOnPack(Math.max(PACK_FRAME, Math.min(due, this.next.total / LATE_FRAMES)));
       }
+      // The staged pack takes over exactly as this fade ends, keeping the overshoot.
+      if (this.volumeMix >= 1 && this.next && !this.next.steps.length) this.showNext();
       this.updateAirShare();
       this.presentMat.uniforms.uVolumeMix.value = this.volumeMix;
     }
@@ -2935,104 +2934,69 @@ export class CloudRainRenderer {
   }
 
   /** Lowest and highest thick cloud of every column in the pack on screen, metres over the ground. */
-  private cloudColumns(): NonNullable<CloudRainRenderer["columns"]> | null {
+  private cloudColumns(): CloudColumns | null {
     const vol = this.volumeData;
     if (!vol || this.volumeClear) return null;
-    if (this.columns) return this.columns;
-    const nx = this.volNx;
-    const nz = this.volNy;
-    const nUp = this.volNz;
-    const dy = this.spanY / Math.max(1, nUp);
-    const base = new Float32Array(nx * nz).fill(-1);
-    const top = new Float32Array(nx * nz);
+    if (!this.columns) {
+      this.columns = this.newColumns();
+      this.columns.measure(vol, 0, this.volNy);
+    }
+    return this.columns;
+  }
+
+  private newColumns(): CloudColumns {
     // Thinner than this is worn away by the detail noise and does not show as cloud.
     const thick = 125 / this.presentMat.uniforms.uFieldGain.value;
-    const snowy = this.freezeUnits() < 1.5;
-    for (let l = 0; l < nz; l++) {
-      for (let i = 0; i < nx; i++) {
-        const c = l * nx + i;
-        let run = 0;
-        for (let j = 0; j < nUp; j++) {
-          const o = ((l * nUp + j) * nx + i) * 4;
-          // Near freezing ground the ice channel is falling snow, not cloud.
-          const v = snowy && j * dy < 1500 ? vol[o] : Math.max(vol[o], vol[o + 1]);
-          if (v < thick) {
-            run = 0;
-            continue;
-          }
-          run++;
-          if (base[c] < 0 && run * dy >= 500) base[c] = (j + 1 - run) * dy;
-          if (base[c] >= 0) top[c] = (j + 1) * dy;
-        }
-      }
-    }
-    this.columns = { base, top, nx, nz, floors: new Map() };
-    return this.columns;
+    const size = { nx: this.volNx, nUp: this.volNz, nz: this.volNy };
+    return new CloudColumns(size, this.spanY / Math.max(1, this.volNz), thick, this.freezeUnits() < 1.5);
   }
 
   /**
    * The anvils of real thunderstorms: high cloud hanging out over clear or thinner air that joins on
    * to a deep tower. A sheet of high cloud with no storm under or beside it does not count.
    */
-  private stormAnvils(): NonNullable<CloudRainRenderer["anvils"]> | null {
+  private stormAnvils(): Anvils | null {
     const vol = this.volumeData;
     if (!vol || this.volumeClear) return null;
-    if (this.anvils) return this.anvils;
+    if (!this.anvils) {
+      const layers = this.newLayers();
+      layers.measure(vol, 0, this.volNy);
+      this.anvils = this.findAnvils(layers);
+    }
+    return this.anvils;
+  }
+
+  private newLayers(): TopLayers {
+    const u = this.presentMat.uniforms;
+    const dy = this.spanY / Math.max(1, this.volNz);
+    // Optical depth of one layer at full density, as the picture draws it (SC in the shader).
+    const full = (4.5 * u.uDens.value * dy) / Math.max(1, this.unit);
+    const size = { nx: this.volNx, nUp: this.volNz, nz: this.volNy };
+    return new TopLayers(size, dy, 80 / u.uFieldGain.value, u.uFieldGain.value / 255, full, u.uCirrus.value);
+  }
+
+  private findAnvils(layers: TopLayers): Anvils {
     const nx = this.volNx;
     const nz = this.volNy;
-    const nUp = this.volNz;
-    const dy = this.spanY / Math.max(1, nUp);
+    const dy = this.spanY / Math.max(1, this.volNz);
     const under = new Float32Array(nx * nz).fill(-1);
     const top = new Float32Array(nx * nz);
-    const thin = 80 / this.presentMat.uniforms.uFieldGain.value;
     const queue: number[] = [];
     const joined = new Uint8Array(nx * nz);
     const room = new Float32Array(nx * nz);
-    const u = this.presentMat.uniforms;
-    const gain = u.uFieldGain.value / 255;
-    // Optical depth of one layer at full density, as the picture draws it (SC in the shader).
-    const full = (4.5 * u.uDens.value * dy) / Math.max(1, this.unit);
-    const ramp = (a: number, b: number, x: number) => {
-      const t = clamp01((x - a) / (b - a));
-      return t * t * (3 - 2 * t);
-    };
-    for (let l = 0; l < nz; l++) {
-      for (let i = 0; i < nx; i++) {
-        const c = l * nx + i;
-        // The topmost layer of cloud, from its top down.
-        let hi = -1;
-        let lo = -1;
-        let hides = 0;
-        let base = -1;
-        for (let j = nUp - 1; j >= 0; j--) {
-          const o = ((l * nUp + j) * nx + i) * 4;
-          const v = Math.max(vol[o], vol[o + 1]);
-          if (v >= thin) {
-            // High ice is drawn far thinner than cloud of drops, the more so where there is little of it.
-            const cloud = Math.min(1, v * gain);
-            const ice = ramp(0.5, 0.85, vol[o + 1] / (vol[o] + vol[o + 1] + 1)) * ramp(5800, 8000, (j + 0.5) * dy);
-            const veil = 1 - ramp(0.3, 0.9, cloud);
-            const drawn = Math.max(0, cloud * 1.1 - 0.05 - 0.2 * veil) * (0.7 - 0.625 * veil) * 0.55 * u.uCirrus.value;
-            hides += full * (0.8 * cloud + (drawn - 0.8 * cloud) * ice);
-            if (v >= 1.4 * thin) base = j;
-            if (hi < 0) hi = j;
-            lo = j;
-          } else if (hi >= 0) {
-            if ((hi + 1 - lo) * dy >= 400) break;
-            hi = -1;
-          }
-        }
-        if (hi < 0 || (hi + 1) * dy < ANVIL_TOP) continue;
-        room[c] = hides >= SKY_HIDDEN ? 1e6 : 0;
-        if (lo * dy >= ANVIL_UNDER) {
-          if ((hi + 1 - lo) * dy < 400) continue;
-          // The thin veil that trails below is hardly seen, so the underside is where the cloud thickens.
-          under[c] = (base < 0 ? lo : base) * dy;
-          top[c] = (hi + 1) * dy;
-        } else if ((hi + 1 - lo) * dy >= 5000) {
-          joined[c] = 1;
-          queue.push(c);
-        }
+    for (let c = 0; c < nx * nz; c++) {
+      const hi = layers.hi[c];
+      const lo = layers.lo[c];
+      if (hi < 0 || (hi + 1) * dy < ANVIL_TOP) continue;
+      room[c] = layers.hides[c] >= SKY_HIDDEN ? 1e6 : 0;
+      if (lo * dy >= ANVIL_UNDER) {
+        if ((hi + 1 - lo) * dy < 400) continue;
+        // The thin veil that trails below is hardly seen, so the underside is where the cloud thickens.
+        under[c] = (layers.base[c] < 0 ? lo : layers.base[c]) * dy;
+        top[c] = (hi + 1) * dy;
+      } else if ((hi + 1 - lo) * dy >= 5000) {
+        joined[c] = 1;
+        queue.push(c);
       }
     }
     // Outward from the towers through touching high cloud.
@@ -3084,8 +3048,7 @@ export class CloudRainRenderer {
         }
       }
     }
-    this.anvils = { under, top, cells: cells.filter((c) => room[c] >= CRAWL_EDGE), room, nx, nz };
-    return this.anvils;
+    return { under, top, cells: cells.filter((c) => room[c] >= CRAWL_EDGE), room, nx, nz };
   }
 
   /** Underside of the storm anvil over x, z, m over the ground, smoothed between columns; -1 where there is none. */
@@ -3990,13 +3953,15 @@ export class CloudRainRenderer {
     this.unbindLook = null;
     this.volumeTex?.dispose();
     this.volumeTexPrev?.dispose();
+    this.volumeTexSpare?.dispose();
+    this.next = null;
     this.stormTex?.dispose();
     this.volumeTex = null;
     this.volumeTexPrev = null;
     this.dropAir();
     this.rainWrap.dispose();
     this.volumeData = null;
-    this.volumeDataPrev = null;
+    this.bytesSpare = null;
     this.sea.dispose();
     this.plants?.dispose();
     this.town?.dispose();
@@ -4006,6 +3971,7 @@ export class CloudRainRenderer {
     this.light.dispose();
     this.lightVol.dispose();
     this.lightVolPrev.dispose();
+    this.lightVolSpare.dispose();
     this.bloom.dispose();
     this.overlays.dispose();
     this.bolts.dispose();
@@ -4024,6 +3990,7 @@ export class CloudRainRenderer {
     this.dens = Math.max(0.4, Math.min(2, this.tune.gain * (this.tune.sigmaLiquid / 0.012)));
     this.rain = Math.max(0, Math.min(2, this.tune.sigmaRain / 0.0028));
     this.lightStale = this.lightPrevStale = true;
+    this.lookRev++;
     this.lw.dens = this.dens;
     this.lw.rain = this.rain;
     this.presentMat.uniforms.uDens.value = this.dens;
@@ -4205,31 +4172,5 @@ export class CloudRainRenderer {
     // On foot the way goes up and down the slopes; in the air it stays level and only clears the hills.
     const ground = this.surfaceYAt(p.x, p.z);
     p.y = agl < this.eyeM + 8 ? ground + Math.max(this.eyeM, agl) : Math.max(p.y, ground + this.eyeM);
-  }
-
-  private makeVolumeTexture(
-    data: Uint8Array,
-    nx: number,
-    ny: number,
-    nz: number,
-  ): THREE.Data3DTexture {
-    const tex = new THREE.Data3DTexture(
-      data as unknown as BufferSource,
-      nx,
-      ny,
-      nz,
-    );
-    tex.format = THREE.RGBAFormat;
-    tex.type = THREE.UnsignedByteType;
-    // Mips give the shader a coarse occupancy test for skipping empty air.
-    tex.minFilter = THREE.LinearMipmapLinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.wrapS = tex.wrapT = tex.wrapR = THREE.ClampToEdgeWrapping;
-    tex.unpackAlignment = 1;
-    tex.generateMipmaps = true;
-    tex.flipY = false;
-    if ("colorSpace" in tex) tex.colorSpace = THREE.NoColorSpace;
-    tex.needsUpdate = true;
-    return tex;
   }
 }

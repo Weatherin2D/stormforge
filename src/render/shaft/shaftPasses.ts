@@ -338,7 +338,8 @@ export class ShaftLight {
     return target;
   }
 
-  bake(renderer: THREE.WebGLRenderer, target: THREE.WebGL3DRenderTarget, l: LightInputs): void {
+  /** Layers `from` up to `to`, or all of them. */
+  bake(renderer: THREE.WebGLRenderer, target: THREE.WebGL3DRenderTarget, l: LightInputs, from = 0, to = target.depth): void {
     const u = this.pass.uniforms;
     u.uTex.value = l.volume;
     u.uSize.value.set(target.width, target.height, target.depth);
@@ -349,7 +350,7 @@ export class ShaftLight {
     u.uFieldGain.value = l.fieldGain;
     u.uFreeze.value = l.freeze;
     u.uBase.value = l.base;
-    for (let k = 0; k < target.depth; k++) {
+    for (let k = from; k < to; k++) {
       u.uLayer.value = k;
       renderer.setRenderTarget(target, k);
       this.pass.draw(renderer);
