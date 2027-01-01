@@ -2832,17 +2832,20 @@ export class App {
    * graphics driver builds the cloud shaders and the physics programs in the background.
    */
   private warmUp(): void {
-    const run = () => {
+    const run = async () => {
       if (this.spareView || this.renderer) return;
-      this.ensureLive().warm();
+      // First the physics gets hold of the graphics card: next to the cloud shaders being built that took seconds,
+      // with nothing drawn meanwhile.
+      await this.ensureLive().warm(2000);
+      if (this.spareView || this.renderer) return;
       try {
         this.spareView = new CloudRainRenderer();
       } catch {
         // No 3D graphics right now: starting a run reports it.
       }
     };
-    if ("requestIdleCallback" in window) window.requestIdleCallback(run, { timeout: 1500 });
-    else setTimeout(run, 300);
+    if ("requestIdleCallback" in window) window.requestIdleCallback(() => void run(), { timeout: 1500 });
+    else setTimeout(() => void run(), 300);
   }
 
   private setLeaveConfirm(open: boolean): void {

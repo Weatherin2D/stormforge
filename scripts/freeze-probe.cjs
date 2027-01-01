@@ -29,7 +29,7 @@ const PRELOAD = `(() => {
   const rawSync = P.getSyncParameter;
   for (const c of ["getProgramParameter", "getProgramInfoLog", "getShaderInfoLog", "getSyncParameter", "clientWaitSync", "readPixels", "getBufferSubData", "getError", "getActiveUniform", "getUniformLocation", "getActiveAttrib", "getAttribLocation", "texImage3D", "texSubImage3D", "texImage2D", "checkFramebufferStatus", "finish"]) wrap(c, function (o, a) { const t = performance.now(), r = o.apply(this, a), ms = performance.now() - t; if (ms > 150) say("wait", { call: c, ms: Math.round(ms), p: a[0] instanceof WebGLProgram ? label(a[0]) : undefined }); return r; });
   addEventListener("webglcontextlost", () => say("context lost"), true);
-  let last = performance.now(); const f = () => { const t = performance.now(); if (t - last > 500) say("GAP", { ms: Math.round(t - last), from: Math.round(last) }); last = t; requestAnimationFrame(f); }; requestAnimationFrame(f);
+  let last = performance.now(); window.__open = () => { const t = performance.now(); if (t - last > 500) say("GAP", { ms: Math.round(t - last), from: Math.round(last), still: true }); return log; }; const f = () => { const t = performance.now(); if (t - last > 500) say("GAP", { ms: Math.round(t - last), from: Math.round(last) }); last = t; requestAnimationFrame(f); }; requestAnimationFrame(f);
   let s = 7; Math.random = () => (s = (s * 16807) % 2147483647) / 2147483647; })();`;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const pre = path.join(app.getPath("userData"), "pre.js"); fs.writeFileSync(pre, PRELOAD);
@@ -45,7 +45,7 @@ app.whenReady().then(async () => {
   await click({ storm: "/64 km across/", line: "/200 km across/", globe: "/10,000 km across/" }[sc]); await wait(700);
   await js("window.__log.push({ t: Math.round(performance.now()), k: 'start pressed' }), 0");
   await click("/Start simulation/"); await wait(secs * 1000);
-  for (const e of await js("window.__log")) console.log("PROBE " + JSON.stringify(e));
+  for (const e of await js("window.__open()")) console.log("PROBE " + JSON.stringify(e));
   if (traceTo) {
     await contentTracing.stopRecording(traceTo);
     // Long jobs inside the graphics process, longest first.

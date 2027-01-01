@@ -1015,9 +1015,9 @@ export class WebGPUBackend implements SimBackend {
   /** A solver whose programs were built before the run that will use it. */
   private static spare: WebGPUBackend | null = null;
 
-  /** Starts building the programs of the next solver. Does not wait. */
-  static warm(): void {
-    if (WebGPUBackend.spare) return;
+  /** Starts building the programs of the next solver. Waits only for the graphics card to answer. */
+  static async warm(): Promise<void> {
+    if (WebGPUBackend.spare) return WebGPUBackend.spare.whenReady();
     const s = new WebGPUBackend();
     WebGPUBackend.spare = s;
     void s.whenReady().then(() => {
@@ -1031,6 +1031,7 @@ export class WebGPUBackend implements SimBackend {
       });
       s.pipelinesBuilt ??= s.buildPipelines();
     });
+    return s.whenReady();
   }
 
   /** The solver warm() prepared, or a new one. */

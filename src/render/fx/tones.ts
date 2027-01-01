@@ -123,6 +123,14 @@ export class SceneTones {
     };
   }
 
+  /** Starts building the shaders without waiting for them. */
+  compile(renderer: THREE.WebGLRenderer): THREE.Material[] {
+    return [this.shrink, this.sum].flatMap((m) => {
+      this.mesh.material = m;
+      return [...renderer.compile(this.scene, this.cam)];
+    });
+  }
+
   /** Reads the colours of a finished picture. right, up, fwd: the camera; tanX, tanY: half its view. */
   read(
     renderer: THREE.WebGLRenderer,

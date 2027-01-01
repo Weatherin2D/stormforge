@@ -152,6 +152,10 @@ export class LiveBridge {
         this.booted = true;
         return;
       }
+      if (data?.type === "warmed") {
+        this.onWarmed?.();
+        return;
+      }
       if (data?.type === "solver" && (data.kind === "cpu" || data.kind === "gpu")) {
         this.solverKind = data.kind;
         this.onSolverKind?.(data.kind, data.volumeCaps);
@@ -267,9 +271,14 @@ export class LiveBridge {
     this.worker.postMessage({ type: "rebuild", ...payload });
   }
 
-  /** Builds the GPU physics programs ahead of the first run. */
-  warm(): void {
-    this.worker.postMessage({ type: "warm" });
+  private onWarmed: (() => void) | null = null;
+  /** Builds the GPU physics programs ahead of the first run. Resolves when the graphics card has answered, or after `ms`. */
+  warm(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.onWarmed = resolve;
+      setTimeout(resolve, ms);
+      this.worker.postMessage({ type: "warm" });
+    });
   }
 
   reset(sounding: SoundingLevel[], opts: InitOptions): void {

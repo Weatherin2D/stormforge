@@ -517,7 +517,7 @@ self.onmessage = (ev: MessageEvent) => {
     return;
   }
   if ((ev.data as { type?: string })?.type === "warm") {
-    WebGPUBackend.warm();
+    void WebGPUBackend.warm().finally(() => (self as unknown as { postMessage(message: unknown): void }).postMessage({ type: "warmed" }));
     return;
   }
   handleChain = handleChain
