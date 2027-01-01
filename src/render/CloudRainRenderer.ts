@@ -3499,21 +3499,20 @@ export class CloudRainRenderer {
     const ox = o ? o.ax : b.x;
     const oy = o ? o.ay : b.y;
     const oz = o ? o.az : b.z;
-    // Distance from the start of the channel, to time when each part of a spreading flash fires.
-    let far = 1;
-    for (const q of tree.segs) far = Math.max(far, Math.hypot(q.bx - ox, q.by - oy, q.bz - oz));
     const segs: number[][] = [];
     for (let i = 0; i < tree.segs.length; i++) {
       const q = tree.segs[i];
       const kind = i < e0 ? 0 : i < e1 ? 1 : i < e2 ? 3 : i < e3 ? 4 : 0;
       const a = km(q.ax, q.ay, q.az);
       const c = km(q.bx, q.by, q.bz);
-      const birth = ground ? 0 : (Math.hypot(q.ax - ox, q.ay - oy, q.az - oz) / far) * leader;
+      // A ground strike sounds all at once, a spreading flash as it reaches each place.
+      const birth = ground ? 0 : Math.min(1, q.born) * leader;
       segs.push([a[0], a[1], a[2], q.bright, c[0], c[1], c[2], q.width, birth, kind, (i * 7919) % 1000]);
     }
     const ev: ThunderEvent = {
       type,
-      s: tree.strength,
+      // Even a weak strike cracks loudly.
+      s: Math.min(1, 0.6 + 0.5 * tree.strength),
       mid: km(tree.mid[0], tree.mid[1], tree.mid[2]),
       A: km(ox, oy, oz),
       segs,
