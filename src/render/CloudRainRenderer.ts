@@ -223,6 +223,13 @@ function cloudGlow(b: LiveBolt): number {
   return b.isCg || b.kind === "sprite" ? 1 : 2.4;
 }
 
+/** The glow of the sky round a low sun, as it reaches what the sun itself does not: rose at sunset, violet later, then gone. */
+function duskGlow(sunY: number, out: THREE.Vector3): void {
+  const late = smooth(0.02, 0.11, -sunY);
+  const much = Math.exp(-((sunY * (sunY > 0 ? 4.5 : 8)) ** 2)) * 0.13;
+  out.set(0.8 - 0.42 * late, 0.5 - 0.14 * late, 0.62 + 0.1 * late).multiplyScalar(much);
+}
+
 /** Power of the storm that a strike set off by hand seems to come from, when there is no storm to ask. */
 const ORDINARY_STORM = 0.8;
 /** Steps in which the leader comes down below the cloud. */
@@ -604,6 +611,7 @@ export class CloudRainRenderer {
         uTexPrev: { value: fallback },
         uVolumeMix: { value: 1 },
         uDet: { value: this.detailTex },
+        uDusk: { value: new THREE.Vector3() },
         uAir: { value: fallback },
         uAirPrev: { value: fallback },
         uEdge: { value: fallback },
@@ -2169,6 +2177,7 @@ export class CloudRainRenderer {
     hailAt.z = THREE.MathUtils.euclideanModulo(this.camera.position.x, HAIL_TILE);
     hailAt.w = THREE.MathUtils.euclideanModulo(this.camera.position.z, HAIL_TILE);
     (u.uSun.value as THREE.Vector3).copy(this.sunDir);
+    duskGlow(this.sunDir.y, u.uDusk.value as THREE.Vector3);
     (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
     // The sky's colours change fastest with the sun near the horizon.
     const y = this.sunDir.y;
