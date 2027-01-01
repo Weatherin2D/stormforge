@@ -752,6 +752,7 @@ export function stepColdMicrophysics(
   scratch: Float32Array,
   /** Sine of the sun's height over a column, 0 at night. */
   sunFrac: (s: number) => number = () => 0,
+  openK?: Uint16Array | null,
 ): void {
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
@@ -873,8 +874,7 @@ export function stepColdMicrophysics(
 
   // Sedimentation is relative to the air; advection already carries w.
   // Snow ~1 m/s, graupel ~8 m/s, hail ~12–16 m/s. Surface loss is accumulation.
-  const ex0 = exner[0];
-  sediment(grid, f, f.qi, scratch, dt, null, () => ICE_FALL_SPEED);
+  sediment(grid, f, f.qi, scratch, dt, null, () => ICE_FALL_SPEED, undefined, openK);
   sediment(
     grid,
     f,
@@ -886,15 +886,17 @@ export function stepColdMicrophysics(
     (ij, _q, _rho, mm) => {
       // Fresh snow pack only where the surface air is at or below 0 °C.
       // On a warm surface the flake melts on contact (rain, not snow depth).
-      if (f.theta[ij] * ex0 <= T0) f.snowDepth[ij] += mm / RHO_S;
+      const k0 = openK ? openK[ij] : 0;
+      if (f.theta[ij + k0 * nxny] * exner[k0] <= T0) f.snowDepth[ij] += mm / RHO_S;
       else {
         f.snowAccum[ij] -= mm;
         f.rainAccum[ij] += mm;
       }
     },
+    openK,
   );
   sediment(grid, f, f.qg, scratch, dt, f.snowAccum, (q, rho) =>
-    graupelFallSpeed(q, rho),
+    graupelFallSpeed(q, rho), undefined, openK,
   );
   sediment(
     grid,
@@ -904,8 +906,10 @@ export function stepColdMicrophysics(
     dt,
     f.hailAccum,
     (q, rho) => hailFallSpeed(q, rho),
+    undefined,
+    openK,
   );
-  meltSnowCover(grid, f, dt, exner[0], sunFrac);
+  meltSnowCover(grid, f, dt, exner, sunFrac, openK);
 }
 
 /**
@@ -917,10 +921,11 @@ function meltSnowCover(
   grid: Grid3D,
   f: SimFields,
   dt: number,
-  exner0: number,
+  exner: Float32Array,
   sunFrac: (s: number) => number,
+  openK?: Uint16Array | null,
 ): void {
-  if (!(dt > 0) || !(exner0 > 0)) return;
+  if (!(dt > 0) || !(exner[0] > 0)) return;
   const { nx, ny, nz, lv } = grid;
   const nxny = nx * ny;
   for (let j = 0; j < ny; j++) {
@@ -937,7 +942,8 @@ function meltSnowCover(
           lv.h[k];
       }
       const direct = Math.min(1, sunFrac(ij)) * Math.exp(-waterPath / 0.2);
-      const tC = f.theta[ij] * exner0 - T0;
+      const k0 = openK ? openK[ij] : 0;
+      const tC = f.theta[ij + k0 * nxny] * exner[k0] - T0;
       const warm = Math.max(0, tC) / 6;
       const solar = direct * (tC > -3 ? 1 : 0.25);
       const heat = warm + solar;

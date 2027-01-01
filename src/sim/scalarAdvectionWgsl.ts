@@ -1,10 +1,12 @@
+import { landWgsl } from "./terrain";
+
 /**
  * Transport of four packed scalars on the GPU: the MUSCL scheme of
  * musclAdvection.ts, which keeps storm cores and edges sharp where linear
  * interpolation blurs them a little every step. Fluxes carry air mass, so rain
  * and ice are neither made nor lost as they move up into thinner air.
  *
- * `edge` is what a cell takes when air enters the map there.
+ * `edge` is what a cell takes when air enters the map there, and what cells inside a hill hold.
  */
 const scalarAdvection = (params: string, edge: string, finish: string) => /* wgsl */ `
 ${params}
@@ -14,7 +16,7 @@ ${params}
 @group(1) @binding(3) var<storage, read> src: array<vec4<f32>>;
 @group(1) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;
 @group(1) @binding(5) var<storage, read> colThermo: array<vec4<f32>>;
-
+${landWgsl(6)}
 // nearCell() for the four cells around one.
 fn nearCells(i: vec4<i32>, n: i32) -> vec4<i32> {
   let none = vec4<i32>(0);
@@ -80,7 +82,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let vv = crS + crN;
   let atEdge = vec4<bool>(i == 0, i == nx - 1, j == 0, j == ny - 1);
   let inward = vec4<f32>(uu, -uu, vv, -vv) > vec4<f32>(0.0);
-  if (any(atEdge & inward) & (par.wrap < 0.5)) {
+  let ground = floorAt(ij);
+  if ((any(atEdge & inward) & (par.wrap < 0.5)) | (k < ground)) {
     dst[c] = ${edge};
     return;
   }
@@ -90,7 +93,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let rho = colThermo[k].z;
   let rD = 0.5 * (rho + colThermo[max(k - 1, 0)].z) / rho;
   let rU = 0.5 * (rho + colThermo[min(k + 1, nz - 1)].z) / rho;
-  let at = vec4<i32>(max(k - 2, 0), max(k - 1, 0), min(k + 1, nz - 1), min(k + 2, nz - 1)) * nxy + ij;
+  let at = vec4<i32>(max(k - 2, ground), max(k - 1, ground), min(k + 1, nz - 1), min(k + 2, nz - 1)) * nxy + ij;
   next = next + rD * low(at, q, crD) - rU * high(at, q, crU);
   ${finish}
   dst[c] = next;

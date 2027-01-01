@@ -12,6 +12,7 @@ import { SimFields } from "./InitFromSounding";
 import { columnShear, columnSrh, favouredTurn, stormMotion } from "./hodograph";
 import { downdraftCape, liftParcel, mixedParcel, mostUnstableLevel, type Lift } from "./parcel";
 import { CLEAR, RAMPS, type RampStop } from "./mapRamps";
+import { lowestAir } from "./nearSurface";
 import { betweenLevels, mixLevels } from "./pressureLevels";
 import { columnVil, echoTopHeight, radarHail } from "./reflectivity";
 import { columnBaseK } from "./surface";
@@ -192,16 +193,22 @@ function tempAt(f: SimFields, id: number, k: number): number {
 }
 
 function dewpointAt(f: SimFields, id: number, k: number): number {
-  const qv = Math.max(0, f.qv[id]);
+  return dewpointK(Math.max(0, f.qv[id]), f.p0[k]);
+}
+
+function dewpointK(qv: number, p: number): number {
   if (qv <= 1e-12) return 100; // K, effectively -173 °C
-  const e = (qv * f.p0[k]) / (0.622 + qv);
+  const e = (qv * p) / (0.622 + qv);
   return dewpointFromE(Math.max(1, e)) + 273.15;
 }
 
 function rhAt(f: SimFields, id: number, k: number): number {
-  const T = tempAt(f, id, k);
-  const qs = qsat(T, f.p0[k]);
-  return qs > 1e-12 ? clamp((Math.max(0, f.qv[id]) / qs) * 100, 0, 100) : 0;
+  return rhOf(tempAt(f, id, k), Math.max(0, f.qv[id]), f.p0[k]);
+}
+
+function rhOf(T: number, qv: number, p: number): number {
+  const qs = qsat(T, p);
+  return qs > 1e-12 ? clamp((qv / qs) * 100, 0, 100) : 0;
 }
 
 /* ── parcel machinery ───────────────────────────────────────────────────── */
@@ -350,7 +357,7 @@ function waterPath(
   pick: (id: number) => number,
 ): number {
   let path = 0;
-  for (let k = 0; k < grid.nz; k++) {
+  for (let k = columnBaseK(grid.nx, i, j); k < grid.nz; k++) {
     path += f.rho0[k] * Math.max(0, pick(grid.idx(i, j, k))) * grid.lv.h[k] * 1000;
   }
   return path;
@@ -504,35 +511,33 @@ function packCapeShear(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 }
 
 function packDewpointDepression(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const id = grid.idx(i, j, k);
-      const t = TFromTheta(f.theta[id], f.p0[k]);
-      const td = dewpointAt(f, id, k);
-      paintNorm(t - td, 0, 30, RAMPS.dry, out, mapPix(i, j, nx, ny));
+      const { T, qv, p } = low(i, j);
+      paintNorm(T - dewpointK(qv, p), 0, 30, RAMPS.dry, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packSpecificHumidity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const qv = Math.max(0, f.qv[grid.idx(i, j, k)]);
+      const { qv } = low(i, j);
       paintNorm((qv / (1 + qv)) * 1000, 0, 25, RAMPS.moist, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packMixingRatio(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      paintNorm(Math.max(0, f.qv[grid.idx(i, j, k)]) * 1000, 0, 25, RAMPS.moist, out, mapPix(i, j, nx, ny));
+      paintNorm(low(i, j).qv * 1000, 0, 25, RAMPS.moist, out, mapPix(i, j, nx, ny));
     }
   }
 }
@@ -587,25 +592,24 @@ function packBlHumidity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 }
 
 function packWetBulb(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const id = grid.idx(i, j, k);
-      const tC = TFromTheta(f.theta[id], f.p0[k]) - 273.15;
-      paintNorm(wetBulbC(tC, rhAt(f, id, k)), -30, 45, RAMPS.temp, out, mapPix(i, j, nx, ny));
+      const { T, qv, p } = low(i, j);
+      const tC = T - 273.15;
+      paintNorm(wetBulbC(tC, rhOf(T, qv, p)), -30, 45, RAMPS.temp, out, mapPix(i, j, nx, ny));
     }
   }
 }
 
 function packEvapPotential(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const id = grid.idx(i, j, k);
-      const T = TFromTheta(f.theta[id], f.p0[k]);
-      const deficit = Math.max(0, qsat(T, f.p0[k]) - Math.max(0, f.qv[id]));
+      const { T, qv, p } = low(i, j);
+      const deficit = Math.max(0, qsat(T, p) - qv);
       paintNorm(deficit * 1000, 0, 20, RAMPS.dry, out, mapPix(i, j, nx, ny));
     }
   }
@@ -870,7 +874,7 @@ function packHydrometeorClass(grid: Grid3D, f: SimFields, out: Uint8Array): void
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       mass.fill(0);
-      for (let k = 0; k < nz; k++) {
+      for (let k = columnBaseK(nx, i, j); k < nz; k++) {
         const id = grid.idx(i, j, k);
         species.forEach((q, n) => (mass[n] += f.rho0[k] * q[id] * grid.lv.h[k]));
       }
@@ -1030,6 +1034,7 @@ function packSurfaceGradient(
   max: number,
 ): void {
   const { nx, ny, nz, dx, dy } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const ip = Math.min(nx - 1, i + 1);
@@ -1037,11 +1042,12 @@ function packSurfaceGradient(
       const jp = Math.min(ny - 1, j + 1);
       const jm = Math.max(0, j - 1);
       const value = (ii: number, jj: number): number => {
-        const k = Math.min(nz - 1, columnBaseK(nx, ii, jj));
-        const id = grid.idx(ii, jj, k);
-        if (kind === "p") return (f.p[id] * f.rho0[k]) / 100;
-        if (kind === "t") return TFromTheta(f.theta[id], f.p0[k]);
-        return dewpointAt(f, id, k);
+        if (kind === "p") {
+          const k = Math.min(nz - 1, columnBaseK(nx, ii, jj));
+          return (f.p[grid.idx(ii, jj, k)] * f.rho0[k]) / 100;
+        }
+        const { T, qv, p } = low(ii, jj);
+        return kind === "t" ? T : dewpointK(qv, p);
       };
       const dvDx =
         (value(ip, j) - value(im, j)) /

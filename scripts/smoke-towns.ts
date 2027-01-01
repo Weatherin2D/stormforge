@@ -1,6 +1,6 @@
 /** Towns and roads: the street network holds together, houses stand clear of roads, and files keep it all. */
 import { parseTerrainFile, toTerrainFile } from "../src/sim/TerrainFile";
-import { setupNeedsCpu } from "../src/sim/surface";
+import { landIsPainted } from "../src/sim/surface";
 import { buildCell, emptyBuilt } from "../src/town/buildings";
 import { LINE, MASS, SHEET, masses, roadLines, sheets } from "../src/town/farShapes";
 import { planRoads, type Ground } from "../src/town/plan";
@@ -90,7 +90,7 @@ const back = parseTerrainFile(JSON.stringify(toTerrainFile({ towns, roads })));
 check(JSON.stringify(back.towns) === JSON.stringify(towns) && JSON.stringify(back.roads) === JSON.stringify(roads), "a saved map keeps cities and roads");
 check(readTowns([{ x: "a", radius: 1e9, suburbs: 3 }, null, 7]).every((t) => Number.isFinite(t.x) && t.radius <= 10000), "damaged cities are repaired");
 check(readRoads([{ points: [{ x: 1 }] }, "x"]).every((r) => r.points.length > 1), "damaged roads are left out");
-check(!setupNeedsCpu({ n: 128, terrain: null, land: null, soil: null, veg: null, towns, roads } as never), "cities do not take the run off the graphics card");
+check(!landIsPainted({ n: 128, terrain: null, land: null, soil: null, veg: null, towns, roads } as never), "cities alone do not count as painted hills, water or soil");
 
 if (bad) {
   console.error(`${bad} failed`);

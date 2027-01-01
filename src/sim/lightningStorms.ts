@@ -2,6 +2,7 @@ import { poisson } from "./flashSpawn";
 import type { Grid3D } from "./Grid3D";
 import type { LightningCandidate } from "./FluidSolver";
 import type { SimFields } from "./InitFromSounding";
+import { columnBaseK } from "./surface";
 import { TFromTheta } from "./thermo";
 
 export interface StormLightningMemory {
@@ -39,7 +40,7 @@ export function thunderstormFlashRates(grid: Grid3D, f: SimFields): Float32Array
   for (let ij = 0; ij < nxny; ij++) {
     let ice = 0;
     let flux = -1;
-    for (let k = 0; k < nz; k++) {
+    for (let k = columnBaseK(nx, ij % nx, Math.floor(ij / nx)); k < nz; k++) {
       const id = ij + k * nxny;
       const rimer = f.qg[id] + f.qh[id];
       const crystals = f.qi[id] + f.qs[id];

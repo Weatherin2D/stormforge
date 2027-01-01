@@ -26,9 +26,12 @@ test. Prefer it to starting `tsx scripts/...` once per test: most of that time g
 
 ## Two solvers, one physics
 
-`FluidSolver.ts` (processor: painted land, coarse maps, no WebGPU) and `WebGPUBackend.ts` (graphics card:
-flat storm-scale maps) must stay the same model. Change both together and run `smoke-webgpu-surface`.
+`FluidSolver.ts` (processor: coarse maps, no WebGPU) and `WebGPUBackend.ts` (graphics card: storm-scale maps,
+flat or painted) must stay the same model. Change both together and run `smoke-webgpu-surface`.
 
+- Hills are steps of whole layers that must not show. `src/sim/terrain.ts` holds the land table and keeps the cells
+  inside a hill equal to the lowest open one, so a step is no wall. Readings near the ground use the painted height
+  (`nearSurface.ts`). Run `smoke-hills` and `smoke-webgpu-land`.
 - New kernels must honour the wrap flag (`grid.wrap`, `par.wrap`).
 - Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), and integer `%` in
   shared neighbour helpers.

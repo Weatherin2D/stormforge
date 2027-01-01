@@ -10,6 +10,7 @@
  */
 import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
+import { landWgsl } from "./terrain";
 
 /** Plain numbers, so it can go to a worker or into a save. */
 export interface ClearAirPlan {
@@ -172,7 +173,7 @@ ${params}
 @group(1) @binding(1) var<storage, read> cold: array<vec4<f32>>;
 @group(1) @binding(2) var<storage, read> w: array<f32>;
 @group(1) @binding(3) var<storage, read_write> seen: array<f32>;
-
+${landWgsl(4)}
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let b = i32(par.block);
@@ -193,6 +194,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var draft = 0.0;
     var low = 1e9;
     var high = -1e9;
+    var ground = false;
     for (var j = q * b; j < min(ny, (q + 1) * b); j = j + 1) {
       for (var i = p * b; i < min(nx, (p + 1) * b); i = i + 1) {
         let c = i + nx * (j + ny * k);
@@ -201,10 +203,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         draft = max(draft, max(abs(w[c]), abs(w[c + nx * ny])));
         low = min(low, a.x);
         high = max(high, a.x);
+        let open = floorAt(i + nx * j);
+        ground = ground || (open > 0 && k < open + 2);
       }
     }
     cloudAbove = cloudAbove || water > par.seeCloud;
-    let flag = water > par.seeCloud || draft > par.seeLift || high - low > par.seeHeat || (par.underCloud > 0.5 && cloudAbove);
+    let flag = water > par.seeCloud || draft > par.seeLift || high - low > par.seeHeat || ground || (par.underCloud > 0.5 && cloudAbove);
     let z = par.lev[k].w;
     last = select(last, z, flag);
     // 2 where it was found, 1 below it.

@@ -12,6 +12,7 @@ import { REFL_STOPS } from "./mapProducts";
 import { reflectivityWgsl } from "./reflectivity";
 import { calmEdgeWgsl } from "./edgeCalm";
 import { LEVEL_ROWS } from "./levelsWgsl";
+import { landWgsl } from "./terrain";
 import { NU_CAP_FRAC, PR } from "./turbulence";
 
 export const packedParams = /* wgsl */ `
@@ -39,7 +40,8 @@ struct Params {
   // Coarser clear air, see clearAirParams().
   block: f32, settle: f32, coarseFrom: f32,
   seeCloud: f32, seeLift: f32, seeHeat: f32, underCloud: f32, margin: f32, depth: f32,
-  _e0: f32, _e1: f32, _e2: f32, _e3: f32,
+  // Painted hills, see terrainParams().
+  lift: f32, waves: f32, decay: f32, follow: f32, slopeWind: f32, buried: f32, _h0: f32, _h1: f32,
   // Per layer: thickness, 1 / thickness, 1 / distance to the layer below, height of the middle.
   lev: array<vec4<f32>, ${LEVEL_ROWS}>,
   // Column solve of the pressure, see pressureTable().
@@ -147,7 +149,7 @@ struct Params {
 @group(1) @binding(2) var<storage, read_write> theta: array<f32>;
 @group(1) @binding(3) var<storage, read_write> qv: array<f32>;
 @group(1) @binding(4) var<storage, read_write> qc: array<f32>;
-
+${landWgsl(5)}
 fn esat(T: f32) -> f32 {
   let Tc = T - 273.15;
   return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
@@ -166,7 +168,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= nx || j >= ny) { return; }
   let LV = 2.5e6;
   let CP = 1004.0;
-  for (var k: i32 = 0; k < nz; k = k + 1) {
+  for (var k: i32 = floorAt(i + nx * j); k < nz; k = k + 1) {
     let idc = i + nx * (j + ny * k);
     var th = theta[idc];
     var q = max(0.0, qv[idc]);
@@ -209,7 +211,7 @@ ${packedParams}
 @group(1) @binding(4) var<storage, read_write> qv: array<f32>;
 @group(1) @binding(5) var<storage, read_write> qc: array<f32>;
 @group(1) @binding(6) var<storage, read_write> qr: array<f32>;
-
+${landWgsl(7)}
 fn esat(T: f32) -> f32 {
   let Tc = T - 273.15;
   return 611.2 * exp(17.67 * Tc / (Tc + 243.5));
@@ -233,7 +235,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let evapRain = par.evapRain;
   let LV = 2.5e6;
   let CP = 1004.0;
-  for (var k: i32 = 0; k < nz; k = k + 1) {
+  let ground = floorAt(i + nx * j);
+  for (var k: i32 = ground; k < nz; k = k + 1) {
     let idc = i + nx * (j + ny * k);
     var q = max(0.0, qv[idc]);
     var c = max(0.0, qc[idc]);
@@ -280,7 +283,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // Layer by layer from the top, as fallThrough() on the CPU. What leaves the lowest is what precipGround lands.
     var coming = 0.0;
     var above = 0.0;
-    for (var k: i32 = nz - 1; k >= 0; k = k - 1) {
+    for (var k: i32 = nz - 1; k >= ground; k = k - 1) {
       let idc = i + nx * (j + ny * k);
       let r = max(0.0, qr[idc]);
       if (r <= 0.0 && coming <= 0.0) { continue; }
@@ -297,7 +300,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   // Bottom-up multi-cell fall: flux lands in lower cells that were already
   // processed, so a parcel falls once per step (top-down made it fall again in
   // each cell it reached). No minimum fall: a slow shaft still has to move.
-  for (var kFall: i32 = 0; kFall < nz; kFall = kFall + 1) {
+  for (var kFall: i32 = ground; kFall < nz; kFall = kFall + 1) {
     let idc = i + nx * (j + ny * kFall);
     var r = max(0.0, qr[idc]);
     if (r < 1e-9) { continue; }
@@ -306,13 +309,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let fall = min(48.0, vt * dt / max(par.dz, 1.0));
     let kDest = f32(kFall) - fall;
     qr[idc] = 0.0;
-    if (kFall == 0) {
+    if (kFall == ground) {
       // Lowest cell: rain leaves through the ground at vt/dz instead of piling up
       // there forever. What is left is what precipGround reads as the surface rate.
       qr[idc] = r * (1.0 - min(1.0, fall));
-    } else if (kDest <= 0.0) {
+    } else if (kDest <= f32(ground)) {
       // Falls through to the ground this step: lands in the lowest cell.
-      qr[i + nx * j] = qr[i + nx * j] + r * rho / rho0[0];
+      let lowest = i + nx * (j + ny * ground);
+      qr[lowest] = qr[lowest] + r * rho / rho0[ground];
     } else {
       let k0 = i32(floor(kDest));
       let k1 = min(nz - 1, k0 + 1);
@@ -348,7 +352,7 @@ struct PackParams {
 @group(1) @binding(4) var<storage, read> qg: array<f32>;
 @group(1) @binding(5) var<storage, read> qh: array<f32>;
 @group(1) @binding(6) var<storage, read_write> outPack: array<u32>;
-
+${landWgsl(7)}
 fn cloudOp(c: f32) -> f32 {
   // Match FluidSolver.packVolumeRGBA (MeteoLAB-style opacity).
   if (c > 2.5e-5) { return 1.0 - exp(-(c - 2.5e-5) / 6e-4); }
@@ -360,13 +364,16 @@ fn byte01(v: f32) -> u32 {
   if (x >= 255.0) { return 255u; }
   return u32(x);
 }
+/** Cells inside a hill repeat the lowest open one, so the picture does not fade out at the slope. */
+fn openCell(ij: i32, k: i32) -> i32 {
+  return ij + i32(par.nx) * i32(par.ny) * max(k, floorAt(ij));
+}
 /** Strongest of a patch of one layer, each channel 0..1 as it is drawn. */
 fn patchOf(k: i32, i0: i32, i1: i32, j0: i32, j1: i32) -> vec4<f32> {
   var best = vec4<f32>(0.0);
   for (var jj = j0; jj < j1; jj = jj + 1) {
-    let base = i32(par.nx) * (jj + i32(par.ny) * k);
     for (var ii = i0; ii < i1; ii = ii + 1) {
-      let cid = ii + base;
+      let cid = openCell(ii + i32(par.nx) * jj, k);
       var snow = 0.0;
       if (qs[cid] > 1e-8) { snow = min(1.0, pow(qs[cid] / 0.00015, 0.55)); }
       let cold = min(1.0, cloudOp(0.25 * qi[cid]) + snow * 0.85 + cloudOp(0.2 * qg[cid]));
@@ -461,7 +468,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 export const lidsWgsl = /* wgsl */ `
 ${packedParams}
 @group(1) @binding(0) var<storage, read_write> w: array<f32>;
-
+${landWgsl(1)}
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -470,7 +477,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let ny = i32(par.ny);
   let nz = i32(par.nz);
   if (i >= nx || j >= ny) { return; }
-  w[i + nx * (j + ny * 0)] = 0.0;
+  // Over sloping land the wind that follows the ground stays.
+  let sloping = land[2 * (i + nx * j)].z > 1e-3;
+  if (!sloping) { w[i + nx * j] = 0.0; }
   w[i + nx * (j + ny * nz)] = 0.0;
 }
 `;
@@ -521,7 +530,7 @@ ${packedParams}
 // Each component reads the other, so the results need their own buffers.
 @group(1) @binding(4) var<storage, read_write> uOut: array<f32>;
 @group(1) @binding(5) var<storage, read_write> vOut: array<f32>;
-
+${landWgsl(6)}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -548,7 +557,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       (v[v10] - vBal[v10]) + (v[v11] - vBal[v11])
     );
     let up = u[uid] - uBal[uid];
-    uOut[uid] = uBal[uid] + a * up - b * vHere;
+    uOut[uid] = select(uBal[uid] + a * up - b * vHere, u[uid], k < max(floorAt(iC + nx * j), floorAt(iW + nx * j)));
   }
   if (i < nx && j <= ny) {
     let vid = i + nx * (j + nv * k);
@@ -563,7 +572,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       (u[u10] - uBal[u10]) + (u[u11] - uBal[u11])
     );
     let vp = v[vid] - vBal[vid];
-    vOut[vid] = vBal[vid] + b * uHere + a * vp;
+    vOut[vid] = select(vBal[vid] + b * uHere + a * vp, v[vid], k < max(floorAt(i + nx * jC), floorAt(i + nx * jS)));
   }
 }
 `;
@@ -794,7 +803,7 @@ ${packedParams}
 @group(1) @binding(2) var<storage, read> u: array<f32>;
 @group(1) @binding(3) var<storage, read> v: array<f32>;
 @group(1) @binding(4) var<storage, read> w: array<f32>;
-
+${landWgsl(5)}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -831,7 +840,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     kh * par.invDy * par.invDy * ((north - c.xy) - (c.xy - south)) +
     kv * par.lev[k].y * ((above - c.xy) * par.lev[k + 1].z - (c.xy - below) * par.lev[k].z);
   let mixed = c.xy + flux * par.dt;
-  warmOut[cid] = vec4<f32>(mixed.x, max(0.0, mixed.y), c.z, c.w);
+  warmOut[cid] = select(vec4<f32>(mixed.x, max(0.0, mixed.y), c.z, c.w), c, k < floorAt(i + nx * j));
 }
 `;
 
@@ -919,7 +928,7 @@ ${packedParams}
 @group(1) @binding(1) var<storage, read> rho0: array<f32>;
 @group(1) @binding(2) var<storage, read_write> rainAccum: array<f32>;
 @group(1) @binding(3) var<storage, read_write> precipRate: array<f32>;
-
+${landWgsl(4)}
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -927,9 +936,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let nx = i32(par.nx);
   let ny = i32(par.ny);
   if (i >= nx || j >= ny) { return; }
-  let cid = i + nx * j;
+  let ground = floorAt(i + nx * j);
+  let cid = i + nx * (j + ny * ground);
   let r = max(0.0, qr[cid]);
-  let rho = rho0[0];
+  let rho = rho0[ground];
   // Landed rain is the flux through the ground, ρ·qr·v (kg/m²/s = mm/s).
   let flux = rho * r * 36.34 * par.rainFall * pow(1e-3 * rho * r, 0.1364) * sqrt(1.2 / rho);
   let s = i + j * nx;
