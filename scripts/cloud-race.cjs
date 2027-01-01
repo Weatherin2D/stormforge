@@ -1,5 +1,6 @@
 /* Times the 3D view of a large map in several versions of the source, frame by frame in turns, on the graphics card.
-   usage: electron cloud-race.cjs <frames> name=folderOfTheRepository ... */
+   usage: electron cloud-race.cjs <frames> name=folderOfTheRepository ...
+   Give folders relative to where you are (base=../old): Electron quits over what follows an argument with C:\\ in it. */
 const { app, BrowserWindow } = require("electron");
 const path = require("path"), fs = require("fs"), os = require("os");
 const args = process.argv.slice(process.argv.findIndex((a) => a.endsWith("cloud-race.cjs")) + 1).filter((a) => !a.startsWith("--"));
@@ -29,7 +30,10 @@ app.whenReady().then(async () => {
         for (let i = -${grid ? 25 : 120}; i < ${frames}; i++) { for (const [k, v] of versions.entries()) { const ms = v.frame(); if (i >= 0) t[k].push(ms); } await new Promise((r) => setTimeout(r)); }
         return t.map((a, k) => [+a.sort((x, y) => x - y)[a.length >> 1].toFixed(1), versions[k].grid()]); })()`);
       console.log("CLOUDS " + JSON.stringify({ view, grid: grid || "own choice", ...Object.fromEntries(vers.map(([n], k) => [n, { ms: r[k][0], grid: r[k][1] }])) }));
-      if (!grid) fs.writeFileSync(path.join(process.cwd(), `clouds-${view.replace(" ", "-")}.png`), (await w.webContents.capturePage()).toPNG());
+      if (!grid) for (const [k, [n]] of vers.entries()) {
+        await js(`(async () => { ${vers.map((_, j) => `document.getElementById("b${j}").style.zIndex = ${j === k ? 99 : 9 - j};`).join("")} for (let i = 0; i < 27; i++) await new Promise((r) => requestAnimationFrame(() => r(versions[${k}].frame()))); })()`);
+        fs.writeFileSync(path.join(process.cwd(), `clouds-${view.replace(" ", "-")}-${n}.png`), (await w.webContents.capturePage()).toPNG());
+      }
     }
   } catch (e) { console.log("FAILED " + e.stack); }
   app.exit(0);

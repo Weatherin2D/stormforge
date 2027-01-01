@@ -12,40 +12,59 @@ const PIECE_MS = 8;
 const AHEAD = 2;
 /** Cell visits in a piece until it is known how fast the card is. */
 const FIRST = 20_000_000;
+/** A step is cut into no more pieces than this. */
+const MOST_PIECES = 16;
+/**
+ * Longest a step waits for room in all, ms. When something else keeps the card busy, each wait lasts as long as a
+ * whole frame, and the storm would hardly move on. The rest then goes over in pieces still, but without waiting.
+ */
+const PATIENCE = 400;
 
 export class GpuPace {
   private piece = FIRST;
   private visits = 0;
+  /** Cell visits of this step so far, and of the one before. */
+  private step = 0;
+  private stepBefore = 0;
+  private waited = 0;
   private readonly waiting: { done: Promise<unknown>; visits: number }[] = [];
   private lastDone = 0;
 
   /** Counts work on so many cells. True when the piece is full and should be handed over. */
   add(cells: number): boolean {
     this.visits += cells;
+    this.step += cells;
     return this.visits >= this.piece;
   }
 
   /** The piece has been handed over. Resolves once there is room for the next. */
   async handedOver(queue: GPUQueue): Promise<void> {
+    if (this.waited > PATIENCE) {
+      this.visits = 0;
+      return;
+    }
     this.waiting.push({ done: queue.onSubmittedWorkDone().catch(() => undefined), visits: this.visits });
     this.visits = 0;
     while (this.waiting.length >= AHEAD) {
       const first = this.waiting.shift()!;
+      const asked = performance.now();
       await first.done;
       const now = performance.now();
+      this.waited += now - asked;
       const took = now - this.lastDone;
       this.lastDone = now;
       // Only when the one before had just ended does the time between tell how long this one took.
       if (took > 0.5 && took < 400) {
         const want = (first.visits * PIECE_MS) / took;
-        this.piece = Math.min(4 * FIRST, Math.max(FIRST / 20, this.piece * 0.8 + want * 0.2));
+        this.piece = Math.min(4 * FIRST, Math.max(FIRST / 20, this.stepBefore / MOST_PIECES, this.piece * 0.8 + want * 0.2));
       }
     }
   }
 
   /** A new step begins; what is still waiting belongs to an older one. */
   begin(): void {
-    this.visits = 0;
+    if (this.step > 0) this.stepBefore = this.step;
+    this.step = this.visits = this.waited = 0;
     this.waiting.length = 0;
     this.lastDone = performance.now();
   }
