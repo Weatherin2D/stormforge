@@ -3,7 +3,8 @@ import { DAYLIGHT_GLSL, NOISE_GLSL } from "../shaft/shaftShader";
 import { DAMAGE_PATH_GLSL } from "../shaft/tornadoShader";
 import { LAND_GLSL, GROWTH_GLSL } from "./landShader";
 
-const plantHead = /* glsl */ `
+/** Uniforms, light and fog for things that stand on the land; for vertex shaders. */
+export const plantHead = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
 precision highp sampler2D;
@@ -33,6 +34,8 @@ out vec3 vSunL;
 out vec3 vAmbL;
 out vec4 vFog;
 
+/** How much sky the last place given to lightAt sees, 0 to 1. */
+float gSkyVis = 1.0;
 /** Light and fog at a plant's foot, as the land pass works them out for the ground. */
 void lightAt(vec3 p, vec3 rel) {
   vec3 uv = (p + vec3(0.0, 4.0, 0.0) - uBoxMin) / (uBoxMax - uBoxMin);
@@ -42,6 +45,7 @@ void lightAt(vec3 p, vec3 rel) {
   float inB = step(abs(uv.x - 0.5), 0.496) * step(abs(uv.z - 0.5), 0.496);
   vec2 over = lv.yz * 4.5 * uDens * 1.4;
   float skyVis = mix(1.0, mix(exp(-over.x), exp(-over.y), 0.5), inB);
+  gSkyVis = skyVis;
   float sh = mix(1.0, exp(-lv.x), inB);
   // Hills in the way of the sun.
   if (uLandK.y > 1.0 && uSun.y > 0.005 && sh > 0.02) {
@@ -224,6 +228,9 @@ export const tuftVertex = /* glsl */ `${plantHead}${DAMAGE_PATH_GLSL}
 /** x: side of a square, m; y: squares across; z: distance of the first, w: of the last tufts, m. */
 uniform vec4 uTuft;
 uniform vec3 uFwd;
+/** Where towns and roads keep the grass away, round the viewer; xy: its corner, z: its size, m (0: nowhere). */
+uniform sampler2D uTaken;
+uniform vec3 uTakenAt;
 out vec3 vNormal;
 out vec2 vUv;
 out vec3 vTint;
@@ -253,6 +260,7 @@ void main() {
   vec2 away = xz - uCam.xz;
   float flat_ = length(away);
   if (flat_ < uTuft.z || flat_ > uTuft.w || dot(away, uFwd.xz) < -2.5 - abs(uFwd.y) * uTuft.w) { none(); return; }
+  if (uTakenAt.z > 0.0 && textureLod(uTaken, (xz - uTakenAt.xy) / uTakenAt.z, 0.0).r > 0.4) { none(); return; }
   float d = shoreAt(xz, 0.0);
   vec4 b = landBAt(xz);
   float h = landAt(xz).r;

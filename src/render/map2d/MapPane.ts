@@ -11,6 +11,8 @@ import { MapHistory } from "./history";
 import type { MapDisplay } from "./MapSettings";
 import {
   drawCoast,
+  drawPlaces,
+  type MapPlace,
   drawContours,
   drawCentres,
   drawCross,
@@ -86,6 +88,9 @@ export interface MapShared {
   bubbles: { x: number; y: number }[];
   /** Shoreline in parent-domain coordinates. */
   coast: number[][];
+  /** Drawn roads, in shares of the map from its top left, and towns with their size likewise. */
+  roads: number[][];
+  places: MapPlace[];
   /** Heights and cover of the parent domain, or null for plain land. */
   land: LandSheet | null;
   nestBox: { x0: number; y0: number; x1: number; y1: number } | null;
@@ -689,6 +694,7 @@ export class MapPane {
     ctx.rect(box.x, box.y, box.w, box.h);
     ctx.clip();
     if (s.coast.length) drawCoast(ctx, (x, y) => this.parentPx(box, x, y), s.coast);
+    if (s.roads.length || s.places.length) drawPlaces(ctx, (x, y) => this.parentPx(box, x, y), s.roads, s.places);
     if (s.display.rangeRings && isRadarProduct(this.product)) drawRadarRings(ctx, box, extent);
     else if (s.grid) drawGrid(ctx, box, size, extent);
     if (this.lines.length) drawContours(ctx, box, size, this.lines);

@@ -2,9 +2,10 @@
 import type { MapSpot } from "../sim/InitFromSounding";
 import type { NestRect, SurfaceSpec } from "../sim/surface";
 import { drawSurfaceRelief } from "../setup/landRelief";
+import { drawTowns, mapPlan, mapScale } from "../town/drawMap";
 import { hasLand } from "./land/LandMap";
 
-/** Land (or plain ground), grid lines and compass letters. */
+/** Land (or plain ground), towns, grid lines and compass letters. `whole`: size of the whole map, m; else `spanM` is that of the part. */
 export function drawMapBase(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -13,6 +14,7 @@ export function drawMapBase(
   spanM: number,
   part: NestRect | null,
   over?: CanvasImageSource | null,
+  whole: readonly [number, number] | null = null,
 ): void {
   ctx.clearRect(0, 0, w, h);
   if (hasLand(land)) {
@@ -20,6 +22,16 @@ export function drawMapBase(
   } else {
     ctx.fillStyle = "#1d4a30";
     ctx.fillRect(0, 0, w, h);
+  }
+  if (land?.towns?.length || land?.roads?.length) {
+    const { x0, y0, x1, y1 } = part ?? { x0: 0, y0: 0, x1: 1, y1: 1 };
+    const [mapW, mapH] = whole ?? [spanM / Math.max(1e-3, x1 - x0), spanM / Math.max(1e-3, y1 - y0)];
+    const wide = w / Math.max(1e-3, x1 - x0);
+    const high = h / Math.max(1e-3, y1 - y0);
+    ctx.save();
+    ctx.translate(-x0 * wide, -(1 - y1) * high);
+    drawTowns(ctx, mapPlan(land.towns ?? [], land.roads ?? [], mapW, mapH), mapScale(wide, high, mapW, mapH));
+    ctx.restore();
   }
   if (over) ctx.drawImage(over, 0, 0, w, h);
   ctx.strokeStyle = "rgba(190, 230, 200, 0.28)";

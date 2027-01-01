@@ -62,6 +62,9 @@ function curve(a: number, b: number, c: number, d: number, t: number): number {
 export class LandMap {
   /** Two layers, see uLand in the shader. */
   readonly texture: THREE.DataArrayTexture;
+  /** Set while towns or roads stand on it. */
+  taken?: (x: number, z: number) => boolean;
+  planted?: (x: number, z: number, side: number) => { x: number; z: number; h: number; seed: number }[];
   readonly hasWater: boolean;
   /** Highest ground, m. */
   readonly top: number;
