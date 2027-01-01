@@ -89,6 +89,20 @@ const line = (kind: FrontKind, x: number): DrawnFront => ({
   check([north, down].every((r) => r.split("/")[0] === r.split("/")[1]), `generated lows trail a cold front with the cold air to its west, north (${north}) and south (${down}) of the equator`);
 }
 
+// ── Each front has its own strength ─────────────────────────────────────
+{
+  const two = (a?: number, b?: number, kind: FrontKind = "cold") =>
+    new PatternSampler(setup([{ ...line(kind, 0.3), force: a }, { ...line("warm", 0.7), force: b }]));
+  const cold = (s: PatternSampler) => s.sample(0.1, 0.5, 200).dTheta;
+  const ahead = (s: PatternSampler) => s.sample(0.9, 0.5, 200).dTheta;
+  const [plain, one, weak, strong] = [two(), two(1, 1), two(0.25, 1), two(2, 1)];
+  check(cold(plain) === cold(one) && Math.abs(cold(strong) / cold(one) - 2) < 0.05 && Math.abs(cold(weak) / cold(one) - 0.25) < 0.05,
+    `the slider of a front scales its cold air (${[weak, one, strong].map((s) => cold(s).toFixed(1)).join(", ")} K at 25, 100 and 200 %)`);
+  check(Math.abs(ahead(weak) - ahead(strong)) < 0.05, "and leaves the other front alone");
+  const dry = two(2, 1, "dryline").sample(0.2, 0.5, 200).qScale;
+  check(dry > 0.05 && dry < two(1, 1, "dryline").sample(0.2, 0.5, 200).qScale, `the strongest dryline still has some vapour (${dry.toFixed(2)})`);
+}
+
 // ── In the running simulation ───────────────────────────────────────────
 const g = new Grid3D({ nx: 60, ny: 24, nz: 20, zTop: 12000, xExtent: 120e3, yExtent: 48e3 });
 setToggles({ enableRadiation: false });
@@ -132,6 +146,25 @@ const airAt = (s: FluidSolver, j: number, half: number): number => {
     }
   }
   check(up > 0.15 && up < 15 && Math.abs(where - x) < 10, `the warm air climbs over the cold air at the line (${up.toFixed(2)} m/s at ${where.toFixed(0)} km)`);
+}
+{
+  // Half and double strength, then the slider moved while it runs.
+  const lift = (s: FluidSolver) => s.fields.w.reduce((a, w) => Math.max(a, w), 0);
+  const behind = (s: FluidSolver) => groundAir(g, s.fields).theta[3 + 12 * g.nx] - s.fields.theta0[0];
+  const half = setup([{ ...line("cold", 0.4), force: 0.5 }], { moveSpeed: 20 });
+  let s = start(half);
+  run(s, 1200);
+  const weak = { up: lift(s), cold: behind(s), seen: getActiveSynoptic().fronts[0].strength! };
+  const now = getActiveSynoptic();
+  s.setSynoptic({ ...now, fronts: now.fronts.map((f) => ({ ...f, force: 2 })) });
+  const turned = behind(s);
+  s = start(setup([{ ...line("cold", 0.4), force: 2 }], { moveSpeed: 20 }));
+  run(s, 1200);
+  const strong = { up: lift(s), cold: behind(s), seen: getActiveSynoptic().fronts[0].strength! };
+  check(strong.up > 1.3 * weak.up && strong.cold < 3 * weak.cold && strong.up < 25,
+    `a stronger front is colder and lifts more (${weak.cold.toFixed(1)} K and ${weak.up.toFixed(2)} m/s at 50 %, ${strong.cold.toFixed(1)} K and ${strong.up.toFixed(2)} m/s at 200 %)`);
+  check(Math.abs(weak.seen - 1) < 0.3 && Math.abs(strong.seen - 1) < 0.3, `and both keep their own strength (${weak.seen.toFixed(2)} and ${strong.seen.toFixed(2)} of it)`);
+  check(Math.abs(turned / weak.cold - 4) < 0.5, `moving the slider during a run acts at once (${weak.cold.toFixed(1)} to ${turned.toFixed(1)} K)`);
 }
 {
   const s = start(setup([line("stationary", 0.5)]));

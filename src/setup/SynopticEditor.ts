@@ -12,6 +12,7 @@ import {
   generateSynopticSystems,
   PatternSampler,
 } from "../sim/synoptic";
+import { FORCE_MAX, FORCE_MIN, forceOf } from "../sim/fronts";
 import { drawFronts } from "../render/map2d/overlays";
 type Tool = "select" | FrontKind | "low" | "high";
 
@@ -89,6 +90,7 @@ export class SynopticEditor {
         Draw a front where it should sit. Its symbols point the way it moves, to the
         right of your stroke. Blue shade is cold air at the ground, brown is dry air.
         Warm air climbs over the cold air, and the running weather bends and weakens the front.
+        The slider beside each front in the list sets how strong it is.
       </p>`
       }
       <div class="front-tools" id="sf-front-tools">
@@ -301,8 +303,22 @@ export class SynopticEditor {
       }
       this.selectedId = id;
       this.syncSelectionUi();
-      this.renderList();
+      // Drawing the list anew would take the slider out of the hand that holds it.
+      if ((e.target as HTMLElement).matches("input[type=range]")) {
+        for (const r of this.listEl.querySelectorAll<HTMLElement>("[data-id]")) r.classList.toggle("selected", r === row);
+      } else this.renderList();
       this.draw();
+    });
+    this.listEl.addEventListener("input", (e) => {
+      const slider = e.target as HTMLInputElement;
+      if (slider.type !== "range") return;
+      const row = slider.closest("[data-id]") as HTMLElement;
+      const front = this.setup.fronts.find((f) => f.id === row.dataset.id);
+      if (!front) return;
+      front.force = Number(slider.value) / 100;
+      row.querySelector(".front-force-val")!.textContent = `${slider.value}%`;
+      this.draw();
+      this.notify();
     });
 
     this.root.addEventListener("keydown", (e) => {
@@ -428,7 +444,7 @@ export class SynopticEditor {
   private renderList(): void {
     const rows: string[] = [];
     for (const f of this.setup.fronts) {
-      rows.push(this.rowHtml(f.id, KIND_LABEL[f.kind], f.enabled, KIND_COLOR[f.kind]));
+      rows.push(this.rowHtml(f.id, KIND_LABEL[f.kind], f.enabled, KIND_COLOR[f.kind], forceOf(f)));
     }
     for (const c of this.setup.centers) {
       const name = c.kind === "low" ? "Surface low" : "Surface high";
@@ -439,12 +455,17 @@ export class SynopticEditor {
       rows.join("") || `<p class="hint">No fronts yet. Pick a tool and draw on the map.</p>`;
   }
 
-  private rowHtml(id: string, label: string, enabled: boolean, color: string): string {
+  private rowHtml(id: string, label: string, enabled: boolean, color: string, force?: number): string {
     const sel = id === this.selectedId ? " selected" : "";
+    const now = Math.round((force ?? 1) * 100);
+    const slider = force === undefined ? "" : `
+      <input class="front-force" type="range" min="${FORCE_MIN * 100}" max="${FORCE_MAX * 100}" step="5" value="${now}"
+        title="Strength: how much colder or drier the air behind it is" aria-label="Strength of ${label}" />
+      <span class="front-force-val">${now}%</span>`;
     return `<div class="front-row${sel}" data-id="${id}">
       <input type="checkbox" ${enabled ? "checked" : ""} aria-label="Enable ${label}" />
       <span class="front-swatch" style="background:${color}"></span>
-      <span class="front-name">${label}</span>
+      <span class="front-name">${label}</span>${slider}
     </div>`;
   }
 
@@ -666,7 +687,7 @@ export class SynopticEditor {
           low += c.kind === "low" ? v : -v;
         }
         const layers: [number, number, number, number][] = [
-          [80, 150, 220, 0.24 * Math.min(1.2, Math.max(0, -a.dTheta) / 7.5)],
+          [80, 150, 220, 0.24 * Math.min(2, Math.max(0, -a.dTheta) / 7.5)],
           [210, 150, 70, a.dTheta > 0 ? 0.3 * (1 - a.qScale) : 0],
           [255, 80, 80, 0.2 * Math.max(0, low)],
           [80, 160, 255, 0.2 * Math.max(0, -low)],

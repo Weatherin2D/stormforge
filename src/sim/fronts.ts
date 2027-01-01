@@ -30,6 +30,8 @@ export interface DrawnFront {
   kind: FrontKind;
   enabled: boolean;
   points: MapPoint[];
+  /** How strong the front is meant to be, as a share of a typical one of its kind. Absent: 1. */
+  force?: number;
   /**
    * Contrast across the front as a share of its full strength. The running simulation measures it, so
    * sun, rain and mixing weaken a front or sharpen it. Absent on a front that has not run yet.
@@ -270,6 +272,18 @@ function easeLine(points: MapPoint[], share: number): void {
   if (ring) Object.assign(points[n - 1], points[0]);
 }
 
+/** Limits of the strength a user can give one front. */
+export const FORCE_MIN = 0.25;
+export const FORCE_MAX = 2;
+/** Cold or dry air keeps at least a tenth of the vapour, however strong its front. */
+const MOST_DRYING = 0.9;
+
+/** The strength the user gave a front. */
+export function forceOf(front: DrawnFront): number {
+  const f = Number(front.force ?? 1);
+  return Number.isFinite(f) ? Math.max(FORCE_MIN, Math.min(FORCE_MAX, f)) : 1;
+}
+
 /** Make a drawn front ready to run: even points that can move on their own. */
 export function readyFront(front: DrawnFront): void {
   if (front.strength !== undefined || front.points.length < 2) return;
@@ -344,7 +358,7 @@ function shapeOf(front: DrawnFront, spec: FrontSpec, ahead: boolean, set: FrontS
     y[i] = front.points[i].y * set.height;
     if (i > 0) length += Math.hypot(x[i] - x[i - 1], y[i] - y[i - 1]);
   }
-  const amp = Math.max(0, (front.strength ?? 1) * (front.weight ?? 1) * set.force);
+  const amp = Math.max(0, (front.strength ?? 1) * (front.weight ?? 1) * set.force * forceOf(front));
   const side = left ? 1 : -1;
   const own = front.kind === "outflow" && set.speed > 0 ? spreadingSpeed(spec, amp) : 0;
   // The line runs on past its ends the way its last part goes, not its last bit.
@@ -580,7 +594,7 @@ export function frontAir(
       if (!dry) {
         // Two fronts share one cold air mass: the colder one counts, they do not add up.
         const th = spec.dTheta * w * sag;
-        const q = spec.qDrop * w;
+        const q = Math.min(MOST_DRYING, spec.qDrop * w);
         if (th < dTheta) dTheta = th;
         if ((1 - loose) * th < held) held = (1 - loose) * th;
         if (1 - q < qScale) qScale = 1 - q;
@@ -590,8 +604,9 @@ export function frontAir(
         const free = w * Math.max(0, 1 - coldest);
         dTheta += spec.dTheta * free * sag;
         held += (1 - loose) * spec.dTheta * free * sag;
-        qScale *= 1 - spec.qDrop * free;
-        heldScale *= 1 - (1 - loose) * spec.qDrop * free;
+        const q = Math.min(MOST_DRYING, spec.qDrop * free);
+        qScale *= 1 - q;
+        heldScale *= 1 - (1 - loose) * q;
       }
     }
     // The cold air moves with the front, the warm air toward it.
@@ -753,7 +768,8 @@ export function followAir(fronts: DrawnFront[], air: GroundAir, set: FrontSettin
       const cold = (cut[0] + cut[1] + cut[2] + cut[3]) / 4;
       const warm = (cut[LOOKS - 1] + cut[LOOKS - 2] + cut[LOOKS - 3] + cut[LOOKS - 4]) / 4;
       const gap = warm - cold;
-      const full = dry ? shape.spec.qDrop * warm : Math.abs(shape.spec.dTheta) * set.force;
+      const force = set.force * forceOf(front);
+      const full = dry ? Math.min(MOST_DRYING, shape.spec.qDrop * force) * warm : Math.abs(shape.spec.dTheta) * force;
       const share = full > 1e-6 ? Math.max(0, gap / full) : 0;
       sum += share;
       seen++;
