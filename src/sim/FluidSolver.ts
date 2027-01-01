@@ -158,7 +158,7 @@ export interface LightningCandidate extends LightningStrike {
 }
 
 export function isCgKind(kind: LightningKind): boolean {
-  return kind === "negcg" || kind === "poscg" || kind === "anvil" || kind === "bead";
+  return kind === "negcg" || kind === "poscg" || kind === "anvil" || kind === "bead" || kind === "ribbon";
 }
 
 /** One xy-coarsened level of the anelastic pressure V-cycle. */
@@ -2428,7 +2428,9 @@ export class FluidSolver implements SimBackend {
         if (r > 0) {
           r -= wNeg;
           if (r <= 0) {
-            kind = Math.random() < 0.38 ? "bead" : "negcg";
+            // Both are rare: a strike that breaks up into beads, or that the wind blows sideways between its strokes.
+            const rare = Math.random();
+            kind = rare < 0.03 ? "bead" : rare < 0.08 ? "ribbon" : "negcg";
             polarity = -1;
             k = kNeg;
             endK = 1;
@@ -2497,13 +2499,8 @@ export class FluidSolver implements SimBackend {
           const air = stepAway(1, 1);
           endI = air.i;
           endJ = air.j;
-        } else if (Math.random() < 0.62) {
-          kind = "ribbon";
-          const icEnd = stepAway(2, 3);
-          endI = icEnd.i;
-          endJ = icEnd.j;
         } else {
-          const icEnd = stepAway(1, 3);
+          const icEnd = Math.random() < 0.62 ? stepAway(2, 3) : stepAway(1, 3);
           endI = icEnd.i;
           endJ = icEnd.j;
         }
@@ -2552,11 +2549,11 @@ export class FluidSolver implements SimBackend {
     const out: LightningStrike[] = [];
     for (const hit of hits) {
       const frac =
-        hit.kind === "ic" || hit.kind === "ribbon"
+        hit.kind === "ic"
           ? 0.45
           : hit.kind === "ca"
             ? 0.35
-            : hit.kind === "negcg" || hit.kind === "bead"
+            : hit.kind === "negcg" || hit.kind === "bead" || hit.kind === "ribbon"
               ? 0.55
               : hit.kind === "poscg" || hit.kind === "anvil"
                 ? 0.5

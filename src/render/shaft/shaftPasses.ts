@@ -388,9 +388,9 @@ void main() {
   vec2 uv = gl_FragCoord.xy * uTexel;
   vec3 s = vec3(0.0);
   for (int j = 0; j < 4; j++) {
-    for (int i = 0; i < 4; i++) s += min(texture(uSrc, uv + (vec2(i, j) - 1.5) * 0.25 * uTexel).rgb, 6.0);
+    for (int i = 0; i < 4; i++) s += min(texture(uSrc, uv + (vec2(i, j) - 1.5) * 0.25 * uTexel).rgb, 3.0);
   }
-  o = vec4(s / 16.0 * 0.40, 1.0);
+  o = vec4(s / 16.0 * 0.34, 1.0);
 }
 `;
 

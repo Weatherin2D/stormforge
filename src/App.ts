@@ -605,7 +605,7 @@ export class App {
                     <option value="random">Random</option>
                     <option value="negcg">Cloud-to-ground (negative)</option>
                     <option value="poscg">Cloud-to-ground (positive)</option>
-                    <option value="ribbon">Ribbon / multi-stroke</option>
+                    <option value="ribbon">Ribbon (wind-blown strokes)</option>
                     <option value="bead">Bead lightning</option>
                     <option value="anvil">Anvil crawler to ground</option>
                     <option value="ic">Intra-cloud</option>

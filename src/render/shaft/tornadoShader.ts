@@ -172,7 +172,7 @@ vec4 torMarch(int i, vec3 roW, vec3 rd, float te, float jit, vec3 amb, vec3 S, o
   float fwd = 0.07 + 0.35 * hg(cs, 0.35);
   vec3 span = span3();
   vec3 mid = vec3(b.x, b.z * 0.5 + ground, b.y);
-  vec3 fl = flashLightAt(mid * uUnit + vec3(0.0, uBoxMin.y, 0.0));
+  vec3 fl = flashLightAt(mid * uUnit + vec3(0.0, uBoxMin.y, 0.0), 0.5);
   vec3 col = vec3(0.0);
   float T = 1.0;
   float wd = 0.0;
