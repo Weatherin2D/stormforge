@@ -34,8 +34,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   (`nearSurface.ts`). Run `smoke-hills`, `smoke-slope-clouds` and `smoke-webgpu-land`.
 - Buoyancy and pressure make the slope winds by themselves. Do not push air up a slope on top of that.
 - New kernels must honour the wrap flag (`grid.wrap`, `par.wrap`).
-- Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), and integer `%` in
-  shared neighbour helpers.
+- Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), integer `%` in
+  shared neighbour helpers, and a storage write inside nested `if`s (write it always, unchanged when nothing applies).
 - What the synoptic model (`src/synoptic`) adds goes through `src/sim/largeScale.ts` in both. Run
   `smoke-synoptic-model`, `smoke-synoptic-shaping` and, on a graphics card, `smoke-webgpu-synoptic`.
 - Layers may differ in thickness: never use `g.dz` for a height or a slope, but `g.lv` (`levels.ts`) or `lev` and
@@ -60,7 +60,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   time at the first draw, and nothing is drawn for those 10 to 30 seconds. So big shaders write one packed picture
   (`packedMain()` in `shaftShader.ts`, `drawPacked()`). `scripts/freeze-probe.cjs` shows what holds up the picture.
 - Graphics timings drift with heat and with whatever else is running. Let the old and new version take
-  turns inside one run, frame by frame, instead of comparing two runs.
+  turns inside one run, frame by frame, instead of comparing two runs. A shader that was just compiled can be several
+  times slower until the driver has tuned it: run every version for half a minute first.
 
 ## Publishing
 

@@ -721,15 +721,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   ww = calmEdge(ww, dEdge);
   // As holdToOneStorm() on the CPU.
+  // No branches here, though it mostly changes nothing: with the write to warm inside an if, an Intel driver got the
+  // whole kernel wrong, a little differently on each run, even with the mode switched off.
   let other = otherStorm(i, j, ww);
-  if (other > 0.0) {
-    if (ww > 0.0) {
-      let part = 1.0 - 1.0 / (1.0 + dt / OTHER_MIX * other);
-      let air = warm[wid];
-      warm[wid] = vec4<f32>(air.x + (colThermo[k].w - air.x) * part, air.y + (colThermo[k + nz].x - air.y) * part, air.z, air.w);
-    }
-    ww = ww / (1.0 + dt / OTHER_SLOW * other);
-  }
+  let part = select(0.0, 1.0 - 1.0 / (1.0 + dt / OTHER_MIX * other), ww > 0.0);
+  let was = warm[wid];
+  warm[wid] = vec4<f32>(was.x + (colThermo[k].w - was.x) * part, was.y + (colThermo[k + nz].x - was.y) * part, was.z, was.w);
+  ww = ww / (1.0 + dt / OTHER_SLOW * other);
   w[wid] = ww;
 }
 `;
