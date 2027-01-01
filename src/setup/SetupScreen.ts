@@ -400,6 +400,7 @@ export class SetupScreen {
       scaleSelect.value = btn.dataset.scale;
       scaleSelect.dispatchEvent(new Event("input"));
     });
+    this.fronts.latitude = () => Number((this.root.querySelector("#sf-lat") as HTMLInputElement).value);
     this.fronts.onMarine = (on) => {
       if (on) this.terrain.paintSoutheast();
       else this.terrain.clearOcean();

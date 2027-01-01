@@ -116,6 +116,10 @@ function frontPositions(): DrawnFront[] {
       kind: f.kind,
       enabled: f.enabled,
       points: f.points.map((p) => ({ x: p.x, y: p.y })),
+      strength: f.strength,
+      weight: f.weight,
+      leaving: f.leaving,
+      pull: f.pull && [...f.pull],
     }));
 }
 

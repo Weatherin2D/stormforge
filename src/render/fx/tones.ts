@@ -36,16 +36,21 @@ float lumOf(vec3 c){return dot(c,vec3(.299,.587,.114));}
 vec3 hueOf(vec3 c){float l=lumOf(c);return mix(vec3(1.),c/max(l,.02),smoothstep(.015,.09,l));}
 /** Bright light evens out instead of burning out to flat white. */
 vec3 soften(vec3 c){return c/(1.+.8*max(lumOf(c)-.68,0.));}
+/**
+ * The hue that light of colour c gives to rain. In thick rain it bounces about between the drops until the blue of sky
+ * and cloud has evened out to grey. The gold of a low sun is stronger than that and stays. blue: how much is left of it.
+ */
+vec3 rainHue(vec3 c,float blue){vec3 h=hueOf(c);return mix(vec3(1.),h,mix(.85,blue,smoothstep(-.12,.12,h.b-h.r)));}
 /** The light inside the rain, hail or snow, where the picture is coloured c. */
 vec3 murkLight(vec3 c){
   // With ice in the rain it is a dull grey-green instead of blue.
   float l=lumOf(uVeil);vec3 own=mix(uVeil/max(l,1e-4),vec3(.955,1.025,.96),uIce);
-  return l*mix(own,hueOf(c),(.8-.5*uIce)*smoothstep(.015,.09,lumOf(c)));
+  return l*mix(own,rainHue(c,.25),(.8-.5*uIce)*smoothstep(.015,.09,lumOf(c)));
 }
 /** The picture near q (0..1 across and up), without the rain in front of it. */
 vec3 toneRaw(vec2 q){return textureLod(uTone,clamp(q,vec2(.02,.03),vec2(.98,.97)),0.).rgb;}
 /** What a surroundings colour does as light: its own hue and strength, over the plain light of the hour. */
-vec3 asLight(vec3 c){return lumOf(uLum)*.55*mix(vec3(1.),hueOf(c),.85)+c*.62;}
+vec3 asLight(vec3 c){return rainHue(c,.35)*(lumOf(uLum)*.55+lumOf(c)*.62);}
 vec3 skyRaw(){vec4 a=texelFetch(uAll,ivec2(0,1),0);return mix(uLum*.9,a.rgb,smoothstep(0.,.12,a.a));}
 vec3 landRaw(){vec4 a=texelFetch(uAll,ivec2(0,0),0);return mix(uLum*.45,a.rgb,smoothstep(0.,.12,a.a));}
 /** The same as something in the thick of it sees them: in a white-out there is only the white. */

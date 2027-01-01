@@ -463,7 +463,7 @@ export const SETTING_DEFS: SettingDef[] = [
   { id: "bubbleStrengthScale", category: "storm", label: "Bubble strength", min: 0.3, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "bubbleRadiusScale", category: "storm", label: "Bubble radius", min: 0.4, max: 2, step: 0.05, default: 1, decimals: 2 },
   { id: "synopticForce", category: "storm", label: "Synoptic force", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
-  { id: "frontForce", category: "storm", label: "Front force", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
+  { id: "frontForce", category: "storm", label: "Front strength", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "followStormGain", category: "storm", label: "Follow-storm gain", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "coldPoolStrength", category: "storm", label: "Cold-pool strength", min: 0.2, max: 2.5, step: 0.05, default: 1, decimals: 2 },
   { id: "tornadoStrength", category: "storm", label: "Tornado strength", min: 0.3, max: 3, step: 0.05, default: 1, decimals: 2 },

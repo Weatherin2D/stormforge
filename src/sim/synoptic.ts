@@ -4,27 +4,35 @@ import type { Levels } from "./levels";
 import { marineFractionAt, seaTempAt } from "./surface";
 import { thetaFromT, TFromTheta, belowSaturation, exnerFromP, humidityLimit, qsat } from "./thermo";
 
+import {
+  BaseWind,
+  evenOut,
+  footAt,
+  followAir,
+  frontAir,
+  frontMotion,
+  frontShapes,
+  makeFoot,
+  readyFront,
+  weightOfCold,
+  FRONT_TOP,
+  type DrawnFront,
+  type FrontAir,
+  type FrontFoot,
+  type FrontSetting,
+  type FrontShape,
+  type GroundAir,
+  type MapPoint,
+} from "./fronts";
+import { getAdvanced } from "./AdvancedSettings";
+
+export { FRONT_COLORS, FRONT_KINDS, FRONT_LABELS } from "./fronts";
+export type { DrawnFront, FrontKind, MapPoint } from "./fronts";
+
 /**
- * Drawn fronts and pressure centers laid over the 1D sounding.
- * A front's cold / dry air is on the left of the direction it was drawn.
- * Symbols on the map point the other way, into the air the front moves toward.
+ * Drawn fronts, pressure centers, sea air and the jet laid over the 1D sounding.
+ * fronts.ts holds what a front is and how it moves.
  */
-
-export type FrontKind = "cold" | "warm" | "stationary" | "dryline" | "outflow";
-
-export interface MapPoint {
-  /** 0 = west, 1 = east */
-  x: number;
-  /** 0 = south, 1 = north */
-  y: number;
-}
-
-export interface DrawnFront {
-  id: string;
-  kind: FrontKind;
-  enabled: boolean;
-  points: MapPoint[];
-}
 
 export interface PressureCenter {
   id: string;
@@ -49,9 +57,9 @@ export interface SynopticSetup {
   jetstream?: boolean;
   /** How far south the jetstream can reach, 0-1 normalized (higher = further south). */
   jetstreamSouth?: number;
-  /** Move systems west->east through the domain over time. */
+  /** Let fronts advance the way their symbols point, and highs and lows drift east. */
   move?: boolean;
-  /** Translation speed of the systems in km/h. */
+  /** Speed of a cold front and of the highs and lows in km/h. Other fronts are slower. */
   moveSpeed?: number;
   /** Continuously spawn fresh, non-repeating systems entering from the west. */
   autoGenerate?: boolean;
@@ -62,170 +70,11 @@ export interface SynopticSample {
   qScale: number;
   du: number;
   dv: number;
-  /**
-   * Strength of the marine layer pulling the vapor ratio back toward its
-   * humid target (0 = no pull). Applied after the qScale factors combine.
-   */
-  qPull: number;
 }
-
-export interface FrontSpec {
-  /** Temperature change on the left-hand side (K). */
-  dTheta: number;
-  /** Fraction of vapor removed on the left-hand side. Negative moistens. */
-  qDrop: number;
-  depth: number;
-  wind: number;
-  windDepth: number;
-  /** Extra warmth on the right-hand side so that wind is not nudged away. */
-  warmBump: number;
-  converge: number;
-  along: number;
-  /**
-   * Half-width of the band around the front that the running simulation
-   * keeps re-imposed (normalized domain units). The band holds the sharp
-   * air-mass edge and the warm-side buoyancy that lifts air along the front.
-   */
-  band: number;
-  /** Warm anomaly on the front line itself (K) — this is what lifts air. */
-  lift: number;
-  /** Width of the lift ridge (normalized). */
-  liftWidth: number;
-  /** Offset of the lift ridge toward the warm side (normalized). */
-  liftOffset: number;
-  /** Vertical scale of the lift (m). */
-  liftDepth: number;
-}
-
-export const FRONT_SPEC: Record<FrontKind, FrontSpec> = {
-  cold: {
-    dTheta: -7.5,
-    qDrop: 0.58,
-    depth: 2200,
-    wind: 5,
-    windDepth: 1800,
-    warmBump: 1.2,
-    converge: 1.5,
-    along: 5,
-    band: 0.1,
-    lift: 1.2,
-    liftWidth: 0.03,
-    liftOffset: 0.012,
-    liftDepth: 2800,
-  },
-  warm: {
-    dTheta: 3.2,
-    qDrop: -0.12,
-    depth: 2000,
-    wind: 3.5,
-    windDepth: 1800,
-    warmBump: 1,
-    converge: 1.2,
-    along: 2.5,
-    band: 0.14,
-    lift: 0.8,
-    liftWidth: 0.05,
-    liftOffset: 0.03,
-    liftDepth: 2200,
-  },
-  stationary: {
-    dTheta: -4,
-    qDrop: 0.32,
-    depth: 1800,
-    wind: 3,
-    windDepth: 1600,
-    warmBump: 1.1,
-    converge: 0.8,
-    along: 2,
-    band: 0.1,
-    lift: 0.9,
-    liftWidth: 0.035,
-    liftOffset: 0.012,
-    liftDepth: 2500,
-  },
-  dryline: {
-    dTheta: 2.4,
-    qDrop: 0.8,
-    depth: 2000,
-    wind: 4,
-    windDepth: 1800,
-    warmBump: 1,
-    converge: 1.2,
-    along: 1.2,
-    band: 0.07,
-    lift: 1.0,
-    liftWidth: 0.022,
-    liftOffset: 0.008,
-    liftDepth: 2800,
-  },
-  outflow: {
-    dTheta: -4.8,
-    qDrop: 0.22,
-    depth: 550,
-    wind: 3.5,
-    windDepth: 700,
-    warmBump: 0.6,
-    converge: 0.4,
-    along: 0,
-    band: 0.08,
-    lift: 0.35,
-    liftWidth: 0.03,
-    liftOffset: 0,
-    liftDepth: 1200,
-  },
-};
-
-/**
- * Warm anomaly along the front line. Painted into the temperature field so
- * the front stays a warm ridge, but it is part of the balanced environment:
- * the dynamics do not treat that ridge as a free buoyant bubble. Ascent
- * along the line is added separately, and only runs deep where the column
- * actually has CAPE.
- */
-export function frontLift(
-  spec: FrontSpec,
-  signed: number,
-  z: number,
-): number {
-  if (spec.lift <= 0) return 0;
-  const s = signed + spec.liftOffset;
-  const w = Math.max(1e-4, spec.liftWidth);
-  return (
-    spec.lift *
-    Math.exp(-(s * s) / (2 * w * w)) *
-    Math.exp(-z / spec.liftDepth)
-  );
-}
-
-/** Front colours shared by the setup map and the live map overlay. */
-export const FRONT_COLORS: Record<FrontKind, string> = {
-  cold: "#4db8ff",
-  warm: "#ff5d5d",
-  stationary: "#c084fc",
-  dryline: "#e0a15a",
-  outflow: "#d070e0",
-};
-
-export const FRONT_LABELS: Record<FrontKind, string> = {
-  cold: "Cold front",
-  warm: "Warm front",
-  stationary: "Stationary",
-  dryline: "Dryline",
-  outflow: "Outflow",
-};
 
 function smoothstep(t: number): number {
   const x = t < 0 ? 0 : t > 1 ? 1 : t;
   return x * x * (3 - 2 * x);
-}
-
-function circle(cx: number, cy: number, r: number, n: number): MapPoint[] {
-  const pts: MapPoint[] = [];
-  for (let i = 0; i <= n; i++) {
-    const a = (i / n) * Math.PI * 2;
-    pts.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
-  }
-  return pts;
 }
 
 /** The pattern a new run starts with: cold front, dryline, outflow, marine layer. */
@@ -272,12 +121,13 @@ export function cloneSynoptic(setup: SynopticSetup): SynopticSetup {
     enabled: setup.enabled,
     jetstream: setup.jetstream,
     jetstreamSouth: setup.jetstreamSouth,
-  move: setup.move,
-  moveSpeed: setup.moveSpeed,
-  autoGenerate: setup.autoGenerate,
-  fronts: setup.fronts.map((f) => ({
+    move: setup.move,
+    moveSpeed: setup.moveSpeed,
+    autoGenerate: setup.autoGenerate,
+    fronts: setup.fronts.map((f) => ({
       ...f,
       points: f.points.map((p) => ({ x: p.x, y: p.y })),
+      ...(f.pull && { pull: [...f.pull] }),
     })),
     centers: setup.centers.map((c) => ({ ...c })),
   };
@@ -287,20 +137,13 @@ let active: SynopticSetup = defaultSynoptic();
 
 export function setActiveSynoptic(setup: SynopticSetup | undefined): void {
   active = cloneSynoptic(setup ?? defaultSynoptic());
+  for (const front of active.fronts) readyFront(front);
 }
 
 export function getActiveSynoptic(): SynopticSetup {
   return active;
 }
 
-/**
- * Move the drawn systems east. `speedKmh` is the translation speed in km/h
- * and `domainWidthM` the physical width of the domain, so a front crosses a
- * 64 km sandbox at a believable pace instead of teleporting.
- *
- * A front that runs off the east edge re-enters on the west side; the whole
- * front is shifted at once so its shape survives the trip.
- */
 /** Counter for uniquely-id'd generated systems. */
 let genCounter = 0;
 
@@ -312,42 +155,40 @@ function rndInt(min: number, max: number): number {
   return Math.floor(rnd(min, max + 1));
 }
 
-/** Build one realistic, randomly-shaped synoptic system entering from the west. */
-function buildSystem(sysId: number, yBase: number): { fronts: DrawnFront[]; centers: PressureCenter[] } {
-  const fronts: DrawnFront[] = [];
-  const centers: PressureCenter[] = [];
-  const isLow = Math.random() < 0.7;
-  const cx = rnd(-0.25, 0.05);
-  const cy = yBase;
-  const hPa = isLow ? rnd(5, 10) : rnd(4, 8);
-  centers.push({ id: `gen-${sysId}-${isLow ? "low" : "high"}`, kind: isLow ? "low" : "high", enabled: true, x: cx, y: cy, hPa });
-
-  if (isLow) {
-    // Cold front trailing to the SW of the low.
-    const nPts = rndInt(3, 5);
-    const len = rnd(0.25, 0.5);
-    const pts: MapPoint[] = [];
-    for (let i = 0; i < nPts; i++) {
-      const t = i / (nPts - 1);
-      const x = cx - t * len + (Math.random() - 0.5) * 0.06;
-      const y = cy - t * (len * 0.6) + (Math.random() - 0.5) * 0.05;
-      pts.push({ x: Math.max(-0.4, Math.min(1.1, x)), y: Math.max(0.02, Math.min(0.98, y)) });
+/**
+ * One random system: a low with the cold front that trails from it and the warm front ahead of it,
+ * or a high. Lows turn the other way south of the equator, so there the picture is upside down.
+ */
+function buildSystem(
+  sysId: number, cx: number, cy: number, south: boolean, isLow = Math.random() < 0.7,
+): { fronts: DrawnFront[]; centers: PressureCenter[] } {
+  const kind = isLow ? "low" : "high";
+  const centers: PressureCenter[] = [
+    { id: `gen-${sysId}-${kind}`, kind, enabled: true, x: cx, y: cy, hPa: isLow ? rndInt(5, 10) : rndInt(4, 8) },
+  ];
+  if (!isLow) return { fronts: [], centers };
+  const pole = south ? -1 : 1;
+  /** An arc out of the low that starts at `from` and ends at `to` (degrees north of east). */
+  const arc = (length: number, from: number, to: number) => {
+    const points: MapPoint[] = [{ x: cx, y: cy }];
+    for (let i = 1; i <= 5; i++) {
+      const a = ((from + ((to - from) * (i - 0.5)) / 5) * Math.PI) / 180;
+      const last = points[i - 1];
+      points.push({ x: last.x + (length / 5) * Math.cos(a), y: last.y + (length / 5) * Math.sin(a) * pole });
     }
-    fronts.push({ id: `gen-${sysId}-cold`, kind: "cold", enabled: true, points: pts });
-
-    // Warm front trailing to the E/NE (sometimes).
-    if (Math.random() < 0.6) {
-      const nW = rndInt(3, 4);
-      const lenW = rnd(0.2, 0.4);
-      const ptsW: MapPoint[] = [];
-      for (let i = 0; i < nW; i++) {
-        const t = i / (nW - 1);
-        const x = cx + t * lenW + (Math.random() - 0.5) * 0.05;
-        const y = cy + t * (lenW * 0.35) + (Math.random() - 0.5) * 0.04;
-        ptsW.push({ x: Math.max(-0.4, Math.min(1.1, x)), y: Math.max(0.02, Math.min(0.98, y)) });
-      }
-      fronts.push({ id: `gen-${sysId}-warm`, kind: "warm", enabled: true, points: ptsW });
-    }
+    return points;
+  };
+  const turn = rnd(-10, 10);
+  // The cold air is west of this line and the front moves east: drawn from the tail to the low
+  // in the north, and from the low to the tail in the south.
+  const cold = arc(rnd(0.35, 0.6), -80 + turn, -135 + turn);
+  if (!south) cold.reverse();
+  const fronts: DrawnFront[] = [{ id: `gen-${sysId}-cold`, kind: "cold", enabled: true, points: cold }];
+  if (Math.random() < 0.7) {
+    // The cold air is on the side of the pole, and the front moves that way.
+    const warm = arc(rnd(0.25, 0.4), -5 + turn, -40 + turn);
+    if (!south) warm.reverse();
+    fronts.push({ id: `gen-${sysId}-warm`, kind: "warm", enabled: true, points: warm });
   }
   return { fronts, centers };
 }
@@ -357,14 +198,14 @@ function buildSystem(sysId: number, yBase: number): { fronts: DrawnFront[]; cent
  * entering from the west, drifting east. Each call produces a unique pattern.
  */
 export function generateSynopticSystems(opts?: { count?: number; latitudeDeg?: number }): SynopticSetup {
-  const count = opts?.count ?? rndInt(2, 4);
+  const count = opts?.count ?? rndInt(1, 2);
   const latitudeDeg = opts?.latitudeDeg ?? 35;
   const fronts: DrawnFront[] = [];
   const centers: PressureCenter[] = [];
-  const ySlots = [0.2, 0.35, 0.5, 0.65, 0.8];
   for (let i = 0; i < count; i++) {
-    const yBase = ySlots[i % ySlots.length] + (Math.random() - 0.5) * 0.08;
-    const sys = buildSystem(++genCounter, yBase);
+    // A low in view to begin with. The next system follows well behind it.
+    const x = i ? 0.2 - 0.85 * i : rnd(0.25, 0.45);
+    const sys = buildSystem(++genCounter, x, latitudeDeg < 0 ? rnd(0.25, 0.45) : rnd(0.55, 0.75), latitudeDeg < 0, i === 0 || undefined);
     fronts.push(...sys.fronts);
     centers.push(...sys.centers);
   }
@@ -382,19 +223,9 @@ export function generateSynopticSystems(opts?: { count?: number; latitudeDeg?: n
   };
 }
 
-/**
- * Spawner: when autoGenerate is on, systems that have left the east edge are
- * removed and replaced by a fresh system entering from the west, so the
- * pattern never repeats.
- */
-function spawnReplacement(): void {
-  const sys = buildSystem(++genCounter, rnd(0.2, 0.8));
-  const active2 = getActiveSynoptic();
-  active2.fronts.push(...sys.fronts);
-  active2.centers.push(...sys.centers);
-}
-
 let patternShift = 0;
+/** Time the pattern still has to move (s). It moves in steps of a part of a cell, see due(). */
+let waiting = 0;
 
 /** Speed of the map over the ground, m/s, when it moves with a storm. */
 let mapSpeed = { u: 0, v: 0 };
@@ -404,63 +235,124 @@ export function setPatternFrame(u: number, v: number): void {
   mapSpeed = { u, v };
 }
 
-interface PatternShift {
-  x: number;
-  y: number;
-}
-
 /** Goes up by one each time the pattern has moved 1/128 of the map. */
 export function patternStep(): number {
   return Math.floor(patternShift * 128);
 }
 
-/** How far the pattern moves over the map in dt seconds, as a share of its sides. */
-function patternMove(
-  setup: SynopticSetup, dt: number, domainWidthM: number, domainHeightM: number,
-): PatternShift | null {
-  if (setup.enabled === false) return null;
-  const speedKmh = !setup.move ? 0
-    : setup.moveSpeed !== undefined ? Math.max(0, setup.moveSpeed) : 35;
-  const x = (((speedKmh * 1000) / 3600 - mapSpeed.u) * dt) / Math.max(1, domainWidthM);
-  const y = (-mapSpeed.v * dt) / Math.max(1, domainHeightM);
-  return Math.abs(x) + Math.abs(y) < 1e-12 ? null : { x, y };
+/** Set speed of the systems (m/s). */
+function setSpeed(setup: SynopticSetup): number {
+  return setup.move ? Math.max(0, setup.moveSpeed ?? 35) / 3.6 : 0;
 }
 
-function shiftFronts(setup: SynopticSetup, by: PatternShift): void {
-  for (const front of setup.fronts) {
-    if (!front.enabled || front.points.length < 2) continue;
-    for (const p of front.points) {
-      p.x += by.x;
-      p.y += by.y;
-    }
-  }
+/** Sides of a map, when it is not the one that runs (m). */
+export interface MapSize {
+  width: number;
+  height: number;
 }
 
-function wrapFrontsAndShiftCenters(setup: SynopticSetup, by: PatternShift): void {
-  // A front that has left the domain altogether comes back in on the
-  // other side. A front that only partly leaves it keeps its shape: the
-  // part that is off the map re-enters through the boundary.
+function settingOf(setup: SynopticSetup, size?: MapSize): FrontSetting {
+  const low = baseWind.at(500);
+  const centers = setup.centers.filter((c) => c.enabled);
+  return {
+    width: (size ?? mapScale).width,
+    height: (size ?? mapScale).height,
+    cell: size ? 0 : mapScale.cell,
+    speed: setSpeed(setup),
+    hemisphere: setup.latitudeDeg >= 0 ? 1 : -1,
+    force: Math.max(0, getAdvanced().frontForce),
+    lowU: low.u,
+    lowV: low.v,
+    lows: centers.filter((c) => c.kind === "low"),
+    turning: centers.length
+      ? (xn, yn) => {
+        const w = backgroundWeights({ ...setup, marine: false, jetstream: false }, xn, yn, { ...NO_BACKGROUND });
+        return { u: w.du1600, v: w.dv1600 };
+      }
+      : null,
+  };
+}
+
+/** Generated systems take this long to fade in or out beyond the edge (s), less on small maps. */
+const FADE = 3 * 3600;
+
+function fadeTime(setup: SynopticSetup): number {
+  return Math.min(FADE, (0.4 * mapScale.width) / Math.max(1, setSpeed(setup)));
+}
+
+/**
+ * Move a pattern by dt seconds: each point of a front with its own speed, highs and lows to the east.
+ * Gives how far it went, as a share of the map.
+ */
+function movePattern(setup: SynopticSetup, dt: number): number {
+  const set = settingOf(setup);
+  const sx = dt / set.width;
+  const sy = dt / set.height;
+  let far = Math.abs(mapSpeed.u * sx) + Math.abs(mapSpeed.v * sy);
   for (const front of setup.fronts) {
     if (!front.enabled || front.points.length < 2) continue;
-    let minX = Infinity;
-    let maxX = -Infinity;
-    for (const p of front.points) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-    }
-    if (minX >= 1) {
-      for (const p of front.points) p.x -= 1;
-    } else if (maxX < 0) {
-      for (const p of front.points) p.x += 1;
+    // Far beyond the map nothing changes any more.
+    const gone = front.points.every((p) => p.x > 2.5 || p.x < -1.5 || p.y > 2.5 || p.y < -1.5);
+    const motion = frontMotion(front, set);
+    front.points.forEach((p, i) => {
+      const u = (gone ? 0 : motion[i].u) - mapSpeed.u;
+      const v = (gone ? 0 : motion[i].v) - mapSpeed.v;
+      p.x += u * sx;
+      p.y += v * sy;
+      far = Math.max(far, Math.abs(u * sx) + Math.abs(v * sy));
+    });
+    evenOut(front, dt);
+    if (front.weight !== undefined) {
+      const step = dt / fadeTime(setup);
+      front.weight = Math.max(0, Math.min(1, front.weight + (front.leaving ? -step : step)));
     }
   }
-  // Move pressure centers
   for (const c of setup.centers) {
     if (!c.enabled) continue;
-    c.x += by.x;
-    c.y += by.y;
-    if (c.x > 1.05) c.x -= 1;
-    else if (c.x < -0.05) c.x += 1;
+    c.x += (set.speed - mapSpeed.u) * sx;
+    c.y -= mapSpeed.v * sy;
+    far = Math.max(far, set.speed * sx);
+  }
+  return far;
+}
+
+/** How long the pattern may wait before its next move, so that it moves a fifth of a cell at a time. */
+function due(setup: SynopticSetup): number {
+  const fading = setup.fronts.some((f) => f.weight !== undefined && (f.leaving || f.weight < 1));
+  const fastest = setSpeed(setup) + Math.hypot(mapSpeed.u, mapSpeed.v);
+  if (!(fastest > 0)) return Infinity;
+  return Math.min(fading ? 60 : Infinity, (0.2 * mapScale.cell) / fastest);
+}
+
+/** Systems that have crossed the map fade out, and new ones come up from the west. */
+function renewSystems(setup: SynopticSetup): void {
+  const systemOf = (id: string) => (id.startsWith("gen-") ? id.split("-").slice(0, 2).join("-") : "");
+  const ids = new Set([...setup.fronts, ...setup.centers].map((s) => systemOf(s.id)).filter(Boolean));
+  for (const id of ids) {
+    const fronts = setup.fronts.filter((f) => systemOf(f.id) === id);
+    const centers = setup.centers.filter((c) => systemOf(c.id) === id);
+    const leaving = fronts.some((f) => f.leaving);
+    const faded = leaving && fronts.every((f) => (f.weight ?? 0) < 0.02);
+    const near = (p: MapPoint) => p.x > -0.12 && p.x < 1.12 && p.y > -0.12 && p.y < 1.12;
+    const past = centers.every((c) => c.x > 1.3) && !fronts.some((f) => f.points.some(near));
+    if (past && !leaving) {
+      const south = setup.latitudeDeg < 0;
+      const next = buildSystem(++genCounter, rnd(-0.6, -0.45), south ? rnd(0.25, 0.55) : rnd(0.45, 0.75), south);
+      for (const f of next.fronts) {
+        readyFront(f);
+        f.weight = 0;
+      }
+      setup.fronts.push(...next.fronts);
+      setup.centers.push(...next.centers);
+      for (const f of fronts) {
+        f.weight ??= 1;
+        f.leaving = true;
+      }
+    }
+    if (faded || (past && !fronts.length)) {
+      setup.fronts = setup.fronts.filter((f) => systemOf(f.id) !== id);
+      setup.centers = setup.centers.filter((c) => systemOf(c.id) !== id);
+    }
   }
 }
 
@@ -468,628 +360,38 @@ function wrapFrontsAndShiftCenters(setup: SynopticSetup, by: PatternShift): void
  * Where advanceSynoptic() will put the pattern after dt seconds, without moving
  * it. Null when that cannot be known, because new systems are drawn at random.
  */
-export function nextSynoptic(dt: number, domainWidthM: number, domainHeightM = domainWidthM): SynopticSetup | null {
+export function nextSynoptic(dt: number): SynopticSetup | null {
   if (active.autoGenerate) return null;
-  const by = patternMove(active, dt, domainWidthM, domainHeightM);
   const next = cloneSynoptic(active);
-  if (!by) return next;
-  shiftFronts(next, by);
-  wrapFrontsAndShiftCenters(next, by);
+  if (active.enabled !== false && waiting + dt >= due(active)) movePattern(next, waiting + dt);
   return next;
 }
 
-export function advanceSynoptic(dt: number, domainWidthM: number, domainHeightM = domainWidthM): void {
-  const by = patternMove(active, dt, domainWidthM, domainHeightM);
-  if (!by) return;
-  patternShift += Math.abs(by.x) + Math.abs(by.y);
-  shiftFronts(active, by);
-
-  // Spawner for auto-generated, non-repeating systems: detect systems that
-  // have fully exited to the east (before wrapping) and replace them.
-  if (active.autoGenerate) {
-    const exited = new Set<string>();
-    for (const f of active.fronts) {
-      if (!f.id.startsWith("gen-")) continue;
-      const sysId = f.id.split("-").slice(0, 2).join("-");
-      let minX = Infinity;
-      for (const p of f.points) if (p.x < minX) minX = p.x;
-      if (minX >= 1) exited.add(sysId);
-    }
-    for (const c of active.centers) {
-      if (!c.id.startsWith("gen-")) continue;
-      const sysId = c.id.split("-").slice(0, 2).join("-");
-      if (c.x >= 1) exited.add(sysId);
-    }
-    for (const sysId of exited) {
-      active.fronts = active.fronts.filter((f) => !f.id.startsWith(sysId + "-"));
-      active.centers = active.centers.filter((c) => !c.id.startsWith(sysId + "-"));
-    }
-    for (let i = 0; i < exited.size && i < 3; i++) spawnReplacement();
-  }
-
-  wrapFrontsAndShiftCenters(active, by);
-}
-
-export interface PolyHit {
-  dist: number;
-  /** Positive on the left of the drawn direction. */
-  signed: number;
-  tx: number;
-  ty: number;
-}
-
-interface PolySegment {
-  ax: number;
-  ay: number;
-  bx: number;
-  by: number;
-}
-
-const segmentPool: PolySegment[] = [];
-let segmentCount = 0;
-
-function pushSeg(ax: number, ay: number, bx: number, by: number): void {
-  let s = segmentPool[segmentCount];
-  if (!s) {
-    s = { ax, ay, bx, by };
-    segmentPool[segmentCount] = s;
-  } else {
-    s.ax = ax;
-    s.ay = ay;
-    s.bx = bx;
-    s.by = by;
-  }
-  segmentCount++;
-}
-
-/**
- * The pieces of a front line that lie inside the domain. A segment that
- * runs off one side comes back in on the other, so a front that has travelled
- * past the east edge keeps its shape instead of losing the part that is off
- * the map.
- */
-export function splitPolyline(points: MapPoint[]): PolySegment[] {
-  const n = fillSegments(points);
-  const out: PolySegment[] = [];
-  for (let i = 0; i < n; i++) {
-    const s = segmentPool[i];
-    out.push({ ax: s.ax, ay: s.ay, bx: s.bx, by: s.by });
-  }
-  return out;
-}
-
-/** Fill the segment pool with the pieces of a front line inside the domain. */
-function fillSegments(points: MapPoint[]): number {
-  segmentCount = 0;
-  for (let i = 0; i < points.length - 1; i++) {
-    splitSegment(
-      points[i].x,
-      points[i].y,
-      points[i + 1].x,
-      points[i + 1].y,
-    );
-  }
-  return segmentCount;
-}
-
-/**
- * Split a segment that runs off one side of the domain into the piece that
- * stays inside and the piece that re-enters on the other side. A front that
- * has travelled past the east edge therefore keeps its shape instead of
- * losing the part that is off the map.
- */
-function splitSegment(
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-): void {
-  const dx = bx - ax;
-  const dy = by - ay;
-  // The parameter values where the segment crosses x = 1 or x = 0.
-  let tEast = -1;
-  let tWest = -1;
-  if (Math.abs(dx) > 1e-9) {
-    const te = (1 - ax) / dx;
-    if (te > 1e-9 && te < 1 - 1e-9) tEast = te;
-    const tw = (0 - ax) / dx;
-    if (tw > 1e-9 && tw < 1 - 1e-9) tWest = tw;
-  }
-  if (tEast < 0 && tWest < 0) {
-    pushSeg(ax, ay, bx, by);
+/** Let the pattern travel for dt seconds. */
+export function advanceSynoptic(dt: number): void {
+  if (active.enabled === false) return;
+  waiting += dt;
+  const wait = due(active);
+  if (waiting < wait) {
+    if (wait === Infinity) waiting = 0;
     return;
   }
-  const t0 = tEast < 0 ? tWest : tWest < 0 ? tEast : Math.min(tEast, tWest);
-  const t1 = tEast < 0 ? tWest : tWest < 0 ? tEast : Math.max(tEast, tWest);
-  emitPiece(ax, ay, dx, dy, 0, t0);
-  emitPiece(ax, ay, dx, dy, t0, t1);
-  emitPiece(ax, ay, dx, dy, t1, 1);
+  patternShift += movePattern(active, waiting);
+  waiting = 0;
+  if (active.autoGenerate) renewSystems(active);
 }
 
-function emitPiece(
-  ax: number,
-  ay: number,
-  dx: number,
-  dy: number,
-  t0: number,
-  t1: number,
-): void {
-  const x0 = ax + t0 * dx;
-  const y0 = ay + t0 * dy;
-  const x1 = ax + t1 * dx;
-  const y1 = ay + t1 * dy;
-  // A piece that lies off the map comes back in on the far side.
-  let wx0 = x0;
-  let wx1 = x1;
-  if (x0 >= 1) {
-    wx0 -= 1;
-    wx1 -= 1;
-  } else if (x0 < 0) {
-    wx0 += 1;
-    wx1 += 1;
-  }
-  pushSeg(wx0, y0, wx1, y1);
+/** Seconds of simulated time between two looks at the air near the ground. */
+export const LOOK_EVERY = 60;
+
+/** Whether the running pattern has fronts that move, and so need to be found in the air. */
+export function frontsToFollow(): boolean {
+  return active.enabled !== false && setSpeed(active) > 0 && active.fronts.some((f) => f.enabled && f.points.length >= 2);
 }
 
-export function nearestOnPolyline(
-  points: MapPoint[],
-  x: number,
-  y: number,
-): PolyHit | null {
-  if (!nearestOnPolylineInto(points, x, y, polyHitScratch)) return null;
-  return {
-    dist: polyHitScratch.dist,
-    signed: polyHitScratch.signed,
-    tx: polyHitScratch.tx,
-    ty: polyHitScratch.ty,
-  };
-}
-
-const polyHitScratch: PolyHit = { dist: 0, signed: 0, tx: 1, ty: 0 };
-
-/**
- * Nearest point on a front line, written into a reusable result.
- */
-export function nearestOnPolylineInto(
-  points: MapPoint[],
-  x: number,
-  y: number,
-  out: PolyHit,
-): boolean {
-  return nearestOnPoolInto(x, y, fillSegments(points), out);
-}
-
-/**
- * Load a front line into the shared segment pool. The pool holds one front
- * at a time, so a front can be prepared once and then searched for every
- * cell without splitting its segments over and over.
- */
-export function beginPolyline(points: MapPoint[]): number {
-  return fillSegments(points);
-}
-
-/** Nearest point on the front currently held in the segment pool. */
-export function nearestOnPoolInto(
-  x: number,
-  y: number,
-  count: number,
-  out: PolyHit,
-): boolean {
-  let best = Infinity;
-  let signed = 0;
-  let tx = 1;
-  let ty = 0;
-  for (let s = 0; s < count; s++) {
-    const seg = segmentPool[s];
-    const dx = seg.bx - seg.ax;
-    const dy = seg.by - seg.ay;
-    const len2 = dx * dx + dy * dy;
-    if (len2 < 1e-8) continue;
-    let t = ((x - seg.ax) * dx + (y - seg.ay) * dy) / len2;
-    if (t < 0) t = 0;
-    else if (t > 1) t = 1;
-    const px = seg.ax + t * dx;
-    const py = seg.ay + t * dy;
-    const ox = x - px;
-    const oy = y - py;
-    const dist = Math.hypot(ox, oy);
-    if (dist < best) {
-      best = dist;
-      const len = Math.sqrt(len2);
-      tx = dx / len;
-      ty = dy / len;
-      const cross = tx * oy - ty * ox;
-      signed = (cross >= 0 ? 1 : -1) * dist;
-    }
-  }
-  if (!Number.isFinite(best)) return false;
-  out.dist = best;
-  out.signed = signed;
-  out.tx = tx;
-  out.ty = ty;
-  return true;
-}
-
-/**
- * Nearest point on a front line. The domain is not wrapped: a front that has
- * travelled off the east edge comes back on the west side as a whole, so the
- * line never appears twice in the same place.
- */
-export function nearestOnPolylineWrapped(
-  points: MapPoint[],
-  x: number,
-  y: number,
-): PolyHit | null {
-  return nearestOnPolyline(points, x, y);
-}
-
-export function isClosed(points: MapPoint[]): boolean {
-  if (points.length < 4) return false;
-  const a = points[0];
-  const b = points[points.length - 1];
-  return Math.hypot(a.x - b.x, a.y - b.y) < 0.04;
-}
-
-export function centroid(points: MapPoint[]): MapPoint {
-  const n = isClosed(points) ? points.length - 1 : points.length;
-  let x = 0;
-  let y = 0;
-  const count = Math.max(1, n);
-  for (let i = 0; i < count; i++) {
-    x += points[i].x;
-    y += points[i].y;
-  }
-  return { x: x / count, y: y / count };
-}
-
-export function halfWidth(kind: FrontKind): number {
-  if (kind === "dryline") return 0.05;
-  if (kind === "outflow") return 0.04;
-  return 0.08;
-}
-
-/** Half-width of the band the running simulation keeps re-imposed. */
-export function frontBandWidth(kind: FrontKind): number {
-  return FRONT_SPEC[kind].band;
-}
-
-/** Cold-side and dry-side weights for the setup map preview. */
-export function previewMasses(
-  setup: SynopticSetup,
-  xn: number,
-  yn: number,
-): { cold: number; dry: number; low: number; high: number } {
-  let cold = 0;
-  let dry = 0;
-  for (const front of setup.fronts) {
-    if (!front.enabled || front.points.length < 2) continue;
-    const hit = nearestOnPolylineWrapped(front.points, xn, yn);
-    if (!hit) continue;
-    const half = halfWidth(front.kind);
-    const side = smoothstep((hit.signed + half) / (2 * half));
-    if (front.kind === "dryline") dry = Math.max(dry, side);
-    else if (front.kind !== "warm") cold = Math.max(cold, side);
-  }
-  let low = 0;
-  let high = 0;
-  for (const c of setup.centers) {
-    if (!c.enabled) continue;
-    const r = Math.hypot(xn - c.x, yn - c.y);
-    const g = Math.exp(-(r * r) / (2 * 0.16 * 0.16));
-    if (c.kind === "low") low = Math.max(low, g);
-    else high = Math.max(high, g);
-  }
-  return { cold, dry, low, high };
-}
-
-/**
- * Horizontal geometry of the fronts at one map position: distance to the
- * line, which side of it the point is on, the line direction, and the
- * direction the front's wind blows from.
- */
-export interface FrontHit {
-  dist: number;
-  signed: number;
-  tx: number;
-  ty: number;
-  /** Unit vector of the front's wind (normal to the line, or radial). */
-  wx: number;
-  wy: number;
-  kind: FrontKind;
-  /** Index of the kind in FRONT_KINDS — for the cached level profiles. */
-  kindIdx: number;
-  /** Weight of the cold/dry side: 0 on the warm side, 1 on the cold side. */
-  sideW: number;
-  /** exp(-dist/0.35) — how far the warm bump reaches. */
-  expBump: number;
-  /** 0.4 + 0.6·exp(-dist/0.3) — how far the wind surge reaches. */
-  expSurge: number;
-  /** exp(-dist/0.2) — how far the convergence reaches. */
-  expToward: number;
-  /** exp(-dist/0.45) — how far the along-line flow reaches. */
-  expAlong: number;
-  /** Amplitude of the lift ridge at this point. */
-  ridge: number;
-}
-
-export interface FrontGeometry {
-  hits: FrontHit[];
-  /** Distance to the closest front line. */
-  nearest: number;
-}
-
-/** The front kinds, in the order the level profiles use. */
-export const FRONT_KINDS: FrontKind[] = [
-  "cold",
-  "warm",
-  "stationary",
-  "dryline",
-  "outflow",
-];
-
-export function frontKindIndex(kind: FrontKind): number {
-  const i = FRONT_KINDS.indexOf(kind);
-  return i < 0 ? 0 : i;
-}
-
-function makeHit(kind: FrontKind): FrontHit {
-  return {
-    dist: Infinity,
-    signed: 0,
-    tx: 1,
-    ty: 0,
-    wx: 0,
-    wy: -1,
-    kind,
-    kindIdx: frontKindIndex(kind),
-    sideW: 0,
-    expBump: 0,
-    expSurge: 0.4,
-    expToward: 0,
-    expAlong: 0,
-    ridge: 0,
-  };
-}
-
-/** Fill in the parts of a hit that do not depend on height. */
-export function prepareHit(hit: FrontHit): FrontHit {
-  const spec = FRONT_SPEC[hit.kind];
-  const half = halfWidth(hit.kind);
-  hit.sideW = smoothstep((hit.signed + half) / (2 * half));
-  hit.expBump = Math.exp(-hit.dist / 0.35);
-  hit.expSurge = 0.4 + 0.6 * Math.exp(-hit.dist / 0.3);
-  hit.expToward = Math.exp(-hit.dist / 0.2);
-  hit.expAlong = Math.exp(-hit.dist / 0.45);
-  const s = hit.signed + spec.liftOffset;
-  const w = Math.max(1e-4, spec.liftWidth);
-  hit.ridge = spec.lift * Math.exp(-(s * s) / (2 * w * w));
-  return hit;
-}
-
-/** Front geometry at a normalized map position. */
-export function frontGeometry(
-  setup: SynopticSetup,
-  xn: number,
-  yn: number,
-  out: FrontGeometry,
-): FrontGeometry {
-  out.hits.length = 0;
-  let nearest = Infinity;
-  for (const front of setup.fronts) {
-    if (!front.enabled || front.points.length < 2) {
-      out.hits.push(makeHit(front.kind));
-      continue;
-    }
-    const hit = nearestOnPolylineWrapped(front.points, xn, yn);
-    if (!hit) {
-      out.hits.push(makeHit(front.kind));
-      continue;
-    }
-    let wx = hit.ty;
-    let wy = -hit.tx;
-    if (front.kind === "outflow" && isClosed(front.points)) {
-      // Outflow spreads radially away from the storm centre.
-      const c = centroid(front.points);
-      const rx = xn - c.x;
-      const ry = yn - c.y;
-      const r = Math.hypot(rx, ry) || 1;
-      wx = rx / r;
-      wy = ry / r;
-    }
-    out.hits.push(
-      prepareHit({
-        dist: hit.dist,
-        signed: hit.signed,
-        tx: hit.tx,
-        ty: hit.ty,
-        wx,
-        wy,
-        kind: front.kind,
-        kindIdx: frontKindIndex(front.kind),
-        sideW: 0,
-        expBump: 0,
-        expSurge: 0.4,
-        expToward: 0,
-        expAlong: 0,
-        ridge: 0,
-      }),
-    );
-    if (hit.dist < nearest) nearest = hit.dist;
-  }
-  out.nearest = nearest;
-  return out;
-}
-
-/**
- * Vertical profiles of the front and background terms, cached per grid.
- * The running simulation re-checks the pattern every step, so it needs
- * these factors ready-made instead of calling exp() for every cell.
- */
-export interface LevelProfiles {
-  key: string;
-  /** exp(-z/depth) per front kind, indexed kindIdx * nz + k. */
-  depthW: Float32Array;
-  /** exp(-z/liftDepth) per front kind, indexed kindIdx * nz + k. */
-  liftW: Float32Array;
-  /** exp(-z/windDepth) per front kind, indexed kindIdx * nz + k. */
-  windW: Float32Array;
-  /** exp(-z/1600) */
-  z1600: Float32Array;
-  /** exp(-z/2200) */
-  z2200: Float32Array;
-  /** exp(-z/1400) */
-  z1400: Float32Array;
-  /** exp(-z/450) */
-  z450: Float32Array;
-  /** exp(-((z-9000)/2500)^2) */
-  zJet: Float32Array;
-}
-
-let profileCache: LevelProfiles | null = null;
-
-export function levelProfiles(lv: Levels): LevelProfiles {
-  if (profileCache && profileCache.key === lv.key) return profileCache;
-  const { nz } = lv;
-  const nKinds = FRONT_KINDS.length;
-  const depthW = new Float32Array(nKinds * nz);
-  const liftW = new Float32Array(nKinds * nz);
-  const windW = new Float32Array(nKinds * nz);
-  for (let ki = 0; ki < nKinds; ki++) {
-    const spec = FRONT_SPEC[FRONT_KINDS[ki]];
-    for (let k = 0; k < nz; k++) {
-      const z = lv.zc[k];
-      depthW[ki * nz + k] = Math.exp(-z / spec.depth);
-      liftW[ki * nz + k] = Math.exp(-z / spec.liftDepth);
-      windW[ki * nz + k] = Math.exp(-z / spec.windDepth);
-    }
-  }
-  const z1600 = new Float32Array(nz);
-  const z2200 = new Float32Array(nz);
-  const z1400 = new Float32Array(nz);
-  const z450 = new Float32Array(nz);
-  const zJet = new Float32Array(nz);
-  for (let k = 0; k < nz; k++) {
-    const z = lv.zc[k];
-    z1600[k] = Math.exp(-z / 1600);
-    z2200[k] = Math.exp(-z / 2200);
-    z1400[k] = Math.exp(-z / 1400);
-    z450[k] = Math.exp(-z / 450);
-    zJet[k] = Math.exp(-Math.pow((z - 9000) / 2500, 2));
-  }
-  profileCache = {
-    key: lv.key,
-    depthW,
-    liftW,
-    windW,
-    z1600,
-    z2200,
-    z1400,
-    z450,
-    zJet,
-  };
-  return profileCache;
-}
-
-/** Front contribution to θ, vapor and wind at one height. */
-export function frontSample(
-  hits: FrontHit[],
-  z: number,
-  out: SynopticSample,
-): SynopticSample {
-  let dTheta = 0;
-  let qScale = 1;
-  let du = 0;
-  let dv = 0;
-
-  for (const hit of hits) {
-    if (!Number.isFinite(hit.dist)) continue;
-    const spec = FRONT_SPEC[hit.kind];
-    const half = halfWidth(hit.kind);
-    const sideW = smoothstep((hit.signed + half) / (2 * half));
-    const zW = Math.exp(-z / spec.depth);
-    dTheta += spec.dTheta * sideW * zW;
-    if (spec.qDrop >= 0) qScale *= 1 - spec.qDrop * sideW * zW;
-    else qScale *= 1 + -spec.qDrop * sideW * zW;
-    if (spec.warmBump > 0) {
-      dTheta +=
-        spec.warmBump *
-        (1 - sideW) *
-        Math.exp(-hit.dist / 0.35) *
-        Math.exp(-z / 1600);
-    }
-    dTheta += frontLift(spec, hit.signed, z);
-
-    const zWind = Math.exp(-z / spec.windDepth);
-    const surge =
-      spec.wind * sideW * (0.4 + 0.6 * Math.exp(-hit.dist / 0.3)) * zWind;
-    du += hit.wx * surge;
-    dv += hit.wy * surge;
-    const toward =
-      (1 - sideW) * Math.exp(-hit.dist / 0.2) * spec.converge * zWind;
-    du += -hit.wx * toward;
-    dv += -hit.wy * toward;
-    const along =
-      (1 - sideW) * Math.exp(-hit.dist / 0.45) * spec.along * Math.exp(-z / 2200);
-    du += hit.tx * along;
-    dv += hit.ty * along;
-  }
-
-  out.dTheta = dTheta;
-  out.qScale = qScale;
-  out.du = du;
-  out.dv = dv;
-  out.qPull = 0;
-  return out;
-}
-
-/**
- * Front contribution at one model level, using the cached vertical profiles.
- * Same result as `frontSample`, but without the exp() calls.
- */
-export function frontSampleLevel(
-  hits: FrontHit[],
-  k: number,
-  prof: LevelProfiles,
-  out: SynopticSample,
-): SynopticSample {
-  let dTheta = 0;
-  let qScale = 1;
-  let du = 0;
-  let dv = 0;
-  const nz = prof.z1600.length;
-
-  for (const hit of hits) {
-    if (!Number.isFinite(hit.dist)) continue;
-    const spec = FRONT_SPEC[hit.kind];
-    const sideW = hit.sideW;
-    const base = hit.kindIdx * nz;
-    const zW = prof.depthW[base + k];
-    dTheta += spec.dTheta * sideW * zW;
-    qScale *= 1 - spec.qDrop * sideW * zW;
-    if (spec.warmBump > 0) {
-      dTheta +=
-        spec.warmBump * (1 - sideW) * hit.expBump * prof.z1600[k];
-    }
-    dTheta += hit.ridge * prof.liftW[base + k];
-
-    const zWind = prof.windW[base + k];
-    const surge = spec.wind * sideW * hit.expSurge * zWind;
-    du += hit.wx * surge;
-    dv += hit.wy * surge;
-    const toward = (1 - sideW) * hit.expToward * spec.converge * zWind;
-    du += -hit.wx * toward;
-    dv += -hit.wy * toward;
-    const along = (1 - sideW) * hit.expAlong * spec.along * prof.z2200[k];
-    du += hit.tx * along;
-    dv += hit.ty * along;
-  }
-
-  out.dTheta = dTheta;
-  out.qScale = qScale;
-  out.du = du;
-  out.dv = dv;
-  out.qPull = 0;
-  return out;
+/** Steer the fronts to where the simulated air has its changes of temperature or moisture. */
+export function followFronts(air: GroundAir, dt: number): void {
+  if (frontsToFollow()) followAir(active.fronts, air, settingOf(active), dt);
 }
 
 /**
@@ -1116,8 +418,10 @@ export interface BackgroundWeights {
   dvJet: number;
 }
 
-/** Size of the map and its surface air, which the drawn pattern scales with. */
-const mapScale = { width: 320000, height: 320000, rho: 1.2, theta: 0, exner: 1 };
+/** Size of the map, its longest cell side and its surface air, which the drawn pattern scales with. */
+const mapScale = { width: 320000, height: 320000, cell: 0, rho: 1.2, theta: 0, exner: 1 };
+/** Wind of the sounding, which fronts have to work against. */
+const baseWind = new BaseWind();
 
 /** Call before painting a pattern on a new grid or sounding (not for nests). */
 export function setPatternScale(
@@ -1125,7 +429,9 @@ export function setPatternScale(
   height: number,
   surfaceT: number,
   surfaceP: number,
+  cell = 0,
 ): void {
+  mapScale.cell = cell;
   mapScale.width = Math.max(1, width);
   mapScale.height = Math.max(1, height);
   mapScale.rho = surfaceP / (287.05 * surfaceT);
@@ -1136,7 +442,8 @@ export function setPatternScale(
 /** The numbers the drawn pattern is scaled with, to tell when they change. */
 export function patternScaleStamp(): number[] {
   const s = mapScale;
-  return [s.width, s.height, s.rho, s.theta, s.exner];
+  const low = baseWind.at(500);
+  return [s.width, s.height, s.cell, s.rho, s.theta, s.exner, low.u, low.v];
 }
 
 const OMEGA = 7.2921e-5;
@@ -1244,97 +551,9 @@ export function backgroundWeights(
   return w;
 }
 
-/** Combine the background coefficients with the vertical profiles. */
-export function backgroundFromWeights(
-  w: BackgroundWeights,
-  z: number,
-  out: SynopticSample,
-): SynopticSample {
-  const z450 = Math.exp(-z / 450);
-  const z1400 = Math.exp(-z / 1400);
-  const z1600 = Math.exp(-z / 1600);
-  const zJet = Math.exp(-Math.pow((z - 9000) / 2500, 2));
-  out.dTheta = w.dTheta1400 * z1400 + w.dTheta450 * z450;
-  out.qScale = 1;
-  out.du = w.du1600 * z1600 + w.du450 * z450 + w.duJet * zJet;
-  out.dv = w.dv1600 * z1600 + w.dv450 * z450 + w.dvJet * zJet;
-  out.qPull = w.qPull450 * z450;
-  return out;
-}
-
-/** Combine the background coefficients with the cached vertical profiles. */
-export function backgroundFromWeightsLevel(
-  w: BackgroundWeights,
-  k: number,
-  prof: LevelProfiles,
-  out: SynopticSample,
-): SynopticSample {
-  out.dTheta = w.dTheta1400 * prof.z1400[k] + w.dTheta450 * prof.z450[k];
-  out.qScale = 1;
-  out.du =
-    w.du1600 * prof.z1600[k] +
-    w.du450 * prof.z450[k] +
-    w.duJet * prof.zJet[k];
-  out.dv =
-    w.dv1600 * prof.z1600[k] +
-    w.dv450 * prof.z450[k] +
-    w.dvJet * prof.zJet[k];
-  out.qPull = w.qPull450 * prof.z450[k];
-  return out;
-}
-
-/**
- * Synoptic-scale background (pressure centers, marine layer, jetstream) with
- * no front contribution. Kept separate so the front geometry can be reused
- * across many heights.
- */
-export function backgroundSample(
-  setup: SynopticSetup,
-  xn: number,
-  yn: number,
-  z: number,
-): SynopticSample {
-  const out: SynopticSample = { dTheta: 0, qScale: 1, du: 0, dv: 0, qPull: 0 };
-  if (setup.enabled === false) return out;
-  const w: BackgroundWeights = {
-    dTheta1400: 0,
-    dTheta450: 0,
-    qPull450: 0,
-    du1600: 0,
-    dv1600: 0,
-    du450: 0,
-    dv450: 0,
-    duJet: 0,
-    dvJet: 0,
-  };
-  backgroundFromWeights(backgroundWeights(setup, xn, yn, w), z, out);
-  if (out.dTheta < -14) out.dTheta = -14;
-  else if (out.dTheta > 8) out.dTheta = 8;
-  return out;
-}
-
-function sampleAt(
-  setup: SynopticSetup,
-  xn: number,
-  yn: number,
-  z: number,
-): SynopticSample {
-  const out: SynopticSample = { dTheta: 0, qScale: 1, du: 0, dv: 0, qPull: 0 };
-  if (setup.enabled !== false) {
-    const geo = frontGeometry(setup, xn, yn, { hits: [], nearest: Infinity });
-    frontSample(geo.hits, z, out);
-  }
-  const bg = backgroundSample(setup, xn, yn, z);
-  out.dTheta += bg.dTheta;
-  out.qScale *= bg.qScale;
-  out.du += bg.du;
-  out.dv += bg.dv;
-  // The marine layer pulls the combined vapor ratio back toward saturation.
-  if (bg.qPull > 0) out.qScale += (1.02 - out.qScale) * bg.qPull;
-  if (out.dTheta < -14) out.dTheta = -14;
-  else if (out.dTheta > 8) out.dTheta = 8;
-  return out;
-}
+const NO_BACKGROUND: BackgroundWeights = {
+  dTheta1400: 0, dTheta450: 0, qPull450: 0, du1600: 0, dv1600: 0, du450: 0, dv450: 0, duJet: 0, dvJet: 0,
+};
 
 /** The pattern over one map position, a value per model level. */
 export interface PatternColumn {
@@ -1342,137 +561,149 @@ export interface PatternColumn {
   qScale: Float64Array;
   du: Float64Array;
   dv: Float64Array;
+  /** What buoyancy is measured against: the pattern without the loose share of the fronts. */
+  heldTheta: Float64Array;
+  heldScale: Float64Array;
+  /** How readily the fronts set off showers here. */
+  lift: number;
 }
 
 export function patternColumn(nz: number): PatternColumn {
-  return {
-    dTheta: new Float64Array(nz),
-    qScale: new Float64Array(nz),
-    du: new Float64Array(nz),
-    dv: new Float64Array(nz),
-  };
+  const row = () => new Float64Array(nz);
+  return { dTheta: row(), qScale: row(), du: row(), dv: row(), heldTheta: row(), heldScale: row(), lift: 0 };
 }
 
+/** The factors of the background that depend on height only. */
 interface HeightFactors {
   key: string;
-  depth: Float64Array[];
-  lift: Float64Array[];
-  wind: Float64Array[];
   z450: Float64Array;
   z1400: Float64Array;
   z1600: Float64Array;
-  z2200: Float64Array;
   zJet: Float64Array;
+}
+
+function factorsAt(key: string, zc: ArrayLike<number>): HeightFactors {
+  const at = (fn: (z: number) => number) => Float64Array.from(zc, fn);
+  return {
+    key,
+    z450: at((z) => Math.exp(-z / 450)),
+    z1400: at((z) => Math.exp(-z / 1400)),
+    z1600: at((z) => Math.exp(-z / 1600)),
+    zJet: at((z) => Math.exp(-(((z - 9000) / 2500) ** 2))),
+  };
 }
 
 let heightCache: HeightFactors | null = null;
 
-/** The factors of the pattern that depend on height only, in full precision. */
-function heightFactors(lv: Levels): HeightFactors {
-  if (heightCache && heightCache.key === lv.key) return heightCache;
-  const at = (fn: (z: number) => number) => lv.zc.map(fn);
-  const specs = FRONT_KINDS.map((kind) => FRONT_SPEC[kind]);
-  heightCache = {
-    key: lv.key,
-    depth: specs.map((s) => at((z) => Math.exp(-z / s.depth))),
-    lift: specs.map((s) => at((z) => Math.exp(-z / s.liftDepth))),
-    wind: specs.map((s) => at((z) => Math.exp(-z / s.windDepth))),
-    z450: at((z) => Math.exp(-z / 450)),
-    z1400: at((z) => Math.exp(-z / 1400)),
-    z1600: at((z) => Math.exp(-z / 1600)),
-    z2200: at((z) => Math.exp(-z / 2200)),
-    zJet: at((z) => Math.exp(-Math.pow((z - 9000) / 2500, 2))),
-  };
-  return heightCache;
-}
-
-const columnGeo: FrontGeometry = { hits: [], nearest: Infinity };
-const columnWeights: BackgroundWeights = {
-  dTheta1400: 0,
-  dTheta450: 0,
-  qPull450: 0,
-  du1600: 0,
-  dv1600: 0,
-  du450: 0,
-  dv450: 0,
-  duJet: 0,
-  dvJet: 0,
-};
-
 /**
- * samplePattern() for every level over one map position. The geometry of the
- * fronts is the same all the way up, so this costs little more than one call.
+ * A pattern ready to be sampled at many map positions. Everything that reads the pattern goes through
+ * here: the starting air, the balanced air, the edges and a change during the run.
  */
-export function samplePatternColumn(
-  setup: SynopticSetup,
-  xn: number,
-  yn: number,
-  lv: Levels,
-  out: PatternColumn,
-  limitBackground = true,
-): void {
-  const { nz } = lv;
-  const { dTheta, qScale, du, dv } = out;
-  dTheta.fill(0);
-  qScale.fill(1);
-  du.fill(0);
-  dv.fill(0);
-  if (setup.enabled === false) return;
-  const h = heightFactors(lv);
-  for (const hit of frontGeometry(setup, xn, yn, columnGeo).hits) {
-    if (!Number.isFinite(hit.dist)) continue;
-    const spec = FRONT_SPEC[hit.kind];
-    const warm = 1 - hit.sideW;
-    const side = spec.dTheta * hit.sideW;
-    const dry = spec.qDrop * hit.sideW;
-    const bump = spec.warmBump > 0 ? spec.warmBump * warm * hit.expBump : 0;
-    const surge = spec.wind * hit.sideW * hit.expSurge;
-    const toward = warm * hit.expToward * spec.converge;
-    const along = warm * hit.expAlong * spec.along;
-    const zDepth = h.depth[hit.kindIdx];
-    const zLift = h.lift[hit.kindIdx];
-    const zWind = h.wind[hit.kindIdx];
+export class PatternSampler {
+  private readonly on: boolean;
+  private readonly shapes: FrontShape[];
+  private readonly feet: FrontFoot[];
+  private readonly near: FrontFoot[];
+  private readonly hemisphere: number;
+  private readonly weights: BackgroundWeights = { ...NO_BACKGROUND };
+  private readonly air: FrontAir = { dTheta: 0, qScale: 1, du: 0, dv: 0, heldTheta: 0, heldScale: 1 };
+
+  constructor(private readonly setup: SynopticSetup, private readonly size: MapSize = mapScale) {
+    this.on = setup.enabled !== false;
+    this.shapes = this.on ? frontShapes(setup.fronts, settingOf(setup, size === mapScale ? undefined : size)) : [];
+    this.feet = this.shapes.map(makeFoot);
+    this.near = [...this.feet];
+    this.hemisphere = setup.latitudeDeg >= 0 ? 1 : -1;
+  }
+
+  /** The fronts that do something at a map position come first in `near`. */
+  private stand(xn: number, yn: number): number {
+    let count = 0;
+    for (const foot of this.feet) {
+      if (footAt(xn * this.size.width, yn * this.size.height, foot)) this.near[count++] = foot;
+    }
+    return count;
+  }
+
+  /** How many levels the pattern changes. Without highs, lows and a jet the air far up is the sounding. */
+  levels(lv: Levels): number {
+    if (!this.on) return 0;
+    if (this.setup.jetstream || this.setup.centers.some((c) => c.enabled)) return lv.nz;
+    let k = 0;
+    while (k < lv.nz && lv.zc[k] < FRONT_TOP) k++;
+    return k;
+  }
+
+  /** Every level over one map position. */
+  column(xn: number, yn: number, lv: Levels, out: PatternColumn): void {
+    if (heightCache?.key !== lv.key) heightCache = factorsAt(lv.key, lv.zc);
+    this.fill(xn, yn, lv.zc, heightCache, baseWind.on(lv), out);
+  }
+
+  /** One height over one map position. */
+  sample(xn: number, yn: number, z: number): SynopticSample {
+    const c = patternColumn(1);
+    const w = baseWind.at(z);
+    this.fill(xn, yn, [z], factorsAt("", [z]), { u: [w.u], v: [w.v] }, c);
+    return { dTheta: c.dTheta[0], qScale: c.qScale[0], du: c.du[0], dv: c.dv[0] };
+  }
+
+  /** Extra surface pressure under the cold air of the fronts (Pa). */
+  coldWeight(xn: number, yn: number): number {
+    return (9.81 * mapScale.rho * weightOfCold(this.near, this.stand(xn, yn))) / 300;
+  }
+
+  private fill(
+    xn: number, yn: number, zc: ArrayLike<number>, h: HeightFactors,
+    base: { u: ArrayLike<number>; v: ArrayLike<number> }, out: PatternColumn,
+  ): void {
+    const { dTheta, qScale, du, dv, heldTheta, heldScale } = out;
+    dTheta.fill(0);
+    qScale.fill(1);
+    du.fill(0);
+    dv.fill(0);
+    heldTheta.fill(0);
+    heldScale.fill(1);
+    out.lift = 0;
+    if (!this.on) return;
+    const nz = zc.length;
+    const count = this.stand(xn, yn);
+    const { near, air } = this;
+    for (let i = 0; i < count; i++) out.lift = Math.max(out.lift, near[i].lift);
+    for (let k = 0; count > 0 && k < nz && zc[k] < FRONT_TOP; k++) {
+      frontAir(near, count, zc[k], base.u[k], base.v[k], this.hemisphere, air);
+      dTheta[k] = air.dTheta;
+      qScale[k] = air.qScale;
+      du[k] = air.du;
+      dv[k] = air.dv;
+      heldTheta[k] = air.heldTheta;
+      heldScale[k] = air.heldScale;
+    }
+    const w = backgroundWeights(this.setup, xn, yn, this.weights);
     for (let k = 0; k < nz; k++) {
-      dTheta[k] += side * zDepth[k];
-      qScale[k] *= 1 - dry * zDepth[k];
-      if (bump > 0) dTheta[k] += bump * h.z1600[k];
-      if (spec.lift > 0) dTheta[k] += hit.ridge * zLift[k];
-      const s = surge * zWind[k];
-      const t = toward * zWind[k];
-      const a = along * h.z2200[k];
-      du[k] = du[k] + hit.wx * s + -hit.wx * t + hit.tx * a;
-      dv[k] = dv[k] + hit.wy * s + -hit.wy * t + hit.ty * a;
+      const bg = w.dTheta1400 * h.z1400[k] + w.dTheta450 * h.z450[k];
+      dTheta[k] = Math.max(-14, Math.min(8, dTheta[k] + bg));
+      heldTheta[k] = Math.max(-14, Math.min(8, heldTheta[k] + bg));
+      du[k] += w.du1600 * h.z1600[k] + w.du450 * h.z450[k] + w.duJet * h.zJet[k];
+      dv[k] += w.dv1600 * h.z1600[k] + w.dv450 * h.z450[k] + w.dvJet * h.zJet[k];
+      // The marine layer pulls the combined vapor ratio back toward saturation.
+      const pull = w.qPull450 * h.z450[k];
+      if (pull > 0) {
+        qScale[k] += (1.02 - qScale[k]) * pull;
+        heldScale[k] += (1.02 - heldScale[k]) * pull;
+      }
     }
   }
-  const w = backgroundWeights(setup, xn, yn, columnWeights);
-  for (let k = 0; k < nz; k++) {
-    let bg = w.dTheta1400 * h.z1400[k] + w.dTheta450 * h.z450[k];
-    if (limitBackground) bg = Math.max(-14, Math.min(8, bg));
-    dTheta[k] = Math.max(-14, Math.min(8, dTheta[k] + bg));
-    du[k] += w.du1600 * h.z1600[k] + w.du450 * h.z450[k] + w.duJet * h.zJet[k];
-    dv[k] += w.dv1600 * h.z1600[k] + w.dv450 * h.z450[k] + w.dvJet * h.zJet[k];
-    // The marine layer pulls the combined vapor ratio back toward saturation.
-    const pull = w.qPull450 * h.z450[k];
-    if (pull > 0) qScale[k] += (1.02 - qScale[k]) * pull;
-  }
 }
 
-/** Full pattern (fronts + background) of any setup at a map position. */
-export function samplePattern(
-  setup: SynopticSetup,
-  xn: number,
-  yn: number,
-  z: number,
-): SynopticSample {
-  return sampleAt(setup, xn, yn, z);
-}
-
-/** Perturbation at a normalized column using the pattern for the running sim. */
+/** Perturbation at a map position in the running pattern. */
 export function sampleSynoptic(xn: number, yn: number, z: number): SynopticSample {
-  return sampleAt(active, xn, yn, z);
+  return new PatternSampler(active).sample(xn, yn, z);
 }
 
-/** Placed highs and lows, in hPa, added on the surface pressure map. */
+let pressureSampler: { sampler: PatternSampler; shift: number; of: SynopticSetup } | null = null;
+
+/** Placed highs and lows and the weight of cold air behind fronts, in hPa, added on the surface pressure map. */
 export function surfacePressureBiasHpa(xn: number, yn: number): number {
   let h = 0;
   const sigma = 0.16;
@@ -1483,172 +714,96 @@ export function surfacePressureBiasHpa(xn: number, yn: number): number {
     const g = Math.exp(-(r * r) / (2 * sigma * sigma));
     h += (c.kind === "low" ? -c.hPa : c.hPa) * g;
   }
-  return h;
+  if (!active.fronts.length) return h;
+  if (pressureSampler?.shift !== patternShift || pressureSampler.of !== active) {
+    pressureSampler = { sampler: new PatternSampler(active), shift: patternShift, of: active };
+  }
+  return h + pressureSampler.sampler.coldWeight(xn, yn) / 100;
+}
+
+/** The balanced air and the pattern wind at the cells, see fillSynopticEnvironment(). */
+export interface PatternAir {
+  theta: Float32Array;
+  qv: Float32Array;
+  du: Float32Array;
+  dv: Float32Array;
+  /** How readily the fronts set off showers, per column. */
+  lift: Float32Array;
 }
 
 /**
  * Environment the anelastic buoyancy should be measured against.
  *
- * Fronts, highs, lows, and the marine layer are a balanced pattern. If
- * buoyancy is taken from the 1D sounding instead, every degree of that
- * pattern accelerates `w`. The narrow lift ridge is only a cell or two
- * wide, so the acceleration aliases into a checkerboard of tens of m/s
- * and — once the column is moist — a thunderstorm on every updraft, even
- * when the sounding is isothermal.
- *
- * `liftK` is the ridge amplitude at z = 0 (K), summed over fronts. The
- * temperature itself is included in `thetaEnv`, so the ridge is neutral.
+ * Fronts, highs, lows, and the marine layer are a balanced pattern. If all of it
+ * counted as buoyancy, every degree would accelerate `w`, and cold air masses would
+ * fall over like water from a bucket: in nature the wind and the turning of the Earth hold
+ * them up. Only the loose share of a front (see FrontShape) is left out here, so that
+ * much cold air does push under the warm air.
  */
 export function fillSynopticEnvironment(
   grid: Grid3D,
   theta0: Float32Array,
   qv0: Float32Array,
   p0: Float32Array,
-  thetaEnv: Float32Array,
-  qvEnv: Float32Array,
-  liftK: Float32Array,
-  frontDist: Float32Array,
+  out: PatternAir,
   setup: SynopticSetup = getActiveSynoptic(),
 ): void {
   const { nx, ny, nz, lv } = grid;
   const nxy = nx * ny;
-  if (setup.enabled === false) {
-    for (let k = 0; k < nz; k++) {
-      const th = theta0[k];
-      const qv = qv0[k];
-      const base = k * nxy;
-      for (let ij = 0; ij < nxy; ij++) {
-        thetaEnv[base + ij] = th;
-        qvEnv[base + ij] = qv;
-      }
-    }
-    liftK.fill(0);
-    frontDist.fill(1);
-    return;
-  }
-
-  // This runs every step for every cell, so whatever depends only on the map
-  // position is worked out once per column, and whatever depends only on height
-  // once per level. The sums keep the order of frontSampleLevel() and
-  // backgroundFromWeightsLevel(), so the values are the same to the last bit.
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
-  const prof = levelProfiles(lv);
-  const near = envColumn(0, nxy).fill(Infinity);
-  const top = envColumn(6, nxy).fill(0);
-  const hit: PolyHit = { dist: 0, signed: 0, tx: 1, ty: 0 };
-  const lines: { spec: FrontSpec; base: number; side: Float64Array; dry: Float64Array; bump: Float64Array; ridge: Float64Array }[] = [];
-  for (const front of setup.fronts) {
-    if (!front.enabled || front.points.length < 2) continue;
-    const segments = beginPolyline(front.points);
-    if (!nearestOnPoolInto(0, 0, segments, hit)) continue;
-    const spec = FRONT_SPEC[front.kind];
-    const half = halfWidth(front.kind);
-    const width = Math.max(1e-4, spec.liftWidth);
-    const slot = 7 + 4 * lines.length;
-    const side = envColumn(slot, nxy);
-    const dry = envColumn(slot + 1, nxy);
-    const bump = envColumn(slot + 2, nxy);
-    const ridge = envColumn(slot + 3, nxy);
-    for (let j = 0; j < ny; j++) {
-      const yn = j / yDen;
-      for (let i = 0; i < nx; i++) {
-        const ij = i + j * nx;
-        nearestOnPoolInto(i / xDen, yn, segments, hit);
-        const sideW = smoothstep((hit.signed + half) / (2 * half));
-        const s = hit.signed + spec.liftOffset;
-        const lift = spec.lift * Math.exp(-(s * s) / (2 * width * width));
-        side[ij] = spec.dTheta * sideW;
-        dry[ij] = spec.qDrop * sideW;
-        bump[ij] = spec.warmBump * (1 - sideW) * Math.exp(-hit.dist / 0.35);
-        ridge[ij] = lift;
-        if (lift > top[ij]) top[ij] = lift;
-        if (hit.dist < near[ij]) near[ij] = hit.dist;
-      }
-    }
-    lines.push({ spec, base: frontKindIndex(front.kind) * nz, side, dry, bump, ridge });
+  const sampler = new PatternSampler(setup);
+  const column = patternColumn(nz);
+  const exner = Array.from({ length: nz }, (_, k) => exnerFromP(p0[k]));
+  const most = Array.from({ length: nz }, (_, k) => humidityLimit(theta0[k], qv0[k], p0[k]));
+  const top = sampler.levels(lv);
+  for (let k = top; k < nz; k++) {
+    const T = theta0[k] * exner[k];
+    out.theta.fill(theta0[k], k * nxy, (k + 1) * nxy);
+    out.qv.fill(Math.min(qv0[k], qsat(T, p0[k]) * most[k]), k * nxy, (k + 1) * nxy);
+    out.du.fill(0, k * nxy, (k + 1) * nxy);
+    out.dv.fill(0, k * nxy, (k + 1) * nxy);
   }
-  frontDist.set(near);
-  liftK.set(top);
-
-  const warm1400 = envColumn(1, nxy);
-  const warm450 = envColumn(2, nxy);
-  const pull450 = envColumn(3, nxy);
-  const weights: BackgroundWeights = {
-    dTheta1400: 0,
-    dTheta450: 0,
-    qPull450: 0,
-    du1600: 0,
-    dv1600: 0,
-    du450: 0,
-    dv450: 0,
-    duJet: 0,
-    dvJet: 0,
-  };
-  for (let j = 0; j < ny; j++) {
+  out.lift.fill(0);
+  for (let j = 0; j < ny && top > 0; j++) {
     for (let i = 0; i < nx; i++) {
       const ij = i + j * nx;
-      backgroundWeights(setup, i / xDen, j / yDen, weights);
-      warm1400[ij] = weights.dTheta1400;
-      warm450[ij] = weights.dTheta450;
-      pull450[ij] = weights.qPull450;
-    }
-  }
-
-  const dTheta = envColumn(4, nxy);
-  const qScale = envColumn(5, nxy);
-  for (let k = 0; k < nz; k++) {
-    dTheta.fill(0);
-    qScale.fill(1);
-    for (const { spec, base, side, dry, bump, ridge } of lines) {
-      const zW = prof.depthW[base + k];
-      const zBump = prof.z1600[k];
-      const zLift = prof.liftW[base + k];
-      const bumps = spec.warmBump > 0;
-      for (let ij = 0; ij < nxy; ij++) {
-        let d = dTheta[ij] + side[ij] * zW;
-        if (bumps) d += bump[ij] * zBump;
-        dTheta[ij] = d + ridge[ij] * zLift;
-        qScale[ij] *= 1 - dry[ij] * zW;
+      sampler.column(i / xDen, j / yDen, lv, column);
+      out.lift[ij] = column.lift;
+      for (let k = 0; k < top; k++) {
+        const id = ij + k * nxy;
+        const th = theta0[k] + column.heldTheta[k];
+        out.theta[id] = th;
+        out.du[id] = column.du[k];
+        out.dv[id] = column.dv[k];
+        const qv = qv0[k] * column.heldScale[k];
+        const T = th * exner[k];
+        // Most air is far from saturated, and there the exact limit is not needed.
+        out.qv[id] = belowSaturation(qv, T, p0[k], 0.98)
+          ? Math.max(0, qv)
+          : Math.min(Math.max(0, qv), qsat(T, p0[k]) * most[k]);
       }
-    }
-    const z1400 = prof.z1400[k];
-    const z450 = prof.z450[k];
-    const th0 = theta0[k];
-    const q0 = qv0[k];
-    const p = p0[k];
-    const exner = exnerFromP(p);
-    const most = humidityLimit(th0, q0, p);
-    const row = k * nxy;
-    for (let ij = 0; ij < nxy; ij++) {
-      let d = dTheta[ij] + (warm1400[ij] * z1400 + warm450[ij] * z450);
-      if (d < -14) d = -14;
-      else if (d > 8) d = 8;
-      let scale = qScale[ij];
-      const pull = pull450[ij] * z450;
-      if (pull > 0) scale += (1.02 - scale) * pull;
-      const th = th0 + d;
-      thetaEnv[row + ij] = th;
-      const qv = q0 * scale;
-      const T = th * exner;
-      // Most air is far from saturated, and there the exact limit is not needed.
-      qvEnv[row + ij] = belowSaturation(qv, T, p, 0.98)
-        ? Math.max(0, qv)
-        : Math.min(Math.max(0, qv), qsat(T, p) * most);
     }
   }
 }
 
-/** Working arrays of fillSynopticEnvironment(), one value per map column. */
-const envColumns: Float64Array[] = [];
-
-function envColumn(slot: number, n: number): Float64Array {
-  let a = envColumns[slot];
-  if (!a || a.length !== n) {
-    a = new Float64Array(n);
-    envColumns[slot] = a;
+/** Put a wind given at the cells on the faces between them. Every face takes the mean of its two cells. */
+export function windOnFaces(grid: Grid3D, du: Float32Array, dv: Float32Array, outU: Float32Array, outV: Float32Array): void {
+  const { nx, ny, nz } = grid;
+  for (let k = 0; k < nz; k++) {
+    const base = k * nx * ny;
+    for (let j = 0; j < ny; j++) {
+      const row = base + j * nx;
+      const at = grid.uIdx(0, j, k);
+      for (let i = 0; i <= nx; i++) outU[at + i] = 0.5 * (du[row + Math.max(0, i - 1)] + du[row + Math.min(nx - 1, i)]);
+    }
+    for (let j = 0; j <= ny; j++) {
+      const row0 = base + Math.max(0, j - 1) * nx;
+      const row1 = base + Math.min(ny - 1, j) * nx;
+      const at = grid.vIdx(0, j, k);
+      for (let i = 0; i < nx; i++) outV[at + i] = 0.5 * (dv[row0 + i] + dv[row1 + i]);
+    }
   }
-  return a;
 }
 
 /**
@@ -1661,18 +816,19 @@ export function applySynopticFeatures(
   setup?: SynopticSetup,
 ): void {
   setActiveSynoptic(setup);
+  baseWind.set(grid.lv, fields.u0, fields.v0);
   const { nx, ny, nz, lv } = grid;
   const xDen = Math.max(1, nx - 1);
   const yDen = Math.max(1, ny - 1);
   const nxny = nx * ny;
+  const sampler = new PatternSampler(active);
   const column = patternColumn(nz);
   const most = Array.from({ length: nz }, (_, k) => humidityLimit(fields.theta0[k], fields.qv0[k], fields.p0[k]));
-  // Pattern wind over every cell; the faces take the mean of their two cells.
-  const du = new Float64Array(grid.n);
-  const dv = new Float64Array(grid.n);
+  const du = new Float32Array(grid.n);
+  const dv = new Float32Array(grid.n);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      samplePatternColumn(active, i / xDen, j / yDen, lv, column, false);
+      sampler.column(i / xDen, j / yDen, lv, column);
       for (let k = 0; k < nz; k++) {
         const id = i + j * nx + k * nxny;
         const th = fields.theta0[k] + column.dTheta[k];
@@ -1686,24 +842,16 @@ export function applySynopticFeatures(
       }
     }
   }
-
-  // The wind stays the sounding plus the pattern. Drawn systems move through it;
-  // their speed is not added to the air, which would carry storms off the map.
+  // The wind is the sounding plus the pattern: the cold air of a front moves with it.
+  const patternU = new Float32Array(grid.nu);
+  const patternV = new Float32Array(grid.nv);
+  windOnFaces(grid, du, dv, patternU, patternV);
   for (let k = 0; k < nz; k++) {
-    const base = k * nxny;
-    for (let j = 0; j < ny; j++) {
-      const row = base + j * nx;
-      for (let i = 0; i <= nx; i++) {
-        fields.u[grid.uIdx(i, j, k)] =
-          fields.u0[k] + 0.5 * (du[row + Math.max(0, i - 1)] + du[row + Math.min(nx - 1, i)]);
-      }
-    }
-    for (let j = 0; j <= ny; j++) {
-      const row0 = base + Math.max(0, j - 1) * nx;
-      const row1 = base + Math.min(ny - 1, j) * nx;
-      for (let i = 0; i < nx; i++) {
-        fields.v[grid.vIdx(i, j, k)] = fields.v0[k] + 0.5 * (dv[row0 + i] + dv[row1 + i]);
-      }
-    }
+    const u0 = fields.u0[k];
+    const v0 = fields.v0[k];
+    for (let c = grid.uIdx(0, 0, k), n = c + (nx + 1) * ny; c < n; c++) fields.u[c] = u0 + patternU[c];
+    for (let c = grid.vIdx(0, 0, k), n = c + nx * (ny + 1); c < n; c++) fields.v[c] = v0 + patternV[c];
   }
+  fields.patternU = patternU;
+  fields.patternV = patternV;
 }

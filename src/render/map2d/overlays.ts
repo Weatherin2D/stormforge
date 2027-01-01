@@ -1,7 +1,7 @@
 /** Everything drawn on top of the map colours. All sizes are CSS pixels. */
 import type { LightningKind } from "../../sim/FluidSolver";
 import type { SurfaceWindSample } from "../../sim/surfaceWinds";
-import { DrawnFront, FRONT_COLORS } from "../../sim/synoptic";
+import { chartFronts, DrawnFront, FRONT_COLORS } from "../../sim/fronts";
 import { niceStep } from "./contours";
 import type { ScanVortex, Signature } from "./radarScan";
 
@@ -306,19 +306,28 @@ export function drawPlaces(
   ctx.restore();
 }
 
+/** What a set of fronts looks like on a chart, kept for the next frame. */
+const charted = new WeakMap<DrawnFront[], DrawnFront[]>();
+
 /**
- * Weather-chart fronts. Symbols sit on the right of the drawn direction, the
- * side the front editor uses for the way the front moves.
+ * Weather-chart fronts. Symbols sit on the right of the drawn direction, the side the front moves
+ * to. A cold front that has caught up with a warm front is drawn as occluded there. `raw`: as drawn.
  */
 export function drawFronts(
   ctx: CanvasRenderingContext2D,
   toPx: (x: number, y: number) => [number, number],
   fronts: DrawnFront[],
+  { symbols = true, width = 2.5, raw = false } = {},
 ): void {
+  let shown = raw ? fronts : charted.get(fronts);
+  if (!shown) {
+    shown = chartFronts(fronts);
+    charted.set(fronts, shown);
+  }
   ctx.save();
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
-  for (const front of fronts) {
+  for (const front of shown) {
     const pts = curve(front.points.map((p) => toPx(p.x, 1 - p.y)));
     const color = FRONT_COLORS[front.kind] ?? INK;
     const line = () => {
@@ -327,17 +336,31 @@ export function drawFronts(
       ctx.stroke();
     };
     ctx.strokeStyle = HALO;
-    ctx.lineWidth = 5;
+    ctx.lineWidth = 2 * width;
     line();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2.5;
-    if (front.kind === "outflow") ctx.setLineDash([9, 6]);
+    ctx.lineWidth = width;
+    if (front.kind === "stationary") {
+      // Blue under a triangle and red under a dome, which take turns every SYMBOL_GAP.
+      ctx.strokeStyle = FRONT_COLORS.cold;
+      line();
+      ctx.strokeStyle = FRONT_COLORS.warm;
+      ctx.lineCap = "butt";
+      ctx.setLineDash([SYMBOL_GAP, SYMBOL_GAP]);
+      ctx.lineDashOffset = SYMBOL_GAP;
+    } else {
+      ctx.strokeStyle = color;
+      if (front.kind === "outflow") ctx.setLineDash([9, 6]);
+    }
     line();
     ctx.setLineDash([]);
-    if (front.kind !== "outflow") drawFrontSymbols(ctx, pts, front, color);
+    ctx.lineCap = "round";
+    if (symbols && front.kind !== "outflow") drawFrontSymbols(ctx, pts, front, color);
   }
   ctx.restore();
 }
+
+/** Distance between the symbols on a front (px). */
+const SYMBOL_GAP = 38;
 
 /** A smooth line through the drawn points, as fronts are analysed. */
 function curve(pts: [number, number][]): [number, number][] {
@@ -364,7 +387,7 @@ function drawFrontSymbols(
   front: DrawnFront,
   color: string,
 ): void {
-  const gap = front.kind === "dryline" ? 17 : 38;
+  const gap = front.kind === "dryline" ? 17 : SYMBOL_GAP;
   const r = front.kind === "dryline" ? 5 : 7.5;
   let along = gap / 2;
   let n = 0;
@@ -374,11 +397,11 @@ function drawFrontSymbols(
     const len = Math.hypot(bx - ax, by - ay);
     const a = Math.atan2(by - ay, bx - ax);
     for (; along < len; along += gap, n++) {
-      // Stationary: cold triangles one way, warm domes the other.
+      // Stationary: cold triangles one way, warm domes the other. Occluded: both the same way.
       const dome =
         front.kind === "warm" ||
         front.kind === "dryline" ||
-        (front.kind === "stationary" && n % 2 === 1);
+        ((front.kind === "stationary" || front.kind === "occluded") && n % 2 === 1);
       const flip = front.kind === "stationary" && dome ? -1 : 1;
       ctx.save();
       ctx.translate(ax + Math.cos(a) * along, ay + Math.sin(a) * along);

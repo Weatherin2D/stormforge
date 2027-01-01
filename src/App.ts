@@ -253,7 +253,7 @@ export class App {
   private batchFailed = false;
   private pendingSetup: SetupValues | null = null;
   private synoptic: SynopticSetup = defaultSynoptic();
-  /** Where the fronts are in the running simulation (they drift east). */
+  /** Where the fronts are in the running simulation (they move with the air). */
   private simFronts: DrawnFront[] = [];
   /** The pattern the front editor last handed over, before merging. */
   private lastEditorSetup: SynopticSetup | null = null;
@@ -1087,9 +1087,8 @@ export class App {
   }
 
   /**
-   * Push a new synoptic pattern into the running simulation. The front
-   * forcing re-imposes the pattern on the fields, so the change shows up in
-   * the next steps instead of waiting for a restart.
+   * Push a new synoptic pattern into the running simulation. The difference to the
+   * old one goes onto the air right away, so there is no need for a restart.
    */
   private applyFronts(setup: SynopticSetup): void {
     this.lastEditorSetup = cloneSynoptic(setup);
@@ -1123,7 +1122,7 @@ export class App {
   }
 
   /**
-   * Fronts travel east while the simulation runs, so the pattern the editor
+   * Fronts travel with the air while the simulation runs, so the pattern the editor
    * holds is behind the one on the map. A front the user has not touched
    * keeps the position it has in the simulation, so applying the pattern
    * does not snap it back to where it was drawn.
@@ -1137,7 +1136,8 @@ export class App {
       const prev = this.lastEditorSetup?.fronts.find((f) => f.id === front.id);
       const untouched = !prev || samePoints(prev.points, front.points);
       if (!untouched) continue;
-      front.points = sim.points.map((p) => ({ x: p.x, y: p.y }));
+      // With its strength: a front that the run has weakened stays weak.
+      Object.assign(front, sim, { enabled: front.enabled });
     }
     return out;
   }
@@ -3290,7 +3290,7 @@ export class App {
       this.radar2d.setSection(st.section);
     }
     if (st.fronts) {
-      // The fronts travel east in the simulation: follow them on the map.
+      // The fronts travel in the simulation: follow them on the map.
       this.simFronts = st.fronts;
       this.radar2d?.setFronts(st.fronts);
       if (!this.showRadar2d) this.renderer.updateFronts(st.fronts);
