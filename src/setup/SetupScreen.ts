@@ -20,6 +20,7 @@ import { SynopticEditor } from "./SynopticEditor";
 import { DetailControls, detailControlsHtml } from "./DetailControls";
 import { TerrainEditor } from "./TerrainEditor";
 import type { ClearAirPlan } from "../sim/clearAir";
+import { singleCellFits } from "../sim/singleCell";
 import { planOverLand, type LayerPlan } from "../sim/levels";
 import { SynopticSetup } from "../sim/synoptic";
 import { readWorld, type SavedWorld, type SynopticModel } from "../synoptic/SynopticModel";
@@ -129,6 +130,8 @@ export interface SetupValues {
   wrapEdges?: boolean;
   /** The map moves over the ground with the storms. */
   followStorm?: boolean;
+  /** Single-cell mode: one storm at a time (singleCell.ts). */
+  singleCell?: boolean;
   /** Multi resolution: thin layers at the ground, thick ones aloft. Absent or null: all the same. */
   layers?: LayerPlan | null;
   /** Lower resolution in clear air. Absent or null: the same everywhere. */
@@ -276,6 +279,11 @@ export class SetupScreen {
               <input id="sf-follow-storm" type="checkbox" />
               Move with the storm
             </label>
+            <label class="check-inline" title="Only one storm can exist at a time. Other clouds stay small until it has died or left the map.">
+              <input id="sf-single-cell" type="checkbox" />
+              Single cell: one storm at a time
+            </label>
+            <p class="hint" id="sf-single-hint" hidden>Single cell needs grid cells of 4 km or less and no hydrostatic balance.</p>
             <p class="hint" id="sf-land-hint" hidden></p>
             <p class="hint" id="sf-wrap-hint" hidden>With wrapped edges, fronts, highs and lows are left out and no outside air comes in.</p>
           </section>
@@ -738,6 +746,7 @@ export class SetupScreen {
       wrapEdges: this.checkbox("#sf-wrap-edges").checked,
       // Painted land does not move, so a map with land on it cannot either.
       followStorm: this.checkbox("#sf-follow-storm").checked && !this.terrain.isFixed(),
+      singleCell: this.checkbox("#sf-single-cell").checked,
       ...this.detail?.read(),
       ...this.terrain.exportSurface(),
     };
@@ -845,6 +854,7 @@ export class SetupScreen {
     this.checkbox("#sf-wrap-edges").checked = v.wrapEdges === true;
     this.detail.write(v);
     this.checkbox("#sf-follow-storm").checked = v.followStorm === true;
+    this.checkbox("#sf-single-cell").checked = v.singleCell === true;
 
     (this.root.querySelector("#sf-duration") as HTMLInputElement).value = String(
       v.durationSec,
@@ -1094,6 +1104,8 @@ export class SetupScreen {
     air.textContent = this.checkbox("#sf-world-air").checked
       ? "This is the air of the synoptic model at your area. Draw on it to start with your own sounding instead."
       : "The run starts with your own sounding, inside the weather of the synoptic model.";
+    (this.root.querySelector("#sf-single-hint") as HTMLElement).hidden =
+      !v.singleCell || singleCellFits(grid, v.hydrostatic === true);
     const painted = this.terrain.isPainted();
     this.detail?.sync(grid.lv, Math.min(grid.dx, grid.dy), v.hydrostatic === true, painted);
     const landHint = this.root.querySelector("#sf-land-hint") as HTMLElement;

@@ -186,6 +186,7 @@ export class HybridNestBackend implements SimBackend {
     // The host only steps its nest, so its own clock would stand still.
     this.host.radiation.solarHour = this.gpu.radiation.solarHour;
     this.matchFrame();
+    this.host.setStormRoom(this.gpu.stormRoom);
     if (this.nestActive || this.host.getNestRect()) {
       await this.gpu.syncFields();
       this.host.ingestParentFields(this.gpu.fields);

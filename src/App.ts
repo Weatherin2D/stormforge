@@ -10,6 +10,7 @@ import {
   gridFromExtentAndResolution,
   setVolumeDisplayCaps,
 } from "./sim/Grid3D";
+import { setSingleCell, singleCellFits } from "./sim/singleCell";
 import { pictureInterval, pictureOwed, stepLength } from "./sim/pacing";
 import { LiveMeta } from "./sim/LiveMeta";
 import type { LightningKind, LightningStrike } from "./sim/FluidSolver";
@@ -182,6 +183,8 @@ export class App {
   private tornadoLogKey = "";
   /** Domain Galilean frame follows estimated storm motion. */
   private followStorm = false;
+  /** Single-cell mode (singleCell.ts). */
+  private singleCell = false;
   /** Part of the painted map that the 3D view shows; null for all of it. */
   private landPart: NestRect | null = null;
   /** Until when to say that a tornado had no cloud to hang from, ms. */
@@ -363,6 +366,8 @@ export class App {
                   <option value="coldpool">Cold pool</option>
                 </select>
               </label>
+              <h3>Storms</h3>
+              <button type="button" id="btn-single-cell" class="sf-chip" aria-pressed="false" title="Only one storm can exist at a time. Other clouds stay small until it has died or left the map.">Single cell</button>
               <h3>Camera</h3>
               <button type="button" id="btn-follow-storm" class="sf-chip" title="Move the domain with the storm so it stays in view">Follow storm</button>
               <button type="button" id="btn-teleport" class="sf-chip" title="Open the map and click to move">Teleport</button>
@@ -971,6 +976,7 @@ export class App {
     chip("#btn-coldpool", this.showColdPool);
     chip("#btn-tornadoes", this.showTornadoes);
     chip("#btn-follow-storm", this.followStorm);
+    chip("#btn-single-cell", this.singleCell);
     chip("#btn-walk", this.walkPace);
     chip("#btn-sound", this.soundOn);
     chip("#btn-speaker-safe", this.speakerSafe);
@@ -1472,6 +1478,12 @@ export class App {
       this.followStorm = !this.followStorm;
       this.solver?.setFollowStorm(this.followStorm);
       this.live?.followStorm(this.followStorm);
+      this.syncLayers();
+    });
+    q("#btn-single-cell").addEventListener("click", () => {
+      this.singleCell = !this.singleCell;
+      setSingleCell(this.singleCell);
+      this.live?.stormSettings();
       this.syncLayers();
     });
     const setWalk = (on: boolean) => {
@@ -2113,6 +2125,12 @@ export class App {
     const grid = runGrid(values);
     const fixed = this.landIsPainted();
     this.followStorm = values.followStorm === true && !fixed;
+    this.singleCell = values.singleCell === true;
+    setSingleCell(this.singleCell);
+    const single = this.simScreen.querySelector("#btn-single-cell") as HTMLButtonElement;
+    single.classList.toggle("active", this.singleCell);
+    single.setAttribute("aria-pressed", String(this.singleCell));
+    single.disabled = !singleCellFits(grid, values.hydrostatic === true);
     const follow = this.simScreen.querySelector("#btn-follow-storm") as HTMLButtonElement | null;
     if (follow) {
       follow.classList.toggle("active", this.followStorm);
@@ -2676,6 +2694,7 @@ export class App {
         script: this.model.startScript,
       },
       followStorm: this.followStorm,
+      singleCell: this.singleCell,
       // Radiation fields at save time (lat, month, startHour captured from solver)
       latitudeDeg: this.solver.radiation.latitudeDeg,
       month: this.solver.radiation.month,

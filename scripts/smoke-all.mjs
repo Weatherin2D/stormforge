@@ -33,9 +33,9 @@ const all = fs
 /** These need a browser with a graphics card. */
 const onlyGpu = (name) => name.startsWith("smoke-webgpu");
 /** These run on either and check the solver that is there. */
-const BOTH = ["smoke-wrap-edges", "smoke-storm-exit", "smoke-edge-storms"];
+const BOTH = ["smoke-wrap-edges", "smoke-storm-exit", "smoke-edge-storms", "smoke-single-cell"];
 /** Tests whose parts can run on their own, side by side. */
-const PARTS = { "smoke-wrap-edges": ["same", "cross", "ground", "tornado", "track", "fronts", "air", "follow"] };
+const PARTS = { "smoke-wrap-edges": ["same", "cross", "ground", "tornado", "track", "fronts", "air", "follow"], "smoke-single-cell": ["free", "one", "two", "moving"] };
 /** These take longest, so they start first and nothing waits for them at the end. */
 const LONG = ["smoke-storm-exit", "smoke-edge-storms", "smoke-thermo", "smoke-wrap-edges", "smoke-storm-placement", "smoke-benchmark", "smoke-highs-lows"];
 
