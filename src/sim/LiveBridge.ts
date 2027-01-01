@@ -113,6 +113,7 @@ export class LiveBridge {
   cardFailed = false;
   /** The worker script itself did not load or broke, so it takes no more messages. */
   private dead = false;
+  onDead: (() => void) | null = null;
   state: LiveState | null = null;
   onState: ((state: LiveState) => void) | null = null;
   /** Wall-clock strikes, independent of step/view replies. */
@@ -239,7 +240,10 @@ export class LiveBridge {
       this.busy = false;
       this.ready = false;
       this.failed = ev.message || "Physics worker failed";
-      if (!this.booted) this.dead = true;
+      if (!this.booted) {
+        this.dead = true;
+        this.onDead?.();
+      }
     };
     return worker;
   }

@@ -3091,6 +3091,7 @@ export class App {
   private ensureLive(): LiveBridge {
     if (!this.live) {
       this.live = new LiveBridge();
+      this.live.onDead = () => this.reloadOldPage();
       this.live.onState = (state) => this.consumeLive(state);
       this.live.onLightning = (strikes) => this.queueStrikes(strikes, 0.04);
       this.live.onLightningMap = (candidates) => {
@@ -3125,6 +3126,21 @@ export class App {
       0.35,
       Math.max(0.15, 0.05 + 0.3 * Math.min(1, (rate - 1) / 39)),
     );
+  }
+
+  /**
+   * An old page out of the browser's cache asks for a physics script that the last update removed. Seen right after
+   * the page opens, before anything is set up, a reload gets the new version. Once only for each version.
+   */
+  private reloadOldPage(): void {
+    if (this.solver || performance.now() > 15000) return;
+    try {
+      if (sessionStorage.getItem("stormforge-reloaded") === import.meta.url) return;
+      sessionStorage.setItem("stormforge-reloaded", import.meta.url);
+    } catch {
+      return; // Without a note of it, this could go round for ever.
+    }
+    location.reload();
   }
 
   private runNoticeClosed = "";

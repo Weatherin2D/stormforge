@@ -24,7 +24,8 @@ self.addEventListener("fetch", (event) => {
   // Network-first for app code; cache fallback for navigation / shell assets.
   if (req.mode === "navigate" || PRECACHE.some((p) => url.pathname.endsWith(p.replace("./", "/")))) {
     event.respondWith(
-      fetch(req)
+      // Ask the server each time: an old page needs files that are gone after an update.
+      fetch(req, { cache: "no-cache" })
         .then((res) => {
           const copy = res.clone();
           caches.open(CACHE).then((c) => c.put(req, copy));
