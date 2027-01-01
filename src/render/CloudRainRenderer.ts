@@ -718,6 +718,7 @@ export class CloudRainRenderer {
       ...this.bloom.compile(this.renderer),
       ...this.bolts.compile(this.renderer),
       ...this.renderer.compile(this.fx.scene, this.presentCam),
+      ...this.tones.compile(this.renderer),
     ], fallback);
   }
 
@@ -747,18 +748,19 @@ export class CloudRainRenderer {
   private async prepare(materials: THREE.Material[], volume: THREE.Texture): Promise<void> {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     const props = this.renderer.properties as unknown as {
-      get(m: THREE.Material): { currentProgram?: { isReady(): boolean } };
+      get(m: THREE.Material): { currentProgram?: { isReady(): boolean; getUniforms(): unknown } };
     };
     const until = async (done: () => boolean) => {
       while (!this.disposed && !gl.isContextLost() && !done()) await new Promise((r) => setTimeout(r, 20));
     };
     const draw = (scene: THREE.Scene, target: THREE.WebGLRenderTarget) => {
-      this.renderer.setRenderTarget(target);
-      this.renderer.render(scene, this.presentCam);
+      this.bloom.drawPacked(this.renderer, scene, this.presentCam, target);
       this.renderer.setRenderTarget(null);
     };
     try {
       await until(() => materials.every((m) => props.get(m).currentProgram?.isReady()));
+      // The first use of a shader asks for its inputs and waits for the card: now, not when it starts to rain.
+      for (const m of materials) props.get(m).currentProgram?.getUniforms();
       for (const step of [
         () => this.light.prime(this.renderer, this.lightVol, volume),
         () => draw(this.backScene, this.bloom.back),
@@ -2183,21 +2185,18 @@ export class CloudRainRenderer {
     this.updateLight();
     this.updateNearField(dt);
     this.updateLandWind(dt);
-    this.renderer.setRenderTarget(this.bloom.back);
-    this.renderer.render(this.backScene, this.presentCam);
+    this.bloom.drawPacked(this.renderer, this.backScene, this.presentCam, this.bloom.back);
     const built = this.drawTowns();
     u.uBack.value = built.textures[0];
     u.uHazeSky.value = built.textures[1];
     this.far.uFar.value = built.textures[1];
     this.far.uFarK.value.set(this.unit, this.bloom.jitter.x, this.bloom.jitter.y);
     if (u.uTorN.value > 0) {
-      this.renderer.setRenderTarget(this.tornadoTarget);
-      this.renderer.render(this.tornadoScene, this.presentCam);
+      this.bloom.drawPacked(this.renderer, this.tornadoScene, this.presentCam, this.tornadoTarget, true);
     }
-    this.renderer.setRenderTarget(this.bloom.scene);
     this.marchTimer ??= new GpuTimer(this.renderer.getContext() as WebGL2RenderingContext, 20);
     this.marchTimer.begin();
-    this.renderer.render(this.presentScene, this.presentCam);
+    this.bloom.drawPacked(this.renderer, this.presentScene, this.presentCam, this.bloom.scene);
     const marchMs = this.marchTimer.end();
     if (marchMs !== null) this.chooseGrid(marchMs);
     let flash = 0;

@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { RAIN_LOOK, shaftVertexShader } from "./shaftShader";
+import { RAIN_LOOK, shaftVertexShader, unpackFragment } from "./shaftShader";
 
 /** Entries of the erosion table (cloud value 0..1 → mean density after erosion). */
 const ERODE_N = 17;
@@ -711,6 +711,15 @@ export class ShaftBloom {
     uGrid: { value: 1 },
     uShift: { value: new THREE.Vector2() },
   });
+  /** What the land, tornado and cloud passes draw into, one after another; see packedMain() in shaftShader.ts. */
+  private readonly packed = (() => {
+    const t = colorTarget(THREE.UnsignedIntType);
+    t.texture.format = THREE.RGBAIntegerFormat;
+    t.texture.internalFormat = "RGBA32UI";
+    t.texture.minFilter = t.texture.magFilter = THREE.NearestFilter;
+    return t;
+  })();
+  private readonly unpack = new Pass(unpackFragment, { uPacked: { value: this.packed.texture }, uFar: { value: false } });
   private readonly a = colorTarget();
   private readonly b = colorTarget(THREE.HalfFloatType);
   private readonly g = colorTarget(THREE.HalfFloatType);
@@ -751,6 +760,7 @@ export class ShaftBloom {
     const qh = Math.max(1, (h * grid) >> 2);
     this.back.setSize(w, h);
     this.scene.setSize(w, h);
+    this.packed.setSize(w, h);
     this.a.setSize(qw, qh);
     this.b.setSize(qw, qh);
     this.g.setSize(qw, qh);
@@ -769,7 +779,16 @@ export class ShaftBloom {
   }
 
   compile(renderer: THREE.WebGLRenderer): THREE.Material[] {
-    return [this.resolve, this.shrink, this.bright, this.blur, this.compose].flatMap((p) => [...p.compile(renderer)]);
+    return [this.unpack, this.resolve, this.shrink, this.bright, this.blur, this.compose].flatMap((p) => [...p.compile(renderer)]);
+  }
+
+  /** Draws one of the big passes and takes its two pictures apart into `target`. far: the second one is a distance. */
+  drawPacked(renderer: THREE.WebGLRenderer, scene: THREE.Scene, cam: THREE.Camera, target: THREE.WebGLRenderTarget, far = false): void {
+    renderer.setRenderTarget(this.packed);
+    renderer.render(scene, cam);
+    this.unpack.uniforms.uFar.value = far;
+    renderer.setRenderTarget(target);
+    this.unpack.draw(renderer);
   }
 
   /** Forget the accumulated picture (new grid, teleport). */
@@ -863,7 +882,7 @@ export class ShaftBloom {
   }
 
   dispose(): void {
-    for (const t of [this.back, this.scene, this.a, this.b, this.g, this.hist, this.histPrev]) t.dispose();
-    for (const p of [this.resolve, this.shrink, this.bright, this.blur, this.compose]) p.dispose();
+    for (const t of [this.back, this.scene, this.packed, this.a, this.b, this.g, this.hist, this.histPrev]) t.dispose();
+    for (const p of [this.unpack, this.resolve, this.shrink, this.bright, this.blur, this.compose]) p.dispose();
   }
 }

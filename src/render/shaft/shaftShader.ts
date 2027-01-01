@@ -1008,24 +1008,56 @@ vec3 flashLightAt(vec3 p) {
 
 ${TORNADO_UNIFORMS_GLSL}`;
 
+/**
+ * The big passes fill two pictures, but write them as one of whole numbers, which unpackFragment takes apart.
+ * On Windows the browser builds a shader in the background for one output only. With two it builds it again at the
+ * first draw, and for those ten to thirty seconds no page can draw anything.
+ */
+const packedMain = (main: string, packed: string) => `
+layout(location = 0) out highp uvec4 oPacked;
+#define main fillBoth
+${main}
+#undef main
+void main() {
+  fillBoth();
+  oPacked = ${packed};
+}
+`;
+const HALVES = (a: string, b: string) => `uvec4(packHalf2x16(${a}.xy), packHalf2x16(${a}.zw), packHalf2x16(${b}.xy), packHalf2x16(${b}.zw))`;
+
+/** Takes a packed picture apart. uFar: the second one is a distance, kept whole because half floats stop at 65 km. */
+export const unpackFragment = /* glsl */ `
+precision highp float;
+precision highp usampler2D;
+uniform usampler2D uPacked;
+uniform bool uFar;
+layout(location = 0) out vec4 a;
+layout(location = 1) out vec4 b;
+void main() {
+  uvec4 p = texelFetch(uPacked, ivec2(gl_FragCoord.xy), 0);
+  a = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+  b = uFar ? vec4(uintBitsToFloat(p.z), 0.0, 0.0, 1.0) : vec4(unpackHalf2x16(p.z), unpackHalf2x16(p.w));
+}
+`;
+
 export const tornadoFragmentShader = /* glsl */ `${shaftCommon}
 /** Light and see-through share. */
-layout(location = 0) out vec4 o;
+vec4 o;
 /** Distance in metres. */
-layout(location = 1) out vec4 oB;
-${TORNADO_GLSL}`;
+vec4 oB;
+${packedMain(TORNADO_GLSL, "uvec4(packHalf2x16(o.xy), packHalf2x16(o.zw), floatBitsToUint(oB.x), 0u)")}`;
 
 /** Land and sky behind the clouds, at the size of the march and with the same rays. */
 export const shaftBackFragmentShader = /* glsl */ `${shaftCommon}
 /** Colour behind the clouds; alpha is the first step of the march (0.5 when it starts inside cloud or rain). */
-layout(location = 0) out vec4 o;
+vec4 o;
 /**
  * Sky just above the horizon in this direction: the colour distant cloud fades to. Alpha is the
  * distance to the ground in storm units (3e4 for sky, below 0 over moving water), so only this pass has to look for the hills.
  */
-layout(location = 1) out vec4 oH;
+vec4 oH;
 ${LAND_GLSL}${GROWTH_GLSL}${LAND_SHADE_GLSL}${SEA_GLSL}${HAIL_GLSL}
-void main() {
+${packedMain(`void main() {
   float U = max(uUnit, 1.0);
   vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
   vec3 rd = normalize(uB * vec3(uv * uTanHalfFov, 1.0) + 1e-5);
@@ -1278,8 +1310,7 @@ void main() {
   // Below 0 where the water moves, so the resolve pass follows it instead of averaging the waves away.
   float moving = uClim.z > 0.5 && uSeaK.x > 0.0 && uLandK.x > 0.5 && shore > -wetTo - 2.0 ? -1.0 : 1.0;
   oH = vec4(skyC[0], land ? min(tg / U, 3e4) * moving : 3e4);
-}
-`;
+}`, HALVES("o", "oH"))}`;
 
 /** The march through cloud and rain, over what the pass above drew. */
 export const shaftFragmentShader = /* glsl */ `${shaftCommon}
@@ -1289,11 +1320,11 @@ uniform sampler2D uHazeSky;
 uniform sampler2D uTorTex;
 uniform sampler2D uTorDist;
 
-layout(location = 0) out vec4 o;
+vec4 o;
 /** Light that gets through to each lightning slot. */
-layout(location = 1) out vec4 oB;
+vec4 oB;
 
-void main() {
+${packedMain(`void main() {
   float U = max(uUnit, 1.0);
   float G = clamp(uGreen, 0.0, 1.0);
   vec2 uv = ((gl_FragCoord.xy + uJit) * 2.0 - uRes) / uRes.y;
@@ -1630,5 +1661,4 @@ void main() {
   // Alpha: distance of what this pixel mostly shows, storm units, so the resolve pass can follow it.
   float zd = T < 0.6 && hw > 1e-4 ? tAv / U : (land ? tg / U * moving : 3e4);
   o = vec4(max(c, 0.0), clamp(zd, -3e4, 3e4));
-}
-`;
+}`, HALVES("o", "oB"))}`;

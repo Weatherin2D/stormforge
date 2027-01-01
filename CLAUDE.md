@@ -55,6 +55,9 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   `wholePixel()` and `uRes * uGrid`, not `gl_FragCoord` and `uRes`.
 - In the processor solver, work a face or a level out once and use it for all its cells, and allocate
   nothing per cell.
+- On Windows the browser builds a 3D shader in the background for one output only. With two outputs it builds it a second
+  time at the first draw, and nothing is drawn for those 10 to 30 seconds. So big shaders write one packed picture
+  (`packedMain()` in `shaftShader.ts`, `drawPacked()`). `scripts/freeze-probe.cjs` shows what holds up the picture.
 - Graphics timings drift with heat and with whatever else is running. Let the old and new version take
   turns inside one run, frame by frame, instead of comparing two runs.
 
