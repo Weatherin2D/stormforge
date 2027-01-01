@@ -87,6 +87,8 @@ export interface SetupValues {
   nz: number;
   zTop: number;
   bubbleStrength: number;
+  /** Width of the first bubble, 1 being the usual one. Absent on older saves: 1. */
+  bubbleWidth?: number;
   /** Where the first bubble goes. Absent on older saves: the middle. */
   bubbleAt?: MapSpot;
   /** Degrees north positive. */
@@ -297,6 +299,11 @@ export class SetupScreen {
                   <span class="slide__val"><span id="sf-bubble-val">3.0</span> K</span>
                   <input id="sf-bubble" type="range" min="0" max="8" step="0.25" value="3" />
                 </label>
+                <label class="slide" title="Strong wind shear tears a narrow bubble apart. Presets with such winds set a wider one.">
+                  <span class="slide__name">Bubble width</span>
+                  <span class="slide__val"><span id="sf-bubble-width-val">1.0</span> ×</span>
+                  <input id="sf-bubble-width" type="range" min="0.5" max="4" step="0.1" value="1" />
+                </label>
                 <div class="bubble-spot" id="sf-bubble-spot">
                   <canvas id="sf-bubble-map" width="264" height="264" aria-label="Map for choosing where the first storm starts"></canvas>
                   <div class="bubble-spot__side">
@@ -421,6 +428,10 @@ export class SetupScreen {
       Number((this.root.querySelector("#sf-lat") as HTMLInputElement).value) < 0 ? "S" : "N",
     );
     this.sounding = this.creator.getLevels();
+    this.creator.onPreset = (width) => {
+      this.writeBubbleWidth(width);
+      this.updateWarn();
+    };
     this.creator.onChange = (levels) => {
       this.sounding = levels;
       if (this.settingLevels || !this.world.on || !this.checkbox("#sf-world-air").checked) return;
@@ -454,7 +465,7 @@ export class SetupScreen {
 
     const bind = () => this.updateWarn();
     for (const id of [
-      "sf-nx", "sf-ny", "sf-nz", "sf-ztop", "sf-bubble",
+      "sf-nx", "sf-ny", "sf-nz", "sf-ztop", "sf-bubble", "sf-bubble-width",
       "sf-lat", "sf-month", "sf-hour", "sf-day", "sf-duration", "sf-outint",
       "sf-scale", "sf-extentx", "sf-extenty",
     ]) {
@@ -472,6 +483,9 @@ export class SetupScreen {
           );
           (this.root.querySelector("#sf-bubble-val") as HTMLElement).textContent =
             v.toFixed(1);
+        }
+        if (id === "sf-bubble-width") {
+          this.writeBubbleWidth(Number(this.checkbox("#sf-bubble-width").value));
         }
         if (id === "sf-lat") {
           const v = Number((this.root.querySelector("#sf-lat") as HTMLInputElement).value);
@@ -712,6 +726,7 @@ export class SetupScreen {
       bubbleStrength: Number(
         (this.root.querySelector("#sf-bubble") as HTMLInputElement).value,
       ),
+      bubbleWidth: Number(this.checkbox("#sf-bubble-width").value),
       bubbleAt: this.bubbleAt,
       latitudeDeg: Number(
         (this.root.querySelector("#sf-lat") as HTMLInputElement).value,
@@ -757,6 +772,11 @@ export class SetupScreen {
     const { value } = this.checkbox(id);
     const v = value.trim() === "" ? empty : Number(value);
     return Number.isFinite(v) ? Math.round(Math.min(max, Math.max(min, v))) : empty;
+  }
+
+  private writeBubbleWidth(width: number): void {
+    this.checkbox("#sf-bubble-width").value = String(width);
+    (this.root.querySelector("#sf-bubble-width-val") as HTMLElement).textContent = width.toFixed(1);
   }
 
   private writeLatitude(lat: number): void {
@@ -843,6 +863,7 @@ export class SetupScreen {
     );
     (this.root.querySelector("#sf-bubble-val") as HTMLElement).textContent =
       Number(v.bubbleStrength).toFixed(1);
+    this.writeBubbleWidth(Number.isFinite(v.bubbleWidth) ? v.bubbleWidth! : 1);
     const at = v.bubbleAt;
     this.bubbleAt = at && Number.isFinite(at.x) && Number.isFinite(at.y) ? { x: at.x, y: at.y } : undefined;
 
@@ -1059,7 +1080,7 @@ export class SetupScreen {
       drawMapBase(ctx, w, h, this.terrain.exportSurface(), xKm * 1000, null, null, [xKm * 1000, yKm * 1000]);
       const at = this.bubbleAt ?? { x: 0.5, y: 0.5 };
       if (v.bubbleStrength > 0) {
-        const { bubbleR } = bubbleGeometry(runGrid(v), BUBBLE_RADIUS_FRAC, at);
+        const { bubbleR } = bubbleGeometry(runGrid(v), BUBBLE_RADIUS_FRAC * (v.bubbleWidth ?? 1), at);
         drawBubble(ctx, at.x * w, (1 - at.y) * h, (bubbleR / xKm / 1000) * w, (bubbleR / yKm / 1000) * h);
       }
       this.root.querySelector("#sf-bubble-spot")!.classList.toggle("off", !(v.bubbleStrength > 0));

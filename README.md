@@ -158,7 +158,7 @@ Two switches under **Resolution** in setup, each with settings of its own and re
 - `src/home/` — landing screen
 - `src/sim/` — grid, fluid, microphysics, sounding init, synoptic, cumulus
 - `src/synoptic/` — synoptic model, its worker, and the weather map
-- `src/skewt/` — Skew-T editor
+- `src/skewt/` — Skew-T editor and its preset soundings (`creator/creatorPresets.ts`). The real storm days in `creator/observedSoundings.ts` are US National Weather Service balloon data from the SARS database of [SHARPpy](https://github.com/sharppy/SHARPpy). Presets with strong shear near the ground set a wider first bubble, because a narrow one is torn apart
 - `src/render/` — Three.js volume renderer
 - `src/setup/` — setup screen
 - `src/town/` — cities and roads

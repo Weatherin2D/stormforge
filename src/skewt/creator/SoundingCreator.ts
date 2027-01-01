@@ -30,7 +30,8 @@ import {
 import {
   flipHemisphere,
   loadPreset,
-  PRESET_OPTIONS,
+  presetBubbleWidth,
+  PRESET_GROUPS,
 } from "./creatorPresets";
 import {
   fromSoundingLevels,
@@ -68,6 +69,8 @@ export type ExportFormat = "stormforge" | "CM1" | "CSV" | "SHARPpy";
 export class SoundingCreator {
   readonly root: HTMLElement;
   onChange: ((levels: SoundingLevel[]) => void) | null = null;
+  /** A built-in sounding was picked; its first bubble should be this many times the usual width. */
+  onPreset: ((bubbleWidth: number) => void) | null = null;
 
   private levels: CreatorLevel[] = [];
   private diagnostics: Diagnostics | null = null;
@@ -188,8 +191,11 @@ export class SoundingCreator {
   }
 
   private buildMarkup(): string {
-    const presets = PRESET_OPTIONS.map(
-      (o) => `<option value="${o.value}">${o.label}</option>`,
+    const presets = PRESET_GROUPS.map(
+      (group) =>
+        `<optgroup label="${group.label}">${group.options
+          .map((o) => `<option value="${o.value}">${o.label}</option>`)
+          .join("")}</optgroup>`,
     ).join("");
     return `
       <div class="sc-bar sf-toolbar">
@@ -281,7 +287,10 @@ export class SoundingCreator {
   }
 
   private bindEvents(): void {
-    this.preSelect.addEventListener("change", () => this.loadSelectedPreset());
+    this.preSelect.addEventListener("change", () => {
+      this.loadSelectedPreset();
+      this.onPreset?.(presetBubbleWidth(this.preSelect.value));
+    });
     this.hemSelect.addEventListener("change", () => {
       this.hemi = this.hemSelect.value as Hemisphere;
       if (this.dirty) this.update(false, true);
