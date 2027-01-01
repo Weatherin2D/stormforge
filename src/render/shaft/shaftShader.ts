@@ -523,6 +523,9 @@ vec3 gWarp = vec3(0.0);
  */
 float gHead = 0.4;
 float gHeadSun = 0.0;
+/** How far heads may push the cloud's edge out here, and what the smaller ones on top of them do already. */
+float gSwell = 0.0;
+float gSwellSmall = 0.0;
 /** How finely knobbled the cloud is here. Most of it is smooth; the knobs sit on the heads and along their rims. */
 float gKnob = 0.3;
 /** The big puffs' slope toward the sun: above 0 there is less cloud on that side, so the place is lit. */
@@ -589,14 +592,18 @@ vec2 iceThreads(vec3 p) {
 
 /**
  * How much cloud the grid holds at wuv, 0..1. Liquid cloud ends where the simulated air stops being saturated, a line
- * the grid gives to a small part of a cell.
+ * the grid gives to a small part of a cell. A head (head: 0 on top of it, 1 in the gap beside it) pushes that line out,
+ * which makes it bulge. Carving alone would only dent the surface.
  */
-float gridCloud(vec3 wuv, vec4 t) {
+float gridCloud(vec3 wuv, vec4 t, float head) {
   float cold = clamp(t.g * uFieldGain, 0.0, 1.0);
   if (uAirShare < 0.0) return max(clamp(t.r * uFieldGain, 0.0, 1.0), cold);
   if (t.r < 0.004) return cold;
   float ed = mix(textureLod(uEdgePrev, wuv, 0.0).r, textureLod(uEdge, wuv, 0.0).r, clamp(uVolumeMix, 0.0, 1.6));
-  return max(clamp((2.0 * ed - 1.0 + gMoist) * 2.9, 0.0, 1.0) * smoothstep(0.0, 0.03, t.r + t.g), cold);
+  float out_ = gSwell * (0.42 - head * head) + gSwellSmall;
+  // Out of next to no cloud no head can grow, only flat shards.
+  if (out_ > 0.0) out_ *= smoothstep(0.02, 0.14, t.r);
+  return max(clamp((2.0 * ed - 1.0 + gMoist + out_) * 2.9, 0.0, 1.0) * smoothstep(0.0, 0.03, t.r + t.g), cold);
 }
 
 /** Puffs, one inside the other: 0 on top of a puff, 1 in the creases. Squared, so that they are domes and not cones. */
@@ -607,7 +614,7 @@ float billow(vec4 d) {
 
 /** The big puffs (e) gathered into heads (h). Only storms are large enough for those. */
 float heads(float e, float h) {
-  return mix(e, min(0.6 * e + 0.62 * h * h, 1.0), gStorm);
+  return mix(e, min(0.72 * e + 0.4 * h * h, 1.0), gStorm);
 }
 
 /** What is left of the grid's cloud once the puffs (e: 0 top, 1 crease) are carved out of it. */
@@ -632,12 +639,13 @@ vec2 thick(vec3 p, float ahead) {
   float sp = snowPart(t, pl.y);
   float falls = snowOf(t.g * sp) * uRain;
   t.g *= 1.0 - sp;
-  float cloud = gridCloud(wuv, t);
+  float head = clamp(gHead + gHeadSun * ahead, 0.0, 1.0);
+  float cloud = gridCloud(wuv, t, head);
   falls += rainOf(t.b, cloud) * uRain * (0.6 + 0.45 * exp(-pl.y * 1.5));
   if (cloud < 0.004) return vec2(0.0, falls);
   float icy = smoothstep(5800.0, 8000.0, pl.y * max(uUnit, 1.0)) * smoothstep(0.5, 0.85, t.g / (t.r + t.g + 1e-4)) * (1.0 - gTower);
   vec4 d = det(pl + gWarp, vec3(1.0), STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
-  float e = mix(heads(billow(d), clamp(gHead + gHeadSun * ahead, 0.0, 1.0)), SMALL, gKnob) * 0.95 * mix(1.0, 0.2, gSmooth);
+  float e = mix(heads(billow(d), head), SMALL, gKnob) * 0.95 * mix(1.0, 0.2, gSmooth);
   float c = carve(cloud, mix(0.75 + 0.6 * (d.r - 0.5), 1.0, gSmooth), e, crispness(gSmooth));
   // Ice is far thinner than cloud of drops.
   if (icy > 0.01) {
@@ -701,10 +709,14 @@ void dens(vec3 p, out float c, out float r) {
   vec4 near = textureLod(uDet, pl * 0.21 + 0.4, 1.0);
   vec3 wa = wide.gba + 0.45 * near.bag - 0.62;
   gWarp = 0.6 * sin(pl.zxy * vec3(0.41, 0.53, 0.47) + vec3(0.3, 2.1, 4.0)) + 0.16 * sin(pl.yzx * vec3(1.13, 0.97, 1.31) + vec3(1.7, 5.2, 0.4));
-  gKnob = mix(0.28, 0.52, smoothstep(0.25, 0.6, wide.b));
+  gKnob = mix(0.38, 0.6, smoothstep(0.25, 0.6, wide.b));
   // The bend above already shows where the heads are. A second look, toward the sun, tells their lit side.
   gHead = 1.0 - near.g;
   gHeadSun = 0.0;
+  // Not at the base, which is flat, nor in the ice above.
+  gSwell = gStorm * (1.0 - gSmooth) * smoothstep(0.2, 1.4, pl.y - uBase);
+  gSwellSmall = 0.7 * gSwell * (0.42 - (1.0 - near.b) * (1.0 - near.b));
+  gSwell *= 1.1;
   if (gStorm > 0.02) gHeadSun = (near.g - textureLod(uDet, (pl + uSun * 0.5) * 0.21 + 0.4, 1.0).g) * 2.0;
   if (aired) wa *= mix(0.8, 0.12, gSmooth);
   gBend = wa * vec3(1.5, 0.8, 1.5) * min(cellU, vec3(1300.0, 500.0, 1300.0)) / span3() * smoothstep(0.3, 1.4, pl.y);
@@ -745,7 +757,7 @@ void dens(vec3 p, out float c, out float r) {
     // Sheets squeezed thinner than the grid can follow would only comb the edge into teeth.
     gMoist = sheetM * much * (1.0 - 0.7 * smoothstep(0.8, 2.4, gTight));
   }
-  float cloud = gridCloud(wuv, t);
+  float cloud = gridCloud(wuv, t, gHead);
   gFull = cloud;
 
   if (cloud > 0.004) {
