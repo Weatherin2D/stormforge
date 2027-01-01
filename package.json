@@ -74,6 +74,8 @@
     "smoke-highs-lows": "tsx scripts/smoke-highs-lows.ts",
     "smoke-webgpu-surface": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-surface",
     "smoke-webgpu-synoptic": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-synoptic",
+    "smoke-webgpu-land": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-land",
+    "smoke-hills": "tsx scripts/smoke-hills.ts",
     "smoke-webgpu-air": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-air",
     "preview": "vite preview",
     "smoke-dynamics-diagnostics": "tsx scripts/smoke-dynamics-diagnostics.ts"

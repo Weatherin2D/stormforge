@@ -40,6 +40,7 @@ import {
   SNOW_TO_GRAUPEL_THRESHOLD,
   T_HOMOGENEOUS,
 } from "./coldMicrophysics";
+import { landWgsl } from "./terrain";
 import { CP, LV, RV } from "./thermo";
 
 const f = (x: number) => {
@@ -58,7 +59,7 @@ const ANVIL_CRYSTAL = 4e-11;
  * temperature and ice amount instead of being carried with the air, so rime
  * splinters are left out.
  *
- * Bindings: colThermo, warm, cold, w, rainAccum, snowDepth.
+ * Bindings: colThermo, warm, cold, w, rainAccum, snowDepth, land.
  */
 export const coldMicroWgsl = (params: string) => /* wgsl */ `
 ${params}
@@ -68,7 +69,7 @@ ${params}
 @group(1) @binding(3) var<storage, read> w: array<f32>;
 @group(1) @binding(4) var<storage, read_write> rainAccum: array<f32>;
 @group(1) @binding(5) var<storage, read_write> snowDepth: array<f32>;
-
+${landWgsl(6)}
 const PI = 3.14159265;
 const T0 = 273.15;
 const TH = ${f(T_HOMOGENEOUS)};
@@ -168,11 +169,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= nx || j >= ny) { return; }
   let nxy = nx * ny;
   let ij = i + nx * j;
+  let ground = floorAt(ij);
   let dt = par.dt;
   let rhoG = colThermo[0].z;
   var anyIce = false;
 
-  for (var k: i32 = 0; k < nz; k = k + 1) {
+  for (var k: i32 = ground; k < nz; k = k + 1) {
     let idc = ij + nxy * k;
     let ww = warm[idc];
     let cc = cold[idc];
@@ -400,7 +402,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (par.even < 0.5) {
     // Layer by layer from the top, as fallThrough() on the CPU.
     var above = vec4<f32>(0.0);
-    for (var k: i32 = nz - 1; k >= 0; k = k - 1) {
+    for (var k: i32 = nz - 1; k >= ground; k = k - 1) {
       let idc = ij + nxy * k;
       let q = cold[idc];
       if (q.x + q.y + q.z + q.w + landed.x + landed.y + landed.z + landed.w <= 0.0) { continue; }
@@ -413,7 +415,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
   }
   // Fall, from the bottom up, so nothing falls twice in one step.
-  for (var k: i32 = 0; k < nz && par.even > 0.5; k = k + 1) {
+  for (var k: i32 = ground; k < nz && par.even > 0.5; k = k + 1) {
     let idc = ij + nxy * k;
     let q = cold[idc];
     if (q.x + q.y + q.z + q.w <= 0.0) { continue; }
@@ -424,12 +426,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       if (q[s] <= 0.0) { continue; }
       let k0 = i32(floor(dest[s]));
       let upper = dest[s] - f32(k0);
-      if (k0 >= 0) {
+      if (k0 >= ground) {
         cold[ij + nxy * k0][s] += q[s] * (1.0 - upper) * rho / colThermo[k0].z;
       } else {
         landed[s] += q[s] * (1.0 - upper) * rho * par.dz;
       }
-      if (k0 >= -1) {
+      if (k0 >= ground - 1) {
         if (upper > 0.0) { cold[ij + nxy * (k0 + 1)][s] += q[s] * upper * rho / colThermo[k0 + 1].z; }
       } else {
         landed[s] += q[s] * upper * rho * par.dz;
@@ -437,7 +439,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
   }
   // Snow lies where the air at the ground is freezing. The rest lands as water.
-  if (warm[ij].x * colThermo[0].y <= T0) {
+  if (warm[ij + nxy * ground].x * colThermo[ground].y <= T0) {
     snowDepth[ij] += landed.y / ${f(RHO_S)};
     landed.y = 0.0;
   }

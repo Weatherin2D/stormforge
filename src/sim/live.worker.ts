@@ -47,7 +47,7 @@ import { sampleAir, type AirRequest, type AirSample } from "./pointAir";
 import type { StirAction } from "./stir";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
 
-/** Live physics: WebGPU on flat storm-scale, else CPU FluidSolver. */
+/** Live physics: WebGPU on storm-scale, else CPU FluidSolver. */
 type LiveSolver = SimBackend;
 
 let lastSolverKind: "cpu" | "gpu" = "cpu";

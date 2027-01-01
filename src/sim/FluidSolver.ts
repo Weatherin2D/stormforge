@@ -64,14 +64,13 @@ import { graupelFallSpeed, stepColdMicrophysics } from "./coldMicrophysics";
 import {
   bindColumnFloor,
   bindSurfaceDraw,
-  buildHeights,
   nestGrid,
   normalizeNest,
   orographicW,
   relaxFactor,
   oceanMaskOf,
   oceanTempOf,
-  sampleCover,
+  sampleLand,
   setActiveWater,
   TERRAIN_TAU,
   type NestRect,
@@ -91,6 +90,7 @@ import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale 
 import { exchangeAir, freshAirTable } from "./freshAir";
 import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
+import { bubbleOverLand, bubbleWaitsForLand, fillHillAir, fillHillWind } from "./terrain";
 import { stirThermals } from "./thermals";
 import {
   initSurfaceState,
@@ -170,11 +170,6 @@ interface MgLevel {
   /** Coarse right-hand side. Fine level uses div. */
   rhs: Float32Array | null;
   resid: Float32Array;
-}
-
-/** A bubble with a chosen place sits on the painted ground, so the ground has to be there first. */
-function bubbleWaitsForLand(opts: InitOptions): boolean {
-  return !!opts.bubbleAt && !!opts.surface;
 }
 
 /**
@@ -693,8 +688,7 @@ export class FluidSolver implements SimBackend {
   stir(action: StirAction): boolean {
     const g = this.grid;
     let changed = applyStir(g, this.fields, action, this.heightGrid);
-    this.sealBuriedVelocity();
-    this.clearBuriedScalars();
+    this.fillHills();
     const child = this.child;
     const nest = this.nestRect;
     if (!child || !nest) return changed;
@@ -703,23 +697,16 @@ export class FluidSolver implements SimBackend {
         x: (action.at.x - nest.x0) * g.xExtent,
         y: (action.at.y - nest.y0) * g.yExtent,
       }) || changed;
-    child.sealBuriedVelocity();
-    child.clearBuriedScalars();
+    child.fillHills();
     return changed;
   }
 
   /** Warm the air at the chosen spot, above the painted ground, here and in the nest. */
   private releaseBubble(opts: InitOptions): void {
     const g = this.grid;
-    const shape = bubbleGeometry(g, opts.bubbleRadiusFrac, opts.bubbleAt);
-    if (opts.bubbleAt && this.heightGrid) {
-      const i = Math.min(g.nx - 1, Math.floor(shape.cx / g.dx));
-      const j = Math.min(g.ny - 1, Math.floor(shape.cy / g.dy));
-      shape.cz = Math.min(g.zTop - g.dz, shape.cz + this.heightGrid[i + j * g.nx]);
-    }
+    const shape = bubbleOverLand(g, opts, this.heightGrid);
     spawnInitBubble(g, this.fields, opts, shape);
-    this.sealBuriedVelocity();
-    this.clearBuriedScalars();
+    this.fillHills();
     const child = this.child;
     const nest = this.nestRect;
     if (!child || !nest) return;
@@ -729,8 +716,7 @@ export class FluidSolver implements SimBackend {
       cx: shape.cx - nest.x0 * g.xExtent,
       cy: shape.cy - nest.y0 * g.yExtent,
     });
-    child.sealBuriedVelocity();
-    child.clearBuriedScalars();
+    child.fillHills();
   }
 
   /** Advance simulation by dt seconds (CFL-split, never capped). */
@@ -767,6 +753,7 @@ export class FluidSolver implements SimBackend {
     if (sub > 400) sub = 400;
     const h = Math.min(hMax, dt / sub);
     this.refreshBalancedEnvironment();
+    this.stillHills = isHydrostatic;
     const vortices = isHydrostatic ? null : prepareVortices(this.grid, f, this.vortices);
 
     for (let s = 0; s < sub; s++) {
@@ -817,6 +804,7 @@ export class FluidSolver implements SimBackend {
         if (!this.nestChild && !this.grid.wrap) {
           inflowThermals(this.grid, this.fields, this.upstream?.thermalSwing ?? 0, this.openK);
         }
+        fillHillAir(this.grid, this.fields, this.openK);
         applySmagorinsky(this.grid, this.fields, h, this.openK);
       }
 
@@ -841,6 +829,7 @@ export class FluidSolver implements SimBackend {
             mh,
             this.qrScratch,
             this.exner,
+            this.openK,
           );
         }
         if (tog.enableColdMicro) {
@@ -851,6 +840,7 @@ export class FluidSolver implements SimBackend {
             this.exner,
             this.iceScratch,
             sunFrac,
+            this.openK,
           );
         }
         microLeft -= mh;
@@ -1395,7 +1385,7 @@ export class FluidSolver implements SimBackend {
       for (let i = 0; i < nx; i++) {
         const s = row + i;
         // Preserve kinematic floor flux over unresolved terrain slopes.
-        if (!open || open[s] > 0 || !height || height[s] <= 1e-3) {
+        if (!open || !height || height[s] <= 1e-3) {
           w[row + i] = 0;
         }
         w[top + i] = 0;
@@ -1775,7 +1765,7 @@ export class FluidSolver implements SimBackend {
       }
     }
     joinFaces(g, f.u, f.v);
-    this.sealBuriedVelocity();
+    fillHillWind(this.grid, this.fields, this.openK, this.stillHills);
   }
 
   /**
@@ -2898,77 +2888,25 @@ export class FluidSolver implements SimBackend {
     y1: number,
   ): void {
     this.sstC = spec.sstC ?? 22;
-    const cover = sampleCover(spec, this.grid.nx, this.grid.ny, x0, y0, x1, y1);
-    this.kindGrid = cover.anyWater ? cover.kind : null;
-    this.tempGrid = cover.anyWater ? cover.waterTemp : null;
-    this.soilGrid = cover.anySoil ? cover.soil : null;
-    this.vegGrid = cover.anyVeg ? cover.veg : null;
-    this.waterGrid = cover.anyWater ? cover.water : null;
-    const built = buildHeights(
-      spec.terrain,
-      cover.ocean,
-      this.grid,
-      x0,
-      y0,
-      x1,
-      y1,
-    );
-    this.heightGrid = built.height;
-    this.openK = built.openK;
+    const land = sampleLand(spec, this.grid, x0, y0, x1, y1);
+    this.kindGrid = land.kind;
+    this.tempGrid = land.temp;
+    this.soilGrid = land.soil;
+    this.vegGrid = land.veg;
+    this.waterGrid = land.water;
+    this.heightGrid = land.height;
+    this.openK = land.openK;
     this.ground = null;
     this.refreshLandMask();
-    this.sealBuriedVelocity();
-    this.clearBuriedScalars();
+    this.fillHills();
   }
 
-  /** Zero winds inside the terrain mask (solid cells and their faces). */
-  private sealBuriedVelocity(): void {
-    const open = this.openK;
-    if (!open) return;
-    const g = this.grid;
-    const f = this.fields;
-    const { nx, ny } = g;
-    for (let j = 0; j < ny; j++) {
-      const jN = g.wrap ? g.nearJ(j + 1) : j + 1;
-      for (let i = 0; i < nx; i++) {
-        const iE = g.wrap ? g.nearI(i + 1) : i + 1;
-        const kOpen = open[i + j * nx];
-        for (let k = 0; k < kOpen; k++) {
-          f.u[g.uIdx(i, j, k)] = 0;
-          f.u[g.uIdx(iE, j, k)] = 0;
-          f.v[g.vIdx(i, j, k)] = 0;
-          f.v[g.vIdx(i, jN, k)] = 0;
-          f.w[g.wIdx(i, j, k)] = 0;
-        }
-      }
-    }
-    joinFaces(g, f.u, f.v);
-  }
+  /** Coarse maps in hydrostatic balance keep the air inside the hills at rest. */
+  private stillHills = false;
 
-  /** Reset hydrometeors / θ / qv under terrain so buried air cannot leak. */
-  private clearBuriedScalars(): void {
-    const open = this.openK;
-    if (!open || !getToggles().enableBuriedReset) return;
-    const g = this.grid;
-    const f = this.fields;
-    const { nx, ny } = g;
-    for (let j = 0; j < ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        const kOpen = open[i + j * nx];
-        for (let k = 0; k < kOpen; k++) {
-          const id = g.idx(i, j, k);
-          f.qc[id] = 0;
-          f.qr[id] = 0;
-          f.qi[id] = 0;
-          f.qs[id] = 0;
-          f.qg[id] = 0;
-          f.qh[id] = 0;
-          f.ni[id] = 0;
-          f.theta[id] = f.theta0[k];
-          f.qv[id] = f.qv0[k];
-        }
-      }
-    }
+  private fillHills(): void {
+    fillHillWind(this.grid, this.fields, this.openK, this.stillHills);
+    fillHillAir(this.grid, this.fields, this.openK, this.stillHills);
   }
 
   /**
@@ -2984,7 +2922,7 @@ export class FluidSolver implements SimBackend {
     const { nx, ny, nz, dx, dy } = g;
     const S = getAdvanced();
     const T = getToggles();
-    this.sealBuriedVelocity();
+    fillHillWind(this.grid, this.fields, this.openK, this.stillHills);
     if (!T.enableOrographic && !T.enableLeeWaves) return;
     const aw = relaxFactor(dt, TERRAIN_TAU / Math.max(0.3, S.terrainTau));
     for (let j = 0; j < ny; j++) {
@@ -3011,16 +2949,18 @@ export class FluidSolver implements SimBackend {
           if (dk === 0) f.w[face] = tgt;
           else f.w[face] += (tgt - f.w[face]) * aw * 0.55 * decay;
         }
+        for (let k = 0; k < kOpen; k++) f.w[g.wIdx(i, j, k)] = this.stillHills ? 0 : f.w[g.wIdx(i, j, kOpen)];
       }
     }
   }
 
   /**
-   * Terrain coupling after the revamp:
-   *  - zero winds/condensate under the height field
-   *  - orographic lift decaying through the first few open levels
-   *  - anabatic / katabatic slope winds from near-surface θ anomalies
+   * How painted hills act on the air after the pressure:
+   *  - warm slopes draw air up, cold ones let it drain
+   *  - the wind through the sloping ground follows the painted height
+   *  - cells inside the hills are made to fit the air above them (terrain.ts)
    * Friction, heat, and moisture exchange with the ground live in surfaceEnergy.ts.
+   * The graphics card's version is in terrain.ts.
    */
   private applyTerrain(dt: number): void {
     const height = this.heightGrid;
@@ -3028,90 +2968,52 @@ export class FluidSolver implements SimBackend {
     if (!height || !open) return;
     const g = this.grid;
     const f = this.fields;
-    const { nx, ny, nz, dx, dy } = g;
+    const { nx, ny, dx, dy } = g;
     const S = getAdvanced();
     const T = getToggles();
-    const aw = relaxFactor(dt, TERRAIN_TAU / Math.max(0.3, S.terrainTau));
-    const hAt = (ii: number, jj: number) =>
-      height[g.nearI(ii) + nx * g.nearJ(jj)];
+    const push = T.enableSlopeWinds ? S.slopeWind * Math.min(1, dt) : 0;
+    const at = (i: number, j: number) => g.nearI(i) + nx * g.nearJ(j);
+    const east = (i: number, j: number) => (height[at(i + 1, j)] - height[at(i - 1, j)]) / (2 * dx);
+    const north = (i: number, j: number) => (height[at(i, j + 1)] - height[at(i, j - 1)]) / (2 * dy);
+    const warmth = (s: number) => f.theta[s + nx * ny * open[s]] - f.theta0[open[s]];
 
-    for (let j = 0; j < ny; j++) {
+    for (let j = 0; push > 0 && j < ny; j++) {
       const jN = g.wrap ? g.nearJ(j + 1) : j + 1;
       for (let i = 0; i < nx; i++) {
         const iE = g.wrap ? g.nearI(i + 1) : i + 1;
         const s = i + j * nx;
-        const kOpen = open[s];
-        for (let k = 0; k < kOpen; k++) {
-          f.u[g.uIdx(i, j, k)] = 0;
-          f.u[g.uIdx(iE, j, k)] = 0;
-          f.v[g.vIdx(i, j, k)] = 0;
-          f.v[g.vIdx(i, jN, k)] = 0;
-          f.w[g.wIdx(i, j, k)] = 0;
-          if (!T.enableBuriedReset) continue;
-          const id = g.idx(i, j, k);
-          f.qc[id] = 0;
-          f.qr[id] = 0;
-          f.qi[id] = 0;
-          f.qs[id] = 0;
-          f.qg[id] = 0;
-          f.qh[id] = 0;
-          f.ni[id] = 0;
-          // Keep underground θ/qv near the free-air base so leaks don't seed storms.
-          f.theta[id] = f.theta0[k];
-          f.qv[id] = f.qv0[k];
-        }
-        const dhdx = (hAt(i + 1, j) - hAt(i - 1, j)) / (2 * dx);
-        const dhdy = (hAt(i, j + 1) - hAt(i, j - 1)) / (2 * dy);
-        const slope = Math.hypot(dhdx, dhdy);
-
-        const kWind = kOpen < nz ? kOpen : nz - 1;
-        const uSurf = g.uCenter(f.u, i, j, kWind);
-        const vSurf = g.vCenter(f.v, i, j, kWind);
-        const target0 = T.enableOrographic
-          ? orographicW(height, nx, ny, i, j, dx, dy, uSurf, vSurf, g.wrap) *
-            S.orographicLift
-          : 0;
-        // Lift decays over ~3 layers so hills force a deeper wave than one face.
-        const waveLayers = T.enableLeeWaves
-          ? Math.max(1, Math.min(6, Math.round(4 * S.leeWaveDepth)))
-          : target0 !== 0
-            ? 1
-            : 0;
-        for (let dk = 0; dk < waveLayers && kOpen + dk < nz; dk++) {
-          const k = kOpen + dk;
-          const face = g.wIdx(i, j, k);
-          const decay = Math.exp(-dk * (0.85 / Math.max(0.5, S.leeWaveDepth)));
-          const tgt = target0 * decay;
-          const mix = aw * (dk === 0 ? 1 : 0.55 * decay);
-          f.w[face] += (tgt - f.w[face]) * mix;
-        }
-
-        // Slope winds: daytime warm skin → anabatic (up-slope); night cool → katabatic.
-        if (T.enableSlopeWinds && kOpen < nz && slope > 1e-4) {
-          const id = g.idx(i, j, kOpen);
-          const dTh = f.theta[id] - f.theta0[kOpen];
-          // Along-slope unit vector in the horizontal (uphill).
-          const invS = 1 / slope;
-          const sx = dhdx * invS;
-          const sy = dhdy * invS;
-          // Positive dTh → accelerate uphill; cold pools drain downhill.
-          const accel =
-            Math.max(-4, Math.min(4, dTh * 0.085)) *
-            G *
-            slope *
-            S.slopeWind;
-          const force = accel * Math.min(1, dt);
-          f.u[g.uIdx(i, j, kOpen)] += sx * force * 0.5;
-          f.u[g.uIdx(iE, j, kOpen)] += sx * force * 0.5;
-          f.v[g.vIdx(i, j, kOpen)] += sy * force * 0.5;
-          f.v[g.vIdx(i, jN, kOpen)] += sy * force * 0.5;
-          // Continuity: climbing air lifts at the first open face.
-          f.w[g.wIdx(i, j, kOpen)] +=
-            Math.max(0, dTh) * slope * 0.15 * S.slopeWind * Math.min(1, dt);
-        }
+        const k = open[s];
+        const hx = east(i, j);
+        const hy = north(i, j);
+        if (Math.hypot(hx, hy) <= 1e-4) continue;
+        // Warmer than the surroundings: uphill. Cold pools drain downhill. Half for each face.
+        const force = Math.max(-4, Math.min(4, warmth(s) * 0.085)) * G * push * 0.5;
+        // Not into a neighbour that stands higher.
+        const free = (ii: number, jj: number) => k >= open[at(ii, jj)];
+        if (free(i - 1, j)) f.u[g.uIdx(i, j, k)] += hx * force;
+        if (free(i + 1, j)) f.u[g.uIdx(iE, j, k)] += hx * force;
+        if (free(i, j - 1)) f.v[g.vIdx(i, j, k)] += hy * force;
+        if (free(i, j + 1)) f.v[g.vIdx(i, jN, k)] += hy * force;
       }
     }
-    joinFaces(g, f.u, f.v);
+    fillHillWind(g, f, open, this.stillHills);
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const s = i + j * nx;
+        const k = open[s];
+        if (k === 0 && height[s] <= 1e-3) continue;
+        const hx = east(i, j);
+        const hy = north(i, j);
+        const lift = T.enableOrographic
+          ? (g.uCenter(f.u, i, j, k) * hx + g.vCenter(f.v, i, j, k) * hy) * S.orographicLift
+          : 0;
+        // Air that climbs a warm slope lifts at the ground.
+        const up = lift + Math.max(0, warmth(s)) * Math.hypot(hx, hy) * 0.15 * push;
+        f.w[s + nx * ny * k] = up;
+        for (let q = 0; q < k; q++) f.w[s + nx * ny * q] = this.stillHills ? 0 : up;
+      }
+    }
+    fillHillAir(g, f, open, this.stillHills);
   }
 
   /**

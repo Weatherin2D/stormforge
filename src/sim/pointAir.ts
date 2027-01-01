@@ -1,6 +1,7 @@
 /** The air at one point of the 3D view, for the conditions readout. */
 import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
+import { hillShift, soundingAt } from "./nearSurface";
 import { G, TFromTheta, dewpointFromE, esat, exnerFromP, qsat } from "./thermo";
 
 export interface AirRequest {
@@ -116,7 +117,9 @@ function column(
     if (f.t2m) {
       const pLow = f.p0[base] + f.rho0[base] * G * (h1 - 2);
       const wasDry = qv <= qsat(TFromTheta(th, f.p0[base]), f.p0[base]);
-      th += (f.t2m[s] / exnerFromP(pLow) - th) * down;
+      // The 2 m temperature is that of the painted ground, not of the step.
+      const hill = hillShift(grid, f, base, openK ? step - at.land : 0);
+      th += (f.t2m[s] / exnerFromP(pLow * hill.p) - hill.th - th) * down;
       // Air that cools to its dewpoint on a clear night leaves the rest of its moisture as dew.
       if (wasDry) qv = Math.min(qv, qsat(TFromTheta(th, p), p));
     }
@@ -129,6 +132,14 @@ function column(
       v *= k10;
     }
     w *= h / h1;
+  }
+  // Near the ground the heights counted from the step: back to the true height.
+  const off = z - (at.land + at.agl);
+  if (openK && off !== 0) {
+    const [from, to] = [soundingAt(grid, f, z), soundingAt(grid, f, z - off)];
+    th += to.th - from.th;
+    qv = Math.max(0, qv + to.qv - from.qv);
+    p *= to.p / from.p;
   }
   return { T: TFromTheta(th, p), qv, p: p + dp, u, v, w };
 }

@@ -788,7 +788,7 @@ export function stepSurfaceEnergy(
   mixWind(grid, f, dt, ctx, st);
   updateNearSurface(
     grid, f, (s) => ({ ts: st.ts[s], sh: st.sh[s], lh: st.lh[s], cdU: st.cdU[s] }),
-    ctx.openK, ctx.frameU ?? 0, ctx.frameV ?? 0,
+    ctx.openK, ctx.frameU ?? 0, ctx.frameV ?? 0, ctx.height,
   );
 }
 

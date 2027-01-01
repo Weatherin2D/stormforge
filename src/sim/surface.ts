@@ -185,10 +185,9 @@ export function drawnGround(cells: number): {
 }
 
 /**
- * True when painted terrain / water / soil needs the CPU FluidSolver.
- * Nest alone does not force CPU — hybrid GPU parent + CPU nest handles that.
+ * True when hills, water, soil or plants are painted. Both solvers can run such land.
  */
-export function setupNeedsCpu(spec: SurfaceSpec | null | undefined): boolean {
+export function landIsPainted(spec: SurfaceSpec | null | undefined): boolean {
   if (!spec) return false;
   if (spec.terrain) {
     for (let i = 0; i < spec.terrain.length; i++) {
@@ -524,6 +523,19 @@ export function buildHeights(
     openK[s] = openLevel(h, grid.lv);
   }
   return { height, openK };
+}
+
+/** Everything painted, on the columns of a grid that covers this part of the editor map. */
+export function sampleLand(spec: SurfaceSpec, grid: Grid3D, x0 = 0, y0 = 0, x1 = 1, y1 = 1) {
+  const cover = sampleCover(spec, grid.nx, grid.ny, x0, y0, x1, y1);
+  return {
+    kind: cover.anyWater ? cover.kind : null,
+    temp: cover.anyWater ? cover.waterTemp : null,
+    water: cover.anyWater ? cover.water : null,
+    soil: cover.anySoil ? cover.soil : null,
+    veg: cover.anyVeg ? cover.veg : null,
+    ...buildHeights(spec.terrain, cover.ocean, grid, x0, y0, x1, y1),
+  };
 }
 
 export function fillSoutheastSea(water: Float32Array): void {

@@ -78,6 +78,7 @@ export function traceStride(nx: number, ny: number): number {
 
 import { detailAtWgsl } from "./clearAir";
 import { LEVEL_ROWS } from "./levelsWgsl";
+import { landWgsl } from "./terrain";
 
 const traceParams = /* wgsl */ `
 struct Trace {
@@ -208,7 +209,7 @@ ${traceParams}
 @group(1) @binding(0) var<storage, read> traceA: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read> traceB: array<vec4<f32>>;
 @group(1) @binding(2) var<storage, read_write> outAir: array<u32>;
-
+${landWgsl(3)}
 fn cellAt(c: vec3<i32>) -> i32 {
   let q = inGrid(c);
   return q.x + i32(par.nx) * (q.y + i32(par.ny) * q.z);
@@ -254,9 +255,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   var b = vec4<f32>(0.0);
   for (var q = 0; q < s; q = q + 1) {
     for (var p = 0; p < s; p = p + 1) {
-      let c = i * s + p + nx * (j * s + q + ny * k);
-      a = a + mix(traceA[c], traceA[c + over], slice.y);
-      b = b + mix(traceB[c], traceB[c + over], slice.y);
+      let ij = i * s + p + nx * (j * s + q);
+      // Inside a hill the lowest open cell stands in.
+      let c = ij + nx * ny * max(k, floorAt(ij));
+      let above = select(c, ij + nx * ny * k + over, k >= floorAt(ij));
+      a = a + mix(traceA[c], traceA[above], slice.y);
+      b = b + mix(traceB[c], traceB[above], slice.y);
     }
   }
   a = a / f32(s * s);
@@ -286,9 +290,11 @@ ${traceParams}
 @group(1) @binding(4) var<storage, read> v: array<f32>;
 @group(1) @binding(5) var<storage, read> w: array<f32>;
 @group(1) @binding(6) var<storage, read_write> outEdge: array<u32>;
-
-fn edgeOf(i: i32, j: i32, k: i32) -> vec3<f32> {
+${landWgsl(7)}
+fn edgeOf(i: i32, j: i32, layer: i32) -> vec3<f32> {
   let nx = i32(par.nx);
+  // Inside a hill the lowest open cell stands in.
+  let k = max(layer, floorAt(i + nx * j));
   let ny = i32(par.ny);
   let nz = i32(par.nz);
   let c = i + nx * (j + ny * k);

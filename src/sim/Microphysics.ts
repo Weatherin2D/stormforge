@@ -27,6 +27,7 @@ export function stepMicrophysics(
   dt: number,
   qrScratch: Float32Array,
   exner: Float32Array,
+  openK?: Uint16Array | null,
 ): void {
   const { nx, ny, nz } = grid;
   const S = getAdvanced();
@@ -103,5 +104,5 @@ export function stepMicrophysics(
     }
   }
 
-  sediment(grid, f, f.qr, qrScratch, dt, f.rainAccum, rainFallSpeed);
+  sediment(grid, f, f.qr, qrScratch, dt, f.rainAccum, rainFallSpeed, undefined, openK);
 }

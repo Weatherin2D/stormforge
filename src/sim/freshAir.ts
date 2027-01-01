@@ -11,6 +11,7 @@
  */
 import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
+import { landWgsl } from "./terrain";
 import { packedParams } from "./webgpuWarmPack";
 
 /**
@@ -78,7 +79,7 @@ ${packedParams}
 @group(1) @binding(3) var<storage, read_write> u: array<f32>;
 @group(1) @binding(4) var<storage, read_write> v: array<f32>;
 @group(1) @binding(5) var<storage, read> air: array<vec4<f32>>;
-
+${landWgsl(6)}
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = i32(id.x);
@@ -89,7 +90,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (k >= i32(par.nz)) { return; }
   let fresh = air[2 * k];
   let part = air[2 * k + 1];
-  if (i < nx && j < ny) {
+  let iC = nearCell(i, nx);
+  let jC = nearCell(j, ny);
+  let here = floorAt(iC + nx * jC);
+  if (i < nx && j < ny && k >= here) {
     let c = i + nx * (j + ny * k);
     let q = warm[c];
     let ice = cold[c];
@@ -98,11 +102,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let clear = select(0.0, calm, wet <= 1e-5);
     warm[c] = vec4<f32>(q.x + (fresh.x - q.x) * part.x * calm, q.y + (fresh.y - q.y) * part.y * clear, q.z, q.w);
   }
-  if (i <= nx && j < ny) {
+  if (i <= nx && j < ny && k >= max(here, floorAt(nearCell(i - 1, nx) + nx * jC))) {
     let at = i + (nx + 1) * (j + ny * k);
     u[at] = u[at] + (fresh.z - u[at]) * part.z;
   }
-  if (i < nx && j <= ny) {
+  if (i < nx && j <= ny && k >= max(here, floorAt(iC + nx * nearCell(j - 1, ny)))) {
     let at = i + nx * (j + (ny + 1) * k);
     v[at] = v[at] + (fresh.w - v[at]) * part.z;
   }

@@ -21,6 +21,7 @@ import {
   type PlannedProductId,
 } from "./mapPlanned";
 import { CLEAR, RAMPS, rampCss, type RampId } from "./mapRamps";
+import { lowestAir } from "./nearSurface";
 import { betweenLevels, mixLevels } from "./pressureLevels";
 import { surfacePressureBiasHpa } from "./synoptic";
 import { isSatellite, mapBytes, packScene, type SkyState } from "./satelliteScene";
@@ -1627,11 +1628,11 @@ function packFreezingLevel(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 }
 
 function packSurfaceT(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const tK = f.t2m ? f.t2m[i + j * nx] : TFromTheta(f.theta[grid.idx(i, j, k)], f.p0[k]);
+      const tK = f.t2m ? f.t2m[i + j * nx] : low(i, j).T;
       const tC = tK - 273.15;
       tempToRgba(tC, out, mapPix(i, j, nx, ny));
     }
@@ -1639,13 +1640,12 @@ function packSurfaceT(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 }
 
 function packDewpoint(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const qv = Math.max(0, f.qv[grid.idx(i, j, k)]);
-      const p0 = f.p0[k];
-      const e = (qv * p0) / (0.622 + qv);
+      const { qv, p } = low(i, j);
+      const e = (qv * p) / (0.622 + qv);
       const tdC = dewpointFromE(Math.max(1, e));
       dewToRgba(tdC, out, mapPix(i, j, nx, ny));
     }
@@ -1850,36 +1850,31 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 /** Surface temperature / dewpoint (°C) from the lowest model level. */
-function surfaceTdC(f: SimFields, id: number, p0: number): number {
-  const qv = Math.max(0, f.qv[id]);
+function surfaceTdC(vapour: number, p0: number): number {
+  const qv = Math.max(0, vapour);
   if (qv <= 1e-12) return -80;
   return dewpointFromE(Math.max(1, (qv * p0) / (0.622 + qv)));
 }
 
 function packSurfaceRh(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const id = grid.idx(i, j, k);
-      const p = f.p0[k];
-      const T = TFromTheta(f.theta[id], p);
+      const { T, qv, p } = low(i, j);
       const qs = qsat(T, p);
-      const rh = qs > 1e-12 ? (Math.max(0, f.qv[id]) / qs) * 100 : 0;
+      const rh = qs > 1e-12 ? (qv / qs) * 100 : 0;
       lerpStops(clamp(rh, 0, 100), RH_STOPS, out, mapPix(i, j, nx, ny), 255);
     }
   }
 }
 
 function packSurfaceThetaE(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const id = grid.idx(i, j, k);
-      const p = f.p0[k];
-      const T = TFromTheta(f.theta[id], p);
-      const qv = Math.max(0, f.qv[id]);
+      const { T, qv, p } = low(i, j);
       lerpStops(
         clamp(thetaE(T, p, qv), 300, 380),
         THETAE_STOPS,
@@ -1893,14 +1888,13 @@ function packSurfaceThetaE(grid: Grid3D, f: SimFields, out: Uint8Array): void {
 
 /** LCL from the surface parcel: 125 m per °C of T−Td (rough estimate). */
 function packLcl(grid: Grid3D, f: SimFields, out: Uint8Array): void {
-  const { nx, ny, nz } = grid;
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
-      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
-      const id = grid.idx(i, j, k);
-      const p = f.p0[k];
-      const tC = TFromTheta(f.theta[id], p) - 273.15;
-      const tdC = surfaceTdC(f, id, p);
+      const { T, qv, p } = low(i, j);
+      const tC = T - 273.15;
+      const tdC = surfaceTdC(qv, p);
       const lcl = clamp(125 * (tC - tdC), 0, 4000);
       lerpStops(lcl, LCL_STOPS, out, mapPix(i, j, nx, ny), 255);
     }
@@ -1958,7 +1952,7 @@ function packTempAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): v
 function packDewAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): void {
   eachAtPressure(
     grid, f, out, pPa,
-    (i, j, k) => surfaceTdC(f, grid.idx(i, j, k), f.p0[k]),
+    (i, j, k) => surfaceTdC(f.qv[grid.idx(i, j, k)], f.p0[k]),
     (td, o) => dewToRgba(td, out, o),
   );
 }

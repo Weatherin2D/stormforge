@@ -60,7 +60,7 @@ import {
   type AdvancedValues,
 } from "./sim/AdvancedSettings";
 import { efClass, type TornadoReport } from "./sim/tornado";
-import { nestGrid, normalizeNest, setupNeedsCpu, type NestRect, type SurfaceSpec } from "./sim/surface";
+import { nestGrid, landIsPainted, normalizeNest, type NestRect, type SurfaceSpec } from "./sim/surface";
 import { drawMapBase, drawViewer } from "./render/spotMap";
 import { ConditionsCard, compass } from "./render/ConditionsCard";
 import { FIELD_INFO, SWATH_COLORS } from "./render/fields";
@@ -2203,7 +2203,7 @@ export class App {
 
   /**
    * Main-thread mirror for controls/metadata. Live physics runs in the worker
-   * (WebGPU for flat storm-scale, CPU otherwise).
+   * (WebGPU for storm-scale, CPU otherwise).
    */
   private async createSolver(grid: Grid3D): Promise<SimBackend> {
     return new LiveMeta(grid);
@@ -2296,7 +2296,7 @@ export class App {
   /** Painted land stays where it is, so the 3D area cannot travel with the storm over it. */
   private landIsPainted(): boolean {
     const s = this.pendingSetup;
-    return !!s?.towns?.length || !!s?.roads?.length || setupNeedsCpu(this.surfaceOf(s));
+    return !!s?.towns?.length || !!s?.roads?.length || landIsPainted(this.surfaceOf(s));
   }
 
   private surfaceOf(values: SetupValues | null): SurfaceSpec | null {
@@ -3101,7 +3101,7 @@ export class App {
     } else {
       el.textContent = "CPU (fallback)";
       el.title =
-        "Live physics on CPU: hydrostatic, painted terrain, or no WebGPU";
+        "Live physics on CPU: hydrostatic, or no WebGPU";
       el.dataset.kind = "cpu";
     }
   }

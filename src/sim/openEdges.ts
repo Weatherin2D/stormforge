@@ -1,6 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields, ensureBalancedWind } from "./InitFromSounding";
 import { edgeFaceWind } from "./boundarySoundings";
+import { landWgsl } from "./terrain";
 
 /**
  * Lateral edges for the wind normal to each side.
@@ -123,8 +124,18 @@ const edgeDecl = /* wgsl */ `
 @group(1) @binding(2) var<storage, read> edgeUV: array<f32>;
 @group(1) @binding(3) var<storage, read> rho0: array<f32>;
 @group(1) @binding(4) var<storage, read_write> flux: array<vec2<f32>>;
-
+${landWgsl(5)}
 struct Face { at: i32, inner: i32, onU: bool, side: f32, aim: f32, cr: f32, area: f32 }
+
+/** Lowest open layer of the edge cell that face column c belongs to. */
+fn floorOf(c: i32) -> i32 {
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let q = c - 2 * ny;
+  let onU = nx * select(c, c - ny, c >= ny) + select(0, nx - 1, c >= ny);
+  let onV = select(q, q - nx + nx * (ny - 1), q >= nx);
+  return floorAt(select(onV, onU, c < 2 * ny));
+}
 
 fn face(c: i32, k: i32) -> Face {
   let nx = i32(par.nx);
@@ -170,7 +181,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (c >= 2 * (i32(par.nx) + i32(par.ny))) { return; }
   let pull = par.dt / (par.dt + ${EDGE_RELAX}.0);
   var sum = vec2<f32>(0.0);
-  for (var k: i32 = 0; k < i32(par.nz); k = k + 1) {
+  for (var k: i32 = floorOf(c); k < i32(par.nz); k = k + 1) {
     let r = face(c, k);
     var x = r.aim;
     let open = r.aim * r.side > 0.0;
@@ -200,7 +211,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   for (var a: i32 = 0; a < n; a = a + 1) { sum = sum + flux[a]; }
   if (sum.y <= 0.0) { return; }
   let fix = sum.x / sum.y;
-  for (var k: i32 = 0; k < i32(par.nz); k = k + 1) {
+  for (var k: i32 = floorOf(c); k < i32(par.nz); k = k + 1) {
     let r = face(c, k);
     if (r.aim * r.side <= 0.0) { continue; }
     if (r.onU) { u[r.at] = u[r.at] - r.side * fix; } else { v[r.at] = v[r.at] - r.side * fix; }

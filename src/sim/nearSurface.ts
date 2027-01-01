@@ -1,6 +1,7 @@
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
-import { CP, exnerFromP } from "./thermo";
+import { columnBaseK, drawnGround } from "./surface";
+import { CP, TFromTheta, exnerFromP } from "./thermo";
 
 const KAPPA = 0.4;
 const G = 9.81;
@@ -18,6 +19,53 @@ function psiH(zeta: number): number {
   return 2 * Math.log((1 + Math.sqrt(1 - 16 * zeta)) / 2);
 }
 
+/** The sounding at a height that lies between two levels. */
+export function soundingAt(grid: Grid3D, f: SimFields, z: number): { th: number; qv: number; p: number } {
+  const level = Math.max(0, Math.min(grid.nz - 1, grid.lv.levelOf(z)));
+  const k = Math.min(grid.nz - 2, Math.floor(level));
+  const up = level - k;
+  return {
+    th: f.theta0[k] + (f.theta0[k + 1] - f.theta0[k]) * up,
+    qv: f.qv0[k] + (f.qv0[k + 1] - f.qv0[k]) * up,
+    p: f.p0[k] * Math.pow(f.p0[k + 1] / f.p0[k], up),
+  };
+}
+
+/**
+ * Hills in the model are steps of whole layers, painted hills are smooth and pass through the steps. What the sounding changes over `drop`
+ * metres downward from the middle of layer k: added to the lowest open layer it gives the air over the painted
+ * ground, without jumps from step to step.
+ */
+export function hillShift(
+  grid: Grid3D, f: SimFields, k: number, drop: number,
+): { th: number; qv: number; p: number } {
+  if (drop === 0) return { th: 0, qv: 0, p: 1 };
+  const low = soundingAt(grid, f, grid.lv.zc[k] - drop);
+  return { th: low.th - f.theta0[k], qv: low.qv - f.qv0[k], p: low.p / f.p0[k] };
+}
+
+/** Temperature (K), vapour (kg/kg) and pressure (Pa) of the lowest layer of air over the painted ground. */
+export function lowestAir(grid: Grid3D, f: SimFields): (i: number, j: number) => { T: number; qv: number; p: number } {
+  const { nx, nz, lv } = grid;
+  const { height } = drawnGround(nx * grid.ny);
+  const out = { T: 0, qv: 0, p: 0 };
+  return (i, j) => {
+    const k = Math.min(nz - 1, columnBaseK(nx, i, j));
+    const id = grid.idx(i, j, k);
+    let th = f.theta[id];
+    out.qv = Math.max(0, f.qv[id]);
+    out.p = f.p0[k];
+    if (height) {
+      const shift = hillShift(grid, f, k, lv.zf[k] - height[i + j * nx]);
+      th += shift.th;
+      out.qv = Math.max(0, out.qv + shift.qv);
+      out.p *= shift.p;
+    }
+    out.T = TFromTheta(th, out.p);
+    return out;
+  };
+}
+
 /**
  * 2 m temperature, 10 m wind, and the heat fluxes for the maps. The lowest model level is 75 to 200 m up, so
  * its air misses the hot skin of a summer afternoon and the chill and calm of a
@@ -32,6 +80,8 @@ export function updateNearSurface(
   openK?: Uint16Array | null,
   frameU = 0,
   frameV = 0,
+  /** Painted height of the ground (m). */
+  height?: Float32Array | null,
 ): void {
   const { nx, ny, nz } = grid;
   const n = nx * ny;
@@ -43,7 +93,8 @@ export function updateNearSurface(
     for (let i = 0; i < nx; i++) {
       const s = i + j * nx;
       const k = openK ? Math.min(nz - 1, openK[s]) : 0;
-      const z1 = 0.5 * grid.lv.h[k];
+      // As in fillColumn: down to the painted ground, not to the step.
+      const z1 = height ? Math.max(0.25 * grid.lv.h[k], grid.lv.zc[k] - height[s]) : 0.5 * grid.lv.h[k];
       const th = f.theta[s + k * n];
       const ps = f.p0[k] + f.rho0[k] * G * z1;
       const exS = exnerFromP(ps);
