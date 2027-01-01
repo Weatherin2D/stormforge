@@ -1552,7 +1552,8 @@ void main() {
         // Cloud overhead and at 45 deg = how much sky this point sees.
         vec3 kk = SC * uDens * 1.4 * mix(vec3(1.0), vec3(1.55, 1.0, 1.15), G);
         vec3 am = amb * (0.2 + 0.8 * mix(exp(-tuP.x * kk), exp(-tuP.y * kk), 0.5));
-        am += vec3(1.0, 0.5, 0.25) * exp(-pow(uSun.y * 4.5, 2.0)) * 0.2 * exp(-hU * 0.3);
+        // The glow of a low sun all around. Any stronger, shade turns brown.
+        am += vec3(1.0, 0.6, 0.4) * exp(-pow(uSun.y * 4.5, 2.0)) * 0.13 * exp(-hU * 0.3);
         am *= 1.0 + 0.3 * upv;
         // Warm bounce from the ground onto cloud bases.
         am += vec3(0.30, 0.27, 0.19) * 0.06 * smoothstep(-0.1, 0.3, uSun.y)
@@ -1580,8 +1581,8 @@ void main() {
         // Snow scatters light all ways and soaks up none of it: a white veil, not a grey curtain.
         // Drops soak up next to nothing, and below the base the light comes in from all around the horizon, not only
         // from the cloud overhead: rain is a grey veil, paler toward the ground, and takes the colour of the sky there.
-        // Higher up too, where it hangs beside a cloud and not in it.
-        float under = max(1.0 - smoothstep(uBase, uBase + 1.6, hU), 0.9 * (1.0 - smoothstep(0.03, 0.4, full)));
+        // Higher up too, where it hangs beside a cloud and not in it, but less: it must not whiten the cloud behind it.
+        float under = max(1.0 - smoothstep(uBase, uBase + 1.6, hU), 0.5 * (1.0 - smoothstep(0.03, 0.4, full)));
         vec3 side = horizon * under * mix(0.44, 0.3, clamp(hU / max(uBase, 0.5), 0.0, 1.0));
         vec3 Lrn = (Sv * exp(-tau * 0.8) * mix(rph * 0.8, 0.075 + 0.35 * hg(cs, 0.5), snw) * v + am * mix(0.6, 1.3, snw) + side * mix(1.0, 0.5, snw));
         // Between the drops light bounces about until the blue of the sky has evened out to grey, though far rain is
