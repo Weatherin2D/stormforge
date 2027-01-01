@@ -423,6 +423,18 @@ let handling = false;
 let lightningPaused = false;
 let batchCancel = false;
 let lastFieldSyncMs = 0;
+/** Time between copies of the fields, ms. */
+const FIELD_GAP = 450;
+const FIELD_GAP_MAX = 900;
+/** Time the last copy took to arrive and to be looked through, ms. */
+let fieldCopyMs = 0;
+let fieldWatchMs = 0;
+
+/** On very large grids a copy takes so long that the storm would mostly wait for it, so they come less often. */
+function fieldGap(): number {
+  return Math.min(FIELD_GAP_MAX, Math.max(FIELD_GAP, 3 * (fieldCopyMs + fieldWatchMs)));
+}
+
 /** Storm time of the fields that were last copied from the graphics card. */
 let fieldSyncTime = -1;
 /** lastFieldSyncMs of the fields the lightning map was last made from. */
@@ -433,10 +445,11 @@ async function maybeSyncFields(force: boolean): Promise<void> {
   const syncable = solver as LiveSolver & { syncFields?: () => Promise<void> };
   if (!syncable.syncFields) return;
   const now = performance.now();
-  if (!force && now - lastFieldSyncMs < 450) return;
+  if (!force && now - lastFieldSyncMs < fieldGap()) return;
   const at = solver.time;
   await syncable.syncFields();
   lastFieldSyncMs = now;
+  fieldCopyMs = performance.now() - now;
   fieldSyncTime = at;
 }
 
@@ -750,7 +763,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       });
       const gpuish = solver as LiveSolver & { syncFields?: () => Promise<void> };
       if (!gpuish.syncFields) publishLightningMap();
-      else if (!ahead && performance.now() - lastFieldSyncMs < 450) publishLightningMap();
+      else if (!ahead && performance.now() - lastFieldSyncMs < fieldGap()) publishLightningMap();
     } catch (err) {
       console.error("Stormforge step failed", err);
       publish({
@@ -830,7 +843,10 @@ async function handleMessage(msg: unknown): Promise<void> {
     if (forLightning && lastFieldSyncMs !== lightningSync) publishLightningMap();
 
     live.prepareView();
+    const watching = performance.now();
+    const copy = watchedSync;
     watchStorms();
+    if (watchedSync !== copy) fieldWatchMs = performance.now() - watching;
     const shown = solver.displayGrid;
     const shownFields = live.displayFields;
     const mapped = live.viewGrid;
@@ -875,7 +891,7 @@ async function handleMessage(msg: unknown): Promise<void> {
         : null;
       closedMap = { id: data.closedMap, rgba, winds: barbs, ms: performance.now() - began };
     }
-    const fieldsFresh = !syncable.syncFields || performance.now() - lastFieldSyncMs < 500;
+    const fieldsFresh = !syncable.syncFields || performance.now() - lastFieldSyncMs < fieldGap() + 50;
     const winds =
       data.winds && (fieldsFresh || !syncable.syncFields)
         ? sampleSurfaceWinds(shown, overGround(shownFields, solver.frameVelocity()), undefined, data.windStride)

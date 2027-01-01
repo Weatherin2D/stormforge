@@ -77,6 +77,7 @@ import type { LightningStrike } from "./FluidSolver";
 import { stableOuterDt } from "./FluidSolver";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
 import { coriolisF } from "./turbulence";
+import { thunderstormFlashRates } from "./lightningStorms";
 import { rollProxyLightning, sampleProxyLightning } from "./proxyLightning";
 import type { StormLightningMemory } from "./lightningStorms";
 import { sliceSource, volumeDisplaySize } from "./Grid3D";
@@ -972,6 +973,8 @@ export class WebGPUBackend implements SimBackend {
   /** The largest kernels have been seen to work, see settleKernels(). */
   private kernelsSettled = false;
   private gpuStepped = false;
+  /** Flash rates of the field copy, worked out once per copy: the steps in between ask for them again. */
+  private flashRates: Float32Array | null = null;
   private lastFieldSyncMs = 0;
   private mapCache: Uint8Array | null = null;
   private groundCache: Uint8Array | null = null;
@@ -1544,6 +1547,7 @@ export class WebGPUBackend implements SimBackend {
     this.stepCount = 0;
     this.slowClock = 0;
     this.gpuStepped = false;
+    this.flashRates = null;
     this.peakWind = 25;
     this.startFields(sounding, opts);
     this.meetLargeScale(opts);
@@ -1626,6 +1630,7 @@ export class WebGPUBackend implements SimBackend {
       this.uploadBalancedEnvironment();
       this.clearTrace();
       this.gpuStepped = false;
+      this.flashRates = null;
       this.packDirty = true;
     }
   }
@@ -1741,6 +1746,7 @@ export class WebGPUBackend implements SimBackend {
       this.uploadFields(this.fields, this.grid, this.b);
       this.uploadBalancedEnvironment();
       this.gpuStepped = false;
+      this.flashRates = null;
       this.packDirty = true;
     }
   }
@@ -1759,6 +1765,7 @@ export class WebGPUBackend implements SimBackend {
     if (this.b) {
       this.uploadFields(this.fields, this.grid, this.b);
       this.gpuStepped = false;
+      this.flashRates = null;
       this.packDirty = true;
     }
   }
@@ -2678,6 +2685,7 @@ export class WebGPUBackend implements SimBackend {
       }
     }
     this.gpuStepped = false;
+    this.flashRates = null;
     this.lastFieldSyncMs = performance.now();
   }
 
@@ -2694,6 +2702,7 @@ export class WebGPUBackend implements SimBackend {
     if (this.b) {
       this.uploadFields(this.fields, this.grid, this.b);
       this.gpuStepped = false;
+      this.flashRates = null;
       this.packDirty = true;
     }
   }
@@ -2705,6 +2714,7 @@ export class WebGPUBackend implements SimBackend {
     if (changed && this.b) {
       this.uploadFields(this.fields, this.grid, this.b);
       this.gpuStepped = false;
+      this.flashRates = null;
       this.packDirty = true;
     }
     return changed;
@@ -2814,8 +2824,11 @@ export class WebGPUBackend implements SimBackend {
     }
     return { cloudMax, rainMax, cloudMass };
   }
+  private stormRates(): Float32Array {
+    return (this.flashRates ??= thunderstormFlashRates(this.grid, this.fields));
+  }
   rollLightning(dt: number): LightningStrike[] {
-    return rollProxyLightning(this.grid, this.fields, dt);
+    return rollProxyLightning(this.grid, this.fields, dt, this.stormRates());
   }
 
   /** Display-path shims so the live worker can treat GPU like FluidSolver. */
@@ -2852,6 +2865,7 @@ export class WebGPUBackend implements SimBackend {
       this.grid,
       this.fields,
       this.stormLightningMemory,
+      this.stormRates(),
     );
     this.stormLightningMemory = assigned.memory;
     this.lightningActivity = assigned.product;
