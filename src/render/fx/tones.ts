@@ -38,9 +38,13 @@ vec3 hueOf(vec3 c){float l=lumOf(c);return mix(vec3(1.),c/max(l,.02),smoothstep(
 vec3 soften(vec3 c){return c/(1.+.8*max(lumOf(c)-.68,0.));}
 /**
  * The hue that light of colour c gives to rain. In thick rain it bounces about between the drops until the blue of sky
- * and cloud has evened out to grey. The gold of a low sun is stronger than that and stays. blue: how much is left of it.
+ * and cloud has evened out to grey. The gold of a low sun is stronger than that and stays where it is bright; dim, it
+ * would be brown. blue: how much of the blue is left.
  */
-vec3 rainHue(vec3 c,float blue){vec3 h=hueOf(c);return mix(vec3(1.),h,mix(.85,blue,smoothstep(-.12,.12,h.b-h.r)));}
+vec3 rainHue(vec3 c,float blue){
+  vec3 h=hueOf(c);
+  return mix(vec3(1.),h,mix(.1+.75*smoothstep(.36,.62,lumOf(c)),blue,smoothstep(-.12,.12,h.b-h.r)));
+}
 /** The light inside the rain, hail or snow, where the picture is coloured c. */
 vec3 murkLight(vec3 c){
   // With ice in the rain it is a dull grey-green instead of blue.
@@ -57,8 +61,14 @@ vec3 landRaw(){vec4 a=texelFetch(uAll,ivec2(0,0),0);return mix(uLum*.45,a.rgb,sm
 vec3 skyTone(){vec3 c=skyRaw();return mix(c,soften(murkLight(c)),uMurk);}
 vec3 landTone(){vec3 c=landRaw();return mix(c,soften(murkLight(c))*.8,uMurk*.8);}
 vec3 toneAt(vec2 q){vec3 c=toneRaw(q);return mix(c,soften(murkLight(mix(skyRaw(),c,.5))),uMurk);}
-/** Sunlight scattered on toward the viewer by water seen in direction d: strongest against the sun. */
-vec3 sunThrough(vec3 d){float c=max(dot(d,uSunD),0.);return uSunL*(.1+.35*c*c*c+1.1*pow(c,24.));}
+/**
+ * Sunlight scattered on toward the viewer by water seen in direction d: strongest against the sun, where it keeps the
+ * sun's colour. The little that comes from elsewhere has bounced about and lost it, or evening rain would look brown.
+ */
+vec3 sunThrough(vec3 d){
+  float c=max(dot(d,uSunD),0.),k=c*c*c;
+  return mix(vec3(lumOf(uSunL)),uSunL,.1+.9*k)*(.1+.35*k+1.1*pow(c,24.));
+}
 `;
 
 const VS = /* glsl */ `void main(){gl_Position=vec4(position.xy,0.,1.);}`;
