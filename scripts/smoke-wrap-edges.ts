@@ -16,7 +16,7 @@ import { overGround } from "../src/sim/groundWinds";
 import { sampleColumn } from "../src/sim/inspect";
 import type { SimFields } from "../src/sim/types";
 import { createFields, initFromSounding } from "../src/sim/InitFromSounding";
-import { advanceSynoptic, defaultSynoptic, getActiveSynoptic, setActiveSynoptic } from "../src/sim/synoptic";
+import { advanceSynoptic, defaultSynoptic, getActiveSynoptic, setActiveSynoptic, setPatternScale } from "../src/sim/synoptic";
 import { setBoundaryFrameShift } from "../src/sim/boundarySoundings";
 import { TornadoSystem, findSwirls } from "../src/sim/tornado";
 import { weismanKlemp } from "./weisman-klemp";
@@ -349,14 +349,15 @@ if (wanted("fronts")) {
 }
 
 if (wanted("fronts")) {
-  // Drawn fronts travel over the ground: a map that moves east faster than they do
-  // leaves them behind in the west, and one that moves north leaves them in the south.
+  // Drawn fronts travel over the ground, each the way its symbols point: a map that moves east faster
+  // than they do leaves them behind in the west, and one that moves north leaves them in the south.
+  setPatternScale(60000, 30000, 300, 1e5);
   const at = () => getActiveSynoptic().fronts[0].points[0];
   const from = { ...defaultSynoptic().fronts[0].points[0] };
   const travel = (u: number, v: number) => {
     setActiveSynoptic(defaultSynoptic());
     setBoundaryFrameShift(-u, -v);
-    advanceSynoptic(600, 60000, 30000);
+    advanceSynoptic(600);
     const p = at();
     setBoundaryFrameShift(0, 0);
     return { x: (p.x - from.x) * 60000, y: (p.y - from.y) * 30000 };
@@ -364,8 +365,8 @@ if (wanted("fronts")) {
   const still = travel(0, 0);
   const moving = travel(12, 5);
   const speed = (35 / 3.6) * 600;
-  check(Math.abs(still.x - speed) < 1 && still.y === 0, `on a map at rest fronts travel east as set (${still.x.toFixed(0)} m in ten minutes)`);
-  check(Math.abs(moving.x + 7200 - speed) < 1 && Math.abs(moving.y + 3000) < 1, `on a moving map they keep that speed over the ground (${moving.x.toFixed(0)}, ${moving.y.toFixed(0)} m on the map)`);
+  check(Math.abs(Math.hypot(still.x, still.y) - speed) < 1 && still.x > 0 && still.y < 0, `on a map at rest a cold front goes southeast at the set speed (${still.x.toFixed(0)}, ${still.y.toFixed(0)} m in ten minutes)`);
+  check(Math.abs(moving.x + 7200 - still.x) < 1 && Math.abs(moving.y + 3000 - still.y) < 1, `on a moving map it keeps that speed over the ground (${moving.x.toFixed(0)}, ${moving.y.toFixed(0)} m on the map)`);
 }
 
 if (wanted("air")) {

@@ -23,8 +23,8 @@ import {
   getActiveSynoptic,
   patternColumn,
   patternStep,
+  PatternSampler,
   setPatternFrame,
-  samplePatternColumn,
   type PatternColumn,
 } from "./synoptic";
 import { cloudFits, hasLargeScale, iceShare, largeScaleAir, largeScaleVersion, snowShare } from "./largeScale";
@@ -162,6 +162,7 @@ class ActiveBoundaries {
   /** Pattern values along each edge, filled on demand. */
   table: Partial<Record<DomainEdge, Float32Array>> = {};
   tableFor: unknown = null;
+  sampler: PatternSampler | null = null;
   tableStep = -1;
   tableModel = -1;
   nz = 0;
@@ -288,7 +289,7 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
   const syn = patternScratch.column;
   const place = edgeCoord(edge, along);
   if (follows) {
-    samplePatternColumn(getActiveSynoptic(), place.xn, place.yn, lv, syn);
+    (active.sampler ??= new PatternSampler(getActiveSynoptic())).column(place.xn, place.yn, lv, syn);
   }
   const outer = hasLargeScale(nz);
   const x = along * (EDGE_COLUMNS - 1);
@@ -356,6 +357,7 @@ function readEdge(edge: DomainEdge, along: number, k: number): BoundaryState {
   ) {
     active.tableModel = largeScaleVersion();
     active.table = {};
+    active.sampler = null;
     active.tableStep = patternStep();
     active.tableFor = pattern;
   }

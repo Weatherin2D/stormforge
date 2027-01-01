@@ -26,7 +26,11 @@ import {
   advanceSynoptic,
   setActiveSynoptic,
   setPatternScale,
+  followFronts,
+  frontsToFollow,
+  LOOK_EVERY,
 } from "./synoptic";
+import { groundAir } from "./fronts";
 import type { SynopticSetup } from "./synoptic";
 import type { TornadoState } from "./tornado";
 import { prepareVortices, stepVortexForce } from "./vortexForce";
@@ -632,7 +636,7 @@ export class FluidSolver implements SimBackend {
     setActiveSynoptic(setup);
     // Put the new pattern on the fields that are already running: only the
     // difference is applied, so the weather that has developed so far stays.
-    applySynopticPattern(this.grid, this.fields, previous, setup);
+    applySynopticPattern(this.grid, this.fields, previous, getActiveSynoptic());
     this.lastBubbleOpts = { ...this.lastBubbleOpts, synoptic: setup };
     this.refreshLandMask();
   }
@@ -878,11 +882,12 @@ export class FluidSolver implements SimBackend {
             this.fields,
             slowDt,
             this.openK,
-            this.balanced.liftK,
+            this.balanced.lift,
           );
         }
         if (!this.nestChild && tog.enableSynoptic) {
-          advanceSynoptic(slowDt, this.grid.xExtent, this.grid.yExtent);
+          advanceSynoptic(slowDt);
+          this.lookForFronts(slowDt);
         }
         if (!this.nestChild) this.followLargeScale();
         if (tog.enableCharge) this.updateCharge(slowDt);
@@ -1036,10 +1041,21 @@ export class FluidSolver implements SimBackend {
     }
   }
 
+  /** Time since the fronts were last looked for in the air (s). */
+  private lookClock = 0;
+
+  /** The simulated air moves the drawn fronts. */
+  private lookForFronts(dt: number): void {
+    this.lookClock += dt;
+    if (this.lookClock < LOOK_EVERY || !frontsToFollow()) return;
+    followFronts(groundAir(this.grid, this.fields, this.openK), this.lookClock);
+    this.lookClock = 0;
+  }
+
   /**
    * The drawn fronts and pressure centers are a balanced environment.
-   * Buoyancy is the departure from that pattern, and the front only gets
-   * a deep upglide where the column has CAPE.
+   * Buoyancy is the departure from that pattern, and from the share of a front
+   * that no balanced wind holds up (FrontShape.loose).
    */
   private refreshBalancedEnvironment(): void {
     const tog = getToggles();
@@ -2645,7 +2661,7 @@ export class FluidSolver implements SimBackend {
     if (this.nestChild) return;
     setActiveWater(oceanMaskOf(spec), oceanTempOf(spec));
     const sfc = interpolateProfile(sounding, 0);
-    setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p);
+    setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p, Math.max(this.grid.dx, this.grid.dy));
   }
 
   private finishSurface(
@@ -2760,7 +2776,8 @@ export class FluidSolver implements SimBackend {
     child.nestChild = true;
     child.rebuild(cg, sounding, {
       bubbleStrength: opts.bubbleStrength,
-      synoptic: opts.synoptic,
+      // As the pattern is now: the nest shares it with the map around it.
+      synoptic: getActiveSynoptic(),
     });
     child.hydrostatic = "off";
     child.setRadiation(this.radiation);
@@ -2790,7 +2807,7 @@ export class FluidSolver implements SimBackend {
     child.nestChild = true;
     child.rebuild(cg, sounding, {
       bubbleStrength: this.lastBubbleOpts.bubbleStrength,
-      synoptic: this.lastBubbleOpts.synoptic,
+      synoptic: getActiveSynoptic(),
     });
     child.hydrostatic = "off";
     child.setRadiation(this.radiation);

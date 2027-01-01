@@ -12,6 +12,7 @@ import { REFL_STOPS } from "./mapProducts";
 import { reflectivityWgsl } from "./reflectivity";
 import { calmEdgeWgsl } from "./edgeCalm";
 import { LEVEL_ROWS } from "./levelsWgsl";
+import { GROUND_AIR } from "./fronts";
 import { landWgsl } from "./terrain";
 import { NU_CAP_FRAC, PR } from "./turbulence";
 
@@ -508,6 +509,31 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     mw = max(mw, min(abs(w[i + nx * (j + ny * k)]), 120.0) / per);
   }
   colWind[i + j * nx] = vec4<f32>(mu, mv, mw, up);
+}
+`;
+
+/** Mean temperature and vapour of the lowest air of every column, as groundAir() on the CPU. */
+export const groundAirWgsl = /* wgsl */ `
+${packedParams}
+@group(1) @binding(0) var<storage, read> warm: array<vec4<f32>>;
+${landWgsl(1)}
+@group(1) @binding(2) var<storage, read_write> low: array<vec2<f32>>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let c = i32(id.x) + i32(par.nx) * i32(id.y);
+  if (i32(id.x) >= i32(par.nx) || i32(id.y) >= i32(par.ny)) { return; }
+  let nz = i32(par.nz);
+  let k0 = min(nz - 1, floorAt(c));
+  let ground = par.lev[k0].w - 0.5 * par.lev[k0].x;
+  var sum = warm[c + k0 * i32(par.nxny)].xy;
+  var n = 1.0;
+  for (var k: i32 = k0 + 1; k < nz; k = k + 1) {
+    if (par.lev[k].w - ground >= ${GROUND_AIR.toFixed(1)}) { break; }
+    sum = sum + warm[c + k * i32(par.nxny)].xy;
+    n = n + 1.0;
+  }
+  low[c] = sum / n;
 }
 `;
 
