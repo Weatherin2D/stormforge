@@ -29,7 +29,7 @@ const CASES: Case[] = [
   { name: "forest", land: "forest", minutes: 5 },
   { name: "hills-layers", land: "hills", grid: { nz: 36, layers: planOverLand(fine, 1500), clearAir: DEFAULT_CLEAR_AIR }, minutes: 10 },
 ];
-const picked = process.argv.slice(2);
+const picked = typeof process === "undefined" ? [] : process.argv.slice(2);
 const bad: string[] = [];
 
 const gpu = new WebGPUBackend();
