@@ -169,8 +169,16 @@ const G = 9.81;
 const PARAM_COUNT = 68;
 /** Longest uniform block: the numbers and two tables. */
 const UNIFORM_COUNT = PARAM_COUNT + 8 * LEVEL_ROWS;
-/** Cells per group in the one-dimensional kernels: a card runs at most 65535 groups. */
+/** Cells per group in the one-dimensional kernels. */
 const COPY_TILE = 256;
+/** A card runs at most this many groups in a row. */
+const MAX_GROUPS = 65535;
+/** Groups for a one-dimensional kernel over count cells. Too many for one row go into several. */
+const rowsOfGroups = (count: number): [number, number] => {
+  const all = Math.max(1, Math.ceil(count / COPY_TILE));
+  const rows = Math.ceil(all / MAX_GROUPS);
+  return [Math.ceil(all / rows), rows];
+};
 
 // ── WGSL kernels ──────────────────────────────────────────────────────────
 
@@ -575,8 +583,8 @@ ${paramsDecl}
 @group(1) @binding(1) var<storage, read_write> dst: array<f32>;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-  let idx = i32(id.x);
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+  let idx = i32(id.x + 256u * groups.x * id.y);
   let n = i32(arrayLength(&src));
   if (idx >= n) { return; }
   dst[idx] = src[idx];
@@ -777,12 +785,11 @@ const KERNELS: Record<string, KernelSpec> = {
   ]},
   warmSat: { wgsl: warmSatWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: false },
-    { binding: 3, readonly: false }, { binding: 4, readonly: false }, { binding: 5, readonly: true },
+    { binding: 3, readonly: true },
   ]},
   warmKessler: { wgsl: warmKesslerWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
-    { binding: 3, readonly: false }, { binding: 4, readonly: false }, { binding: 5, readonly: false },
-    { binding: 6, readonly: false }, { binding: 7, readonly: true },
+    { binding: 3, readonly: false }, { binding: 4, readonly: true },
   ]},
   packVolume: { wgsl: packVolumeWgsl, entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
@@ -875,6 +882,41 @@ export function preferHybridNestSolver(
   return true;
 }
 
+interface Buffers {
+  theta: GPUBuffer; qv: GPUBuffer; qc: GPUBuffer; qr: GPUBuffer; p: GPUBuffer;
+  qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer; ni: GPUBuffer;
+  u: GPUBuffer; v: GPUBuffer; w: GPUBuffer;
+  uBal: GPUBuffer; vBal: GPUBuffer;
+  uNext: GPUBuffer; vNext: GPUBuffer; wNext: GPUBuffer;
+  div: GPUBuffer; pNext: GPUBuffer;
+  /** Which blocks of air need full detail, and the wind worked out for the others (clearAir.ts). */
+  seen: GPUBuffer; mask: GPUBuffer; coarseWind: GPUBuffer;
+  theta0: GPUBuffer; qv0: GPUBuffer; thetaEnv: GPUBuffer; qvEnv: GPUBuffer;
+  p0: GPUBuffer; rho0: GPUBuffer; rho0w: GPUBuffer;
+  u0: GPUBuffer; v0: GPUBuffer; exner: GPUBuffer;
+  uniforms: GPUBuffer; packUniforms: GPUBuffer;
+  packBuf: GPUBuffer; colStats: GPUBuffer;
+  packReadback: GPUBuffer; statsReadback: GPUBuffer;
+  warmPack: GPUBuffer; warmPackNext: GPUBuffer;
+  coldPack: GPUBuffer; coldPackNext: GPUBuffer;
+  colThermo: GPUBuffer; colWind: GPUBuffer;
+  edgeUV: GPUBuffer;
+  /** Heat and vapour the synoptic model adds to each level. */
+  rise: GPUBuffer;
+  vortices: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; land: GPUBuffer;
+  rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
+  mapBuf: GPUBuffer; radarAux: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
+  windReadback: GPUBuffer;
+  microUniforms: GPUBuffer;
+  ground: GPUBuffer; surfUniforms: GPUBuffer;
+  coarseP: GPUBuffer; coarsePNext: GPUBuffer; coarseRhs: GPUBuffer;
+  resid: GPUBuffer; coarseZero: GPUBuffer;
+  surfReadback: GPUBuffer;
+  traceA: GPUBuffer; traceB: GPUBuffer; traceANext: GPUBuffer; traceBNext: GPUBuffer;
+  traceUniforms: GPUBuffer; airBuf: GPUBuffer; edgeBuf: GPUBuffer;
+  airReadback: GPUBuffer; edgeReadback: GPUBuffer;
+}
+
 export class WebGPUBackend implements SimBackend {
   readonly kind: SolverKind = "gpu";
   grid: Grid3D;
@@ -900,40 +942,7 @@ export class WebGPUBackend implements SimBackend {
   private groundNorth = 0;
 
   private device: WebGPUDevice | null = null;
-  private b: {
-    theta: GPUBuffer; qv: GPUBuffer; qc: GPUBuffer; qr: GPUBuffer; p: GPUBuffer;
-    qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer; ni: GPUBuffer;
-    u: GPUBuffer; v: GPUBuffer; w: GPUBuffer;
-    uBal: GPUBuffer; vBal: GPUBuffer;
-    uNext: GPUBuffer; vNext: GPUBuffer; wNext: GPUBuffer;
-    div: GPUBuffer; pNext: GPUBuffer;
-    /** Which blocks of air need full detail, and the wind worked out for the others (clearAir.ts). */
-    seen: GPUBuffer; mask: GPUBuffer; coarseWind: GPUBuffer;
-    theta0: GPUBuffer; qv0: GPUBuffer; thetaEnv: GPUBuffer; qvEnv: GPUBuffer;
-    p0: GPUBuffer; rho0: GPUBuffer; rho0w: GPUBuffer;
-    u0: GPUBuffer; v0: GPUBuffer; exner: GPUBuffer;
-    uniforms: GPUBuffer; packUniforms: GPUBuffer;
-    packBuf: GPUBuffer; colStats: GPUBuffer;
-    packReadback: GPUBuffer; statsReadback: GPUBuffer;
-    warmPack: GPUBuffer; warmPackNext: GPUBuffer;
-    coldPack: GPUBuffer; coldPackNext: GPUBuffer;
-    colThermo: GPUBuffer; colWind: GPUBuffer;
-    edgeUV: GPUBuffer;
-    /** Heat and vapour the synoptic model adds to each level. */
-    rise: GPUBuffer;
-    vortices: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; land: GPUBuffer;
-    rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
-    mapBuf: GPUBuffer; radarAux: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
-    windReadback: GPUBuffer;
-    microUniforms: GPUBuffer;
-    ground: GPUBuffer; surfUniforms: GPUBuffer;
-    coarseP: GPUBuffer; coarsePNext: GPUBuffer; coarseRhs: GPUBuffer;
-    resid: GPUBuffer; coarseZero: GPUBuffer;
-    surfReadback: GPUBuffer;
-    traceA: GPUBuffer; traceB: GPUBuffer; traceANext: GPUBuffer; traceBNext: GPUBuffer;
-    traceUniforms: GPUBuffer; airBuf: GPUBuffer; edgeBuf: GPUBuffer;
-    airReadback: GPUBuffer; edgeReadback: GPUBuffer;
-  } | null = null;
+  private b: Buffers | null = null;
   private readback: {
     theta: GPUBuffer; qv: GPUBuffer; qc: GPUBuffer; qr: GPUBuffer; p: GPUBuffer;
     qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer; ni: GPUBuffer;
@@ -941,6 +950,14 @@ export class WebGPUBackend implements SimBackend {
     rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
   } | null = null;
   private bgCache = new Map<string, GPUBindGroup>();
+  private readonly bufferIds = new WeakMap<GPUBuffer, number>();
+  private nextBufferId = 0;
+  /**
+   * Heat and water are held twice: packed by fours for the step, and one by one for uploads, pictures and copies.
+   * Which of the two is out of date. Only passedOn() brings them together, when the other one is needed.
+   */
+  private packsOld = true;
+  private singlesOld = false;
   private peakWind = 25;
   /** On unequal layers: most layers the air rises or sinks through in a second. */
   private peakClimb = 0;
@@ -1203,7 +1220,14 @@ export class WebGPUBackend implements SimBackend {
     return this.readback;
   }
 
-  private cachedBG(cacheKey: string, kernel: string, bufs: GPUBuffer[]): GPUBindGroup {
+  /** Keyed by the buffers themselves, as some of them trade places (see trade()). */
+  private cachedBG(kernel: string, bufs: GPUBuffer[]): GPUBindGroup {
+    let cacheKey = kernel;
+    for (const buf of bufs) {
+      let id = this.bufferIds.get(buf);
+      if (id === undefined) this.bufferIds.set(buf, (id = this.nextBufferId++));
+      cacheKey += `,${id}`;
+    }
     const hit = this.bgCache.get(cacheKey);
     if (hit) return hit;
     const bg = this.bindGroup(bufs, this.storLayout.get(kernel)!);
@@ -1211,7 +1235,32 @@ export class WebGPUBackend implements SimBackend {
     return bg;
   }
 
-  private uploadColThermo(fields: SimFields, g: Grid3D, b: NonNullable<typeof this.b>): void {
+  /** Two buffers of the same size change roles, which saves copying one into the other. */
+  private trade(a: Buffers, x: "u" | "v" | "w" | "p" | "coarseP" | "warmPack" | "coldPack"): void {
+    const y = `${x}Next` as const;
+    [a[x], a[y]] = [a[y], a[x]];
+  }
+
+  /** Bring the packed heat and water up to date, or the single fields. */
+  private passedOn(pass: GPUComputePassEncoder, to: "packs" | "singles"): void {
+    if (to === "packs" ? !this.packsOld : !this.singlesOld) return;
+    const b = this.b!;
+    const warm = [b.theta, b.qv, b.qc, b.qr];
+    const cold = [b.qi, b.qs, b.qg, b.qh];
+    const jobs: [string, GPUBuffer[]][] = to === "packs"
+      ? [["packWarm", [...warm, b.warmPack]], ["packCold", [...cold, b.coldPack]]]
+      : [["unpackWarm", [b.warmPack, ...warm]], ["unpackCold", [b.coldPack, ...cold]]];
+    for (const [key, bufs] of jobs) {
+      pass.setPipeline(this.pipe.get(key)!);
+      pass.setBindGroup(0, this.unifBG!);
+      pass.setBindGroup(1, this.cachedBG(key, bufs));
+      pass.dispatchWorkgroups(...rowsOfGroups(this.grid.n));
+    }
+    if (to === "packs") this.packsOld = false;
+    else this.singlesOld = false;
+  }
+
+  private uploadColThermo(fields: SimFields, g: Grid3D, b: Buffers): void {
     const packed = new Float32Array(g.nz * 8);
     const ceiling = vapourCeiling(fields);
     for (let k = 0; k < g.nz; k++) {
@@ -1238,7 +1287,7 @@ export class WebGPUBackend implements SimBackend {
   private thermalTick = 0;
   private edgeLand: Float32Array = new Float32Array(0);
 
-  private uploadEdgeWinds(b: NonNullable<typeof this.b>): void {
+  private uploadEdgeWinds(b: Buffers): void {
     const g = this.grid;
     const faces = 2 * g.nz * (g.nx + g.ny);
     const data = new Float32Array(7 * faces);
@@ -1285,7 +1334,9 @@ export class WebGPUBackend implements SimBackend {
     this.balancedOnGpu = this.balanced.version;
   }
 
-  private uploadFields(fields: SimFields, g: Grid3D, b: NonNullable<typeof this.b>): void {
+  private uploadFields(fields: SimFields, g: Grid3D, b: Buffers): void {
+    this.packsOld = true;
+    this.singlesOld = false;
     this.writeBuffer(b.theta, fields.theta);
     this.writeBuffer(b.qv, fields.qv);
     this.writeBuffer(b.qc, fields.qc);
@@ -1408,7 +1459,7 @@ export class WebGPUBackend implements SimBackend {
   /** Heights of the layers for the kernels (levelsWgsl.ts). */
   private tables: { lev: Float32Array; rows: Float32Array; sponge0: number } = { lev: new Float32Array(0), rows: new Float32Array(0), sponge0: 0 };
 
-  private uploadTables(g: Grid3D, fields: SimFields, b: NonNullable<typeof this.b>): void {
+  private uploadTables(g: Grid3D, fields: SimFields, b: Buffers): void {
     let sponge0 = 0;
     while (sponge0 < g.nz - 1 && g.lv.underLid(sponge0) < 0) sponge0++;
     this.tables = { lev: levelTable(g), rows: sliceTable(g), sponge0 };
@@ -1642,8 +1693,8 @@ export class WebGPUBackend implements SimBackend {
       pass.setPipeline(this.pipe.get("airTrace")!);
       pass.setBindGroup(0, this.traceUnifBG!);
       pass.setBindGroup(1, this.traceFlip
-        ? this.cachedBG("airTrace:1", "airTrace", [b.u, b.v, b.w, b.traceANext, b.traceBNext, b.traceA, b.traceB, b.mask])
-        : this.cachedBG("airTrace:0", "airTrace", [b.u, b.v, b.w, b.traceA, b.traceB, b.traceANext, b.traceBNext, b.mask]));
+        ? this.cachedBG("airTrace", [b.u, b.v, b.w, b.traceANext, b.traceBNext, b.traceA, b.traceB, b.mask])
+        : this.cachedBG("airTrace", [b.u, b.v, b.w, b.traceA, b.traceB, b.traceANext, b.traceBNext, b.mask]));
       pass.dispatchWorkgroups(Math.ceil(g.nx / 8), Math.ceil(g.ny / 8), Math.ceil(g.nz / 4));
       pass.end();
       d.queue.submit([enc.finish()]);
@@ -1741,7 +1792,7 @@ export class WebGPUBackend implements SimBackend {
     const pass = enc.beginComputePass();
     pass.setPipeline(this.pipe.get("shiftFrame")!);
     pass.setBindGroup(0, this.surfUnifBG!);
-    pass.setBindGroup(1, this.cachedBG("shiftFrame", "shiftFrame", [b.u, b.v, b.uBal, b.vBal]));
+    pass.setBindGroup(1, this.cachedBG("shiftFrame", [b.u, b.v, b.uBal, b.vBal]));
     pass.dispatchWorkgroups(Math.ceil((g.nx + 1) / TILE_X), Math.ceil((g.ny + 1) / TILE_Y), g.nz);
     pass.end();
     d.queue.submit([enc.finish()]);
@@ -1863,6 +1914,7 @@ export class WebGPUBackend implements SimBackend {
     }
     const blank = new Float32Array(g.n * 4).fill(-1);
     this.setUniforms(g, 1);
+    this.packsOld = true;
     const t0 = performance.now();
     let settled = false;
     while (performance.now() - t0 < 30000) {
@@ -1875,7 +1927,7 @@ export class WebGPUBackend implements SimBackend {
       const run = (key: string, nz: number, bufs: GPUBuffer[]) => {
         pass.setPipeline(this.pipe.get(key)!);
         pass.setBindGroup(0, this.unifBG!);
-        pass.setBindGroup(1, this.cachedBG(key, key, bufs));
+        pass.setBindGroup(1, this.cachedBG(key, bufs));
         pass.dispatchWorkgroups(Math.ceil(g.nx / TILE_X), Math.ceil(g.ny / TILE_Y), nz);
       };
       run("advectScalars", g.nz, [b.u, b.v, b.w, b.warmPack, b.warmPackNext, b.colThermo, b.land]);
@@ -1961,28 +2013,20 @@ export class WebGPUBackend implements SimBackend {
       passOpen = true;
     };
 
-    const oneD = (key: string) =>
-      key === "copy" ||
-      key === "packWarm" ||
-      key === "unpackWarm" ||
-      key === "packCold" ||
-      key === "unpackCold";
-
     const dispatch = (
       key: string,
       nxg: number,
       nyg: number,
       nzg: number,
-      bgKey: string,
       bufs: GPUBuffer[],
       unifBG: GPUBindGroup = this.unifBG!,
     ) => {
       const pipeline = this.pipe.get(key)!;
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, unifBG);
-      pass.setBindGroup(1, this.cachedBG(bgKey, key, bufs));
-      if (oneD(key)) {
-        pass.dispatchWorkgroups(Math.max(1, Math.ceil(nxg / COPY_TILE)), 1, 1);
+      pass.setBindGroup(1, this.cachedBG(key, bufs));
+      if (key === "copy") {
+        pass.dispatchWorkgroups(...rowsOfGroups(nxg));
         return;
       }
       const tileX = key === "packVolume" ? 4 : TILE_X;
@@ -1995,80 +2039,66 @@ export class WebGPUBackend implements SimBackend {
       );
     };
 
-    const copy1d = (src: GPUBuffer, dst: GPUBuffer, count: number, tag: string) => {
-      dispatch("copy", count, 1, 1, `copy:${tag}`, [src, dst]);
+    const copy1d = (src: GPUBuffer, dst: GPUBuffer, count: number) => {
+      dispatch("copy", count, 1, 1, [src, dst]);
     };
     const painted = !!this.land?.height;
-    const windInHills = () => dispatch("terrainWind", g.nx + 1, g.ny + 1, 1, "terrainWind", [b.u, b.v, b.land]);
+    const windInHills = () => dispatch("terrainWind", g.nx + 1, g.ny + 1, 1, [b.u, b.v, b.land]);
     /** Cells inside the hills repeat the lowest open one. Last in line: a push or a mix after it undoes the fit. */
     const fitHills = () => {
       if (!painted) return;
       windInHills();
-      dispatch("terrainAir", g.nx, g.ny, 1, "terrainAir", [b.u, b.v, b.w, b.warmPack, b.coldPack, b.colThermo, b.land]);
+      dispatch("terrainAir", g.nx, g.ny, 1, [b.u, b.v, b.w, b.warmPack, b.coldPack, b.colThermo, b.land]);
     };
 
     // Unequal layers: whole columns at once, one group for each patch of columns.
     const columns = !g.lv.even;
     const levels = columns ? 1 : g.nz;
     const jacobiFine = (iters: number) => {
-      let srcIsP = true;
-      const key = columns ? "columnPressure" : "jacobi";
       for (let it = 0; it < iters; it++) {
-        if (srcIsP) {
-          dispatch(key, g.nx, g.ny, levels, "jacobi:p", [b.p, b.div, b.rho0, b.rho0w, b.pNext]);
-        } else {
-          dispatch(key, g.nx, g.ny, levels, "jacobi:pn", [b.pNext, b.div, b.rho0, b.rho0w, b.p]);
-        }
-        srcIsP = !srcIsP;
+        dispatch(columns ? "columnPressure" : "jacobi", g.nx, g.ny, levels, [b.p, b.div, b.rho0, b.rho0w, b.pNext]);
+        this.trade(b, "p");
       }
-      if (!srcIsP) copy1d(b.pNext, b.p, g.n, "pNext-p");
     };
 
     const jacobiCoarse = (iters: number) => {
-      let srcIsP = true;
-      const key = columns ? "coarseColumnPressure" : "coarseJacobi";
       for (let it = 0; it < iters; it++) {
-        if (srcIsP) {
-          dispatch(key, this.coarseNx, this.coarseNy, levels, "cjacobi:p", [
-            b.coarseP, b.coarseRhs, b.rho0, b.rho0w, b.coarsePNext,
-          ]);
-        } else {
-          dispatch(key, this.coarseNx, this.coarseNy, levels, "cjacobi:pn", [
-            b.coarsePNext, b.coarseRhs, b.rho0, b.rho0w, b.coarseP,
-          ]);
-        }
-        srcIsP = !srcIsP;
+        dispatch(columns ? "coarseColumnPressure" : "coarseJacobi", this.coarseNx, this.coarseNy, levels, [
+          b.coarseP, b.coarseRhs, b.rho0, b.rho0w, b.coarsePNext,
+        ]);
+        this.trade(b, "coarseP");
       }
-      if (!srcIsP) copy1d(b.coarsePNext, b.coarseP, this.coarseNx * this.coarseNy * g.nz, "cPNext-cP");
     };
 
     const clear = g.clearAir;
+    this.passedOn(pass, "packs");
+    this.singlesOld = true;
     for (let s = 0; s < sub; s++) {
-      dispatch("packWarm", g.n, 1, 1, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack]);
-      dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
-
       if (clear && this.maskAge++ % clear.every === 0) {
         const bx = blocksAlong(g.nx, clear.block);
         const by = blocksAlong(g.ny, clear.block);
         // Twice the count: these groups are half as wide as the others.
-        dispatch("seekDetail", 2 * bx, 2 * by, 1, "seekDetail", [b.warmPack, b.coldPack, b.w, b.seen, b.land]);
-        dispatch("spreadDetail", bx, by, g.nz, "spreadDetail", [b.seen, b.mask]);
+        dispatch("seekDetail", 2 * bx, 2 * by, 1, [b.warmPack, b.coldPack, b.w, b.seen, b.land]);
+        dispatch("spreadDetail", bx, by, g.nz, [b.seen, b.mask]);
       }
 
       if (!isHydrostatic && tog.enableBuoyancy) {
-        dispatch("buoyancy", g.nx, g.ny, 1, "buoyancy", [
+        dispatch("buoyancy", g.nx, g.ny, 1, [
           b.warmPack, b.thetaEnv, b.qvEnv, b.w, b.coldPack, b.land,
         ]);
       }
 
-      dispatch("coriolis", Math.max(g.nx + 1, g.nx), Math.max(g.ny + 1, g.ny), g.nz, "coriolis", [
+      dispatch("coriolis", Math.max(g.nx + 1, g.nx), Math.max(g.ny + 1, g.ny), g.nz, [
         b.u, b.v, b.uBal, b.vBal, b.uNext, b.vNext, b.land,
       ]);
-      copy1d(b.uNext, b.u, g.nu, "corU");
-      copy1d(b.vNext, b.v, g.nv, "corV");
-      if (vortices) {
+      if (!vortices) {
+        this.trade(b, "u");
+        this.trade(b, "v");
+      } else {
+        copy1d(b.uNext, b.u, g.nu);
+        copy1d(b.vNext, b.v, g.nv);
         // uNext and vNext still hold a copy of the wind.
-        dispatch("vortexForce", g.nx + 1, g.ny + 1, g.nz, "vortexForce", [b.uNext, b.vNext, b.vortices, b.u, b.v]);
+        dispatch("vortexForce", g.nx + 1, g.ny + 1, g.nz, [b.uNext, b.vNext, b.vortices, b.u, b.v]);
       }
 
       for (const [part, nx, ny, nz, out] of [
@@ -2076,48 +2106,48 @@ export class WebGPUBackend implements SimBackend {
       ] as const) {
         if (clear) {
           const key = `anchor${part}`;
-          dispatch(key, anchorsAlong(nx, clear.block), anchorsAlong(ny, clear.block), g.nz, key, [b.u, b.v, b.w, b.coarseWind, b.mask]);
+          dispatch(key, anchorsAlong(nx, clear.block), anchorsAlong(ny, clear.block), g.nz, [b.u, b.v, b.w, b.coarseWind, b.mask]);
         }
         const key = `advect${part}`;
-        dispatch(key, nx, ny, nz, key, [b.u, b.v, b.w, out, b.mask, b.coarseWind, b.land]);
+        dispatch(key, nx, ny, nz, [b.u, b.v, b.w, out, b.mask, b.coarseWind, b.land]);
       }
-      copy1d(b.uNext, b.u, g.nu, "u");
-      copy1d(b.vNext, b.v, g.nv, "v");
-      copy1d(b.wNext, b.w, g.nw, "w");
+      this.trade(b, "u");
+      this.trade(b, "v");
+      this.trade(b, "w");
       const rim = 2 * (g.nx + g.ny);
       const join = () => {
-        if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, "joinEdges", [b.u, b.v]);
+        if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, [b.u, b.v]);
       };
       if (g.wrap) {
         join();
       } else {
-        dispatch("openEdges", rim, 1, 1, "openEdges", [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux, b.land]);
-        dispatch("balanceEdges", rim, 1, 1, "balanceEdges", [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux, b.land]);
+        dispatch("openEdges", rim, 1, 1, [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux, b.land]);
+        dispatch("balanceEdges", rim, 1, 1, [b.u, b.v, b.edgeUV, b.rho0, b.edgeFlux, b.land]);
       }
 
       if (painted) {
         windInHills();
-        dispatch("terrainLift", g.nx, g.ny, 1, "terrainLift", [b.u, b.v, b.w, b.land]);
+        dispatch("terrainLift", g.nx, g.ny, 1, [b.u, b.v, b.w, b.land]);
       }
 
       if (!isHydrostatic) {
-        dispatch("fillDiv", g.nx, g.ny, g.nz, "fillDiv", [b.u, b.v, b.w, b.rho0, b.rho0w, b.div, b.land]);
+        dispatch("fillDiv", g.nx, g.ny, g.nz, [b.u, b.v, b.w, b.rho0, b.rho0w, b.div, b.land]);
         jacobiFine(preIters);
         if (useMg) {
-          dispatch("residual", g.nx, g.ny, g.nz, "residual", [b.p, b.div, b.rho0, b.rho0w, b.resid]);
-          dispatch("restrictP", this.coarseNx, this.coarseNy, g.nz, "restrictRes", [b.resid, b.coarseRhs]);
-          copy1d(b.coarseZero, b.coarseP, this.coarseNx * this.coarseNy * g.nz, "zeroCoarse");
+          dispatch("residual", g.nx, g.ny, g.nz, [b.p, b.div, b.rho0, b.rho0w, b.resid]);
+          dispatch("restrictP", this.coarseNx, this.coarseNy, g.nz, [b.resid, b.coarseRhs]);
+          copy1d(b.coarseZero, b.coarseP, this.coarseNx * this.coarseNy * g.nz);
           jacobiCoarse(coarseIters);
-          dispatch("prolongAdd", g.nx, g.ny, g.nz, "prolongAdd", [b.coarseP, b.p]);
+          dispatch("prolongAdd", g.nx, g.ny, g.nz, [b.coarseP, b.p]);
         }
         jacobiFine(postIters);
-        dispatch("correctVel", g.nx, g.ny, g.nz, "correctVel", [b.p, b.rho0, b.u, b.v, b.w, b.land]);
+        dispatch("correctVel", g.nx, g.ny, g.nz, [b.p, b.rho0, b.u, b.v, b.w, b.land]);
         join();
       }
-      dispatch("lids", g.nx, g.ny, 1, "lids", [b.w, b.land]);
+      dispatch("lids", g.nx, g.ny, 1, [b.w, b.land]);
       const overSlopes = () => {
         if (!painted) return;
-        dispatch("terrainSlope", g.nx + 1, g.ny + 1, 1, "terrainSlope", [b.u, b.v, b.warmPack, b.colThermo, b.land]);
+        dispatch("terrainSlope", g.nx + 1, g.ny + 1, 1, [b.u, b.v, b.warmPack, b.colThermo, b.land]);
         join();
         fitHills();
       };
@@ -2125,18 +2155,16 @@ export class WebGPUBackend implements SimBackend {
 
       // As on the CPU, no drafts or wind corrections are imposed here: vertical
       // motion comes only from momentum, buoyancy, and pressure.
-      dispatch("advectScalars", g.nx, g.ny, g.nz, "advectScalars", [
+      dispatch("advectScalars", g.nx, g.ny, g.nz, [
         b.u, b.v, b.w, b.warmPack, b.warmPackNext, b.colThermo, b.land,
       ]);
-      copy1d(b.warmPackNext, b.warmPack, g.n * 4, "warm");
-      dispatch("advectCold", g.nx, g.ny, g.nz, "advectCold", [
+      this.trade(b, "warmPack");
+      dispatch("advectCold", g.nx, g.ny, g.nz, [
         b.u, b.v, b.w, b.coldPack, b.coldPackNext, b.colThermo, b.land,
       ]);
-      copy1d(b.coldPackNext, b.coldPack, g.n * 4, "cold");
-      if (!g.wrap) dispatch("inflowAir", rim, 1, 1, "inflowAir", [b.u, b.v, b.warmPack, b.edgeUV, b.coldPack]);
+      this.trade(b, "coldPack");
+      if (!g.wrap) dispatch("inflowAir", rim, 1, 1, [b.u, b.v, b.warmPack, b.edgeUV, b.coldPack]);
 
-      dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
-      dispatch("unpackCold", g.n, 1, 1, "unpackCold", [b.coldPack, b.qi, b.qs, b.qg, b.qh]);
 
       let microLeft = h;
       while (microLeft > 1e-6) {
@@ -2147,21 +2175,17 @@ export class WebGPUBackend implements SimBackend {
           this.setUniforms(g, mh);
           reopenPass();
         }
-        dispatch("warmSat", g.nx, g.ny, 1, "warmSat", [b.p0, b.exner, b.theta, b.qv, b.qc, b.land]);
+        dispatch("warmSat", g.nx, g.ny, 1, [b.p0, b.exner, b.warmPack, b.land]);
         if (tog.enableWarmRain) {
-          dispatch("warmKessler", g.nx, g.ny, 1, "warmKessler", [
-            b.p0, b.exner, b.rho0, b.theta, b.qv, b.qc, b.qr, b.land,
+          dispatch("warmKessler", g.nx, g.ny, 1, [
+            b.p0, b.exner, b.rho0, b.warmPack, b.land,
           ]);
         }
-        dispatch("packWarm", g.n, 1, 1, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack]);
-        dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
         if (tog.enableColdMicro) {
-          dispatch("coldMicro", g.nx, g.ny, 1, "coldMicro", [
+          dispatch("coldMicro", g.nx, g.ny, 1, [
             b.colThermo, b.warmPack, b.coldPack, b.w, b.rainAccum, b.snowDepth, b.land,
           ]);
         }
-        dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
-        dispatch("unpackCold", g.n, 1, 1, "unpackCold", [b.coldPack, b.qi, b.qs, b.qg, b.qh]);
         if (split) {
           flushPass();
           this.setUniforms(g, h);
@@ -2170,29 +2194,27 @@ export class WebGPUBackend implements SimBackend {
         microLeft -= mh;
       }
 
-      dispatch("packWarm", g.n, 1, 1, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack]);
-      dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
       if (tog.enableSponge) {
-        dispatch("sponge", g.nx, g.ny, g.nz, "sponge", [
+        dispatch("sponge", g.nx, g.ny, g.nz, [
           b.u, b.v, b.w, b.warmPack, b.colThermo, b.u0, b.v0,
         ]);
       }
-      dispatch("moisture", g.nx, g.ny, g.nz, "moisture", [b.warmPack, b.coldPack, b.colThermo]);
+      dispatch("moisture", g.nx, g.ny, g.nz, [b.warmPack, b.coldPack, b.colThermo]);
       if (tog.enableProfileNudge) {
-        dispatch("profileRestore", g.nx, g.ny, g.nz, "profileRestore", [
+        dispatch("profileRestore", g.nx, g.ny, g.nz, [
           b.warmPack, b.coldPack, b.w, b.colThermo,
         ]);
       }
       overSlopes();
       if (!isHydrostatic) {
-        dispatch("mixWarm", g.nx, g.ny, g.nz, "mixWarm", [
+        dispatch("mixWarm", g.nx, g.ny, g.nz, [
           b.warmPack, b.warmPackNext, b.u, b.v, b.w, b.land,
         ]);
-        copy1d(b.warmPackNext, b.warmPack, g.n * 4, "mix");
-        dispatch("diffuseU", g.nx + 1, g.ny, g.nz, "diffuseU", [b.u, b.uNext, b.land]);
-        dispatch("diffuseV", g.nx, g.ny + 1, g.nz, "diffuseV", [b.v, b.vNext, b.land]);
-        copy1d(b.uNext, b.u, g.nu, "diffU");
-        copy1d(b.vNext, b.v, g.nv, "diffV");
+        this.trade(b, "warmPack");
+        dispatch("diffuseU", g.nx + 1, g.ny, g.nz, [b.u, b.uNext, b.land]);
+        dispatch("diffuseV", g.nx, g.ny + 1, g.nz, [b.v, b.vNext, b.land]);
+        this.trade(b, "u");
+        this.trade(b, "v");
         join();
       }
       // Mixing changed the lowest open cells.
@@ -2200,12 +2222,10 @@ export class WebGPUBackend implements SimBackend {
       // Nonhydrostatic CPU does not overwrite the boundary faces after the
       // projection. A hard edge write puts divergence back into the wind,
       // and the next steps turn that into growing vertical motion.
-      dispatch("lids", g.nx, g.ny, 1, "lids", [b.w, b.land]);
-      dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
-      dispatch("unpackCold", g.n, 1, 1, "unpackCold", [b.coldPack, b.qi, b.qs, b.qg, b.qh]);
+      dispatch("lids", g.nx, g.ny, 1, [b.w, b.land]);
       if (tog.enableWarmRain) {
-        dispatch("precipGround", g.nx, g.ny, 1, "precipGround", [
-          b.qr, b.rho0, b.rainAccum, b.precipRate, b.land,
+        dispatch("precipGround", g.nx, g.ny, 1, [
+          b.warmPack, b.rho0, b.rainAccum, b.precipRate, b.land,
         ]);
       }
     }
@@ -2240,22 +2260,19 @@ export class WebGPUBackend implements SimBackend {
         ),
       );
       reopenPass();
-      dispatch("packWarm", g.n, 1, 1, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack]);
-      dispatch("packCold", g.n, 1, 1, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack]);
-      dispatch("surfaceEnergy", g.nx, g.ny, 1, "surfaceEnergy", [
+      dispatch("surfaceEnergy", g.nx, g.ny, 1, [
         b.warmPack, b.coldPack, b.colThermo, b.land, b.ground, b.u, b.v, b.rainAccum,
       ], this.surfUnifBG!);
-      dispatch("surfaceDrag", g.nx + 1, g.ny + 1, 1, "surfaceDrag", [
+      dispatch("surfaceDrag", g.nx + 1, g.ny + 1, 1, [
         b.u, b.v, b.ground, b.colThermo, b.land,
       ], this.surfUnifBG!);
       if (g.wrap && tog.enableProfileNudge) {
-        dispatch("freshAir", g.nx + 1, g.ny + 1, g.nz, "freshAir", [
+        dispatch("freshAir", g.nx + 1, g.ny + 1, g.nz, [
           b.warmPack, b.coldPack, b.w, b.u, b.v, b.freshAir, b.land,
         ]);
       }
-      if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, "joinEdges", [b.u, b.v]);
+      if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, [b.u, b.v]);
       fitHills();
-      dispatch("unpackWarm", g.n, 1, 1, "unpackWarm", [b.warmPack, b.theta, b.qv, b.qc, b.qr]);
     }
     flushPass();
     this.traceAir(this.time, h * sub);
@@ -2322,9 +2339,11 @@ export class WebGPUBackend implements SimBackend {
     this.setUniforms(g, 1);
     const enc = d.device.createCommandEncoder();
     const pass = enc.beginComputePass();
+    this.passedOn(pass, "singles");
+    this.packsOld = true;
     pass.setPipeline(this.pipe.get("warmInside")!);
     pass.setBindGroup(0, this.unifBG!);
-    pass.setBindGroup(1, this.cachedBG("warmInside", "warmInside", [b.theta, b.qv, b.rise, b.qc, b.qi]));
+    pass.setBindGroup(1, this.cachedBG("warmInside", [b.theta, b.qv, b.rise, b.qc, b.qi]));
     pass.dispatchWorkgroups(Math.ceil(g.nx / TILE_X), Math.ceil(g.ny / TILE_Y), g.nz);
     pass.end();
     d.queue.submit([enc.finish()]);
@@ -2347,7 +2366,7 @@ export class WebGPUBackend implements SimBackend {
     const pass = enc.beginComputePass();
     pass.setPipeline(this.pipe.get("windReduce")!);
     pass.setBindGroup(0, this.unifBG!);
-    pass.setBindGroup(1, this.cachedBG("windReduce", "windReduce", [b.u, b.v, b.w, b.colWind]));
+    pass.setBindGroup(1, this.cachedBG("windReduce", [b.u, b.v, b.w, b.colWind]));
     pass.dispatchWorkgroups(
       Math.max(1, Math.ceil(g.nx / TILE_X)),
       Math.max(1, Math.ceil(g.ny / TILE_Y)),
@@ -2392,10 +2411,12 @@ export class WebGPUBackend implements SimBackend {
     const enc = d.device.createCommandEncoder();
     const pass = enc.beginComputePass();
 
+    this.passedOn(pass, "singles");
+    this.passedOn(pass, "packs");
     const packPipe = this.pipe.get("packVolume")!;
     pass.setPipeline(packPipe);
     pass.setBindGroup(0, this.packUnifBG!);
-    pass.setBindGroup(1, this.cachedBG("packVolume", "packVolume", [
+    pass.setBindGroup(1, this.cachedBG("packVolume", [
       b.qc, b.qr, b.qi, b.qs, b.qg, b.qh, b.packBuf, b.land,
     ]));
     // 1-D dispatch: this device/driver drops compute z workgroups on this kernel.
@@ -2406,11 +2427,9 @@ export class WebGPUBackend implements SimBackend {
     const line = (key: string, unif: GPUBindGroup, tag: string, bufs: GPUBuffer[], count: number) => {
       pass.setPipeline(this.pipe.get(key)!);
       pass.setBindGroup(0, unif);
-      pass.setBindGroup(1, this.cachedBG(tag, key, bufs));
+      pass.setBindGroup(1, this.cachedBG(key, bufs));
       pass.dispatchWorkgroups(Math.max(1, Math.ceil(count / COPY_TILE)), 1, 1);
     };
-    line("packWarm", this.unifBG!, "packWarm", [b.theta, b.qv, b.qc, b.qr, b.warmPack], g.n);
-    line("packCold", this.unifBG!, "packCold", [b.qi, b.qs, b.qg, b.qh, b.coldPack], g.n);
     const stride = traceStride(g.nx, g.ny);
     const airNx = Math.floor(g.nx / stride);
     const airNy = Math.floor(g.ny / stride);
@@ -2424,7 +2443,7 @@ export class WebGPUBackend implements SimBackend {
     const statsPipe = this.pipe.get("columnStats")!;
     pass.setPipeline(statsPipe);
     pass.setBindGroup(0, this.unifBG!);
-    pass.setBindGroup(1, this.cachedBG("columnStats", "columnStats", [
+    pass.setBindGroup(1, this.cachedBG("columnStats", [
       b.qc, b.qr, b.qi, b.qs, b.qg, b.qh, b.colStats,
     ]));
     pass.dispatchWorkgroups(
@@ -2434,7 +2453,7 @@ export class WebGPUBackend implements SimBackend {
     );
     // The ground cover goes with every picture; packed here it needs no trip of its own.
     pass.setPipeline(this.pipe.get("groundCover")!);
-    pass.setBindGroup(1, this.cachedBG("groundCover", "groundCover", [b.rainAccum, b.snowDepth, b.mapBuf]));
+    pass.setBindGroup(1, this.cachedBG("groundCover", [b.rainAccum, b.snowDepth, b.mapBuf]));
     pass.dispatchWorkgroups(
       Math.max(1, Math.ceil(g.nx / TILE_X)),
       Math.max(1, Math.ceil(g.ny / TILE_Y)),
@@ -2521,9 +2540,10 @@ export class WebGPUBackend implements SimBackend {
     this.writeBuffer(b.radarAux, aux);
     const enc = d.device.createCommandEncoder();
     const pass = enc.beginComputePass();
+    this.passedOn(pass, "singles");
     pass.setPipeline(this.pipe.get("mapRefl")!);
     pass.setBindGroup(0, this.unifBG!);
-    pass.setBindGroup(1, this.cachedBG("mapRefl", "mapRefl", [
+    pass.setBindGroup(1, this.cachedBG("mapRefl", [
       b.theta, b.qr, b.qi, b.qs, b.qg, b.qh, b.radarAux, b.mapBuf,
     ]));
     pass.dispatchWorkgroups(
@@ -2557,7 +2577,7 @@ export class WebGPUBackend implements SimBackend {
     const pass = enc.beginComputePass();
     pass.setPipeline(this.pipe.get("groundCover")!);
     pass.setBindGroup(0, this.unifBG!);
-    pass.setBindGroup(1, this.cachedBG("groundCover", "groundCover", [b.rainAccum, b.snowDepth, b.mapBuf]));
+    pass.setBindGroup(1, this.cachedBG("groundCover", [b.rainAccum, b.snowDepth, b.mapBuf]));
     pass.dispatchWorkgroups(
       Math.max(1, Math.ceil(g.nx / TILE_X)),
       Math.max(1, Math.ceil(g.ny / TILE_Y)),
@@ -2588,6 +2608,11 @@ export class WebGPUBackend implements SimBackend {
     const g = this.grid;
     const n = g.n;
     const enc = d.device.createCommandEncoder();
+    if (this.singlesOld) {
+      const pass = enc.beginComputePass();
+      this.passedOn(pass, "singles");
+      pass.end();
+    }
     const copy = (src: GPUBuffer, dst: GPUBuffer, count: number) => {
       enc.copyBufferToBuffer(src, 0, dst, 0, this.byteLen(count));
     };
@@ -2600,7 +2625,6 @@ export class WebGPUBackend implements SimBackend {
     copy(b.qs, rb.qs, n);
     copy(b.qg, rb.qg, n);
     copy(b.qh, rb.qh, n);
-    copy(b.ni, rb.ni, n);
     copy(b.u, rb.u, g.nu);
     copy(b.v, rb.v, g.nv);
     copy(b.w, rb.w, g.nw);
@@ -2627,7 +2651,6 @@ export class WebGPUBackend implements SimBackend {
       take(rb.qs, this.fields.qs, n),
       take(rb.qg, this.fields.qg, n),
       take(rb.qh, this.fields.qh, n),
-      take(rb.ni, this.fields.ni, n),
       take(rb.u, this.fields.u, g.nu),
       take(rb.v, this.fields.v, g.nv),
       take(rb.w, this.fields.w, g.nw),
