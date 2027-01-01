@@ -57,7 +57,7 @@ import { CS, NU_CAP_FRAC } from "./turbulence";
 import { sampleWindWgsl } from "./advection";
 import { ACCRETION } from "./Microphysics";
 import { updateNearSurface } from "./nearSurface";
-import { getActiveSynoptic, advanceSynoptic, patternStep, setActiveSynoptic, setPatternScale } from "./synoptic";
+import { getActiveSynoptic, advanceSynoptic, patternStep, setActiveSynoptic, setPatternScale, followFronts, frontsToFollow, LOOK_EVERY } from "./synoptic";
 import type { SynopticSetup } from "./synoptic";
 import type { TornadoState } from "./tornado";
 import { driveLength, prepareVortices, vortexForceWgsl } from "./vortexForce";
@@ -126,6 +126,7 @@ import {
   unpackColdWgsl,
   lidsWgsl,
   windReduceWgsl,
+  groundAirWgsl,
   coriolisWgsl,
   joinEdgesWgsl,
   shiftFrameWgsl,
@@ -704,6 +705,9 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: false },
   ]},
+  groundAir: { wgsl: groundAirWgsl, entry: "main", storage: [
+    { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: false },
+  ]},
   vortexForce: { wgsl: vortexForceWgsl(packedParams), entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: false }, { binding: 4, readonly: false },
@@ -908,6 +912,8 @@ interface Buffers {
   rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
   mapBuf: GPUBuffer; radarAux: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
   windReadback: GPUBuffer;
+  /** Temperature and vapour near the ground, to find the fronts in. */
+  groundAir: GPUBuffer; groundAirReadback: GPUBuffer;
   microUniforms: GPUBuffer;
   ground: GPUBuffer; surfUniforms: GPUBuffer;
   coarseP: GPUBuffer; coarsePNext: GPUBuffer; coarseRhs: GPUBuffer;
@@ -1117,6 +1123,7 @@ export class WebGPUBackend implements SimBackend {
     const mapReadback = d.createReadbackBuffer(colCount * 4);
     const groundReadback = d.createReadbackBuffer(colCount * 4);
     const windReadback = d.createReadbackBuffer(this.byteLen(colCount * 4));
+    const groundAirReadback = d.createReadbackBuffer(this.byteLen(colCount * 2));
     const theta = mk(g.n, "theta");
     if (!theta) return null;
     const block = g.clearAir?.block ?? 0;
@@ -1148,6 +1155,8 @@ export class WebGPUBackend implements SimBackend {
       coldPackNext: mk(g.n * 4, "coldPackNext")!,
       colThermo: mk(g.nz * 8, "colThermo")!,
       colWind: mk(colCount * 4, "colWind")!,
+      groundAir: mk(colCount * 2, "groundAir")!,
+      groundAirReadback,
       edgeUV: mk(7 * edgeCount, "edgeUV")!,
       rise: mk(4 * g.nz * LATTICE * LATTICE, "rise")!,
       vortices: mk(driveLength(g.nz), "vortices")!,
@@ -1334,6 +1343,11 @@ export class WebGPUBackend implements SimBackend {
     if (this.balancedOnGpu === this.balanced.version) return;
     this.writeBuffer(this.b.thetaEnv, this.balanced.theta);
     this.writeBuffer(this.b.qvEnv, this.balanced.qv);
+    // The wind the pattern holds in balance has moved with it.
+    if (this.fields.uBal && this.fields.vBal) {
+      this.writeBuffer(this.b.uBal, this.fields.uBal);
+      this.writeBuffer(this.b.vBal, this.fields.vBal);
+    }
     this.balancedOnGpu = this.balanced.version;
   }
 
@@ -1641,7 +1655,7 @@ export class WebGPUBackend implements SimBackend {
     const spec = opts.surface;
     setActiveWater(oceanMaskOf(spec), oceanTempOf(spec));
     const sfc = interpolateProfile(sounding, 0);
-    setPatternScale(g.nx * g.dx, g.ny * g.dy, sfc.T, sfc.p);
+    setPatternScale(g.nx * g.dx, g.ny * g.dy, sfc.T, sfc.p, Math.max(g.dx, g.dy));
     initFromSounding(g, sounding, this.fields, bubbleWaitsForLand(opts) ? { ...opts, bubbleStrength: 0 } : opts);
   }
 
@@ -1741,7 +1755,7 @@ export class WebGPUBackend implements SimBackend {
   setSynoptic(setup: SynopticSetup): void {
     const previous = getActiveSynoptic();
     setActiveSynoptic(setup);
-    applySynopticPattern(this.grid, this.fields, previous, setup);
+    applySynopticPattern(this.grid, this.fields, previous, getActiveSynoptic());
     if (this.b) {
       this.uploadFields(this.fields, this.grid, this.b);
       this.uploadBalancedEnvironment();
@@ -2288,9 +2302,11 @@ export class WebGPUBackend implements SimBackend {
 
     // Waits for the step to finish, and measures the winds the next one needs, in
     // one round trip: each trip queues behind a drawn frame.
-    const winds = this.reduceWinds();
-
     const advanced = h * sub;
+    this.lookClock += advanced;
+    const look = tog.enableSynoptic && this.lookClock >= LOOK_EVERY && frontsToFollow();
+    const winds = this.reduceWinds(look);
+
     this.time += advanced;
     this.stepCount += sub;
     if (!this.clockPaused) {
@@ -2319,7 +2335,11 @@ export class WebGPUBackend implements SimBackend {
     }
     if (tog.enableSynoptic) {
       const at = patternStep();
-      advanceSynoptic(advanced, g.xExtent, g.yExtent);
+      advanceSynoptic(advanced);
+      if (look) {
+        followFronts({ nx: g.nx, ny: g.ny, ...this.nearGround }, this.lookClock);
+        this.lookClock = 0;
+      }
       if (patternStep() !== at) this.uploadEdgeWinds(b);
     }
     this.followLargeScale();
@@ -2363,7 +2383,12 @@ export class WebGPUBackend implements SimBackend {
     this.largeScale.begin(this.grid, this.fields);
   }
 
-  private async reduceWinds(): Promise<void> {
+  /** Time since the fronts were last looked for in the air (s). */
+  private lookClock = 0;
+  private nearGround = { theta: new Float32Array(0), qv: new Float32Array(0) };
+
+  /** `look`: fetch the air near the ground too. */
+  private async reduceWinds(look = false): Promise<void> {
     if (!this.b) return;
     const g = this.grid;
     const b = this.b;
@@ -2379,10 +2404,31 @@ export class WebGPUBackend implements SimBackend {
       Math.max(1, Math.ceil(g.ny / TILE_Y)),
       1,
     );
+    if (look) {
+      this.passedOn(pass, "packs");
+      pass.setPipeline(this.pipe.get("groundAir")!);
+      pass.setBindGroup(0, this.unifBG!);
+      pass.setBindGroup(1, this.cachedBG("groundAir", [b.warmPack, b.land, b.groundAir]));
+      pass.dispatchWorkgroups(Math.ceil(g.nx / TILE_X), Math.ceil(g.ny / TILE_Y), 1);
+    }
     pass.end();
     enc.copyBufferToBuffer(b.colWind, 0, b.windReadback, 0, this.byteLen(g.nx * g.ny * 4));
+    if (look) enc.copyBufferToBuffer(b.groundAir, 0, b.groundAirReadback, 0, this.byteLen(g.nx * g.ny * 2));
     d.queue.submit([enc.finish()]);
-    await b.windReadback.mapAsync(GPUMapMode.READ);
+    await Promise.all([
+      b.windReadback.mapAsync(GPUMapMode.READ),
+      look ? b.groundAirReadback.mapAsync(GPUMapMode.READ) : null,
+    ]);
+    if (look) {
+      const air = new Float32Array(b.groundAirReadback.getMappedRange());
+      const n = g.nx * g.ny;
+      if (this.nearGround.theta.length !== n) this.nearGround = { theta: new Float32Array(n), qv: new Float32Array(n) };
+      for (let c = 0; c < n; c++) {
+        this.nearGround.theta[c] = air[2 * c];
+        this.nearGround.qv[c] = air[2 * c + 1];
+      }
+      b.groundAirReadback.unmap();
+    }
     const cols = new Float32Array(b.windReadback.getMappedRange());
     let peak = 1;
     let climb = 0;

@@ -125,7 +125,8 @@ export function stopLargeScale(time: number): void {
 
 /** Move on to a storm time. Solvers call this every step; most calls do nothing. */
 export function updateLargeScale(time: number): void {
-  if (!change || time - lookedAt < EVERY) return;
+  // Steps add up to a hair less than five minutes now and then.
+  if (!change || time - lookedAt < EVERY - 1e-3) return;
   lookAt(time);
 }
 

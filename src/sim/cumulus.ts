@@ -29,22 +29,30 @@ const PRECIP_FRAC = 0.25;
 const MASS_SCALE = 4.0e-4; // kg/m²/s per (CAPE)^{1/2}
 /** Minimum synoptic lift (front ridge or low weight) to allow a plume. */
 const TRIGGER_MIN = 0.35;
+/** Share of the columns along a front that carry a shower. */
+const FRONT_SHARE = 0.3;
+/** A front lifts air through a lid this strong (J/kg). */
+const FRONT_CIN = 120;
 /** Target spacing between daytime self-triggered cells (m). */
 const DAY_PLUME_SPACING = 90_000;
+
+/** A number 0..1 that belongs to a column. */
+function scatter(i: number, j: number): number {
+  return ((((i * 73856093) ^ (j * 19349663) ^ ((i + 17) * (j + 91) * 83492791)) >>> 0) % 1000) / 1000;
+}
 
 /**
  * Deep convection parameterization. Safe to call only when the grid cannot
  * resolve updrafts (dx >= 4 km).
  *
- * `liftK` is the frontal ridge amplitude from the balanced environment
- * (0 = no front). Drawn lows add their own trigger weight inside.
+ * `frontLift` tells how strongly a front lifts the air (0 = no front). Drawn lows add their own trigger weight inside.
  */
 export function stepCumulusMassFlux(
   grid: Grid3D,
   f: SimFields,
   dt: number,
   openK?: Uint16Array | null,
-  liftK?: Float32Array | null,
+  frontLift?: Float32Array | null,
 ): void {
   if (dt <= 0) return;
   const { nx, ny, nz, dx, dy, lv } = grid;
@@ -67,10 +75,11 @@ export function stepCumulusMassFlux(
     const yn = j / yDen;
     for (let i = 0; i < nx; i++) {
       const ij = i + j * nx;
-      // Lows are the primary trigger. Frontal ridge lift alone used to fire
-      // a plume in every column along a drawn front on the CAPE-rich default
-      // sounding — an instant rain sheet. Keep a weak front contribution.
-      let trig = liftK ? 0.15 * liftK[ij] : 0;
+      // A front lifts the warm air over its cold air. Showers on it stand in a broken
+      // line with gaps, so only some of its columns fire at a time.
+      const lifted = frontLift ? frontLift[ij] : 0;
+      const onFront = lifted > TRIGGER_MIN && scatter(i, j) < FRONT_SHARE;
+      let trig = onFront ? lifted : 0;
       if (syn.enabled !== false) {
         const xn = i / xDen;
         for (const c of syn.centers) {
@@ -86,11 +95,7 @@ export function stepCumulusMassFlux(
         const idSfc = grid.idx(i, j, k0);
         const dTh = f.theta[idSfc] - f.theta0[k0];
         if (dTh > 2.4) {
-          const seed =
-            ((i * 73856093) ^ (j * 19349663) ^ ((i + 17) * (j + 91) * 83492791)) >>>
-            0;
-          const u = (seed % 1000) / 1000;
-          if (u < dayKeep) {
+          if (scatter(i, j) < dayKeep) {
             const intensity = Math.min(1.2, (dTh - 2.0) / 5);
             trig = Math.max(trig, TRIGGER_MIN + 0.08 * intensity);
           }
@@ -112,7 +117,7 @@ export function stepCumulusMassFlux(
       }
 
       const idx = integrateCapeCin(z, p, T, Td, nz, grid.zTop);
-      if (idx.cape < 400 || idx.cin > 40 || idx.elM <= idx.lclM + 500) continue;
+      if (idx.cape < 400 || idx.cin > (onFront ? FRONT_CIN : 40) || idx.elM <= idx.lclM + 500) continue;
 
       const M =
         MASS_SCALE *

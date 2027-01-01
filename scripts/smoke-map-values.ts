@@ -30,7 +30,11 @@ const zTop = 18000;
 const g = new Grid3D({ nx: 40, ny: 40, nz: 60, zTop, xExtent: 40000, yExtent: 40000 });
 const s = new FluidSolver(g);
 function column(vapour: number) {
-  s.rebuild(g, weismanKlemp(zTop, 14, 60, { ground: 300, vapour }), { bubbleStrength: 0 });
+  s.rebuild(g, weismanKlemp(zTop, 14, 60, { ground: 300, vapour }), {
+    bubbleStrength: 0,
+    // No fronts: these are numbers of one and the same air everywhere.
+    synoptic: { ...defaultSynoptic(), enabled: false },
+  });
   const f = s.fields;
   const z = Array.from({ length: g.nz }, (_, k) => (k + 0.5) * g.dz);
   const T = z.map((_, k) => TFromTheta(f.theta0[k], f.p0[k]));
@@ -93,7 +97,12 @@ near("jet map", read("ulj"), 10, 1);
 near("storm-relative wind map", read("srw"), Math.hypot(-R - north.u, -north.v), 0.8);
 const T0 = TFromTheta(f.theta[820], f.p0[0]);
 near("wet-bulb map", read("wetbulb"), wetBulbK(T0, f.p0[0], f.qv[820]) - 273.15, 1.5);
-near("SBCAPE and MUCAPE agree on an even profile", read("mucape") - read("cape"), 150, 200);
+// This profile holds its vapour up to 1 km while θ rises, so the best parcel starts above the ground.
+const zs = Array.from({ length: g.nz }, (_, k) => (k + 0.5) * g.dz);
+const Ts = zs.map((_, k) => TFromTheta(f.theta0[k], f.p0[k]));
+const from = (k: number) => liftParcel(zs, f.p0, Ts, f.qv0, g.nz, k, Ts[k], f.qv0[k]).cape;
+const best = Math.max(...zs.map((z, k) => (z < 3000 ? from(k) : 0)));
+near("MUCAPE above SBCAPE", read("mucape") - read("cape"), best - from(0), 60);
 if (!(read("scp") > 0 && read("ehi") > 0)) {
   failed++;
   console.log("FAIL a veering wind with CAPE must favour supercells");
