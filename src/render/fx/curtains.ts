@@ -4,6 +4,10 @@
  * Wind gathers rain into sheets: wavy curtains some ten to a hundred metres apart that sweep past. Their pattern
  * lies fixed in the air and drifts with it, and everything that draws rain near the viewer looks it up here. So
  * a dark curtain seen coming is the same one the drops thicken in when it arrives.
+ *
+ * The wind carries a sheet along as a whole. However flat its drops fly past, the sheet itself hangs nearly upright:
+ * only the slower air near the ground makes it lean. Drawn along the path of the drops instead, all sheets in a gale
+ * would point at one spot, like the walls of a tunnel.
  */
 import * as THREE from "three";
 
@@ -14,10 +18,22 @@ const TILE = 512;
 const WRAP = 8192;
 /** The sheets' mean in the texture. Looked up, it counts as 1. */
 const MEAN = 0.36;
+/** How far a sheet leans: this share of the slant of its drops, and never flatter than this (metres along per metre up). */
+const LEAN = 0.35;
+const LEAN_MAX = 0.75;
+
+/** How fast rain and snow fall, m/s. snow: 0..1 how much of it is snow. */
+export const sinkSpeed = (snow: number): number => 9 - 7.4 * snow;
 
 export const CURTAIN_GLSL = /* glsl */ `
-uniform sampler2D uCurtain;uniform vec2 uDrift;
-/** How thick the rain is at w, metres from the viewer where it will land: about 0 to 3, 1 on average. blur in m. */
+uniform sampler2D uCurtain;uniform vec2 uDrift,uLean;uniform float uSunk;
+/** The place on the ground under the sheet that hangs at w (metres from the viewer), h metres up. */
+vec2 footAt(vec2 w,float h){
+  // It billows on the way down. The numbers are whole waves in the distance after which the drift repeats.
+  vec2 d=(w+uDrift)*${(Math.PI / WRAP).toFixed(8)};
+  return w+uLean*h+vec2(sin(h*.031+d.y*34.),sin(h*.024+d.x*26.))*min(h*.05,5.);
+}
+/** How thick the rain is in the sheet with its foot at w: about 0 to 3, 1 on average. blur in m. */
 float sheetAt(vec2 w,float blur){
   float l=log2(max(blur,1.)*${(N / TILE).toFixed(3)});vec2 q=(w+uDrift)/${TILE}.;
   float a=textureLod(uCurtain,q,max(l,0.)).r,b=textureLod(uCurtain,q.yx*.25+.37,max(l-2.,0.)).g;
@@ -104,6 +120,8 @@ export class Curtains {
     this.uniforms = {
       uCurtain: { value: Curtains.texture(new Uint8Array([92, 128, 128, 128]), 1) },
       uDrift: { value: new THREE.Vector2() },
+      uLean: { value: new THREE.Vector2() },
+      uSunk: { value: 0 },
     };
   }
 
@@ -117,8 +135,8 @@ export class Curtains {
     return t;
   }
 
-  /** Carries the curtains on the wind (m/s, x east, z south) past a viewer who moved. on: rain can be seen. */
-  step(dt: number, windX: number, windZ: number, moveX: number, moveZ: number, on: boolean): void {
+  /** Carries the curtains on the wind (m/s, x east, z south) past a viewer who moved, sinking at so many m/s. on: rain can be seen. */
+  step(dt: number, windX: number, windZ: number, moveX: number, moveZ: number, sink: number, on: boolean): void {
     const u = this.uniforms;
     if (on && !this.made) {
       this.made = true;
@@ -128,6 +146,9 @@ export class Curtains {
     const d = u.uDrift.value as THREE.Vector2;
     const wrap = (v: number) => ((v % WRAP) + WRAP) % WRAP;
     d.set(wrap(d.x + moveX - windX * dt), wrap(d.y + moveZ - windZ * dt));
+    u.uSunk.value = wrap(u.uSunk.value + sink * dt);
+    const lean = Math.min(LEAN / sink, LEAN_MAX / Math.max(Math.hypot(windX, windZ), 0.01));
+    (u.uLean.value as THREE.Vector2).set(windX * lean, windZ * lean);
   }
 
   dispose(): void {
