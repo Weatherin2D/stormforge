@@ -2,7 +2,7 @@ import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
-import { CloudColumns, StormMarks2D, TopLayers, type PackSize } from "./packShapes";
+import { ClearAir, CloudColumns, StormMarks2D, TopLayers, type PackSize } from "./packShapes";
 import { VolumeUpload } from "./volumeUpload";
 import { SKY_STOPS_ROUND, SKY_STOPS_UP, skyColours } from "./skyColours";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
@@ -68,6 +68,8 @@ const VOLUME_FADE_MAX_MS = 2500;
 const PACK_FRAME = 4;
 /** Frames over which a pack that came late is got ready. */
 const LATE_FRAMES = 6;
+/** No ray crosses more clear air than this in one step, storm units. */
+const CLEAR_FAR = 12;
 /** Bloom / glare strength. */
 const BLOOM = 0.3;
 /** Cloud base height (storm units) assumed until a pack shows a real one. */
@@ -162,6 +164,7 @@ interface Staged {
   air: AirShown | null;
   base: number | null;
   marks: StormMarks2D | null;
+  clear: ClearAir | null;
   columns: CloudColumns | null;
   anvils: Anvils | null;
   /** The look settings its light was worked out for. */
@@ -285,6 +288,9 @@ export class CloudRainRenderer {
   /** Cloud base and top per column of the pack on screen; worked out when lightning first needs it. */
   private columns: CloudColumns | null = null;
   private stormTex: THREE.DataTexture | null = null;
+  /** Distance to the nearest cloud of the packs on screen, and that of the newest alone. */
+  private clearTex: THREE.Data3DTexture | null = null;
+  private clearNow: Uint8Array | null = null;
   private highWindSet = false;
   /** Storm anvils in the pack on screen. */
   private anvils: Anvils | null = null;
@@ -637,6 +643,9 @@ export class CloudRainRenderer {
       depthWrite: false,
       uniforms: {
         uTex: { value: fallback },
+        uClear: { value: fallback },
+        uClearOn: { value: 0 },
+        uClearBy: { value: new THREE.Vector3(1, 1, 1) },
         uTexPrev: { value: fallback },
         uVolumeMix: { value: 1 },
         uDet: { value: this.detailTex },
@@ -1663,6 +1672,8 @@ export class CloudRainRenderer {
     const bytes = disp.nx * disp.ny * disp.nz * 4;
     this.volumeData = new Uint8Array(new ArrayBuffer(bytes));
     this.bytesSpare = null;
+    this.clearNow = null;
+    this.presentMat.uniforms.uClearOn.value = 0;
     this.columns = null;
     this.anvils = null;
     this.volNx = disp.nx;
@@ -1775,7 +1786,7 @@ export class CloudRainRenderer {
     }
     const steps: Staged["steps"] = [];
     const s: Staged = {
-      empty, bytes, wrap: empty ? null : wrap, air: null, base: null, marks: null, columns: null, anvils: null, lookRev: -1, steps, left: 0, total: 0,
+      empty, bytes, wrap: empty ? null : wrap, air: null, base: null, marks: null, clear: null, columns: null, anvils: null, lookRev: -1, steps, left: 0, total: 0,
     };
     const add = (cost: number, run: () => void) => {
       steps.push({ cost, run });
@@ -1800,6 +1811,10 @@ export class CloudRainRenderer {
       });
       pieces(nz, texels / 250_000, (a, b) => marks.measure(bytes, a, b));
       add(nx * nz / 60_000, () => marks.widen());
+      const span = this.lightSpan;
+      const clear = (s.clear = new ClearAir(size, [span.x / nx, span.y / nUp, span.z / nz], CLEAR_FAR));
+      pieces(nz, texels / 400_000, (a, b) => clear.measure(bytes, a, b));
+      add(texels / 1_500_000, () => clear.spread());
       if (fits) pieces(nz, texels / 250_000, (a, b) => marks.markTurning(air.edge, a, b));
       // Lightning looks these up. Worked out here if it did so for the pack on screen, or else when it first asks.
       if (this.columns) {
@@ -1881,6 +1896,7 @@ export class CloudRainRenderer {
     this.anvils = s.anvils;
     this.lw.setPack(this.volumeData, this.volNx, this.volNz, this.volNy);
     this.showStorms(s.marks);
+    this.showClear(s.clear);
     const u = this.presentMat.uniforms;
     u.uWrapN.value = this.rainWrap.count;
     u.uTex.value = this.volumeTex;
@@ -1914,6 +1930,35 @@ export class CloudRainRenderer {
       out[o] = marks ? marks.near[c] : 0;
       out[o + 2] = marks ? marks.trunk[c] : 0;
     }
+    tex.needsUpdate = true;
+  }
+
+  /** Both packs of a fade are in the picture, so a ray may only cross what is clear in both. */
+  private showClear(clear: ClearAir | null): void {
+    const before = this.clearNow;
+    this.clearNow = clear?.far ?? null;
+    const u = this.presentMat.uniforms;
+    // An empty pack: nothing marks the clear air, and the ray asks for itself.
+    u.uClearOn.value = clear ? 1 : 0;
+    if (!clear) return;
+    let tex = this.clearTex;
+    if (!tex || tex.image.width !== clear.nx || tex.image.height !== clear.nUp || tex.image.depth !== clear.nz) {
+      tex?.dispose();
+      tex = new THREE.Data3DTexture(new Uint8Array(clear.far.length), clear.nx, clear.nUp, clear.nz);
+      tex.format = THREE.RedFormat;
+      tex.type = THREE.UnsignedByteType;
+      tex.minFilter = tex.magFilter = THREE.NearestFilter;
+      tex.unpackAlignment = 1;
+      this.clearTex = tex;
+      u.uClear.value = tex;
+      // The last block of a side may reach past the box.
+      (u.uClearBy.value as THREE.Vector3).set(
+        this.volNx / (4 * clear.nx), this.volNz / (4 * clear.nUp), this.volNy / (4 * clear.nz),
+      );
+    }
+    const out = tex.image.data as Uint8Array;
+    const both = before?.length === out.length;
+    for (let o = 0; o < out.length; o++) out[o] = both ? Math.min(clear.far[o], before![o]) : clear.far[o];
     tex.needsUpdate = true;
   }
 
@@ -2303,7 +2348,11 @@ export class CloudRainRenderer {
    */
   private chooseGrid(marchMs: number): void {
     if (this.gridFixed || !this.temporal) return;
-    const want = this.grid === 1 ? (marchMs > 9 ? 2 : 1) : marchMs * this.grid * this.grid < 6 ? 1 : 2;
+    // The march over a whole picture's rays, ms, however many frames share them now.
+    const whole = marchMs * this.grid * this.grid;
+    let want = whole < (this.grid === 1 ? 9 : 6) ? 1 : 2;
+    // Wide maps hold many times more cloud. Where that is still too much, it is shared out over nine frames.
+    if (this.packIsLarge() && whole > (this.grid === 3 ? 40 : 56)) want = 3;
     this.gridVotes = want === this.grid ? 0 : this.gridVotes + 1;
     if (this.gridVotes < 4) return;
     this.gridVotes = 0;
@@ -3956,6 +4005,7 @@ export class CloudRainRenderer {
     this.volumeTexSpare?.dispose();
     this.next = null;
     this.stormTex?.dispose();
+    this.clearTex?.dispose();
     this.volumeTex = null;
     this.volumeTexPrev = null;
     this.dropAir();

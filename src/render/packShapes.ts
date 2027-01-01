@@ -263,3 +263,84 @@ export class TopLayers {
     }
   }
 }
+
+/** Texels to a side of the blocks that ClearAir looks at. */
+const BLOCK = 4;
+/** Clear distances are kept in quarters of a storm unit, in a byte. */
+export const CLEAR_STEP = 0.25;
+
+/**
+ * How far it is from each part of the box to the nearest cloud or rain, so that a ray can cross clear air in long
+ * steps without asking at each one whether there is anything. Never too far: it holds for every point of a block, in
+ * every direction, and allows for the bends the picture puts into the cloud.
+ */
+export class ClearAir {
+  readonly nx: number;
+  readonly nUp: number;
+  readonly nz: number;
+  readonly far: Uint8Array;
+  private readonly d: Float32Array;
+
+  /** cell: size of a texel in storm units (x, up, z); most: no need to look further than this, storm units. */
+  constructor(
+    private readonly size: PackSize,
+    private readonly cell: [number, number, number],
+    private readonly most: number,
+  ) {
+    this.nx = Math.ceil(size.nx / BLOCK);
+    this.nUp = Math.ceil(size.nUp / BLOCK);
+    this.nz = Math.ceil(size.nz / BLOCK);
+    this.d = new Float32Array(this.nx * this.nUp * this.nz).fill(most);
+    this.far = new Uint8Array(this.d.length);
+  }
+
+  /** Finds the blocks with something in them. Less than this does not show: see rainOf(), snowOf() and carve(). */
+  measure(vol: Uint8Array, l0: number, l1: number): void {
+    const { nx, nUp } = this.size;
+    const any = texels(vol);
+    let t = l0 * nUp * nx;
+    for (let l = l0; l < l1; l++) {
+      for (let j = 0; j < nUp; j++) {
+        const row = ((l >> 2) * this.nUp + (j >> 2)) * this.nx;
+        for (let i = 0; i < nx; i++, t++) {
+          if (any[t] === 0) continue;
+          const o = t * 4;
+          if (vol[o] > 1 || vol[o + 1] > 1 || vol[o + 2] > 9) this.d[row + (i >> 2)] = 0;
+        }
+      }
+    }
+  }
+
+  /** Spreads the distances, one direction after the other: the largest of the three gaps counts. */
+  spread(): void {
+    const { nx, nUp, nz, cell } = this;
+    // The picture bends its look-ups by up to a cell and a half, and lets pouches hang down.
+    this.along(1, nx, nUp * nz, nx, cell[0], 2.5 * cell[0]);
+    this.along(nx, nUp, nx * nz, nx * nUp, cell[1], 2 * cell[1] + 0.45);
+    this.along(nx * nUp, nz, nx * nUp, 0, cell[2], 2.5 * cell[2]);
+    for (let o = 0; o < this.far.length; o++) this.far[o] = Math.min(255, Math.max(0, this.d[o]) / CLEAR_STEP);
+  }
+
+  private along(step: number, n: number, lines: number, jump: number, cell: number, margin: number): void {
+    const { d, most } = this;
+    const line = new Float32Array(n);
+    const side = BLOCK * cell;
+    const reach = Math.min(n - 1, Math.ceil((most + margin) / side) + 1);
+    for (let k = 0; k < lines; k++) {
+      // Lines of a direction start at every place of the two others.
+      const start = step === 1 ? k * jump : jump ? Math.floor(k / step) * jump + (k % step) : k;
+      for (let i = 0; i < n; i++) line[i] = d[start + i * step];
+      for (let i = 0; i < n; i++) {
+        let best = line[i];
+        for (let q = 1; q <= reach; q++) {
+          const gap = (q - 1) * side - margin;
+          if (gap >= best) break;
+          const a = i >= q ? line[i - q] : most;
+          const b = i + q < n ? line[i + q] : most;
+          best = Math.min(best, Math.max(gap, Math.min(a, b)));
+        }
+        d[start + i * step] = best;
+      }
+    }
+  }
+}
