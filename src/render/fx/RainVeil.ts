@@ -110,7 +110,7 @@ void main(){
   vec3 rd=normalize(uB*vec3(vN*uTan,1.));
   // The ground round the viewer, a slope perhaps, and what really is in sight.
   float dip=dot(uSlope,rd.xz)-rd.y,tf=dip>1e-4?uAgl/dip:1e5,tg=sceneHere(tf);
-  float bare=smoothstep(.7,.92,tg/tf);
+  float bare=smoothstep(.45,.95,tg/tf);
   // Only the air in front of a plant hides it. Leaf edges are a mix of the plant and what is behind.
   vec2 pl=foliageHere();float pa=pl.y,pd=pl.x*length(vec3(vN*uTan,1.));
   if(pa>.5)tg=max(tg,pd);
@@ -155,7 +155,8 @@ void main(){
     n=clamp((n-.5)*2.2+.5,0.,1.);
     // Far off the wisps run together.
     n=mix(.3+.7*smoothstep(.12,.92,n),.52,smoothstep(6.,38.,tf));
-    float D=bare*uMist*n*min(1.1/max(dip,.01),30.)*smoothstep(1.,7.,tf),s=1.-exp(-D);
+    // Land that climbs does not stay in this plane, so far along it the spray must not pile up into a stripe.
+    float D=bare*uMist*n*min(1.1/max(dip,.01),mix(30.,5.,smoothstep(.04,.3,length(uSlope))))*smoothstep(1.,7.,tf),s=1.-exp(-D);
     // The spray is a metre deep: a plant hides the part of it that lies behind.
     float t1=max(uAgl-1.1,0.)/max(dip,1e-4),sp=1.-exp(-D*clamp((pd-t1)/max(tf-t1,.01),0.,1.));
     vec3 L=mix(lit,asLight(skyTone())*1.15,.5);

@@ -86,6 +86,11 @@
   padding: 0 6px;
 }
 
+/* Five sizes do not fit in one row at every width and font. */
+#sf-scale-buttons {
+  flex-wrap: wrap;
+}
+
 .slide {
   display: grid;
   grid-template-columns: 1fr auto;
