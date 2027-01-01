@@ -57,6 +57,7 @@ const FS = /* glsl */ `
 precision highp float;
 in vec2 vN;out vec4 o;
 uniform mat3 uB,uF,uF2;uniform float uMix;uniform vec2 uTan,uG;
+uniform vec2 uSlope;
 uniform float uAgl,uE,uEmax,uFall,uCurt,uMist,uSnow,uAlpha,uSeed;uniform int uN;
 ${TONES_GLSL}
 ${CURTAIN_GLSL}
@@ -99,9 +100,17 @@ vec4 around(mat3 F,vec3 rd){
   float ca=dot(rd,F[2]),si=sqrt(max(1.-ca*ca,1e-5));
   return vec4(atan(dot(rd,F[0]),dot(rd,F[1]))/6.2831853+.5,ca,si,smoothstep(.16,.62,si));
 }
+/** How far the view goes here before it meets land or a building, m. Edges are blended, as they are in the picture. */
+float sceneHere(float flat_){
+  if(uFarK.x<=0.)return flat_;
+  vec4 w,d=farRound(vN*.5+.5,w);
+  return min(1./dot(w,1./(d+20.))-20.,1e5);
+}
 void main(){
   vec3 rd=normalize(uB*vec3(vN*uTan,1.));
-  float tf=rd.y<-1e-4?uAgl/-rd.y:1e5,tg=tf;
+  // The ground round the viewer, a slope perhaps, and what really is in sight.
+  float dip=dot(uSlope,rd.xz)-rd.y,tf=dip>1e-4?uAgl/dip:1e5,tg=sceneHere(tf);
+  float bare=smoothstep(.7,.92,tg/tf);
   // Only the air in front of a plant hides it. Leaf edges are a mix of the plant and what is behind.
   vec2 pl=foliageHere();float pa=pl.y,pd=pl.x*length(vec3(vN*uTan,1.));
   if(pa>.5)tg=max(tg,pd);
@@ -140,15 +149,15 @@ void main(){
     a=b;b*=1.85;
   }
   // Spray torn off the ground by drops, stones and wind.
-  if(uMist>.001&&tf<600.){
+  if(uMist>.001&&tf<600.&&bare>0.){
     vec2 w=(rd.xz*tf+uDrift)/128.;
     float n=.5*textureLod(uCurtain,w,0.).g+.5*textureLod(uCurtain,w*4.+.3,0.).g;
     n=clamp((n-.5)*2.2+.5,0.,1.);
     // Far off the wisps run together.
     n=mix(.3+.7*smoothstep(.12,.92,n),.52,smoothstep(6.,38.,tf));
-    float D=uMist*n*min(1.1/max(-rd.y,.01),30.)*smoothstep(1.,7.,tf),s=1.-exp(-D);
+    float D=bare*uMist*n*min(1.1/max(dip,.01),30.)*smoothstep(1.,7.,tf),s=1.-exp(-D);
     // The spray is a metre deep: a plant hides the part of it that lies behind.
-    float t1=max(uAgl-1.1,0.)/max(-rd.y,1e-4),sp=1.-exp(-D*clamp((pd-t1)/max(tf-t1,.01),0.,1.));
+    float t1=max(uAgl-1.1,0.)/max(dip,1e-4),sp=1.-exp(-D*clamp((pd-t1)/max(tf-t1,.01),0.,1.));
     vec3 L=mix(lit,asLight(skyTone())*1.15,.5);
     Cp+=Tp*sp*L;Tp*=1.-sp;
     C+=T*s*L;T*=1.-s;
@@ -162,6 +171,9 @@ void main(){
 export interface VeilFrame {
   dt: number;
   agl: number;
+  /** How steeply the ground round the viewer climbs toward the east and south. */
+  slopeX: number;
+  slopeZ: number;
   right: THREE.Vector3;
   up: THREE.Vector3;
   fwd: THREE.Vector3;
@@ -213,6 +225,7 @@ export class RainVeil {
         uTan: { value: new THREE.Vector2(1, 1) },
         uG: { value: new THREE.Vector2() },
         uAgl: { value: 2 },
+        uSlope: { value: new THREE.Vector2() },
         uE: { value: 0 },
         uEmax: { value: 0 },
         uFall: { value: 0 },
@@ -288,6 +301,7 @@ export class RainVeil {
     (u.uTan.value as THREE.Vector2).set(f.tanHalfFov * f.aspect, f.tanHalfFov);
     (u.uG.value as THREE.Vector2).set(f.gradX, f.gradZ);
     u.uAgl.value = Math.max(0.3, f.agl);
+    (u.uSlope.value as THREE.Vector2).set(f.slopeX, f.slopeZ);
     u.uE.value = f.ext;
     u.uEmax.value = f.extMax;
     u.uFall.value = this.fall;

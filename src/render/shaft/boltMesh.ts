@@ -9,6 +9,7 @@
  */
 import * as THREE from "three";
 import { BOLT_SLOTS, type BoltTree } from "./boltTree";
+import { SCENE_FAR_GLSL, type SceneFar } from "./sceneFar";
 
 /** Most pieces per bolt, and floats per piece: a.xyz birth | b.xyz side | bright width. */
 const CAP = 10000;
@@ -345,6 +346,8 @@ uniform float uTN, uH, uAsp;
 out vec2 vP;
 flat out vec4 vS;
 flat out vec3 vI;
+/** One over the distance ahead of both ends. */
+flat out vec2 vFar;
 void main() {
 #ifdef CROWD
   int id = gl_InstanceID / CROWD_PIECES;
@@ -363,6 +366,7 @@ void main() {
   vP = vec2(0.0);
   vS = vec4(0.0);
   vI = vec3(0.0);
+  vFar = vec2(1.0);
   float lit = aB.w > 0.5 ? uSide : 1.0;
   if (uReveal < 1.0) {
     // Leader: bright, busy tips feeling forward, a faint trail behind them.
@@ -375,6 +379,7 @@ void main() {
   if (a.z < 1.0) a = mix(a, b, (1.0 - a.z) / (b.z - a.z));
   if (b.z < 1.0) b = mix(b, a, (1.0 - b.z) / (a.z - b.z));
   float k = uH * 0.5 / uTN;
+  vFar = 1.0 / vec2(a.z, b.z);
   vec2 pa = a.xy / a.z * k;
   vec2 pb = b.xy / b.z * k;
   // The burnt-in channel is a few metres across on film. Thinner than a pixel means dimmer, not wider.
@@ -402,6 +407,9 @@ precision highp float;
 in vec2 vP;
 flat in vec4 vS;
 flat in vec3 vI;
+flat in vec2 vFar;
+uniform float uTN, uAsp;
+${SCENE_FAR_GLSL}
 #ifdef CROWD
 flat in vec4 vHue;
 flat in float vT;
@@ -417,7 +425,8 @@ out vec4 o;
 void main() {
   vec2 pa = vP - vS.xy;
   vec2 ba = vS.zw - vS.xy;
-  float d = length(pa - ba * clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0));
+  float along = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  float d = length(pa - ba * along);
   float edge = 1.0 - smoothstep(vI.z * 0.6, vI.z, d);
   if (edge <= 0.0) discard;
 #ifdef CROWD
@@ -429,6 +438,11 @@ void main() {
   vec3 tint = uHue;
   float cooled = uCool;
 #endif
+  // A hill or building in front of this stretch of the channel hides it, and with it the glow it throws round itself.
+  vec2 seat = vS.xy + ba * along;
+  float away = length(vec3(seat * 2.0 * uTN / uH, 1.0)) / mix(vFar.x, vFar.y, along);
+  float clear = unhidden(seat / vec2(uH * uAsp, uH) + 0.5, away, 6.0 + 0.012 * away);
+  if (clear < 0.004) discard;
   float w = vI.y;
   float halo = uH * HALO;
   float core = exp(-d * d / (w * w));
@@ -446,7 +460,7 @@ void main() {
   float sharp = T * T;
   float soft = sqrt(T) * (1.0 + 1.2 * (1.0 - T));
   vec3 c = white * core * 6.0 * sharp + hue * (sheath * 0.75 * sharp + air * 0.10 * soft);
-  o = vec4(c * vI.x * edge, 1.0);
+  o = vec4(c * vI.x * edge * clear, 1.0);
 }
 `;
 
@@ -499,13 +513,13 @@ export class Crowd {
   private readonly held = new Map<object, { block: number; frame: number; origin: THREE.Vector3 }>();
   private frame = 0;
 
-  constructor() {
+  constructor(far: SceneFar) {
     const material = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: vertex,
       fragmentShader: fragment,
       defines: { CROWD: 1, CROWD_PIECES, HALO: "0.0034" },
-      uniforms: { uState: { value: null }, uB: { value: new THREE.Matrix3() }, uTN: { value: 1 }, uH: { value: 1 }, uAsp: { value: 1 } },
+      uniforms: { ...far, uState: { value: null }, uB: { value: new THREE.Matrix3() }, uTN: { value: 1 }, uH: { value: 1 }, uAsp: { value: 1 } },
       side: THREE.DoubleSide,
       transparent: true,
       depthTest: false,
@@ -615,7 +629,7 @@ export class Crowd {
 
 /** Draws the live bolts into an HDR picture: the four brightest in full detail, any others more simply. */
 export class BoltMesh {
-  readonly crowd = new Crowd();
+  readonly crowd: Crowd;
   readonly target = new THREE.WebGLRenderTarget(4, 4, {
     type: THREE.HalfFloatType,
     depthBuffer: false,
@@ -635,7 +649,8 @@ export class BoltMesh {
   private readonly clear = new THREE.Color(0, 0, 0);
   private readonly keepClear = new THREE.Color();
 
-  constructor(occlusion: THREE.Texture) {
+  constructor(occlusion: THREE.Texture, far: SceneFar) {
+    this.crowd = new Crowd(far);
     this.scene.add(this.crowd.mesh);
     for (let i = 0; i < BOLT_SLOTS; i++) {
       const g = new THREE.InstancedBufferGeometry();
@@ -653,6 +668,7 @@ export class BoltMesh {
         fragmentShader: fragment,
         defines: { HALO: "0.0075" },
         uniforms: {
+          ...far,
           uO: { value: new THREE.Vector3() },
           uB: { value: new THREE.Matrix3() },
           uTN: { value: 1 },

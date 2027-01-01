@@ -471,6 +471,9 @@ export class App {
               <option value="1" selected>1×</option>
               <option value="2">2×</option>
               <option value="4">4×</option>
+              <option value="10">10×</option>
+              <option value="30">30×</option>
+              <option value="60">60×</option>
             </select>
             <span id="playback-meta" class="playback-meta">frame 0/0</span>
           </div>
@@ -1714,6 +1717,9 @@ export class App {
       this.scrubbingSolar = true;
     });
     liveHour.addEventListener("pointerup", () => {
+      this.scrubbingSolar = false;
+    });
+    liveHour.addEventListener("pointercancel", () => {
       this.scrubbingSolar = false;
     });
     liveHour.addEventListener("pointerleave", () => {
@@ -3639,21 +3645,25 @@ export class App {
     }
 
     if (this.sessionMode === "playback") {
-      if (this.playbackPlaying && this.frameStore && this.frameStore.length > 1) {
+      const playing = this.playbackPlaying && !!this.frameStore && this.frameStore.length > 1;
+      this.renderer?.setRainFallSpeed(playing ? 9 * getAdvanced().rainFallVisual * Math.min(40, Math.max(1, this.playbackSpeed)) : 0);
+      let drawn = false;
+      if (playing) {
         const frameMs = (this.outputIntervalSec * 1000) / this.playbackSpeed;
         this.playbackAccumMs += dtMs;
         while (this.playbackAccumMs >= frameMs) {
           this.playbackAccumMs -= frameMs;
-          if (this.playbackIndex >= this.frameStore.length - 1) {
+          if (this.playbackIndex >= this.frameStore!.length - 1) {
             this.playbackIndex = 0;
           } else {
             this.playbackIndex += 1;
           }
           this.showPlaybackFrame(this.playbackIndex);
+          drawn = true;
         }
-      } else if (this.renderer && !this.showRadar2d) {
-        this.renderer.render();
       }
+      // Between two frames of the recording the viewer still walks and looks around.
+      if (!drawn && !this.showRadar2d) this.renderer?.render();
       return;
     }
 

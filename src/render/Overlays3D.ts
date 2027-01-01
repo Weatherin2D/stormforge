@@ -225,8 +225,8 @@ export class Overlays3D {
     this.arrows = null;
   }
 
-  /** Draws over what is on the screen. */
-  render(renderer: THREE.WebGLRenderer, view: THREE.PerspectiveCamera): void {
+  /** Draws over what is on the screen. `hide` draws the depth of the buildings that stand in front of it. */
+  render(renderer: THREE.WebGLRenderer, view: THREE.PerspectiveCamera, hide?: (r: THREE.WebGLRenderer, cam: THREE.PerspectiveCamera) => void): void {
     const { swath, cold, radar } = this.on;
     const ground = swath || cold || radar;
     const arrows = this.arrowsOn && !!this.arrows;
@@ -248,6 +248,7 @@ export class Overlays3D {
     renderer.autoClear = false;
     renderer.setRenderTarget(null);
     renderer.clearDepth();
+    hide?.(renderer, c);
     renderer.render(this.scene, c);
     renderer.autoClear = auto;
   }

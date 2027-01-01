@@ -1,5 +1,6 @@
 /** Shaders of the trees, grass and flowers. They stand in the same light and fog as the ground under them. */
 import { DAYLIGHT_GLSL, NOISE_GLSL } from "../shaft/shaftShader";
+import { PLANT_MASK_GLSL } from "../fx/plantMask";
 import { DAMAGE_PATH_GLSL } from "../shaft/tornadoShader";
 import { LAND_GLSL, GROWTH_GLSL } from "./landShader";
 
@@ -447,6 +448,17 @@ export const layFragment = /* glsl */ `
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D uSrc;
+/** How far the view opens to the sides and up (tangents); 0 where no town stands. */
+uniform vec2 uOpen;
+${PLANT_MASK_GLSL}
 out vec4 o;
-void main() { o = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0); }
+void main() {
+  o = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0);
+  // Buildings whose walls are not built yet, or are too far off for it, hide plants all the same.
+  if (uOpen.x > 0.0 && o.a > 0.0) {
+    vec2 at = gl_FragCoord.xy / vec2(textureSize(uSrc, 0));
+    float z = plantHere().x;
+    if (z < 9e4) o *= unhidden(at, z * length(vec3((at * 2.0 - 1.0) * uOpen, 1.0)), 1.5 + 0.03 * z);
+  }
+}
 `;
