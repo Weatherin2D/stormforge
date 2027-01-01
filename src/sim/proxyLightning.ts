@@ -131,7 +131,9 @@ export function sampleProxyLightning(
       if (r > 0) {
         r -= wNeg;
         if (r <= 0) {
-          kind = Math.random() < 0.38 ? "bead" : "negcg";
+          // Both are rare: a strike that breaks up into beads, or that the wind blows sideways between its strokes.
+          const rare = Math.random();
+          kind = rare < 0.03 ? "bead" : rare < 0.08 ? "ribbon" : "negcg";
           polarity = -1;
           k = kMid;
           endK = 1;
@@ -170,13 +172,8 @@ export function sampleProxyLightning(
         const air = stepAway(i, j, 1, 1);
         endI = air.i;
         endJ = air.j;
-      } else if (Math.random() < 0.62) {
-        kind = "ribbon";
-        const icEnd = stepAway(i, j, 2, 3);
-        endI = icEnd.i;
-        endJ = icEnd.j;
       } else {
-        const icEnd = stepAway(i, j, 1, 3);
+        const icEnd = Math.random() < 0.62 ? stepAway(i, j, 2, 3) : stepAway(i, j, 1, 3);
         endI = icEnd.i;
         endJ = icEnd.j;
       }

@@ -50,13 +50,8 @@ import {
 } from "./shaft/shaftShader";
 import { HAIL_TILE } from "./shaft/hailShader";
 import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget } from "./shaft/shaftPasses";
-import {
-  BETA_KM,
-  BOLT_SLOTS,
-  genBoltTree,
-  strikeColor,
-  type BoltTree,
-} from "./shaft/boltTree";
+import { airLoss, strikeColour, throughAir, type Rgb } from "./shaft/boltColour";
+import { bell, BOLT_SLOTS, genBoltTree, type BoltTree, type P3 } from "./shaft/boltTree";
 import { BoltMesh, detailBolt, quickBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
 import { sceneFar } from "./shaft/sceneFar";
 
@@ -169,10 +164,14 @@ interface LiveBolt {
   lite?: BoltDetail;
   /** 1 for an ordinary flash, more for one above full strength: no upper limit. */
   power: number;
+  /** How strong it is: 0.4 is ordinary, 1 rare, more only in bursts. Decides its colour. */
+  force: number;
   /** Share of its light that comes through to the eye, worked out when it is first drawn without a slot. */
   through?: number;
-  /** Its own colour, picked once from its strength and the weather it strikes through. */
-  tint?: [number, number, number];
+  /** Height at which it comes out of the underside of the cloud, where it does, m. */
+  outY?: number;
+  /** Its own colour, before any air. */
+  tint?: Rgb;
 }
 
 /** What it takes to fire one flash. */
@@ -190,6 +189,9 @@ interface FlashHit {
   endZ?: number;
   /** 0..1: how powerful the flash is (colour, thickness, brightness); above 1 it is brighter and thicker still. Chosen at random when left out. */
   strength?: number;
+  /** Places the channel passes on its way, and how many of them lie inside the cloud. */
+  via?: P3[];
+  hidden?: number;
   /** A crawler that runs on across the storm: how many stretches in all. */
   chain?: number;
   /** One of a burst: over more quickly than a flash on its own. */
@@ -211,7 +213,13 @@ const GLOW_KNEE = 3;
 
 /** A flash inside the cloud is mostly seen as the cloud itself lighting up. */
 function cloudGlow(b: LiveBolt): number {
-  return b.isCg || b.kind === "sprite" ? 1 : 2.2;
+  return b.isCg || b.kind === "sprite" ? 1 : 2.4;
+}
+
+/** How strong a flash of this kind is. Most are ordinary, a few far stronger, as the currents measured in real ones are. */
+function drawForce(kind: LightningKind, random: () => number): number {
+  const usual = kind === "poscg" || kind === "anvil" ? 0.72 : kind === "negcg" || kind === "bead" || kind === "ribbon" ? 0.5 : 0.45;
+  return Math.min(1.25, Math.max(0.08, usual * Math.exp(bell(random) * 0.95)));
 }
 
 /**
@@ -341,6 +349,8 @@ export class CloudRainRenderer {
   private lightningOn = true;
   private boltBrightScale = 1;
   private boltLifeScale = 1;
+  /** How long this frame took, as far as lightning is concerned, ms. */
+  private boltOpen = 0;
   private liveBolts: LiveBolt[] = [];
   /** Stretches of crawler chains still to set off, with the seconds until each does. */
   private chainDue: { left: number; hit: FlashHit }[] = [];
@@ -363,6 +373,8 @@ export class CloudRainRenderer {
   /** How far off each flash is, m. */
   private readonly flashFar = new Float32Array(FLASH_SLOTS);
   private readonly flashBW = new Float32Array(FLASH_SLOTS);
+  /** How much of a flash's light spreads far through the cloud. */
+  private readonly flashFW = new Float32Array(FLASH_SLOTS);
   private readonly flashBC = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
   private readonly flashFB = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
   private readonly flashLP = Array.from({ length: FLASH_SLOTS * 6 }, () => new THREE.Vector4());
@@ -666,9 +678,12 @@ export class CloudRainRenderer {
         uFI: { value: this.flashFI },
         uBC: { value: this.flashBC },
         uFB: { value: this.flashFB },
+        uFW: { value: this.flashFW },
         uLP: { value: this.flashLP },
         uGlow: { value: this.glow },
         uGlowOn: { value: 0 },
+        uGlowHue: { value: new THREE.Vector3(1, 1, 1) },
+        uFlashCap: { value: 0.6 },
         uN2: { value: 2 },
         uN3: { value: 3 },
         uN4: { value: 4 },
@@ -2217,6 +2232,8 @@ export class CloudRainRenderer {
         tanHalfFov: u.uTanHalfFov.value as number,
         w: this.outVec.x,
         h: this.outVec.y,
+        eye: this.camera.position.y - this.groundY,
+        loss: airLoss(this.hazeNow),
       });
     } else this.bolts.active = false;
     this.bloom.present(this.renderer, this.bloomAmt, this.bolts.active ? this.bolts.target.texture : null);
@@ -2236,12 +2253,23 @@ export class CloudRainRenderer {
     this.drawNearField(dt);
   }
 
+  /** Colour of the light lightning throws on things round the viewer: that of the brightest flash, much paler. */
+  private flashColour(): Rgb {
+    let best = -1;
+    for (let i = 0; i < FLASH_SLOTS; i++) if (this.flashFI[i] > 0 && (best < 0 || this.flashFI[i] > this.flashFI[best])) best = i;
+    const c = best < 0 ? (this.presentMat.uniforms.uGlowHue.value as THREE.Vector3) : this.flashBC[best];
+    const top = Math.max(1e-3, c.x, c.y, c.z);
+    return [0.5 + (0.5 * c.x) / top, 0.5 + (0.5 * c.y) / top, 0.5 + (0.5 * c.z) / top];
+  }
+
   /** Light that lightning near the viewer throws on what stands on the land. */
-  private flashNear(): number {
-    if (!this.lightningOn) return 0;
+  private flashNear(): Rgb {
+    if (!this.lightningOn) return [0, 0, 0];
     let near = this.crowdNear;
     for (let i = 0; i < FLASH_SLOTS; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
-    return Math.min(1, near) * 0.35;
+    const k = Math.min(1, near) * 0.37;
+    const c = this.flashColour();
+    return [c[0] * k, c[1] * k, c[2] * k];
   }
 
   /** Draws towns and roads over the land; the picture the clouds go in front of. */
@@ -2525,10 +2553,11 @@ export class CloudRainRenderer {
     }
     flash = Math.min(1, flash);
     const near = flash * 0.42;
+    const c = this.flashColour();
     const lum: [number, number, number] = [
-      amb * 1.0 + flash * 0.85 * 0.9,
-      amb * 1.03 + flash * 0.85 * 0.92,
-      amb * 1.1 + flash * 0.85 * 1.0,
+      amb * 1.0 + flash * 0.8 * c[0],
+      amb * 1.03 + flash * 0.8 * c[1],
+      amb * 1.1 + flash * 0.8 * c[2],
     ];
     const prevX = this.fxPrevX;
     const prevZ = this.fxPrevZ;
@@ -2676,6 +2705,7 @@ export class CloudRainRenderer {
   }
 
   tickLightning(dt: number): void {
+    this.boltOpen = Math.min(60, Math.max(0, dt * 1000));
     if (dt > 0) {
       for (const bolt of this.liveBolts) bolt.age += dt;
       this.liveBolts = this.liveBolts.filter((bolt) => bolt.age < bolt.life);
@@ -2699,14 +2729,13 @@ export class CloudRainRenderer {
     if (!seat) return false;
     hit = seat;
     const kind = hit.kind;
-    const polarity =
-      hit.polarity ?? (kind === "negcg" || kind === "bead" ? -1 : 1);
+    const isCg = isCgKind(kind);
+    const polarity = hit.polarity ?? (kind === "negcg" || kind === "bead" || kind === "ribbon" ? -1 : 1);
     let seed = Math.random() * 20;
     const rng = () => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       return (seed >>> 0) / 0xffffffff;
     };
-    const isCg = isCgKind(kind);
     const endX = hit.endX ?? hit.x;
     const endZ = hit.endZ ?? hit.z;
     const strikeY = this.surfaceYAt(endX, endZ);
@@ -2747,27 +2776,19 @@ export class CloudRainRenderer {
       c.strokes.push({ at, peak: 0.75, cc: 0, ccLength: 0, path: 0 });
       c.end = Math.max(c.end, at + 200);
     }
-    const power = Math.max(1, hit.strength ?? 1);
+    const force = Math.max(0, hit.strength ?? drawForce(kind, Math.random));
+    const power = Math.max(1, force);
     if (kind === "bead") c.end += 180 + rng() * 160;
     if (kind === "sprite") c.end += 220 + rng() * 280;
     const life = Math.max(0.25, (c.end / 1000) * this.boltLifeScale);
-    const bright =
-      hit.strength != null
-        ? (0.55 + 0.95 * Math.min(1, Math.max(0, hit.strength))) * this.boltBrightScale * power
-        : (kind === "poscg" || kind === "anvil"
-        ? 1.2 + Math.random() * 0.4
-        : kind === "spider" || kind === "ca" || kind === "ribbon"
-          ? 1.1 + Math.random() * 0.35
-          : kind === "negcg" || kind === "bead"
-            ? 1.05 + Math.random() * 0.4
-            : kind === "sprite"
-              ? 0.45 + Math.random() * 0.25
-              : 0.85 + Math.random() * 0.3) * this.boltBrightScale;
+    const bright = (0.75 + 0.8 * Math.min(1, force)) * this.boltBrightScale * power * (kind === "sprite" ? 0.5 : 1);
 
     const high = seat.high === true && kind === "spider";
     this.liveBolts.push({
       high,
       power,
+      force,
+      outY: isCg && hit.hidden ? hit.via?.[0][1] : undefined,
       inside: hit.inside,
       i: hit.i,
       j: hit.j,
@@ -2785,16 +2806,19 @@ export class CloudRainRenderer {
       brightness: bright,
       course: c,
       isCg,
-      tree: genBoltTree(
-        [hit.x, hit.y, hit.z],
-        [endX, endY, endZ],
-        hit.strength != null ? Math.min(1, Math.max(0, hit.strength)) : Math.min(1, bright / 1.4),
+      tree: genBoltTree({
         kind,
-        this.boltUnit,
-        isCg ? strikeY : this.groundY,
-        rng(),
-        this.boltWidthScale * this.boltThick * Math.sqrt(power),
-      ),
+        from: [hit.x, hit.y, hit.z],
+        to: [endX, endY, endZ],
+        via: hit.via,
+        hidden: hit.hidden,
+        strength: Math.min(1, force),
+        seed: Math.random(),
+        widthScale: this.boltWidthScale * this.boltThick * Math.sqrt(power),
+        forked: c.strokes.some((k) => k.path === 1),
+        cg: isCg,
+        ground: (x, z) => this.surfaceYAt(x, z),
+      }),
     });
     if (high) this.hugAnvil(this.liveBolts[this.liveBolts.length - 1].tree, hit.y, endY, hit.x, hit.z, endX, endZ);
     this.fireThunder(this.liveBolts[this.liveBolts.length - 1]);
@@ -3275,15 +3299,71 @@ export class CloudRainRenderer {
     return m.base[c] >= 0 && h <= m.top[c] ? Math.max(0, h - m.base[c]) : 0;
   };
 
+  /** The same for the channel of one flash. Above the place where it came out of the cloud it stays hidden, whatever the coarse cloud map says. */
+  private sunkFor(b: LiveBolt): (x: number, y: number, z: number) => number {
+    if (b.high) return this.sunkInAnvil;
+    const out = b.outY;
+    return out === undefined ? this.sunkInCloud : (x, y, z) => Math.max(this.sunkInCloud(x, y, z), y - out);
+  }
+
+  /**
+   * Where a strike from above this column comes out of the cloud: a place under the same low base, mostly close by, now
+   * and then out at the edge of the rain or under the updraft, where it stands in the clear.
+   */
+  private wayOut(from: { x: number; z: number; base: number }, sunk: number): P3 {
+    const m = this.cloudColumns();
+    for (let t = 0; m && t < 8; t++) {
+      const an = 2 * Math.PI * Math.random();
+      const r = 300 + 3200 * Math.random() ** 1.5;
+      const x = from.x + Math.cos(an) * r;
+      const z = from.z + Math.sin(an) * r;
+      const i = Math.floor((x / this.spanX + 0.5) * m.nx);
+      const l = Math.floor((z / this.spanZ + 0.5) * m.nz);
+      if (i < 0 || l < 0 || i >= m.nx || l >= m.nz) continue;
+      const base = m.base[l * m.nx + i];
+      if (base < 0 || base > from.base + 700 || m.top[l * m.nx + i] - base < 900) continue;
+      const y = Math.max(base + 120, this.landHeight(x, z) + 300);
+      if (y < sunk + 400) return [x, this.groundY + y, z];
+    }
+    return [from.x, this.groundY + Math.max(from.base + 120, this.landHeight(from.x, from.z) + 300), from.z];
+  }
+
+  /** A bolt from the blue: out through the side of the storm at height y, and down a few km beyond it. Null where no side is near. */
+  private outOfTheSide(x: number, z: number, y: number): { via: P3[]; hidden: number; endX: number; endZ: number } | null {
+    const m = this.cloudColumns();
+    if (!m) return null;
+    for (let t = 0; t < 10; t++) {
+      const an = 2 * Math.PI * Math.random();
+      const at = (d: number): [number, number] => [x + Math.cos(an) * d, z + Math.sin(an) * d];
+      let d = 400;
+      while (d < 9000 && this.inCloud(at(d)[0], y, at(d)[1])) d += 400;
+      if (d >= 9000) continue;
+      const on = 1800 + 2600 * Math.random();
+      const [ex, ez] = at(d + on);
+      if (Math.abs(ex) > this.spanX * 0.49 || Math.abs(ez) > this.spanZ * 0.49) continue;
+      // All the way down in clear air, or it would be one more strike in the rain.
+      let clear = true;
+      for (let k = 1; clear && k <= 4; k++) {
+        const [px, pz] = at(d + (on * k) / 4);
+        const c = Math.floor((pz / this.spanZ + 0.5) * m.nz) * m.nx + Math.floor((px / this.spanX + 0.5) * m.nx);
+        clear = m.base[c] < 0 || m.base[c] > y - this.groundY;
+      }
+      if (!clear) continue;
+      const up = y - this.groundY;
+      const [ax, az] = at(d);
+      const [bx, bz] = at(d + on * 0.6);
+      return { via: [[ax, y - up * 0.04, az], [bx, y - up * 0.3, bz]], hidden: 1, endX: ex, endZ: ez };
+    }
+    return null;
+  }
+
   /**
    * Every flash starts inside a storm cloud. The strike's place comes from the solver, a coarser and
    * slightly newer picture than the cloud on screen, so its start is moved into the nearest deep
-   * cloud that is actually drawn: a few hundred metres above the base, where the cloud hides it and
-   * the channel comes out of the underside. Null when there is no such cloud: then nothing strikes.
+   * cloud that is actually drawn: up where the charge is, where the cloud hides it, and the channel
+   * comes out of the underside. Null when there is no such cloud: then nothing strikes.
    */
   private seatInCloud(hit: FlashHit): FlashHit | null {
-    // Ribbon lightning is a ground strike whenever the solver ends it at the ground.
-    const toGround = hit.kind === "ribbon" && (hit.endY ?? hit.y) - this.groundY < 600;
     if (hit.kind === "spider" || hit.kind === "anvil") {
       // Crawlers belong to the anvil of the storm that made them, high up; only without one do they use other cloud.
       const run = this.anvilRun(hit.x, hit.z);
@@ -3301,11 +3381,14 @@ export class CloudRainRenderer {
           const reach = Math.min(d, (out.y - this.groundY) * 0.7);
           out.endX = run.x + ((run.ex - run.x) / d) * reach;
           out.endZ = run.z + ((run.ez - run.z) / d) * reach;
+          // It runs out level at first, and only then turns down.
+          const over = (t: number, drop: number): P3 => [run.x + (out.endX! - run.x) * t, out.y - (out.y - this.groundY) * drop, run.z + (out.endZ! - run.z) * t];
+          out.via = [over(0.4, 0.07), over(0.8, 0.34)];
         }
         return out;
       }
     }
-    const cgLow = (isCgKind(hit.kind) || toGround) && hit.kind !== "anvil";
+    const cgLow = isCgKind(hit.kind) && hit.kind !== "anvil";
     const from =
       (cgLow ? this.nearestCloud(hit.x, hit.z, 1800, true) ?? this.nearestCloud(hit.x, hit.z, 900, true) : null) ??
       this.nearestCloud(hit.x, hit.z, 1800) ??
@@ -3323,20 +3406,30 @@ export class CloudRainRenderer {
       out.endZ = ez + from.z - hit.z;
       return out;
     }
-    if (isCgKind(hit.kind) || toGround) {
+    if (isCgKind(hit.kind)) {
       const anvil = hit.kind === "anvil";
-      out.y = g + (anvil ? Math.max(sunk, Math.min(from.top - 400, hit.y - g)) : sunk);
-      // Down from the base, not off to one side; only an anvil bolt reaches far out.
-      let dx = ex - hit.x;
-      let dz = ez - hit.z;
-      const run = Math.hypot(dx, dz);
-      const most = (out.y - g) * (anvil ? 1.1 : 0.5);
-      if (run > most) {
-        dx *= most / run;
-        dz *= most / run;
+      // The charge that makes a strike sits where it is 10 to 20 degrees below zero: 2 to 3 km above the freezing level,
+      // higher for a positive one. From there it runs down inside the cloud, and comes out of the base somewhere near.
+      const charge = this.lw.freezeM + (hit.kind === "poscg" ? 4000 : 1700) + 1500 * Math.random();
+      out.y = g + (anvil ? Math.max(sunk, Math.min(from.top - 400, hit.y - g)) : Math.max(sunk, Math.min(from.top - 600, charge)));
+      if (anvil) {
+        // Down from the base, not off to one side; only an anvil bolt reaches far out.
+        const most = (out.y - g) * 1.1;
+        const k = Math.min(1, most / Math.max(1, Math.hypot(ex - hit.x, ez - hit.z)));
+        out.endX = from.x + (ex - hit.x) * k;
+        out.endZ = from.z + (ez - hit.z) * k;
+        return out;
       }
-      out.endX = from.x + dx;
-      out.endZ = from.z + dz;
+      // Now and then one leaves through the side of the storm instead, and strikes far off under clear sky.
+      const side = hit.kind !== "bead" && Math.random() < 0.09 ? this.outOfTheSide(from.x, from.z, out.y) : null;
+      if (side) return { ...out, ...side };
+      const exit = this.wayOut(from, sunk);
+      const an = 2 * Math.PI * Math.random();
+      const off = (exit[1] - g) * (0.08 + 0.5 * Math.random());
+      out.via = [exit];
+      out.hidden = 1;
+      out.endX = exit[0] + Math.cos(an) * off;
+      out.endZ = exit[2] + Math.sin(an) * off;
       return out;
     }
     if (hit.kind === "ca") {
@@ -3408,21 +3501,20 @@ export class CloudRainRenderer {
     const ox = o ? o.ax : b.x;
     const oy = o ? o.ay : b.y;
     const oz = o ? o.az : b.z;
-    // Distance from the start of the channel, to time when each part of a spreading flash fires.
-    let far = 1;
-    for (const q of tree.segs) far = Math.max(far, Math.hypot(q.bx - ox, q.by - oy, q.bz - oz));
     const segs: number[][] = [];
     for (let i = 0; i < tree.segs.length; i++) {
       const q = tree.segs[i];
       const kind = i < e0 ? 0 : i < e1 ? 1 : i < e2 ? 3 : i < e3 ? 4 : 0;
       const a = km(q.ax, q.ay, q.az);
       const c = km(q.bx, q.by, q.bz);
-      const birth = ground ? 0 : (Math.hypot(q.ax - ox, q.ay - oy, q.az - oz) / far) * leader;
+      // A ground strike sounds all at once, a spreading flash as it reaches each place.
+      const birth = ground ? 0 : Math.min(1, q.born) * leader;
       segs.push([a[0], a[1], a[2], q.bright, c[0], c[1], c[2], q.width, birth, kind, (i * 7919) % 1000]);
     }
     const ev: ThunderEvent = {
       type,
-      s: tree.strength,
+      // Even a weak strike cracks loudly.
+      s: Math.min(1, 0.6 + 0.5 * tree.strength),
       mid: km(tree.mid[0], tree.mid[1], tree.mid[2]),
       A: km(ox, oy, oz),
       segs,
@@ -3510,7 +3602,7 @@ export class CloudRainRenderer {
 
   lightningMarks(): { i: number; j: number; alpha: number; kind: LightningKind }[] {
     return this.liveBolts.map((b) => {
-      const pulse = brightness(b.course, b.isCg, b.age * 1000).main * b.brightness;
+      const pulse = this.glowOf(b).main * b.brightness;
       return {
         i: b.i,
         j: b.j,
@@ -3520,21 +3612,37 @@ export class CloudRainRenderer {
     });
   }
 
-  /**
-   * Colour of a channel. Strong strokes burn hotter: blue-white to violet. Weak ones are a warm white.
-   * Heavy rain and hail around the strike cool it toward a pale violet-blue.
-   */
-  private boltTint(b: LiveBolt): [number, number, number] {
-    const vary = Math.sin(b.seed * 12.9898) * 0.5;
-    const c = strikeColor(Math.min(1, Math.max(0, b.tree.strength + vary * 0.42)));
-    const w = this.lw.sample(b.endX, b.endZ);
-    const wet = Math.min(1, w.vis * 1.3 + w.hs * 0.5);
-    const violet = wet * (0.35 + 0.35 * Math.abs(Math.sin(b.seed * 7.31)));
-    const air: [number, number, number] = [0.78, 0.80, 1];
-    return [0, 1, 2].map((i) => {
-      const base = c[i] * (0.62 + 0.38 * air[i]);
-      return base + ([0.84, 0.83, 1][i] - base) * violet;
-    }) as [number, number, number];
+  /** Colour of a channel before any air: by how strong it is, give or take a little. */
+  private boltColour(b: LiveBolt): Rgb {
+    if (b.kind === "sprite") return [1, 0.1, 0.16];
+    return (b.tint ??= strikeColour(b.force * (1 + 0.12 * Math.sin(b.seed * 12.9898))));
+  }
+
+  private get hazeNow(): number {
+    return this.presentMat.uniforms.uHaze.value as number;
+  }
+
+  /** Colour of the cloud a flash lights up, as the eye sees it from where it is: paler than the channel, and warmer the further off. */
+  private cloudColour(b: LiveBolt, far: number): Rgb {
+    const c = this.boltColour(b);
+    const grey = 0.3 * c[0] + 0.4 * c[1] + 0.3 * c[2];
+    const air = throughAir(far, this.camera.position.y - this.groundY, (b.y + b.endY) / 2 - this.groundY, this.hazeNow);
+    const out = c.map((v, i) => (grey + (v - grey) * 0.88) * air[i]) as Rgb;
+    // The eye, or the camera, opens up for what is far and dim.
+    const k = Math.max(1e-3, ...out) ** -0.6;
+    return [out[0] * k, out[1] * k, out[2] * k];
+  }
+
+  /** How bright each part of a flash is now. */
+  private glowOf(b: LiveBolt): ReturnType<typeof brightness> {
+    const t = b.age * 1000;
+    const br = brightness(b.course, b.isCg, t, false, this.boltOpen);
+    if (b.kind === "bead" && br.reveal >= 1) {
+      // The channel breaks up into beads, which go on glowing for a moment.
+      const last = b.course.strokes[b.course.strokes.length - 1].at;
+      if (t > last) br.main = br.old = Math.max(br.old, 0.34 * Math.exp((last - t) / 260));
+    }
+    return br;
   }
 
   /**
@@ -3545,7 +3653,7 @@ export class CloudRainRenderer {
   private uploadFlashes(): void {
     const ranked = this.liveBolts
       .map((b) => {
-        const br = brightness(b.course, b.isCg, b.age * 1000);
+        const br = this.glowOf(b);
         return { b, br, pulse: br.main * b.brightness };
       })
       .filter((x) => x.pulse > 0.004)
@@ -3597,26 +3705,28 @@ export class CloudRainRenderer {
       this.flashFar[i] = Math.hypot(b.endX - cam.x, b.endZ - cam.z);
       this.flashFB[i].set(b.tree.mid[0], b.tree.mid[1], b.tree.mid[2]);
 
-      const distKm = cam.distanceTo(this.flashFB[i]) * 0.001;
-      const base = this.boltColour(b);
-      this.flashBC[i].set(
-        base[0] * Math.exp(-BETA_KM[0] * distKm),
-        base[1] * Math.exp(-BETA_KM[1] * distKm),
-        base[2] * Math.exp(-BETA_KM[2] * distKm),
-      );
+      const far = Math.hypot((b.x + b.endX) / 2 - cam.x, (b.y + b.endY) / 2 - cam.y, (b.z + b.endZ) / 2 - cam.z);
+      const distKm = far * 0.001;
+      this.flashBC[i].set(...this.cloudColour(b, far));
       this.flashBW[i] =
         Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) *
         (0.9 + 0.2 * b.tree.strength) *
         Math.sqrt(b.power);
 
       const inside = cloudGlow(b);
+      this.flashFW[i] = b.isCg || b.kind === "sprite" ? 0.085 : b.kind === "ic" ? 0.3 : 0.14;
+      // Every stroke brings in charge from another part of the cloud, so the glow jumps about in it.
+      let stroke = 0;
+      while (stroke < b.course.strokes.length && b.course.strokes[stroke].at <= b.age * 1000) stroke++;
+      const jump = b.isCg ? 0.5 : 0.85;
       for (let k = 0; k < 6; k++) {
         const o = k * 4;
+        const dice = Math.abs(Math.sin((b.seed + stroke * 7.31 + k * 3.77) * 12.9898));
         this.flashLP[i * 6 + k].set(
           b.tree.lights[o],
           b.tree.lights[o + 1],
           b.tree.lights[o + 2],
-          b.tree.lights[o + 3] * inside,
+          b.tree.lights[o + 3] * inside * (1 - jump + 1.5 * jump * dice),
         );
       }
 
@@ -3624,37 +3734,38 @@ export class CloudRainRenderer {
         this.boltShows[i] = null;
         continue;
       }
-      b.detail ??= detailBolt(
-        b.tree,
-        b.seed,
-        { cg: b.isCg, up: b.kind === "ca" || b.kind === "sprite", flat: b.kind === "spider" || b.kind === "ic" },
-        b.isCg ? this.surfaceYAt(b.endX, b.endZ) : this.groundY,
-        b.high ? this.inAnvil : this.inCloud,
-        b.high ? this.sunkInAnvil : this.sunkInCloud,
-      );
-      const show = (this.boltShows[i] ??= { detail: b.detail, fi: 0, reveal: 1, side: 1, hue: this.flashBC[i], cool: 0, width: 1 });
+      b.detail ??= detailBolt(b.tree, b.seed, {
+        cg: b.isCg,
+        flat: b.kind === "spider" || b.kind === "ic",
+        ground: (x, z) => this.surfaceYAt(x, z),
+        inCloud: b.high ? this.inAnvil : this.inCloud,
+        sunk: this.sunkFor(b),
+        blown: b.kind === "ribbon" ? [Math.cos(b.seed) * 13, Math.sin(b.seed) * 13] : undefined,
+      });
+      const show = (this.boltShows[i] ??= { detail: b.detail, fi: 0, reveal: 1, lit: [1, 1, 1, 1], hue: new THREE.Vector3(), cool: 0, bead: 0, width: 1, reach: 1 });
       show.detail = b.detail;
       show.fi = this.flashFI[i];
       show.reveal = br.reveal;
-      show.side = Math.max(b.isCg ? 0.03 : 0.5, sideK);
+      const share = (v: number) => (br.main > 1e-3 ? Math.min(1, v / br.main) : 1);
+      show.lit = [1, share(br.old), share(br.fork), Math.max(b.isCg ? 0.02 : 0.5, sideK)];
+      show.hue.set(...this.boltColour(b));
+      show.reach = b.tree.reach;
+      show.bead = b.kind === "bead" && br.reveal >= 1 ? 1 - smooth(0.2, 0.5, br.main) : 0;
       show.width = this.flashBW[i];
       show.cool = br.reveal < 1 ? 0 : 1 - smooth(0.12, 0.55, br.main);
     }
     this.lightCrowd(ranked.filter((x) => !this.slotBolts.includes(x.b)));
 
     const u = this.presentMat.uniforms;
+    // By day the picture is exposed for daylight, and a flash in the cloud hardly shows against it.
+    const day = smooth(-0.12, 0.2, this.sunDir.y);
+    u.uFlashCap.value = (0.8 - 0.5 * day) / Math.max(0.2, this.exposure);
     u.uFI.value = this.flashFI;
     u.uBC.value = this.flashBC;
     u.uFB.value = this.flashFB;
     u.uLP.value = this.flashLP;
     this.presentMat.uniformsNeedUpdate = true;
     this.backMat.uniformsNeedUpdate = true;
-  }
-
-  private boltColour(b: LiveBolt): [number, number, number] {
-    if (b.kind === "sprite") return [1, 0.32, 0.42];
-    if (b.kind === "anvil") return [1, 0.97, 0.93];
-    return (b.tint ??= this.boltTint(b));
   }
 
   /** Share of the light from x, y, z that comes through the cloud between it and the eye, 0..1. */
@@ -3701,10 +3812,15 @@ export class CloudRainRenderer {
     const cellX = (this.boxMax.x - this.boxMin.x) / GLOW_N;
     const cellZ = (this.boxMax.z - this.boxMin.z) / GLOW_N;
     const from = this.glowFrom;
+    const hue: Rgb = [0, 0, 0];
+    let weight = 1e-6;
     crowd.begin();
     for (const { b, br, pulse } of rest) {
       const FI = pulse * (0.55 + 0.9 * b.tree.strength);
       this.crowdFI = Math.max(this.crowdFI, FI);
+      const shine = this.cloudColour(b, Math.hypot((b.x + b.endX) / 2 - cam.x, (b.y + b.endY) / 2 - cam.y, (b.z + b.endZ) / 2 - cam.z));
+      for (let c = 0; c < 3; c++) hue[c] += shine[c] * FI;
+      weight += FI;
       this.crowdNear = Math.max(this.crowdNear, FI / (1 + (Math.hypot(b.endX - cam.x, b.endZ - cam.z) / 5000) ** 2));
 
       // Three of its six light points, carrying the light of all six, each shared among the four cells around it.
@@ -3736,14 +3852,14 @@ export class CloudRainRenderer {
       const sideK = br.main > 1e-3 ? Math.min(1, br.branch / br.main) : 1;
       crowd.show(
         b,
-        () => (b.lite ??= quickBolt(b.tree, b.seed, b.high ? this.sunkInAnvil : this.sunkInCloud)),
+        () => (b.lite ??= quickBolt(b.tree, b.seed, this.sunkFor(b))),
         {
           fi: FI,
           reveal: br.reveal,
           side: Math.max(b.isCg ? 0.03 : 0.5, sideK),
           width: Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) * (0.9 + 0.2 * b.tree.strength) * Math.sqrt(b.power),
           through: (b.through ??= this.seeThrough(x, y, z)),
-          hue: [colour[0] * Math.exp(-BETA_KM[0] * distKm), colour[1] * Math.exp(-BETA_KM[1] * distKm), colour[2] * Math.exp(-BETA_KM[2] * distKm)].map((v, _, row) => v / Math.max(1e-3, ...row)) as [number, number, number],
+          hue: colour,
           cool: br.reveal < 1 ? 0 : 1 - smooth(0.12, 0.55, br.main),
         },
         cam,
@@ -3751,6 +3867,7 @@ export class CloudRainRenderer {
     }
     crowd.end();
     u.uGlowOn.value = this.crowdFI > 0 ? 1 : 0;
+    (u.uGlowHue.value as THREE.Vector3).set(hue[0] / weight, hue[1] / weight, hue[2] / weight);
     this.spreadGlow(cellX, cellZ);
   }
 

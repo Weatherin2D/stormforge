@@ -28,7 +28,7 @@ uniform float uFreeze;
 uniform int uN2;
 uniform int uN6;
 /** Light of nearby lightning. */
-uniform float uFlash;
+uniform vec3 uFlash;
 const float EARTH_R = 6371000.0;
 ${NOISE_GLSL}${DAYLIGHT_GLSL}${LAND_GLSL}${GROWTH_GLSL}
 out vec3 vSunL;
@@ -68,7 +68,7 @@ void lightAt(vec3 p, vec3 rel) {
   amb += mix(vec3(1.0), sunTint(uSun.y), 0.35) * sunInt(uSun.y) * max(uSun.y, 0.0) * 0.11 * inB * (1.0 - skyVis) / (1.0 + 0.30 * over.x);
   amb += vec3(0.075, 0.075, 0.11) * smoothstep(-0.2, 0.0, uSun.y) * (1.0 - smoothstep(0.0, 0.15, uSun.y)) * (0.3 + 0.7 * skyVis);
   amb += vec3(0.62, 0.74, 1.0) * uMoonK * 0.06 * (1.0 - smoothstep(-0.2, -0.06, uSun.y)) * smoothstep(0.0, 0.3, uMoon.y) * skyVis;
-  amb += vec3(0.84, 0.90, 1.08) * uFlash;
+  amb += uFlash;
   vAmbL = amb;
   vSunL = sunC() * sh * vis(p.y) * 0.18 * smoothstep(-0.02, 0.02, uSun.y);
   float dist = length(rel);

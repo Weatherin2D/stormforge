@@ -378,10 +378,12 @@ uniform vec2 uHigh;
 uniform vec4 uCarry;
 /** Sunrise ↔ sunset tint. */
 uniform float uDawn;
-/** Per-slot flash intensity. */
+/** Per-slot flash intensity, and the colour of the cloud it lights up. */
 uniform float uFI[4];
 uniform vec3 uBC[4];
 uniform vec3 uFB[4];
+/** How much of its light spreads far through the cloud: most of it from a flash that stays inside. */
+uniform float uFW[4];
 /** 6 light samples × 4 slots (xyz + weight). */
 uniform vec4 uLP[24];
 /**
@@ -390,6 +392,9 @@ uniform vec4 uLP[24];
  */
 uniform vec4 uGlow[128];
 uniform float uGlowOn;
+uniform vec3 uGlowHue;
+/** The most light a flash may put on cloud: past it, it would burn out to a white patch without any shape. */
+uniform float uFlashCap;
 
 /** Fixed loop lengths, as uniforms so the loops are not unrolled. */
 uniform int uN2;
@@ -1029,7 +1034,8 @@ vec2 glowCell(int i, int j) {
   return (n & 1) == 0 ? v.xy : v.zw;
 }
 
-vec3 flashLightAt(vec3 p) {
+/** Light of all flashes at p. soak: how much cloud there is on the way to swallow it, 0 clear air, 1 inside the cloud. */
+vec3 flashLightAt(vec3 p, float soak) {
   vec3 fl = vec3(0.0);
   float U = max(uUnit, 1.0);
   if (uGlowOn > 0.0) {
@@ -1039,23 +1045,27 @@ vec3 flashLightAt(vec3 p) {
     vec2 g = mix(mix(glowCell(i.x, i.y), glowCell(i.x + 1, i.y), f.x), mix(glowCell(i.x, i.y + 1), glowCell(i.x + 1, i.y + 1), f.x), f.y);
     if (g.x > 0.002) {
       float dh = (p.y - uBoxMin.y) / U - g.y / g.x;
-      fl += vec3(0.84, 0.90, 1.08) * g.x * uLtn / (1.0 + dh * dh * 0.9);
+      fl += uGlowHue * g.x * uLtn * 0.3 / (1.0 + dh * dh * 0.9);
     }
   }
   for (int s = 0; s < uN4; s++) {
     float FI = uFI[s] * uLtn;
     if (FI < 0.01) continue;
-    // Cloud lit from inside is white to blue-white whatever colour the channel has.
-    vec3 spec = vec3(max(max(uBC[s].r, uBC[s].g), uBC[s].b));
+    float near = 0.0;
     for (int k = 0; k < uN6; k++) {
       vec4 lp = uLP[s * 6 + k];
-      float dd = length(p - lp.xyz) / U;
-      // Falls off steeply near the channel and lingers as a dim glow deep in the cloud.
-      fl += spec * vec3(0.84, 0.90, 1.08) * lp.w * FI * (2.3 / (1.0 + dd * dd * 1.4) * exp(-dd * SC * uDens * 0.13)
-        + 0.95 / (1.0 + dd * dd * 0.30) * exp(-dd * SC * uDens * 0.035));
+      vec3 v = (p - lp.xyz) / U;
+      float d2 = dot(v, v);
+      // A bright heart where the channel runs, and a dim glow that lingers for some km round it.
+      near += lp.w * (0.75 * exp(-sqrt(d2) * 1.3 * soak) / (0.10 + d2) + uFW[s] / (1.0 + d2 * 0.4));
     }
+    fl += uBC[s] * (near * FI);
   }
-  return fl;
+  // Eased in below what the picture can hold, all three colours alike. Only right at the channel does it turn pale.
+  float top = max(fl.r, max(fl.g, fl.b));
+  if (top < 1e-4) return fl;
+  float full = 1.0 - exp(-top / uFlashCap);
+  return mix(fl / top, vec3(0.9, 0.95, 1.0), 0.3 * full * full) * uFlashCap * full;
 }
 
 ${TORNADO_UNIFORMS_GLSL}`;
@@ -1339,7 +1349,7 @@ ${packedMain(`void main() {
     }
     g += alb * vec3(0.62, 0.74, 1.0) * uMoonK * 0.06 * (1.0 - smoothstep(-0.2, -0.06, uSun.y))
       * smoothstep(0.0, 0.3, uMoon.y) * skyVis;
-    g += flashLightAt(gp + vec3(0.0, 0.35 * U, 0.0)) * mix(0.07, 0.2, cov);
+    g += alb * flashLightAt(gp + vec3(0.0, 0.25 * U, 0.0), 0.3) * 3.0;
     float fogK = 0.018 * (0.4 + uHaze);
     vec3 fogC = skyC[2];
     float under = (1.0 - skyVis) * exp(-tgU * 0.05);
@@ -1651,7 +1661,7 @@ ${packedMain(`void main() {
         Lrn = turquoise(Lrn, tq * 0.9);
         float media = smoothstep(0.05, 0.2, c + r);
         // The flash models the cloud like any lamp inside it: billows glow, folds stay dark.
-        vec3 fl = flashLightAt(p) * media * mix(1.35, 0.30, smoothstep(0.15, 0.85, cre)) * (1.0 + 1.4 * bmp);
+        vec3 fl = flashLightAt(p, 1.0) * media * mix(1.35, 0.30, smoothstep(0.15, 0.85, cre)) * (1.0 + 1.4 * bmp);
         vec3 Ls = (sc * gHard * (Lcl + fl) + sr * mix(0.9, 0.95, snw) * (Lrn + fl * 0.6)) / (sc * gHard + sr);
         float a2 = 1.0 - exp(-(sc * gHard + sr) * dtU);
         col += T * Ls * a2;
@@ -1711,7 +1721,7 @@ ${packedMain(`void main() {
     float rs = rainStreaks(gl_FragCoord.xy, nr) * clamp(nr * 1.2, 0.0, 1.0);
     float flash = 0.0;
     for (int k = 0; k < 4; k++) flash = max(flash, uFI[k] * uLtn);
-    c += rs * (vec3(0.85, 0.9, 1.0) * dot(ambC(), vec3(0.33)) * 0.8 + vec3(0.7, 0.75, 0.95) * min(flash, 1.0) * 0.5);
+    c += rs * (vec3(0.85, 0.9, 1.0) * dot(ambC(), vec3(0.33)) * 0.8 + vec3(0.7, 0.72, 0.95) * min(flash, 1.0) * 0.3);
   }
 
   // The bolts themselves are drawn by the final pass at full resolution; it needs how much cloud hides each.

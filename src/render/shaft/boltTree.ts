@@ -1,6 +1,20 @@
-/** Renderer4 bolt tree: midpoint-displacement channel + forks, in world metres. */
+/**
+ * The shape of a lightning flash, grown the way a leader grows: it feels its way from the charge it starts in, kinked
+ * at every scale, forks forward at sharp angles, and what it leaves behind carries as much current as there is channel
+ * hanging on it. So the way to the ground is bright and thick, and forks thin out toward their tips by themselves.
+ *
+ * In world metres, coarse: thunder and the light on the clouds use it as it is, boltMesh.ts roughens it for the picture.
+ */
 
 import { isCgKind, type LightningKind } from "../../sim/FluidSolver";
+
+export type P3 = [number, number, number];
+
+/** Which strokes of a flash run through a piece: all of them, only those to the first or the second place on the ground, or the leader and the first stroke alone. */
+export const SHARED = 0;
+export const FIRST_FOOT = 1;
+export const SECOND_FOOT = 2;
+export const SIDE = 3;
 
 export interface BoltSeg3 {
   ax: number;
@@ -9,27 +23,55 @@ export interface BoltSeg3 {
   bx: number;
   by: number;
   bz: number;
+  /** Share of the full current, 0..1. */
   bright: number;
   width: number;
+  /** When the leader gets here, as a share of its whole way, 0..1, at both ends. */
+  born: number;
+  grown: number;
+  path: number;
 }
 
 export interface BoltTree {
   segs: BoltSeg3[];
   /** 6 light samples: xyz + weight. */
   lights: Float32Array;
-  mid: [number, number, number];
+  mid: P3;
   strength: number;
+  /** How far the leader has to come until it is complete, m. */
+  reach: number;
   /**
    * Where each kind of segment ends, for the thunder engine:
    * [0, e0) main channel, [e0, e1) forks, [e1, e2) twigs, [e2, e3) streamers,
-   * [e3, end) the last link down to the ground (main channel again).
+   * [e3, end) main channel again.
    */
   kindEdges: [number, number, number, number];
 }
 
+export interface BoltPlan {
+  kind: LightningKind;
+  from: P3;
+  to: P3;
+  /** Places it passes on its way, in order. */
+  via?: P3[];
+  /** How many of those places lie inside the cloud, where the channel itself stays hidden. */
+  hidden?: number;
+  /** 0..1. */
+  strength: number;
+  seed: number;
+  widthScale?: number;
+  /** Later strokes of it reach the ground somewhere else. */
+  forked?: boolean;
+  /** Runs to the ground, whatever its kind. */
+  cg?: boolean;
+  /** Height of the land, m. */
+  ground: (x: number, z: number) => number;
+}
+
+/** Most pieces in a tree. */
 const MAX_SEGS = 208;
 
-function mulberry32(seed: number): () => number {
+export function rng32(seed: number): () => number {
   let a = seed | 0;
   return () => {
     a = (a + 0x6d2b79f5) | 0;
@@ -39,350 +81,294 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-type P3 = [number, number, number];
+/** Bell-shaped chance, a little over half of it within 0.4 of 0. */
+export const bell = (R: () => number): number => R() + R() + R() + R() - 2;
 
-function chain(
-  R: () => number,
-  a: P3,
-  b: P3,
-  disp: number,
-  lv: number,
-  out: P3[],
-  yJitter = 0.4,
-): void {
-  if (lv === 0) {
+const away = (a: P3, b: P3): number => Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+
+export function unit(v: P3): P3 {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+
+/** Adds a kinked way from a to b to `out` (without a itself): 2 ** levels pieces, pushed sideways at every scale alike. */
+export function wander(R: () => number, a: P3, b: P3, levels: number, amp: number, out: P3[], swing = 1, flat = 1): void {
+  if (levels <= 0) {
     out.push(b);
     return;
   }
+  const d: P3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const l2 = Math.max(1e-6, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  const t = 0.34 + 0.32 * R();
+  const g: P3 = [bell(R), bell(R) * flat, bell(R)];
+  const along = (g[0] * d[0] + g[1] * d[1] + g[2] * d[2]) / l2;
+  const s = Math.sqrt(l2) * amp * swing;
   const m: P3 = [
-    (a[0] + b[0]) / 2 + (R() - 0.5) * disp,
-    (a[1] + b[1]) / 2 + (R() - 0.5) * disp * yJitter,
-    (a[2] + b[2]) / 2 + (R() - 0.5) * disp,
+    a[0] + d[0] * t + (g[0] - d[0] * along) * s,
+    a[1] + d[1] * t + (g[1] - d[1] * along) * s,
+    a[2] + d[2] * t + (g[2] - d[2] * along) * s,
   ];
-  chain(R, a, m, disp * 0.58, lv - 1, out, yJitter);
-  chain(R, m, b, disp * 0.58, lv - 1, out, yJitter);
+  const next = 1 + (swing - 1) * 0.45;
+  wander(R, a, m, levels - 1, amp, out, next, flat);
+  wander(R, m, b, levels - 1, amp, out, next, flat);
 }
 
-function branchOut(
-  R: () => number,
-  add: (a: P3, b: P3, br: number, w: number) => void,
-  P0: P3,
-  v: P3,
-  bl: number,
-  groundY: number,
-  U: number,
-  br0: number,
-  w0: number,
-  lv: number,
-): P3 {
-  const vl = Math.hypot(v[0], v[1], v[2]) || 1;
-  const dir: P3 = [v[0] / vl, v[1] / vl, v[2] / vl];
-  const E: P3 = [
-    P0[0] + dir[0] * bl,
-    Math.max(groundY + 0.05 * U, P0[1] + dir[1] * bl),
-    P0[2] + dir[2] * bl,
-  ];
-  const br: P3[] = [P0];
-  chain(R, P0, E, bl * 0.25, lv, br);
-  for (let i = 1; i < br.length; i++) {
-    add(
-      br[i - 1],
-      br[i],
-      br0 * (1 - (0.6 * i) / br.length),
-      w0 * (1 - (0.45 * i) / br.length),
-    );
+/** A direction at `angle` from `d`, turned any way round it. */
+export function turned(R: () => number, d: P3, angle: number): P3 {
+  const r: P3 = [bell(R), bell(R), bell(R)];
+  const k = r[0] * d[0] + r[1] * d[1] + r[2] * d[2];
+  const side = unit([r[0] - d[0] * k, r[1] - d[1] * k, r[2] - d[2] * k]);
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  return [d[0] * c + side[0] * s, d[1] * c + side[1] * s, d[2] * c + side[2] * s];
+}
+
+/** A channel with no goal: it keeps roughly to the way it set out, and ends where it runs out of charge or comes near the ground. */
+export function feel(R: () => number, from: P3, dir: P3, length: number, steps: number, o: { turn: number; sink: number; flat: number; floor: number }): P3[] {
+  const out: P3[] = [from];
+  const st = length / steps;
+  let p = from;
+  let d = dir;
+  for (let i = 0; i < steps; i++) {
+    d = unit([
+      d[0] * 0.66 + dir[0] * 0.34 + bell(R) * o.turn,
+      (d[1] * 0.66 + dir[1] * 0.34 + bell(R) * o.turn) * o.flat - o.sink,
+      d[2] * 0.66 + dir[2] * 0.34 + bell(R) * o.turn,
+    ]);
+    const s = st * (0.55 + 0.9 * R());
+    const q: P3 = [p[0] + d[0] * s, p[1] + d[1] * s, p[2] + d[2] * s];
+    if (q[1] < o.floor) break;
+    out.push(q);
+    p = q;
   }
-  return E;
+  return out;
 }
 
-export function genBoltTree(
-  origin: P3,
-  end: P3,
-  strength: number,
-  kind: LightningKind,
-  unit: number,
-  groundY: number,
-  seed: number,
-  widthScale = 1,
-): BoltTree {
-  const R = mulberry32((seed * 1e9) | 0);
-  const U = Math.max(unit, 1);
-  const W = Math.max(0.28, widthScale);
-  const s = Math.min(1, Math.max(0, strength));
-  const ic = !isCgKind(kind) && kind !== "spider";
-  const segs: BoltSeg3[] = [];
-  const cg = isCgKind(kind);
-  /** Slightly below the surface so the channel visually meets the ground. */
-  const strikeY = groundY - 8;
-  const add = (a: P3, b: P3, br: number, w: number) => {
-    if (segs.length >= MAX_SEGS) return;
-    const ay = cg ? Math.max(strikeY, a[1]) : a[1];
-    const by = cg ? Math.max(strikeY, b[1]) : b[1];
-    segs.push({
-      ax: a[0],
-      ay,
-      az: a[2],
-      bx: b[0],
-      by,
-      bz: b[2],
-      bright: br * (0.8 + 0.4 * R()),
-      width: w * W * (0.85 + 0.3 * R()),
-    });
+interface Limb {
+  pts: P3[];
+  /** What it grew out of, and where. */
+  up: Limb | null;
+  at: number;
+  path: number;
+  /** 0 main channel, 1 fork, 2 twig, 3 streamer. */
+  rank: number;
+  /** Way the leader had come at each point, m. */
+  way: number[];
+  /** Channel hanging on each point, m. */
+  load: number[];
+}
+
+/** Grows a flash. */
+export function genBoltTree(plan: BoltPlan): BoltTree {
+  const { kind, from: A, ground } = plan;
+  const R = rng32((plan.seed * 1e9) | 0);
+  const s = Math.min(1, Math.max(0, plan.strength));
+  const W = Math.max(0.28, plan.widthScale ?? 1);
+  const cg = plan.cg ?? isCgKind(kind);
+  const positive = kind === "poscg" || kind === "anvil";
+  // Slightly below the surface, so that the channel visibly meets the ground.
+  const B: P3 = cg ? [plan.to[0], ground(plan.to[0], plan.to[2]) - 8, plan.to[2]] : plan.to;
+  const limbs: Limb[] = [];
+  const grow = (pts: P3[], up: Limb | null, at: number, path: number, rank: number): Limb => {
+    const way = [up ? up.way[at] : 0];
+    for (let i = 1; i < pts.length; i++) way.push(way[i - 1] + away(pts[i - 1], pts[i]));
+    const limb: Limb = { pts, up, at, path, rank, way, load: [] };
+    limbs.push(limb);
+    return limb;
+  };
+  const heading = (l: Limb, i: number): P3 => {
+    const a = l.pts[Math.max(0, i - 2)];
+    const b = l.pts[Math.min(l.pts.length - 1, i + 1)];
+    return unit([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
   };
 
-  const A: P3 = [origin[0], origin[1], origin[2]];
-  const sprite = kind === "sprite";
-  const B: P3 = sprite
-    ? [end[0], Math.max(A[1] + 3.5 * U, end[1]), end[2]]
-    : [end[0], kind === "ca" ? end[1] : cg ? strikeY : Math.max(groundY, end[1]), end[2]];
-  const len = Math.max(1e-3, Math.hypot(B[0] - A[0], B[1] - A[1], B[2] - A[2]));
-
-  const main: P3[] = [A];
-  if (kind === "anvil") {
-    const mid: P3 = [
-      A[0] * 0.35 + B[0] * 0.65,
-      A[1] - (0.15 + R() * 0.2) * U,
-      A[2] * 0.35 + B[2] * 0.65,
-    ];
-    chain(R, A, mid, len * 0.16, 5, main, 0.22);
-    chain(R, mid, B, len * 0.22, 6, main, 0.45);
-  } else if (kind === "spider") {
-    chain(R, A, B, len * 0.12, 6, main, 0.12);
-  } else if (kind === "ca") {
-    chain(R, A, B, len * 0.18, 6, main, 0.55);
-  } else if (sprite) {
-    chain(R, A, B, len * 0.08, 5, main, 0.7);
-  } else if (kind === "poscg") {
-    chain(R, A, B, len * 0.14, 6, main, 0.32);
-  } else if (kind === "ribbon") {
-    chain(R, A, B, len * 0.16, 6, main, 0.28);
-  } else {
-    // Level 7 is 128 segments, which would leave no room for a CG's branches.
-    chain(R, A, B, len * (ic ? 0.12 : 0.16), cg ? 6 : 7, main);
+  // No two alike: how many forks, and how far off the straight way.
+  const mood = R();
+  const bushy = mood < 0.25 ? 1.5 + 0.7 * R() : mood < 0.45 ? 0.3 + 0.3 * R() : 0.75 + 0.6 * R();
+  const swing = 0.8 + 1.5 * R() ** 1.7;
+  const stops = [A, ...(plan.via ?? []), B];
+  const hidden = plan.hidden ?? 0;
+  const whole = stops.reduce((m, p, i) => (i ? m + away(stops[i - 1], p) : 0), 0);
+  const trunk: P3[] = [A];
+  /** Index of the first point of the trunk that is out of the cloud. */
+  let out = 0;
+  const flat = cg ? 0.8 : kind === "spider" ? 0.12 : 0.6;
+  for (let i = 1; i < stops.length; i++) {
+    const inside = i <= hidden;
+    const share = away(stops[i - 1], stops[i]) / Math.max(1, whole);
+    const levels = inside ? 3 : Math.max(2, Math.min(6, Math.round(5.4 + Math.log2(Math.max(0.05, hidden ? share * 2 : share)))));
+    wander(R, stops[i - 1], stops[i], levels, positive ? 0.1 : 0.115, trunk, swing, flat);
+    if (inside) out = trunk.length - 1;
   }
-  if (cg && main.length) {
-    main[main.length - 1] = [B[0], strikeY, B[2]];
-  }
-
-  const mainW =
-    kind === "poscg" || kind === "anvil"
-      ? 1.5
-      : kind === "negcg" || kind === "bead" || kind === "ca"
-        ? 1.2
-        : sprite
-          ? 0.55
-          : 1;
-  const mainBr = sprite ? 0.42 : 1;
-  for (let i = 1; i < main.length; i++) add(main[i - 1], main[i], mainBr, mainW);
-
-  if (kind === "ribbon") {
-    const ox = (R() - 0.5) * 0.55 * U;
-    const oz = (R() - 0.5) * 0.55 * U;
-    const twin: P3[] = [[A[0] + ox, A[1], A[2] + oz]];
-    chain(
-      R,
-      twin[0],
-      [B[0] + ox * 0.4, B[1] + (R() - 0.5) * 0.2 * U, B[2] + oz * 0.4],
-      len * 0.14,
-      6,
-      twin,
-      0.28,
-    );
-    for (let i = 1; i < twin.length; i++) add(twin[i - 1], twin[i], 0.78, 0.7);
-  }
-
-  if (kind === "bead") {
-    for (let i = 4; i < main.length - 2; i += 6 + Math.floor(R() * 4)) {
-      const P = main[i];
-      const Q: P3 = [P[0], P[1] - 0.08 * U, P[2]];
-      add(P, Q, 1.15, 1.7);
-    }
-  }
-
-  const edgeMain = segs.length;
-  const d: P3 = [(B[0] - A[0]) / len, (B[1] - A[1]) / len, (B[2] - A[2]) / len];
-  const nb = sprite
-    ? 5 + Math.floor(3 * s)
-    : kind === "spider"
-      ? 8 + Math.floor(4 * s)
-      : kind === "poscg"
-        ? 2 + Math.floor(2 * s)
-        : kind === "ca"
-          ? 3 + Math.floor(3 * s)
-          : ic
-            ? 4 + Math.floor(3 * s)
-            : 5 + Math.floor(5 * s);
-  const tips: P3[] = [];
-  for (let k = 0; k < nb; k++) {
-    const idx =
-      kind === "spider" || ic
-        ? 1 + Math.floor(R() * Math.max(1, main.length - 2))
-        : Math.floor(main.length * (0.25 + R() * 0.6));
-    const P0 = main[Math.min(main.length - 1, Math.max(0, idx))];
-    let v: P3;
-    if (sprite) {
-      v = [(R() - 0.5) * 1.2, 0.7 + R() * 0.8, (R() - 0.5) * 1.2];
-    } else if (kind === "ca") {
-      v = [d[0] * 0.5 + (R() - 0.5) * 1.4, 0.35 + R() * 0.8, d[2] * 0.5 + (R() - 0.5) * 1.4];
-    } else if (kind === "spider") {
-      v = [(R() - 0.5) * 2.2, -(0.05 + R() * 0.2), (R() - 0.5) * 2.2];
-    } else if (kind === "poscg") {
-      v = [d[0] * 0.3 + (R() - 0.5) * 1.2, -(0.4 + R() * 0.5), d[2] * 0.3 + (R() - 0.5) * 1.2];
-    } else {
-      v = [
-        d[0] * 0.4 + (R() - 0.5) * 1.8,
-        ic ? -(0.2 + R() * 0.7) : -(0.5 + R() * 0.7),
-        d[2] * 0.4 + (R() - 0.5) * 1.8,
-      ];
-    }
-    const reach = kind === "spider" ? 0.58 : ic ? 0.46 : cg ? 0.72 : 0.7;
-    const bl =
-      (kind === "spider" ? 2.2 + R() * 4.5 : sprite ? 1.2 + R() * 2.4 : 1.5 + R() * 3) *
-      (0.6 + 0.8 * s) *
-      U *
-      reach;
-    const E = branchOut(R, add, P0, v, bl, sprite || kind === "ca" ? A[1] - 8 * U : groundY, U, sprite ? 0.28 : 0.55, sprite ? 0.35 : 0.65, kind === "spider" ? 3 : 4);
-    tips.push(E);
-    if (!sprite && R() < (kind === "spider" ? 0.8 : 0.65)) {
-      const Q = main[Math.min(main.length - 1, idx + 2)] ?? P0;
-      const w2: P3 = [v[0] + (R() - 0.5), v[1] - (kind === "spider" ? 0.05 : 0.2), v[2] + (R() - 0.5)];
-      branchOut(R, add, Q, w2, bl * 0.45, groundY, U, 0.32, 0.42, 3);
-    }
-  }
-
-  const edgeFork = segs.length;
-  const twigN = kind === "spider" ? 18 : sprite ? 6 : kind === "poscg" ? 6 : 12;
-  for (let k = 0; k < twigN; k++) {
-    const P0 = main[1 + Math.floor(R() * Math.max(1, main.length - 2))] ?? A;
-    const an = R() * 6.283;
-    const l =
-      (kind === "spider" ? 0.7 + R() * 1.4 : 0.4 + R() * 0.9) *
-      U *
-      (kind === "spider" ? 0.62 : ic ? 0.5 : 0.75);
-    const E: P3 = [
-      P0[0] + Math.cos(an) * l,
-      sprite || kind === "ca"
-        ? P0[1] + (0.15 + R() * 0.45) * l
-        : Math.max(groundY + 0.05 * U, P0[1] - (0.1 + R() * 0.5) * l),
-      P0[2] + Math.sin(an) * l,
-    ];
-    const q: P3[] = [P0];
-    chain(R, P0, E, l * 0.3, 2, q);
-    for (let i = 1; i < q.length; i++) add(q[i - 1], q[i], sprite ? 0.18 : 0.25, sprite ? 0.22 : 0.3);
-  }
-
-  const edgeTwig = segs.length;
-  if (isCgKind(kind)) {
-    const nUp = kind === "poscg" ? 2 : 3;
-    for (let k = 0; k < nUp; k++) {
-      const E: P3 = [
-        B[0] + (R() - 0.5) * 0.6 * U,
-        B[1] + (0.3 + R() * 0.5) * U,
-        B[2] + (R() - 0.5) * 0.6 * U,
-      ];
-      const q: P3[] = [B];
-      chain(R, B, E, 0.15 * U, 1, q);
-      for (let i = 1; i < q.length; i++) add(q[i - 1], q[i], 0.5, kind === "poscg" ? 0.7 : 0.5);
-    }
-  }
-
-  const edgeStream = segs.length;
-  const pick = (t: number) =>
-    main[Math.min(main.length - 1, Math.floor(main.length * t))] ?? A;
-  const lp = new Float32Array(24);
-  const samples: [P3, number][] = [
-    [A, sprite ? 0.55 : 1],
-    [pick(0.25), 0.6],
-    [pick(0.5), 0.5],
-    [tips[0] ?? pick(0.75), 0.35],
-    [tips[1] ?? pick(0.88), 0.3],
-    [
-      ic || sprite
-        ? B
-        : kind === "spider"
-          ? pick(0.9)
-          : [B[0], groundY + 1.2 * U, B[2]],
-      ic || sprite ? 0.5 : 0.2,
-    ],
-  ];
-  samples.forEach(([p, w], i) => {
-    lp[i * 4] = p[0];
-    lp[i * 4 + 1] = p[1];
-    lp[i * 4 + 2] = p[2];
-    lp[i * 4 + 3] = w;
-  });
 
   if (cg) {
-    let lowY = 1e9;
-    let lowX = B[0];
-    let lowZ = B[2];
-    for (const seg of segs) {
-      if (seg.ay < lowY) {
-        lowY = seg.ay;
-        lowX = seg.ax;
-        lowZ = seg.az;
-      }
-      if (seg.by < lowY) {
-        lowY = seg.by;
-        lowX = seg.bx;
-        lowZ = seg.bz;
+    const drop = Math.max(60, trunk[out][1] - B[1]);
+    const seen = trunk.length - 1 - out;
+    let first: Limb;
+    if (plan.forked && seen > 8) {
+      // The later strokes leave the old channel part of the way down and strike somewhere else.
+      const at = out + Math.round(seen * (0.18 + 0.42 * R()));
+      const stem = grow(trunk.slice(0, at + 1), null, 0, SHARED, 0);
+      first = grow(trunk.slice(at), stem, at, FIRST_FOOT, 0);
+      const q = trunk[at];
+      const turn = R() * 6.283;
+      const off = Math.max(60, q[1] - B[1]) * (0.3 + 0.75 * R());
+      const ex = B[0] * 0.5 + q[0] * 0.5 + Math.cos(turn) * off;
+      const ez = B[2] * 0.5 + q[2] * 0.5 + Math.sin(turn) * off;
+      const foot: P3[] = [q];
+      wander(R, q, [ex, ground(ex, ez) - 8, ez], 5, 0.115, foot, 1 + 0.6 * R(), 0.8);
+      grow(foot, stem, at, SECOND_FOOT, 0);
+    } else first = grow(trunk, null, 0, SHARED, 0);
+    const mains = limbs.slice();
+    const find = (i: number): [Limb, number] => (limbs[0] !== first && i > first.at ? [first, i - first.at] : [limbs[0], i]);
+
+    // Forks: forward and down, longest from high up. A positive flash has next to none.
+    const forks = positive ? Math.floor(2.4 * R() * bushy) : Math.round((5 + 7 * s) * bushy);
+    const primary: Limb[] = [];
+    for (let n = 0; n < forks; n++) {
+      const i = out + Math.round(seen * (0.03 + 0.8 * ((n + R()) / forks)));
+      const [limb, at] = find(Math.min(trunk.length - 3, Math.max(1, i)));
+      const p = limb.pts[at];
+      const room = p[1] - ground(p[0], p[2]);
+      if (room < drop * 0.12) continue;
+      const d = turned(R, heading(limb, at), 0.4 + 0.65 * R());
+      if (d[1] > -0.12) d[1] = -0.12 - 0.3 * R();
+      const long = room * (0.22 + 1.0 * R() ** 1.6) * (0.75 + 0.25 * bushy);
+      const pts = feel(R, p, unit(d), long, Math.max(5, Math.min(13, Math.round((14 * long) / drop) + 4)), { turn: 0.3, sink: 0.05, flat: 1, floor: ground(p[0], p[2]) + room * (0.05 + 0.2 * R()) });
+      if (pts.length > 2) primary.push(grow(pts, limb, at, SIDE, 1));
+    }
+    primary.sort((a, b) => b.pts.length - a.pts.length);
+    for (const f of primary) {
+      const own = f.way[f.way.length - 1] - f.way[0];
+      for (let n = 0; n < Math.round((own / drop) * 7 * bushy * (0.5 + R())); n++) {
+        const at = 1 + Math.floor(R() * (f.pts.length - 2));
+        const p = f.pts[at];
+        const floor = ground(p[0], p[2]);
+        const d = turned(R, heading(f, at), 0.35 + 0.6 * R());
+        if (d[1] > 0.05) d[1] *= -0.5;
+        const left = f.way[f.way.length - 1] - f.way[at];
+        const pts = feel(R, p, unit(d), left * (0.3 + 0.6 * R()), 3 + Math.floor(3 * R()), { turn: 0.32, sink: 0.05, flat: 1, floor: floor + (p[1] - floor) * 0.1 });
+        if (pts.length > 1) grow(pts, f, at, SIDE, 2);
       }
     }
-    if (lowY > strikeY + 0.5) {
-      if (segs.length >= MAX_SEGS) segs.pop();
-      segs.push({
-        ax: lowX,
-        ay: lowY,
-        az: lowZ,
-        bx: B[0],
-        by: strikeY,
-        bz: B[2],
-        bright: 1,
-        width: mainW * W,
-      });
+    // What came up from the ground to meet the leader, and did not.
+    for (const m of mains) {
+      const foot = m.pts[m.pts.length - 1];
+      if (foot[1] > ground(foot[0], foot[2])) continue;
+      for (let n = 0; n < (positive ? 1 : 2); n++) {
+        const an = R() * 6.283;
+        const r = drop * (0.01 + 0.03 * R());
+        const x = foot[0] + Math.cos(an) * r;
+        const z = foot[2] + Math.sin(an) * r;
+        grow(feel(R, [x, ground(x, z) - 2, z], unit([bell(R) * 0.3, 1, bell(R) * 0.3]), drop * (0.015 + 0.035 * R()), 3, { turn: 0.25, sink: 0, flat: 1, floor: -Infinity }), m, m.pts.length - 1, SIDE, 3);
+      }
+    }
+  } else if (kind === "sprite") {
+    // A column high above the storm, spreading upward, with tendrils hanging from it.
+    const stem = grow(trunk, null, 0, SHARED, 0);
+    const high = away(A, B);
+    for (let n = 0; n < 12; n++) {
+      const up = n < 5;
+      const at = Math.round((stem.pts.length - 2) * (up ? 0.5 + 0.45 * R() : 0.1 + 0.45 * R())) + 1;
+      const d = unit([bell(R) * 0.8, up ? 1 : -1.1, bell(R) * 0.8]);
+      grow(feel(R, stem.pts[at], d, high * (up ? 0.25 + 0.3 * R() : 0.3 + 0.5 * R()), 7, { turn: 0.1, sink: 0, flat: 1, floor: -Infinity }), stem, at, SIDE, 1);
+    }
+  } else {
+    // In, under or out of the cloud: a fan that splits forward again and again, like a river seen from its mouth.
+    const stem = grow(trunk, null, 0, SHARED, 0);
+    const level = kind === "ca" ? 1 : kind === "spider" ? 0.1 : 0.3;
+    const arms = kind === "spider" ? 7 + Math.round(4 * s * bushy) : kind === "ca" ? 5 + Math.round(4 * s) : 6;
+    const length = stem.way[stem.way.length - 1];
+    const first: Limb[] = [];
+    for (let n = 0; n < arms; n++) {
+      const t = kind === "ca" ? 0.3 + 0.66 * ((n + R()) / arms) : 0.02 + 0.86 * ((n + R()) / arms);
+      const at = Math.max(1, Math.min(stem.pts.length - 2, Math.round(t * (stem.pts.length - 1))));
+      // A leader grows from both its ends, so near the start some of them run back.
+      const back = kind !== "ca" && n < 2 && R() < 0.7;
+      const h = heading(stem, at);
+      const d = turned(R, back ? [-h[0], -h[1], -h[2]] : h, 0.35 + 0.75 * R());
+      d[1] = kind === "ca" ? Math.abs(d[1]) * 0.8 + 0.12 : d[1] * level;
+      const long = length * (kind === "ca" ? 0.16 + 0.3 * R() : (0.2 + 0.5 * R()) * (back ? 0.7 : 1 - 0.45 * t));
+      first.push(grow(feel(R, stem.pts[at], unit(d), long, 8 + Math.floor(5 * R()), { turn: 0.24, sink: 0, flat: level, floor: -Infinity }), stem, at, SIDE, 1));
+    }
+    for (const f of first) {
+      const own = f.way[f.way.length - 1] - f.way[0];
+      for (let n = 0; n < 1 + Math.round(2.2 * R() * bushy); n++) {
+        const at = 1 + Math.floor((0.1 + 0.8 * R()) * (f.pts.length - 2));
+        const d = turned(R, heading(f, at), 0.35 + 0.6 * R());
+        d[1] *= level;
+        grow(feel(R, f.pts[at], unit(d), own * (0.25 + 0.4 * R()), 4 + Math.floor(3 * R()), { turn: 0.26, sink: 0, flat: level, floor: -Infinity }), f, at, SIDE, 2);
+      }
     }
   }
+
+  // Current: each point carries what hangs on it. Children come after what they grew from, so count from the back.
+  const hung = new Map<Limb, [number, number][]>();
+  for (let l = limbs.length - 1; l >= 0; l--) {
+    const limb = limbs[l];
+    const n = limb.pts.length;
+    const end = limb.way[n - 1];
+    const on = hung.get(limb) ?? [];
+    limb.load = limb.way.map((w, i) => on.reduce((m, [at, load]) => (at >= i ? m + load : m), end - w));
+    if (limb.up && limb.rank < 3) {
+      const list = hung.get(limb.up);
+      if (list) list.push([limb.at, limb.load[0]]);
+      else hung.set(limb.up, [[limb.at, limb.load[0]]]);
+    }
+  }
+  const root = Math.max(1, limbs[0].load[0]);
+  const drop = cg ? Math.max(60, trunk[out][1] - B[1]) : root;
+  const current = (l: Limb, i: number): number => {
+    if (l.rank === 3) return 0.3 * (1 - i / l.pts.length);
+    if (kind === "sprite") return l.rank ? 0.3 * (1 - (0.9 * i) / l.pts.length) : 0.42;
+    if (cg) return l.path === SIDE ? Math.min(0.6, 0.05 + 0.4 * Math.sqrt(l.load[i] / drop)) : 1;
+    return 0.1 + 0.9 * (l.load[i] / root) ** 0.45;
+  };
+
+  // Main channels first, then the forks, then what grows on those: if there is not room for all, the smallest are left out.
+  const segs: BoltSeg3[] = [];
+  const edges: number[] = [];
+  const reach = Math.max(1, ...limbs.filter((l) => (cg ? l.rank === 0 : l.rank < 3)).map((l) => l.way[l.way.length - 1]));
+  const thick = positive ? 1.5 : kind === "sprite" ? 0.55 : 1.1;
+  for (let rank = 0; rank < 4; rank++) {
+    for (const l of limbs) {
+      if (l.rank !== rank || segs.length + l.pts.length - 1 > MAX_SEGS) continue;
+      for (let i = 1; i < l.pts.length; i++) {
+        const a = l.pts[i - 1];
+        const b = l.pts[i];
+        const c = current(l, i - 1);
+        segs.push({
+          ax: a[0], ay: a[1], az: a[2], bx: b[0], by: b[1], bz: b[2],
+          bright: c,
+          width: thick * W * (0.3 + 0.7 * Math.sqrt(c)),
+          // Streamers wait for the leader to come near.
+          born: rank === 3 ? 0.9 : Math.min(1, l.way[i - 1] / reach),
+          grown: rank === 3 ? 1 : Math.min(1, l.way[i] / reach),
+          path: l.path,
+        });
+      }
+    }
+    edges.push(segs.length);
+  }
+
+  // Where its light comes from: a strike lights the cloud from inside and the rain from below it.
+  const lights = new Float32Array(24);
+  const on = (t: number): P3 => trunk[Math.max(0, Math.min(trunk.length - 1, Math.round(t * (trunk.length - 1))))];
+  const tips = limbs.filter((l) => l.rank === 1).sort((a, b) => b.load[0] - a.load[0]).map((l) => l.pts[Math.floor(l.pts.length * 0.6)]);
+  const exit = out / Math.max(1, trunk.length - 1);
+  const samples: [P3, number][] = cg
+    ? [[A, 0.8], [on(exit * 0.5), 0.8], [on(exit), 0.9], [on(exit + (1 - exit) * 0.35), 0.5], [on(exit + (1 - exit) * 0.75), 0.4], [tips[0] ?? on(exit + (1 - exit) * 0.55), 0.3]]
+    : [[A, 0.8], [on(0.35), 0.7], [on(0.7), 0.6], [B, 0.5], [tips[0] ?? on(0.5), 0.5], [tips[1] ?? on(0.2), 0.5]];
+  samples.forEach(([p, w], i) => lights.set([p[0], p[1], p[2], kind === "sprite" ? w * 0.5 : w], i * 4));
 
   return {
     segs,
-    lights: lp,
-    mid:
-      ic || sprite
-        ? [(A[0] + B[0]) / 2, (A[1] + B[1]) / 2, (A[2] + B[2]) / 2]
-        : kind === "spider"
-          ? [(A[0] + B[0]) / 2, A[1], (A[2] + B[2]) / 2]
-          : [B[0], B[1], B[2]],
-    strength: sprite ? s * 0.45 : s,
-    kindEdges: [edgeMain, edgeFork, edgeTwig, edgeStream],
+    lights,
+    mid: cg ? [B[0], B[1], B[2]] : [(A[0] + B[0]) / 2, (A[1] + B[1]) / 2, (A[2] + B[2]) / 2],
+    strength: kind === "sprite" ? s * 0.45 : s,
+    reach,
+    kindEdges: edges as BoltTree["kindEdges"],
   };
 }
-
-/** Warm white → white → blue-white → pale violet by channel strength. */
-export function strikeColor(s: number): [number, number, number] {
-  const keys: [number, [number, number, number]][] = [
-    [0, [1, 0.94, 0.9]],
-    [0.2, [1, 0.96, 0.94]],
-    [0.42, [0.99, 0.98, 0.98]],
-    [0.68, [0.84, 0.91, 1]],
-    [1, [0.77, 0.72, 1]],
-  ];
-  const t = Math.min(1, Math.max(0, s));
-  for (let i = 0; i < keys.length - 1; i++) {
-    const [a, A] = keys[i];
-    const [b, B] = keys[i + 1];
-    if (t <= b) {
-      const u = (t - a) / Math.max(1e-6, b - a);
-      return [
-        A[0] + (B[0] - A[0]) * u,
-        A[1] + (B[1] - A[1]) * u,
-        A[2] + (B[2] - A[2]) * u,
-      ];
-    }
-  }
-  return keys[4][1];
-}
-
-/** How much clear air takes from a far flash (per km, RGB). Barely more blue than red: it dims, it hardly tints. */
-export const BETA_KM: [number, number, number] = [0.003, 0.0035, 0.0045];
 
 export const BOLT_SLOTS = 4;

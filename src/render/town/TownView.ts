@@ -85,7 +85,8 @@ export interface TownFrame {
   /** This frame's shift of the rays, pixels, and the size of the picture they make. */
   jitter: THREE.Vector2;
   size: THREE.Vector2;
-  flash: number;
+  /** Light of nearby lightning, with its colour. */
+  flash: readonly [number, number, number];
   /** How far the trees round the viewer are drawn by Plants, m; 0 when they are not. */
   plants: number;
 }
@@ -167,7 +168,7 @@ export class TownView {
     uNight: { value: 0 },
     uNear: { value: 0 },
     uTurf: { value: new THREE.Vector3(0.09, 0.13, 0.045) },
-    uFlash: { value: 0 },
+    uFlash: { value: new THREE.Vector3() },
     uRight: { value: new THREE.Vector3() },
     uUp: { value: new THREE.Vector3() },
     uPixel: { value: 0.001 },
@@ -853,7 +854,7 @@ export class TownView {
     const o = this.own;
     o.uNight.value = 1 - THREE.MathUtils.smoothstep(v.sun.y, -0.06, 0.06);
     o.uNear.value = v.plants;
-    o.uFlash.value = v.flash;
+    o.uFlash.value.set(...v.flash);
     o.uShake.value.set((2 * v.jitter.x) / v.size.x, (2 * v.jitter.y) / v.size.y);
     o.uRight.value.copy(v.right);
     o.uUp.value.copy(v.up);

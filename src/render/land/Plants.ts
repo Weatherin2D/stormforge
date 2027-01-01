@@ -47,8 +47,8 @@ export interface PlantView {
   floor: number;
   width: number;
   height: number;
-  /** Light of nearby lightning, 0 to 1. */
-  flash: number;
+  /** Light of nearby lightning, with its colour. */
+  flash: readonly [number, number, number];
   /** 1: everything; lower on a computer that cannot keep up. */
   quality: number;
   /** Draws the depth of whatever else stands on the land, so that it hides the plants behind it. */
@@ -79,7 +79,7 @@ export class Plants {
     uLeaf: { value: null as THREE.Texture | null },
     uOut: { value: new THREE.Vector2(1, 1) },
     uFwd: { value: new THREE.Vector3() },
-    uFlash: { value: 0 },
+    uFlash: { value: new THREE.Vector3() },
   };
   /** Trees and tufts in the last frame, for tests. */
   drawn = 0;
@@ -279,7 +279,7 @@ export class Plants {
     cam.updateMatrixWorld(true);
     this.frustum.setFromProjectionMatrix(this.matrix.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
     this.own.uFwd.value.copy(v.fwd);
-    this.own.uFlash.value = v.flash;
+    this.own.uFlash.value.set(...v.flash);
     this.own.uOut.value.set(v.width, v.height);
     if (this.target.width !== v.width || this.target.height !== v.height) this.target.setSize(v.width, v.height);
 

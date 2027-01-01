@@ -739,7 +739,7 @@ export function drawLightning(
       ctx.strokeStyle = "#d2e2ff";
       ctx.lineWidth = 2;
       ctx.stroke();
-    } else if (m.kind === "ic" || m.kind === "ribbon" || m.kind === "ca") {
+    } else if (m.kind === "ic" || m.kind === "ca") {
       for (let n = 0; n < 8; n++) {
         const r = n % 2 === 0 ? 8 : 3.2;
         const a = (n / 8) * Math.PI * 2 - Math.PI / 2;

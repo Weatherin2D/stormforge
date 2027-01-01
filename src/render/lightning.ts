@@ -47,7 +47,7 @@ export function course(flash: Flash, rng: () => number, extent = 0): Course {
     return { leader, strokes, end: end + 120 }
   }
   const positive = flash.charge > 0
-  const leader = positive ? Math.max(100 + rng() * 100, crawl) : 20 + rng() * 15
+  const leader = positive ? Math.max(100 + rng() * 100, crawl) : 45 + rng() * 45
   const counts = [.18, .15, .17, .16, .12, .09, .07, .06]
   let n = 1
   if (!positive) { let r = rng(); for (n = 1; n < counts.length && r > counts[n - 1]; n++) r -= counts[n - 1] }
@@ -66,16 +66,24 @@ export function course(flash: Flash, rng: () => number, extent = 0): Course {
 
 const normal = (rng: () => number) => Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng())
 
-export function brightness(c: Course, cg: boolean, t: number, slow = false) {
-  const reveal = Math.min(1, t / c.leader), fade = slow ? 3 : 25
-  let main = t < c.leader ? slow ? .35 : c.leader > 60 ? .22 : .12 : 0, branch = main, old = main, fork = 0
+/** How a stroke dies away: most of it at once, the rest as the hot channel cools. */
+const dying = (after: number, fade: number) => .74 * Math.exp(-after / fade) + .26 * Math.exp(-after / (fade * 4))
+
+/**
+ * Light of a flash t ms after it began: of its channel (main), its branches, and of the two ways to the ground (old,
+ * fork). open: how long this frame took, ms. A stroke that fell within it shows in full, as it would on film, or on a
+ * slow computer most strokes would go unseen.
+ */
+export function brightness(c: Course, cg: boolean, t: number, slow = false, open = 0) {
+  const reveal = Math.min(1, t / c.leader), fade = slow ? 3 : 26
+  let main = t < c.leader ? slow ? .35 : c.leader > 100 ? .22 : .16 : 0, branch = main, old = main, fork = 0
   for (const [k, s] of c.strokes.entries()) {
     if (t < s.at) continue
-    const after = t - s.at, now = Math.max(s.peak * Math.exp(-after / fade), after < s.ccLength ? s.cc : s.cc * Math.exp(-(after - s.ccLength) / 30))
+    const after = Math.max(0, t - s.at - open), now = Math.max(s.peak * dying(after, fade), after < s.ccLength ? s.cc : s.cc * Math.exp(-(after - s.ccLength) / 30))
     main = Math.max(main, now)
     if (s.path) fork = Math.max(fork, now); else old = Math.max(old, now)
     if (!cg) branch = main
-    else if (k === 0) branch = Math.max(branch, .5 * Math.exp(-after / (slow ? 2 : 15)))
+    else if (k === 0) branch = Math.max(branch, .85 * dying(after, slow ? 2 : 18))
   }
   if (!cg && t >= c.leader) main = branch = old = Math.max(main, .18)
   return { main, branch, reveal, old, fork }
