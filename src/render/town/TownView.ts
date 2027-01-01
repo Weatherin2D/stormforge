@@ -9,6 +9,7 @@ import { TownHarm, type RepairPace, type TownState } from "../../town/harm";
 import type { PathLine, StormMarks } from "../../sim/damage";
 import { planRoads, type Ground, type RoadPlan, type TownCell } from "../../town/plan";
 import { GROUND_VERTEX, GroundMesh, layEdge, layNode, layPatch, sections, type Glow } from "../../town/roadMesh";
+import { FarTown, type FarPiece } from "./FarTown";
 import type { RoadSpec, TownSpec } from "../../town/specs";
 import { shaftVertexShader } from "../shaft/shaftShader";
 import {
@@ -25,15 +26,13 @@ import {
 } from "./townShader";
 
 const SIDE = 640;
-/** How much is built at which distance, m: everything, no small things, tall buildings only. */
+/** How much is built at which distance, m: everything, no small things. Past that FarTown draws it. */
 const FULL = 1500;
-const MIDDLE = 5200;
-const FAR = 15000;
+const MIDDLE = 3800;
+/** Roads are also drawn as bands from the ground near by; where those of the far picture begin, m. */
+const SPLIT = 4300;
 /** Small things are drawn this near, m. */
 const SMALL = 900;
-/** Past this distance only what is taller than TALL is drawn, m. */
-const THIN = 3800;
-const TALL = 8;
 const SHADE = 2048;
 /** Points across the map of where no grass grows, and its size, m. */
 const MASK = 104;
@@ -46,11 +45,8 @@ interface Run {
   from: number;
   to: number;
 }
-interface Piece {
+interface Piece extends FarPiece {
   key: string;
-  x: number;
-  z: number;
-  cells: TownCell[];
   runs: Run[];
   nodes: number[];
 }
@@ -149,7 +145,10 @@ export class TownView {
   private harmRev = -1;
   private litterMs = 0;
   private ready = false;
+  private nearReady = false;
   private building = false;
+  /** All of it seen from afar. */
+  private readonly far: FarTown;
   /** Meshes in the last frame, for tests. */
   drawn = 0;
   /** Where grass is kept away, for the plants. */
@@ -217,6 +216,7 @@ export class TownView {
       partDepth: make(partVertex, "", true),
       treeDepth: make(crownVertex, "", true),
     };
+    this.far = new FarTown({ ...shared, ...this.own });
     const g = this.mats.glow;
     g.transparent = true;
     g.depthWrite = false;
@@ -274,7 +274,7 @@ export class TownView {
       const j = Math.floor(z / SIDE);
       const key = `${i},${j}`;
       let p = this.pieces.get(key);
-      if (!p) this.pieces.set(key, (p = { key, x: (i + 0.5) * SIDE, z: (j + 0.5) * SIDE, cells: [], runs: [], nodes: [] }));
+      if (!p) this.pieces.set(key, (p = { key, id: this.pieces.size, x: (i + 0.5) * SIDE, z: (j + 0.5) * SIDE, cells: [], runs: [], nodes: [] }));
       return p;
     };
     for (const c of plan.cells) if (inside(c.x, c.z)) at(c.x, c.z).cells.push(c);
@@ -294,11 +294,13 @@ export class TownView {
         } else run.to = i + 1;
       }
     });
+    this.far.set(plan, this.pieces.values(), site.ground, this.harm, inside);
   }
 
   clear(): void {
     for (const c of this.chunks.values()) this.drop(c);
     this.chunks.clear();
+    this.far.clear();
     this.pieces.clear();
     this.blocks.clear();
     this.plan = null;
@@ -588,8 +590,8 @@ export class TownView {
     let high = -1e9;
     const mesh = new GroundMesh(piece.x, piece.z);
     const glows: Glow[] = [];
-    const built = this.fill(piece, mesh, glows, level > 1 && !piece.runs.length);
-    if (level < 2) for (const p of built.patches) if (level === 0 || p.layer === 0 || p.kind === 24) layPatch(mesh, p, this.ground);
+    const built = this.fill(piece, mesh, glows);
+    for (const p of built.patches) if (level === 0 || p.layer === 0 || p.kind === 24) layPatch(mesh, p, this.ground);
     const add = (...a: Parameters<TownView["place"]> extends [Piece, ...infer R] ? R : never) => items.push(this.place(piece, ...a));
     if (mesh.index.length) {
       const data = new THREE.InterleavedBuffer(Float32Array.from(mesh.v), GROUND_VERTEX);
@@ -617,13 +619,10 @@ export class TownView {
         low = Math.min(low, p[q + 1]);
         high = Math.max(high, p[q + 1] + h);
       }
-      const height = (q: number) => p[q + 5] + p[q + 11];
-      big.sort((a, b) => height(b) - height(a));
-      const tall = big.filter((q) => height(q) > TALL).length;
-      items.push(...this.solid(piece, s, p, level > 1 ? big.slice(0, tall) : big, "big", tall));
+      items.push(...this.solid(piece, s, p, big, "big", 0));
       if (level === 0) items.push(...this.solid(piece, s, p, small, "small", 0));
     }
-    if (built.trees.length && level < 2) {
+    if (built.trees.length) {
       // Any first part of the list is spread over the whole piece.
       const list = built.trees.map((t, k) => ({ t, r: (k * 0.618034) % 1 })).sort((a, b) => a.r - b.r);
       const v = new Float32Array(list.length * 4);
@@ -677,13 +676,13 @@ export class TownView {
   }
 
   /** Builds what has come near, for `ms` milliseconds. */
-  private stream(x: number, z: number, ms: number): void {
+  private stream(x: number, z: number, high: number, ms: number): void {
     const start = performance.now();
     const want: { p: Piece; d: number; level: number }[] = [];
     for (const p of this.pieces.values()) {
-      const d = Math.max(0, Math.hypot(p.x - x, p.z - z) - SIDE * 0.7);
+      const d = Math.hypot(Math.max(0, Math.hypot(p.x - x, p.z - z) - SIDE * 0.7), high);
       const have = this.chunks.get(p.key);
-      if (d > FAR * (have ? 1.1 : 1)) {
+      if (d > MIDDLE * (have ? 1.1 : 1)) {
         if (have) {
           this.drop(have);
           this.chunks.delete(p.key);
@@ -691,7 +690,7 @@ export class TownView {
         continue;
       }
       const slack = have ? 1.12 : 1;
-      const level = d < FULL * (have?.level === 0 ? slack : 1) ? 0 : d < MIDDLE * (have && have.level < 2 ? slack : 1) ? 1 : 2;
+      const level = d < FULL * (have?.level === 0 ? slack : 1) ? 0 : 1;
       if (!have || have.level !== level) want.push({ p, d, level });
     }
     if (!want.length) return;
@@ -705,17 +704,15 @@ export class TownView {
     }
   }
 
+  /** The far picture first, which is quickly ready; the detailed one follows when it is. */
   private compile(renderer: THREE.WebGLRenderer): void {
     this.building = true;
-    const done = () => (this.ready = true);
-    const depth = Object.entries(this.mats).filter(([k]) => k.endsWith("Depth"));
     const probe = new THREE.Scene();
-    for (const [k, m] of depth) {
-      const like = k.startsWith("ground") ? "ground" : k.startsWith("part") ? "part" : "tree";
-      const from = [...this.chunks.values()].flatMap((c) => c.items).find((i) => i.main === this.mats[like]);
-      if (from) probe.add(new THREE.Mesh(from.mesh.geometry, m));
-    }
-    void Promise.all([this.scene, this.glowScene, this.underScene, probe].map((s) => renderer.compileAsync(s, this.cam))).then(done, done);
+    for (const m of Object.values(this.mats)) probe.add(new THREE.Mesh(this.card, m));
+    const far = () => (this.ready = true);
+    const near = () => (this.nearReady = this.ready = true);
+    void Promise.all([this.far.compile(renderer, this.cam), renderer.compileAsync(this.underScene, this.cam)]).then(far, far);
+    void renderer.compileAsync(probe, this.cam).then(near, near);
   }
 
   // Drawing -------------------------------------------------------------------
@@ -739,9 +736,7 @@ export class TownView {
         if (depth) on &&= i.depth !== null;
         if (i.sort === "glow") on &&= this.own.uNight.value > 0.01 || near < 1500;
         const g = i.mesh.geometry as THREE.InstancedBufferGeometry;
-        if (i.sort === "big" && c.level < 2) g.instanceCount = near > THIN ? i.tall : i.count;
         if (i.sort === "tree") g.instanceCount = near > 2600 ? i.tall : i.count;
-        if (i.sort === "big" && g.instanceCount === 0) on = false;
         i.mesh.visible = on;
         i.mesh.material = depth && i.depth ? i.depth : i.main;
         // Near things first, so what they hide is not worked out.
@@ -806,9 +801,11 @@ export class TownView {
     const p = v.camera.position;
     this.origin.set(-p.x, v.floor - p.y, -p.z);
     // The first look may take a little longer than what comes near later.
-    this.stream(p.x, p.z, this.chunks.size < 6 ? 60 : 5);
+    const few = this.chunks.size < 6;
+    this.stream(p.x, p.z, Math.max(0, v.agl), few ? 60 : 5);
+    this.far.build(p.x, p.z, (q) => this.fill(q as Piece, null, [], true), few ? 12 : 3);
     this.updateHarm();
-    if (!this.building && this.chunks.size) this.compile(renderer);
+    if (!this.building) this.compile(renderer);
     if (v.agl < 45) this.updateMask(p.x, p.z);
     if (!this.ready) return false;
     const cam = this.cam;
@@ -816,7 +813,7 @@ export class TownView {
     cam.aspect = v.size.x / Math.max(1, v.size.y);
     // Seen from high up nothing is near, and a far first distance keeps layers apart.
     cam.near = Math.max(0.35, v.agl > 60 ? v.agl * 0.15 : 0.35);
-    cam.far = 32000;
+    cam.far = 250000;
     cam.position.set(0, 0, 0);
     cam.quaternion.copy(v.camera.quaternion);
     cam.updateProjectionMatrix();
@@ -830,17 +827,42 @@ export class TownView {
     o.uRight.value.copy(v.right);
     o.uUp.value.copy(v.up);
     o.uPixel.value = (2 * Math.tan((v.camera.fov * Math.PI) / 360)) / Math.max(1, v.size.y);
-    if (!this.pick(this.frustum, p, FAR * 1.2, false)) return false;
-    this.drawShade(renderer, v);
-    this.drawn = this.pick(this.frustum, p, FAR * 1.2, false);
+    // What has no detail yet, or never will, is left to the far picture.
+    let gap = 1500;
+    for (const q of this.pieces.values()) {
+      const full = this.nearReady && this.chunks.has(q.key);
+      this.far.mark(q.id, full);
+      if (!full && q.cells.length) gap = Math.min(gap, Math.hypot(Math.max(0, Math.hypot(q.x - p.x, q.z - p.z) - SIDE), v.agl));
+    }
+    const beyond = this.far.pick(this.frustum, this.origin, v.size);
+    const close = this.nearReady && this.pick(this.frustum, p, MIDDLE * 1.3, false) > 0;
+    if (!beyond && !close) return false;
+    if (close) this.drawShade(renderer, v);
+    this.drawn = beyond + (close ? this.pick(this.frustum, p, MIDDLE * 1.3, false) : 0);
     if (this.target.width !== this.under.width || this.target.height !== this.under.height) this.target.setSize(this.under.width, this.under.height);
     const auto = renderer.autoClear;
     renderer.autoClear = false;
     renderer.setRenderTarget(this.target);
     renderer.clear(false, true, false);
     renderer.render(this.underScene, cam);
-    renderer.render(this.scene, cam);
-    renderer.render(this.glowScene, cam);
+    if (beyond) {
+      // A picture of its own, whose first distance is far off: else depths ten kilometres away could not be told apart.
+      const near = cam.near;
+      cam.near = Math.max(near, gap * 0.5);
+      cam.updateProjectionMatrix();
+      this.far.reach(SPLIT, 1e9);
+      renderer.render(this.far.scene, cam);
+      renderer.render(this.far.lineScene, cam);
+      cam.near = near;
+      cam.updateProjectionMatrix();
+      renderer.clear(false, true, false);
+    }
+    if (close) renderer.render(this.scene, cam);
+    if (beyond) {
+      this.far.reach(0, SPLIT);
+      renderer.render(this.far.lineScene, cam);
+    }
+    if (close) renderer.render(this.glowScene, cam);
     renderer.autoClear = auto;
     renderer.setRenderTarget(null);
     return true;
@@ -848,7 +870,7 @@ export class TownView {
 
   /** Only the depth of what is near, so that plants behind a house stay hidden. */
   hide(renderer: THREE.WebGLRenderer, cam: THREE.PerspectiveCamera, at: THREE.Vector3): void {
-    if (!this.plan || !this.ready || !this.drawn) return;
+    if (!this.plan || !this.nearReady || !this.drawn) return;
     this.own.uFrom.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
     this.pick(this.frustum, at, 1400, true);
     // The trees here are the plants themselves.
@@ -863,6 +885,7 @@ export class TownView {
     for (const u of [this.own.uHarm, this.own.uWires, this.own.uPower]) u.value?.dispose();
     this.shadeTarget.depthTexture?.dispose();
     this.shadeTarget.dispose();
+    this.far.dispose();
     for (const m of Object.values(this.mats)) m.dispose();
     for (const g of [...Object.values(this.shapes), this.crown, this.card]) g.dispose();
   }
