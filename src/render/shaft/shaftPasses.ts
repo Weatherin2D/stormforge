@@ -172,7 +172,10 @@ function shaftDetailData(n: number): { data: Uint8Array<ArrayBuffer>; erosion: F
   return { data, erosion: erosionTable(data) };
 }
 
-/** Mean density the shader's coarse erosion leaves for each packed cloud value. */
+/**
+ * Mean density left of each packed cloud value once puffs are carved out of it, for the light that reaches into a
+ * cloud. Softer than the puffs that are drawn: light scatters around those, so a cloud shades less than it covers.
+ */
 function erosionTable(detail: Uint8Array): Float32Array {
   const table = new Float32Array(ERODE_N);
   for (let k = 0; k < ERODE_N; k++) {

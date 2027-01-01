@@ -135,7 +135,9 @@ for (const spin of [1, -1] as const) {
   const was = s.fields.theta.slice();
   s.stir(use("cold", 8));
   const d = (k: number) => was[here(g, k)] - s.fields.theta[here(g, k)];
-  check(d(1) === 0 && d(6) > 4, `on a plateau it works above the ground (${d(6).toFixed(1)} K at 3.25 km)`);
+  // Cells inside the hill repeat the lowest open one.
+  const lowest = s.displayOpenK![here(g, 0)];
+  check(lowest > 1 && Math.abs(d(1) - d(lowest)) < 1e-3 && d(6) > 4, `on a plateau it works above the ground (${d(6).toFixed(1)} K at 3.25 km)`);
 }
 
 {

@@ -47,7 +47,7 @@ import { sampleAir, type AirRequest, type AirSample } from "./pointAir";
 import type { StirAction } from "./stir";
 import { TornadoSystem, updraftHelicity, type MapFrame } from "./tornado";
 
-/** Live physics: WebGPU on flat storm-scale, else CPU FluidSolver. */
+/** Live physics: WebGPU on storm-scale, else CPU FluidSolver. */
 type LiveSolver = SimBackend;
 
 let lastSolverKind: "cpu" | "gpu" = "cpu";
@@ -301,7 +301,9 @@ function publish(extra: {
   if (extra.ground) transfers.push(extra.ground.buffer);
   if (extra.probe) transfers.push(extra.probe.levels.buffer);
   if (extra.section) transfers.push(extra.section.rgba.buffer);
-  if (extra.marks) transfers.push(extra.marks.u.buffer, extra.marks.v.buffer, extra.marks.hail.buffer);
+  if (extra.marks) {
+    for (const m of [extra.marks, extra.marks.recent]) if (m) transfers.push(m.u.buffer, m.v.buffer, m.hail.buffer);
+  }
   const fo = solver.frameOffset();
   tornadoes.advance(solver.time);
   const twisters = tornadoes.report();

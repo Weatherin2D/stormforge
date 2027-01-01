@@ -334,7 +334,7 @@ export function copyFullVolumeToDisplay(
 export function perfWarning(grid: Grid3D): string | null {
   const cells = grid.cellCount();
   if (cells > 512 * 512 * 64) {
-    return `Very high resolution (${cells.toLocaleString()} cells). Storm-scale WebGPU can hold this better than the CPU fallback; hydrostatic, nests, and painted terrain still run on CPU.`;
+    return `Very high resolution (${cells.toLocaleString()} cells). Storm-scale WebGPU can hold this better than the CPU fallback; hydrostatic runs and nests still run on CPU.`;
   }
   if (cells > 96 * 96 * 48) {
     return `High resolution (${cells.toLocaleString()} cells). Interactive rates depend on WebGPU storm-scale stepping and view packing.`;

@@ -10,6 +10,7 @@
  * the viewer to the same look without requiring a binary physics snapshot.
  */
 
+import type { RepairPace } from "../town/harm";
 import type { SetupValues } from "../setup/SetupScreen";
 import type { MapProductId } from "./mapProducts";
 import type { OverlayField } from "../render/fields";
@@ -36,6 +37,8 @@ export interface SavedView {
   showDroplets?: boolean;
   /** Storms harm trees and ground. Absent in older saves means off. */
   showDamage?: boolean;
+  /** How long towns take to mend. Absent in older saves means fast. */
+  repairs?: RepairPace;
   /** Layers of the 3D view. Absent in older saves means off, and on for the tornadoes. */
   showSwath?: boolean;
   showColdPool?: boolean;

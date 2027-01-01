@@ -6,6 +6,7 @@
  */
 
 import { SURFACE_N, type NestRect } from "./surface";
+import { readRoads, readTowns, type RoadSpec, type TownSpec } from "../town/specs";
 
 export const TERRAIN_FILE_KIND = "stormforge-terrain";
 
@@ -19,6 +20,8 @@ export interface SurfaceExport {
   veg?: number[];
   sstC?: number;
   nest?: NestRect | null;
+  towns?: TownSpec[];
+  roads?: RoadSpec[];
 }
 
 /** On-disk document for a painted surface. */
@@ -36,6 +39,8 @@ export interface TerrainFile {
   veg?: number[];
   sstC?: number;
   nest?: NestRect | null;
+  towns?: TownSpec[];
+  roads?: RoadSpec[];
 }
 
 /** Build a downloadable terrain document from the editor export. */
@@ -52,6 +57,8 @@ export function toTerrainFile(surface: SurfaceExport): TerrainFile {
     veg: surface.veg,
     sstC: surface.sstC,
     nest: surface.nest ?? null,
+    towns: surface.towns,
+    roads: surface.roads,
   };
 }
 
@@ -119,6 +126,10 @@ function surfaceFromRecord(o: Record<string, unknown>, n: number): SurfaceExport
   if (typeof o["sstC"] === "number" && Number.isFinite(o["sstC"])) {
     out.sstC = o["sstC"];
   }
+  const towns = readTowns(o["towns"]);
+  const roads = readRoads(o["roads"]);
+  if (towns.length) out.towns = towns;
+  if (roads.length) out.roads = roads;
   if ("nest" in o) {
     const nest = nestFrom(o["nest"]);
     if (nest !== undefined) out.nest = nest;
@@ -162,6 +173,8 @@ export function parseTerrainFile(json: string): SurfaceExport {
       !surface.water &&
       !surface.soil &&
       !surface.veg &&
+      !surface.towns &&
+      !surface.roads &&
       surface.nest == null
     ) {
       throw new Error("Save file has no land & water maps.");
@@ -186,6 +199,8 @@ export function parseTerrainFile(json: string): SurfaceExport {
       !surface.water &&
       !surface.soil &&
       !surface.veg &&
+      !surface.towns &&
+      !surface.roads &&
       surface.nest == null
     ) {
       throw new Error("Terrain file has no map data.");

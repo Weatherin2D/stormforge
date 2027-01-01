@@ -260,6 +260,52 @@ export function drawCoast(
   ctx.restore();
 }
 
+export interface MapPlace {
+  name: string;
+  /** Middle and half its size, in shares of the map from its top left. */
+  x: number;
+  y: number;
+  rx: number;
+  ry: number;
+}
+
+/** Roads as thin lines, towns as a rim with their name. */
+export function drawPlaces(
+  ctx: CanvasRenderingContext2D,
+  toPx: (x: number, y: number) => [number, number],
+  roads: number[][],
+  places: MapPlace[],
+): void {
+  ctx.save();
+  ctx.lineJoin = "round";
+  for (const pass of [0, 1]) {
+    ctx.strokeStyle = pass === 0 ? HALO : "#c9b98f";
+    ctx.lineWidth = pass === 0 ? 2.6 : 1;
+    ctx.beginPath();
+    for (const r of roads) for (let n = 0; n < r.length; n += 2) ctx[n ? "lineTo" : "moveTo"](...toPx(r[n], r[n + 1]));
+    ctx.stroke();
+    for (const p of places) {
+      const [x0, y0] = toPx(p.x - p.rx, p.y - p.ry);
+      const [x1, y1] = toPx(p.x + p.rx, p.y + p.ry);
+      ctx.beginPath();
+      ctx.ellipse((x0 + x1) / 2, (y0 + y1) / 2, Math.max(3, (x1 - x0) / 2), Math.max(3, (y1 - y0) / 2), 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+  ctx.font = "600 11px Hanken Grotesk, system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = HALO;
+  ctx.fillStyle = "#f1ead6";
+  for (const p of places) {
+    const [x, y] = toPx(p.x, p.y + p.ry);
+    ctx.strokeText(p.name, x, y + 5);
+    ctx.fillText(p.name, x, y + 5);
+  }
+  ctx.restore();
+}
+
 /**
  * Weather-chart fronts. Symbols sit on the right of the drawn direction, the
  * side the front editor uses for the way the front moves.

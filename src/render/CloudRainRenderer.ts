@@ -17,11 +17,12 @@ import {
 import { NearFieldFX, surplus } from "./fx/NearFieldFX";
 import { Overlays3D } from "./Overlays3D";
 import { plantMask } from "./fx/plantMask";
+import { Curtains } from "./fx/curtains";
 import { RainVeil, murk } from "./fx/RainVeil";
 import { SceneTones } from "./fx/tones";
 import type { PrecipLoad } from "../sim/precipLoad";
 import { DRY, LocalWeather, type LocalWx } from "./fx/localWeather";
-import { MILD, type LandClimate } from "./land/LandMap";
+import { MILD, greenness, type LandClimate } from "./land/LandMap";
 import { Plants, TREE_REACH } from "./land/Plants";
 import { SeaSurface } from "./land/SeaSurface";
 import { grainTexture } from "./land/grain";
@@ -36,6 +37,8 @@ import { RainWrapView, type PlacedRain } from "./fx/rainWrapView";
 import { TornadoView, type TornadoSight } from "./fx/tornadoView";
 import { PathSlots } from "./fx/pathSlots";
 import { Farmland } from "./land/Farmland";
+import { TownView } from "./town/TownView";
+import type { RepairPace, TownState } from "../town/harm";
 import { pathLines, type PathLine, type StormMarks } from "../sim/damage";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
@@ -415,8 +418,9 @@ export class CloudRainRenderer {
   private readonly mask = plantMask();
   /** The colours of the picture, which the rain, hail and snow in front of it take on. */
   private readonly tones = new SceneTones();
-  private readonly fx = new NearFieldFX(this.mask, this.tones.uniforms);
-  private readonly veil = new RainVeil(this.mask, this.tones.uniforms);
+  private readonly curtains = new Curtains();
+  private readonly fx = new NearFieldFX(this.mask, this.tones.uniforms, this.curtains.uniforms);
+  private readonly veil = new RainVeil(this.mask, this.tones.uniforms, this.curtains.uniforms);
   /** How much rain, hail and snow hide per metre: here, its change per metre east / south, the most nearby. */
   private readonly murkNow = { ext: 0, gx: 0, gz: 0, max: 0, shade: 1, sun: 0 };
   private readonly tornadoes = new TornadoView();
@@ -527,6 +531,8 @@ export class CloudRainRenderer {
   private readonly sea = new SeaSurface(shaftVertexShader, this.presentCam);
   /** Made with the land pass's uniforms, once there is painted land. */
   private plants: Plants | null = null;
+  /** Made the first time there are towns or roads. */
+  private town: TownView | null = null;
   /** Wind the plants and the water feel, m/s east and south, and how far it has carried the gusts, m. */
   private readonly windShown = new THREE.Vector4();
   /** Storm time, s, and how much of it the sea has not seen yet. NaN: nobody told. */
@@ -595,6 +601,8 @@ export class CloudRainRenderer {
         uBow: { value: 1 },
         uFreeze: { value: 99 },
         uCover: { value: this.noCover },
+        uTaken: { value: this.noCover },
+        uTakenAt: { value: new THREE.Vector3() },
         uHailAt: { value: new THREE.Vector4() },
         uLand: { value: this.noLand },
         uLandK: { value: new THREE.Vector4() },
@@ -916,15 +924,37 @@ export class CloudRainRenderer {
   }
 
   private tellPlants(): void {
-    this.plants?.setDamage(this.damageOn ? { lines: this.paths, marks: this.marks, spanX: this.spanX, spanZ: this.spanZ } : null);
+    const storm = this.damageOn ? { lines: this.paths, marks: this.marks, spanX: this.spanX, spanZ: this.spanZ } : null;
+    this.plants?.setDamage(storm);
+    const town = this.town?.active ? this.town : null;
+    this.plants?.setReplanted(town ? (x, z) => town.replanted(x, z) : null);
+    this.town?.setStorm(storm);
+  }
+
+  /** How long the towns take to mend what storms broke. */
+  setRepairs(pace: RepairPace): void {
+    this.repairs = pace;
+    this.town?.setPace(pace);
+  }
+  private repairs: RepairPace = "fast";
+
+  /** What is broken and where the power is out, town by town. */
+  townState(): TownState[] {
+    return this.damageOn && this.town?.active ? this.town.state() : [];
   }
 
   /** Plants for the painted land, or trees on the farmland for a storm to break. */
   private growLand(): void {
     const u = this.presentMat.uniforms;
-    const farm = !this.land && this.damageOn ? new Farmland(Math.max(this.unit, 1), this.climate) : null;
+    const town = this.town?.active ? this.town : null;
+    const farm = !this.land && (this.damageOn || town) ? new Farmland(Math.max(this.unit, 1), this.climate) : null;
     if (!this.land && !farm && !this.farm) return;
     this.farm = farm;
+    for (const g of [this.land, farm]) {
+      if (!g) continue;
+      g.taken = town ? (x, z) => town.taken(x, z) : undefined;
+      g.planted = town ? (x, z, side) => town.treesIn(x, z, side) : undefined;
+    }
     u.uLand.value = this.land?.texture ?? (farm ? this.farmLand : this.noLand);
     if ((this.land || farm) && !this.plants) this.plants = new Plants(u, this.mask);
     if (this.plants && this.grown !== (this.land ?? farm)) this.plants.setLand((this.grown = this.land ?? farm));
@@ -944,6 +974,7 @@ export class CloudRainRenderer {
     this.paths = [];
     this.marks = null;
     this.slots.clear();
+    this.town?.calm();
     this.growAgain();
     this.rainWrap.clear();
     this.wrapNext = null;
@@ -970,6 +1001,17 @@ export class CloudRainRenderer {
     this.pitch = 0.14;
     this.camera.rotation.set(this.pitch, this.yaw, 0);
     return true;
+  }
+
+  /** Stand in a street near the edge of the largest city on the map, looking at its middle. */
+  goToTown(): void {
+    const at = this.town?.active ? this.town.outskirts(this.spanX, this.spanZ) : null;
+    if (!at) return;
+    this.teleportTo(at.x / this.spanX + 0.5, 0.5 - at.z / this.spanZ, this.eyeM);
+    const p = this.camera.position;
+    this.yaw = Math.atan2(p.x - at.midX, p.z - at.midZ);
+    this.pitch = 0.1;
+    this.camera.rotation.set(this.pitch, this.yaw, 0);
   }
 
   /** Largest hailstone per column, from the simulation. */
@@ -1002,11 +1044,52 @@ export class CloudRainRenderer {
     this.seaStarts = 2;
     this.climate = climate;
     this.marks = null;
+    this.town?.calm();
+    this.setTowns(spec, part);
     this.growAgain();
+    if (this.town?.active && agl < 60) [p.x, p.z] = this.town.outdoors(p.x, p.z);
     // The viewer stays as high over the ground as before.
     p.y = this.surfaceYAt(p.x, p.z) + Math.max(this.eyeM, agl);
     this.prevCamX = this.prevCamZ = this.prevCamY = NaN;
     this.bloom.cut();
+  }
+
+  /** Towns and roads of this run, on the land that was just set. */
+  private setTowns(spec: SurfaceSpec | null, part: Pick<NestRect, "x0" | "y0" | "x1" | "y1"> | null): void {
+    const towns = spec?.towns ?? [];
+    const roads = spec?.roads ?? [];
+    if (!towns.length && !roads.length) {
+      this.town?.clear();
+      return;
+    }
+    const u = this.presentMat.uniforms;
+    if (!this.town) {
+      this.town = new TownView(u, this.bloom.back);
+      this.town.setPace(this.repairs);
+      this.town.setTime(this.simTime);
+      u.uTaken.value = this.town.mask.uTaken.value;
+      u.uTakenAt.value = this.town.mask.uTakenAt.value;
+    }
+    const { x0, y0, x1, y1 } = part ?? { x0: 0, y0: 0, x1: 1, y1: 1 };
+    const mapW = this.spanX / Math.max(1e-3, x1 - x0);
+    const mapH = this.spanZ / Math.max(1e-3, y1 - y0);
+    // The same colours as grassColour() in the land shader, for a garden somebody waters.
+    const green = THREE.MathUtils.smoothstep(greenness(0.3, 0.3, this.climate), 0.2, 0.62);
+    const hot = THREE.MathUtils.smoothstep(this.climate.tempC, 17, 28);
+    const mix = (a: number, b: number, k: number) => a + (b - a) * k;
+    const turf = [0, 1, 2].map((k) => mix(mix([0.235, 0.2, 0.098][k], [0.29, 0.212, 0.09][k], hot), mix([0.082, 0.132, 0.036][k], [0.058, 0.122, 0.026][k], hot), green)) as [number, number, number];
+    const land = this.land;
+    this.town.set(towns, roads, {
+      mapW,
+      mapH,
+      offX: ((x0 + x1) / 2 - 0.5) * mapW,
+      offZ: (0.5 - (y0 + y1) / 2) * mapH,
+      spanX: this.spanX,
+      spanZ: this.spanZ,
+      ground: { height: this.landHeight, wet: (x, z) => land?.isWater(x, z) ?? false },
+      turf,
+      shape: spec?.terrain ?? spec?.kind ?? null,
+    });
   }
 
   /** What the land around the viewer is doing, for tests. */
@@ -1027,6 +1110,7 @@ export class CloudRainRenderer {
   setSimTime(t: number): void {
     const step = t - this.simTime;
     this.simTime = t;
+    this.town?.setTime(t);
     if (step < -1 || step > 3600) {
       this.sea.restart();
       this.seaStarts = 2;
@@ -1181,9 +1265,11 @@ export class CloudRainRenderer {
   }
 
   teleportTo(xn: number, yn: number, altitudeM: number): void {
-    const x = (Math.min(1, Math.max(0, xn)) - 0.5) * this.spanX;
-    const z = -((Math.min(1, Math.max(0, yn)) - 0.5) * this.spanZ);
+    let x = (Math.min(1, Math.max(0, xn)) - 0.5) * this.spanX;
+    let z = -((Math.min(1, Math.max(0, yn)) - 0.5) * this.spanZ);
     const alt = Math.min(this.spanY - 2, Math.max(this.eyeM, altitudeM));
+    // Not into the middle of a house.
+    if (this.town?.active && alt < 60) [x, z] = this.town.outdoors(x, z);
     this.camera.position.set(x, Math.min(this.groundY + this.spanY - 2, this.surfaceYAt(x, z) + alt), z);
     this.sea.cut();
   }
@@ -1683,6 +1769,7 @@ export class CloudRainRenderer {
     const out = tex.image.data as Uint8Array;
     const deep = new Float32Array(nx * nz);
     const tower = new Float32Array(nx * nz);
+    const bulk = new Float32Array(nx * nz);
     const vol = this.volumeData;
     if (!empty && vol) {
       const dy = this.spanY / Math.max(1, nUp);
@@ -1701,14 +1788,17 @@ export class CloudRainRenderer {
           }
           deep[l * nx + i] = smooth(3000, 5000, most * dy);
           tower[l * nx + i] = smooth(3000, 5000, rooted * dy);
+          bulk[l * nx + i] = smooth(1200, 2600, most * dy);
         }
       }
     }
+    const massive = new Float32Array(nx * nz);
     for (let l = 0; l < nz; l++) {
       for (let i = 0; i < nx; i++) {
         // A tower's leaning sides and its low base belong to it too.
         let near = 0;
         let trunk = 0;
+        let mass = 0;
         for (let q = -1; q <= 1; q++) {
           for (let p = -1; p <= 1; p++) {
             const a = i + p;
@@ -1716,6 +1806,7 @@ export class CloudRainRenderer {
             if (a < 0 || b < 0 || a >= nx || b >= nz) continue;
             near = Math.max(near, deep[b * nx + a]);
             trunk = Math.max(trunk, tower[b * nx + a]);
+            mass = Math.max(mass, bulk[b * nx + a]);
           }
         }
         const o = (l * nx + i) * 4;
@@ -1723,18 +1814,20 @@ export class CloudRainRenderer {
         out[o + 3] = out[o + 2];
         out[o] = Math.round(near * 255);
         out[o + 2] = Math.round(trunk * 255);
+        massive[l * nx + i] = mass;
       }
     }
     tex.needsUpdate = true;
-    this.markTurning(out);
+    this.markTurning(out, massive);
   }
 
   /**
    * How far each place may be drawn in smooth stacked plates, in the free fourth slot of the edge pack.
    * Inside a storm tower only air that turns about the vertical has them, as in the mesocyclone of a
-   * supercell. Stratus and other sheets keep them everywhere.
+   * supercell. Stratus and other sheets keep them everywhere, but cloud a few kilometres thick (massive, 0..1 for
+   * each column) is no sheet: drawn quite smooth it looks like plastic, so it is let boil a little.
    */
-  private markTurning(storm: Uint8Array): void {
+  private markTurning(storm: Uint8Array, massive: Float32Array): void {
     const edge = this.air?.pack.edge;
     if (!edge) return;
     const nx = this.volNx;
@@ -1743,6 +1836,7 @@ export class CloudRainRenderer {
     for (let l = 0; l < nz; l++) {
       for (let i = 0; i < nx; i++) {
         const tower = storm[(l * nx + i) * 4] / 255;
+        const boils = Math.max(tower, 0.74 * massive[l * nx + i]);
         // Averaged over a few cells: a storm-wide turn stays, the thin lines of shear at cloud edges cancel.
         const w = Math.max(i - 1, 0);
         const e = Math.min(i + 1, nx - 1);
@@ -1752,11 +1846,11 @@ export class CloudRainRenderer {
           const at = (a: number, b: number) => ((b * nUp + j) * nx + a) * 4 + 2;
           const o = at(i, l);
           let turn = 1;
-          if (tower > 0) {
+          if (boils > 0) {
             const sum = 2 * edge[o] + edge[at(w, n)] + edge[at(e, n)] + edge[at(w, s)] + edge[at(e, s)];
             turn = smooth(TURN_LO, TURN_HI, Math.abs(sum / 6 - 128));
           }
-          edge[o + 1] = Math.round(255 * (1 - tower * (1 - turn)));
+          edge[o + 1] = Math.round(255 * (1 - boils * (1 - turn)));
         }
       }
     }
@@ -2074,6 +2168,9 @@ export class CloudRainRenderer {
     this.updateLandWind(dt);
     this.renderer.setRenderTarget(this.bloom.back);
     this.renderer.render(this.backScene, this.presentCam);
+    const built = this.drawTowns();
+    u.uBack.value = built.textures[0];
+    u.uHazeSky.value = built.textures[1];
     if (u.uTorN.value > 0) {
       this.renderer.setRenderTarget(this.tornadoTarget);
       this.renderer.render(this.tornadoScene, this.presentCam);
@@ -2106,9 +2203,6 @@ export class CloudRainRenderer {
     } else this.bolts.active = false;
     this.bloom.present(this.renderer, this.bloomAmt, this.bolts.active ? this.bolts.target.texture : null);
     this.overlays.render(this.renderer, this.camera);
-    let near = 0;
-    if (this.lightningOn) for (let i = 0; i < FLASH_SLOTS; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
-    if (this.lightningOn) near = Math.max(near, this.crowdNear);
     this.plants?.render(this.renderer, {
       camera: this.camera,
       fwd: this.camFwd,
@@ -2116,10 +2210,39 @@ export class CloudRainRenderer {
       floor: this.groundY,
       width: this.outVec.x,
       height: this.outVec.y,
-      flash: Math.min(1, near) * 0.35,
+      flash: this.flashNear(),
       quality: this.autoRes ? this.resScale / this.resMax : 1,
+      hide: this.town?.active ? (r, cam) => this.town!.hide(r, cam, this.camera.position) : undefined,
     });
     this.drawNearField(dt);
+  }
+
+  /** Light that lightning near the viewer throws on what stands on the land. */
+  private flashNear(): number {
+    if (!this.lightningOn) return 0;
+    let near = this.crowdNear;
+    for (let i = 0; i < FLASH_SLOTS; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
+    return Math.min(1, near) * 0.35;
+  }
+
+  /** Draws towns and roads over the land; the picture the clouds go in front of. */
+  private drawTowns(): THREE.WebGLRenderTarget {
+    if (!this.town?.active) return this.bloom.back;
+    const p = this.camera.position;
+    const agl = p.y - this.surfaceYAt(p.x, p.z);
+    const drawn = this.town.render(this.renderer, {
+      camera: this.camera,
+      right: this.camRight,
+      up: this.camUp,
+      sun: this.sunDir,
+      floor: this.groundY,
+      agl,
+      jitter: this.bloom.jitter,
+      size: this.resVec,
+      flash: this.flashNear(),
+      plants: this.plants?.shows(agl) ? TREE_REACH : 0,
+    });
+    return drawn ? this.town.target : this.bloom.back;
   }
 
   /**
@@ -2432,10 +2555,9 @@ export class CloudRainRenderer {
       const low = 1 - smooth(0.02, 0.42, sy);
       t.uSunL.value.set(1, 0.95 - 0.42 * low, 0.88 - 0.68 * low).multiplyScalar(0.62 * M.sun);
     }
+    this.curtains.step(fdt, windX, windZ, mx, mz, on && this.wx.rainAll > 0);
     this.veil.render(this.renderer, this.presentCam, {
       dt: fdt,
-      moveX: mx,
-      moveZ: mz,
       agl,
       right: this.camRight,
       up: this.camUp,
@@ -3661,6 +3783,7 @@ export class CloudRainRenderer {
     this.fx.dispose();
     this.tones.dispose();
     this.veil.dispose();
+    this.curtains.dispose();
     this.audio.dispose();
     this.ro?.disconnect();
     this.ro = null;
@@ -3677,6 +3800,7 @@ export class CloudRainRenderer {
     this.volumeDataPrev = null;
     this.sea.dispose();
     this.plants?.dispose();
+    this.town?.dispose();
     this.grain.dispose();
     this.land?.dispose();
     this.detailTex.dispose();

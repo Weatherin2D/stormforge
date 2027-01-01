@@ -85,11 +85,21 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
 5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
 
 6. **Tools** (T) — change the running weather by hand: warm bubble, cold blast, moisture, dry air, wind, spin, cloud seeding, clearing, lightning and tornado. Pick one, then click the 3D view, the small map or a 2D map.
-7. **Damage** (Layers, under Ground) — off to start with. While it is on, storms harm the land; turning it off makes everything whole again.
+7. **Damage** (Layers, under Ground) — off to start with, on for a run with a city. While it is on, storms harm the land; turning it off makes everything whole again.
    - Gusts strip, uproot and snap trees by the tree wind speeds of the enhanced Fujita scale, each tree a little firmer or weaker than the next. Large hail shreds leaves.
    - Tornadoes flatten grass and crops, tear off bark, leave only stubs, and from EF3 on scour the soil itself, with the looping marks of suction vortices. Trees fall the way the wind blew there.
-   - Plain farmland gets woods, windbreaks and lone trees while it is on. Single trees are drawn up to 1.3 km away and while you are lower than 1.1 km.
+   - Plain farmland gets woods, windbreaks and lone trees while it is on, or when the map has a city or road. Single trees are drawn up to 1.3 km away and while you are lower than 1.1 km.
    - `src/sim/damage.ts` holds the rules, `src/render/land/treeHarms.ts` the state of every tree near the viewer, and `damageAt` in `src/render/shaft/tornadoShader.ts` the ground.
+   - **In cities** wind, tornadoes and hail break windows, strip and lift roofs and bring down walls, by the building limits of the enhanced Fujita scale. Houses go first, then sheds, shops and flats; towers lose glass and panels. Lamp posts and fences fall, cars roll, and debris lies about.
+   - **Blackouts** come suburb by suburb: when enough lines in one are down, its windows, signs, signals and street lights go dark while the rest of the city stays lit. The land outside the suburbs is split into four sides.
+   - **City repairs** sets how long it takes: about an hour of storm time, a day, realistic (power in days, buildings in months) or never. Power returns first, house by house. Debris is cleared, roofs get blue sheets, walls are framed again and trees are planted again. A later storm can break it all once more. The line at the bottom of the 3D view says where the power is out.
+   - `src/town/harm.ts` holds the rules and a fine map of what hit every place and when; the shaders in `src/render/town/townShader.ts` work out from it what is broken on every building. Test: `npm run smoke-town-damage`.
+8. **Cities and roads** (setup, Land and water, under Build) — neither changes the weather.
+   - **City or town**: click empty land to place one, and its menu opens. Set its size, street layout, tallest tower, building style, trees, cars, street lights, sidewalks and road condition. Drag suburbs on the plan, pull their rim to resize them, and give each its own kind and height. Click a city to open its menu again, or drag it to move it.
+   - **Road**: pick one of eight types from motorway to walking path, click its points, and press Enter. Curve, lanes, condition, street lights, sidewalks, median, guard rails and trees can be changed at any time under **Change**. Intersections, traffic lights, bridges and motorway ramps are made where roads meet.
+   - Scroll to enlarge the map, and drag with the right mouse button to move it. Saved maps (`.sft`) and setups keep cities and roads.
+   - A run with a city starts in one of its streets. Its map cannot follow the storm.
+   - `src/town` turns the settings into streets (`plan.ts`), houses (`buildings.ts`) and road surfaces (`roadMesh.ts`). `src/render/town` builds them in pieces round the viewer and draws them between the land and the clouds, so rain, haze and lightning cover them too. Past about 4 km `FarTown.ts` takes over and reaches to the horizon: one box for a building, flat blocks, and roads as bands that never get thinner than a pixel, with a few drawing calls for each 2.5 km. Test: `npm run smoke-towns`.
 
 ## Dynamics
 
@@ -126,7 +136,7 @@ Two switches under **Resolution** in setup, each with settings of its own and re
 - Defaults (~64×64×40, 12 km) target interactive CPU fluid + WebGL volume rendering.
 - High grids show a performance warning on the setup screen.
 - The time step is CFL-limited (Courant ~0.5) with no hard substep cap; simulated time may lag the frame on large grids instead of going unstable.
-- Live storm-scale runs use WebGPU when a device can bind the packed kernels. Hydrostatic domains, painted terrain, and machines without WebGPU stay on the CPU `FluidSolver`. Flat nested domains keep the parent on WebGPU and the child on CPU.
+- Live storm-scale runs use WebGPU when a device can bind the packed kernels. Painted hills, water, soil and plants run there too, at the speed of flat land (`src/sim/terrain.ts`). Hydrostatic domains and machines without WebGPU stay on the CPU `FluidSolver`. Nested domains keep the parent on WebGPU and the child on CPU.
 - The browser build is installable as a lightweight PWA (shell caching only).
 
 ## Project layout
@@ -139,3 +149,4 @@ Two switches under **Resolution** in setup, each with settings of its own and re
 - `src/skewt/` — Skew-T editor
 - `src/render/` — Three.js volume renderer
 - `src/setup/` — setup screen
+- `src/town/` — cities and roads

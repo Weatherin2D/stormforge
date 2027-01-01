@@ -37,6 +37,9 @@ const ease = (a: number, b: number, v: number) => {
 
 export class Farmland implements Growth {
   readonly texel = 100;
+  /** Set while towns or roads stand on it. */
+  taken?: (x: number, z: number) => boolean;
+  planted?: (x: number, z: number, side: number) => { x: number; z: number; h: number; seed: number }[];
   private readonly green: number;
 
   /** `unit`: metres in one storm unit. */

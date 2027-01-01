@@ -121,7 +121,12 @@ export interface StormMarks {
   v: Float32Array;
   /** Largest stone that came down, mm. */
   hail: Float32Array;
+  /** The same since these were last told, for what is mended and can be broken again. */
+  recent?: { u: Float32Array; v: Float32Array; hail: Float32Array };
 }
+
+/** How often a storm that goes on, no worse than before, is news, s. */
+const AGAIN = 60;
 
 /** Remembers the worst that every place on the ground went through. */
 export class StormMemory {
@@ -130,11 +135,16 @@ export class StormMemory {
   private cornerI = 0;
   private cornerJ = 0;
   private changed = false;
+  /** Strong wind or large hail came down since the last telling, and when that was. */
+  private stormy = false;
+  private told = -Infinity;
 
   clear(): void {
     this.marks = null;
     this.time = NaN;
     this.changed = false;
+    this.stormy = false;
+    this.told = -Infinity;
   }
 
   /**
@@ -157,7 +167,9 @@ export class StormMemory {
     let m = this.marks;
     if (!m || m.nx !== nx || m.ny !== ny || time < this.time) {
       const make = () => new Float32Array(nx * ny);
-      m = this.marks = { nx, ny, u: make(), v: make(), hail: make() };
+      m = this.marks = { nx, ny, u: make(), v: make(), hail: make(), recent: { u: make(), v: make(), hail: make() } };
+      this.stormy = false;
+      this.told = -Infinity;
       this.cornerI = ci;
       this.cornerJ = cj;
       this.changed = false;
@@ -166,11 +178,15 @@ export class StormMemory {
     const di = ci - this.cornerI;
     const dj = cj - this.cornerJ;
     if (di || dj) {
-      for (const key of ["u", "v", "hail"] as const) m[key] = shiftMap(m[key], nx, ny, di, dj, grid.wrap);
+      for (const key of ["u", "v", "hail"] as const) {
+        m[key] = shiftMap(m[key], nx, ny, di, dj, grid.wrap);
+        m.recent![key] = shiftMap(m.recent![key], nx, ny, di, dj, grid.wrap);
+      }
       this.cornerI = ci;
       this.cornerJ = cj;
       this.changed = true;
     }
+    const recent = m.recent!;
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const s = i + nx * j;
@@ -184,6 +200,15 @@ export class StormMemory {
           m.v[s] = v;
           if (now > HARMLESS_WIND * HARMLESS_WIND) this.changed = true;
         }
+        if (now > recent.u[s] * recent.u[s] + recent.v[s] * recent.v[s]) {
+          recent.u[s] = u;
+          recent.v[s] = v;
+          if (now > HARMLESS_WIND * HARMLESS_WIND) this.stormy = true;
+        }
+        if (hail && hail[s] > recent.hail[s]) {
+          recent.hail[s] = hail[s];
+          if (hail[s] > HARMLESS_HAIL) this.stormy = true;
+        }
         if (hail && hail[s] > m.hail[s]) {
           m.hail[s] = hail[s];
           if (hail[s] > HARMLESS_HAIL) this.changed = true;
@@ -195,9 +220,14 @@ export class StormMemory {
   /** A copy to send away, or null when nothing worth telling has happened since the last one. `all`: the receiver has none yet. */
   take(all = false): StormMarks | null {
     const m = this.marks;
-    if (!m || !(all || this.changed)) return null;
-    this.changed = false;
-    return { nx: m.nx, ny: m.ny, u: m.u.slice(), v: m.v.slice(), hail: m.hail.slice() };
+    if (!m || !(all || this.changed || (this.stormy && this.time - this.told >= AGAIN))) return null;
+    this.changed = this.stormy = false;
+    this.told = this.time;
+    const copy = (a: { u: Float32Array; v: Float32Array; hail: Float32Array }) => ({ u: a.u.slice(), v: a.v.slice(), hail: a.hail.slice() });
+    const r = m.recent!;
+    const out: StormMarks = { nx: m.nx, ny: m.ny, ...copy(m), recent: copy(all ? m : r) };
+    for (const a of [r.u, r.v, r.hail]) a.fill(0);
+    return out;
   }
 }
 

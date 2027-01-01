@@ -1,6 +1,6 @@
 /**
- * GPU port of surfaceEnergy.ts for flat, unpainted ground. Keep the two in
- * step: smoke-webgpu compares them column by column.
+ * GPU port of surfaceEnergy.ts. Keep the two in step: smoke-webgpu and
+ * smoke-webgpu-land compare them column by column.
  *
  * Ground buffer, 8 floats per column:
  *   0 skin T, 1 deep T, 2 soil wetness, 3 rain seen, 4 sensible heat,
@@ -10,15 +10,14 @@
  */
 import type { Grid3D } from "./Grid3D";
 import { LEVEL_ROWS, levelTable } from "./levelsWgsl";
+import { landWgsl } from "./terrain";
 import { THERMAL_MAX_DX, THERMAL_SPREAD } from "./thermals";
 import { EARTH_RADIUS } from "./SurfaceRadiation";
 import {
+  LAKE_MIX_DEPTH,
   MAX_GROUND_STEP,
   OCEAN_MIX_DEPTH,
-  PBL_MAX_DEPTH,
   PBL_MAX_LEVELS,
-  effectiveSoil,
-  effectiveVeg,
   type SurfaceForcing,
 } from "./surfaceEnergy";
 
@@ -38,6 +37,8 @@ export function packSurfaceUniforms(
   frameV: number,
   tick = 0,
   lev = levelTable(g),
+  /** Hills are painted: their slopes face the sun or turn away from it. */
+  hills = false,
 ): Float32Array {
   const u = new Float32Array(HEAD + 4 * LEVEL_ROWS);
   u.set(lev, HEAD);
@@ -48,11 +49,9 @@ export function packSurfaceUniforms(
     F.evapLand, F.evapVeg, F.evapWater, F.waterExch,
     F.albLand, F.albWater, F.roughVeg, F.drag,
     F.mix, F.landWater ? 1 : 0, F.pace, frameU,
-    frameV, effectiveSoil(0), effectiveVeg(0), clearSkyCooling / 86400,
+    frameV, hills ? F.slope : 0, 0, clearSkyCooling / 86400,
     tick, g.wrap ? 1 : 0,
-    // Layers the ground mixes, and the first that cools as clear air (stepClearSkyRelaxation).
-    Math.min(g.nz, PBL_MAX_LEVELS, Math.ceil(g.lv.span(0, PBL_MAX_DEPTH)) + 1),
-    Math.max(2, Math.ceil(g.lv.span(0, 1500))),
+    0, 0,
     // The sun over the middle, and how fast the vertical leans away from there (sunAt). A map with
     // joined edges has one sun.
     F.sun.east, F.sun.north, g.dx, g.dy, g.wrap ? 0 : 1 / EARTH_RADIUS,
@@ -68,13 +67,21 @@ struct Surf {
   evapLand: f32, evapVeg: f32, evapWater: f32, waterExch: f32,
   albLand: f32, albWater: f32, roughVeg: f32, drag: f32,
   mixAmt: f32, landWater: f32, pace: f32, frameU: f32,
-  frameV: f32, soil0: f32, veg0: f32, clearRate: f32,
-  tick: f32, wrap: f32, mixed: f32, coolFrom: f32,
+  frameV: f32, slope: f32, pad3: f32, clearRate: f32,
+  tick: f32, wrap: f32, pad4: f32, pad5: f32,
   sunEast: f32, sunNorth: f32, dx: f32, dy: f32,
   lean: f32, pad0: f32, pad1: f32, pad2: f32,
   lev: array<vec4<f32>, ${LEVEL_ROWS}>,
 };
 @group(0) @binding(0) var<uniform> sp: Surf;
+
+fn near(i: i32, n: i32) -> i32 {
+  let side = i32(sp.wrap) * n;
+  return clamp(i + select(0, side, i < 0) - select(0, side, i >= n), 0, n - 1);
+}
+/** Layers over the ground of a column that it mixes, and the first of them that cools as clear air. */
+fn coolFrom(c: i32) -> i32 { return i32(land[2 * c + 1].w) / 256; }
+fn mixedOf(c: i32) -> i32 { return i32(land[2 * c + 1].w) - 256 * coolFrom(c); }
 `;
 
 export const surfaceEnergyWgsl = /* wgsl */ `
@@ -82,8 +89,7 @@ ${params}
 @group(1) @binding(0) var<storage, read_write> warm: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read> cold: array<vec4<f32>>;
 @group(1) @binding(2) var<storage, read> colThermo: array<vec4<f32>>;
-@group(1) @binding(3) var<storage, read> landMask: array<f32>;
-@group(1) @binding(4) var<storage, read_write> ground: array<f32>;
+${landWgsl(3)}@group(1) @binding(4) var<storage, read_write> ground: array<f32>;
 @group(1) @binding(5) var<storage, read> u: array<f32>;
 @group(1) @binding(6) var<storage, read> v: array<f32>;
 @group(1) @binding(7) var<storage, read> rainAccum: array<f32>;
@@ -114,12 +120,17 @@ struct Sky { trans: f32, beam: f32, lw: f32 };
 var<private> mu: f32;
 var<private> diffuse: f32;
 var<private> lwHere: f32;
+/** Its way east and north, for ground that slopes. */
+var<private> toSun: vec2<f32>;
+/** Lowest open layer of this column. */
+var<private> k0: i32;
 
 fn findSun(i: i32, j: i32) {
   let at = vec2<f32>((f32(i) + 0.5 - 0.5 * sp.nx) * sp.dx, (f32(j) + 0.5 - 0.5 * sp.ny) * sp.dy);
   let r = length(at);
   let outward = dot(vec2<f32>(sp.sunEast, sp.sunNorth), at) / max(r, 1.0);
   mu = sp.sunUp * cos(r * sp.lean) + outward * sin(r * sp.lean);
+  toSun = vec2<f32>(sp.sunEast, sp.sunNorth) + (outward * cos(r * sp.lean) - sp.sunUp * sin(r * sp.lean) - outward) * at / max(r, 1.0);
   diffuse = clamp(0.1 + 0.5 * exp(-max(mu, 0.0) / 0.15), 0.0, 1.0);
   lwHere = select(1.0, sp.lwNight, mu < 0.02);
 }
@@ -165,7 +176,7 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
   var lw = 0.0;
   var trBot = 1.0;
   var hasCloud = false;
-  for (var k = 0; k < nz; k = k + 1) {
+  for (var k = k0; k < nz; k = k + 1) {
     let id = ij + k * nxny;
     var ww = warm[id];
     let liq = ww.z;
@@ -194,7 +205,7 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
   if (mu > 0.005) { swIn = sp.swTop * mu * exp(-sp.swDepth / mu); }
   let swAbs = 0.1 * (1.0 - s.trans) * swIn;
   var trTop = 1.0;
-  for (var k = nz - 1; k >= 0; k = k - 1) {
+  for (var k = nz - 1; k >= k0; k = k - 1) {
     let id = ij + k * nxny;
     var ww = warm[id];
     let liq = ww.z;
@@ -213,13 +224,28 @@ fn cloudColumn(ij: i32, tGround: f32, dt: f32) -> Sky {
   return s;
 }
 
+fn isWater(ij: i32) -> bool {
+  let kind = land[2 * ij].w;
+  return sp.landWater > 0.5 && select((land[2 * ij].x < 0.2), (kind >= 0.5), kind >= 0.0);
+}
+/** Sunlight per horizontal area on tilted ground, as a share of that on flat ground. */
+fn slopeBeam(i: i32, j: i32) -> f32 {
+  let nx = i32(sp.nx);
+  let ny = i32(sp.ny);
+  let hx = (land[2 * (near(i + 1, nx) + nx * j)].z - land[2 * (near(i - 1, nx) + nx * j)].z) / (2.0 * sp.dx);
+  let hy = (land[2 * (i + nx * near(j + 1, ny))].z - land[2 * (i + nx * near(j - 1, ny))].z) / (2.0 * sp.dy);
+  let facing = max(0.0, mu - toSun.x * hx - toSun.y * hy);
+  return select(1.0, clamp(1.0 + sp.slope * (facing / max(mu, 0.05) - 1.0), 0.0, 4.0), mu > 0.01);
+}
+
 fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
   var c: Col;
-  let a = warm[ij];
-  c.water = sp.landWater > 0.5 && landMask[ij] < 0.2;
-  c.veg = select(sp.veg0, 0.0, c.water);
-  c.z1 = sp.lev[0].w;
-  c.ex1 = colThermo[0].y;
+  let a = warm[ij + k0 * i32(sp.nx) * i32(sp.ny)];
+  let paint = land[2 * ij + 1];
+  c.water = isWater(ij);
+  c.veg = select(paint.z, 0.0, c.water);
+  c.z1 = max(0.25 * sp.lev[k0].x, sp.lev[k0].w - land[2 * ij].z);
+  c.ex1 = colThermo[k0].y;
   c.exS = c.ex1 + G * c.z1 / (CP * a.x);
   c.ps = P0 * pow(c.exS, CP / RD);
   c.rho = c.ps / (RD * a.x * c.exS);
@@ -228,7 +254,8 @@ fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
   if (c.water) {
     c.z0 = 2e-4;
     c.z0h = 1e-4;
-    c.ct = 1.0 / (4.18e6 * ${OCEAN_MIX_DEPTH.toFixed(1)});
+    let lake = land[2 * ij].w >= 0.0 && land[2 * ij].w < 1.5;
+    c.ct = select(1.0 / (4.18e6 * ${OCEAN_MIX_DEPTH.toFixed(1)}), 1.0 / (4.18e6 * ${LAKE_MIX_DEPTH.toFixed(1)}), lake);
     c.omega = 0.0;
     let direct = 0.037 / (1.1 * pow(max(mu, 0.0), 1.4) + 0.15);
     alb = sp.albWater * (beam * direct + (1.0 - beam) * 0.06);
@@ -249,11 +276,12 @@ fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
   var clear = 0.0;
   if (mu > 0.005) { clear = sp.swTop * mu * exp(-sp.swDepth * (c.ps / P0) / mu); }
   c.sw = clear * sky.trans;
-  if (!c.water) { c.sw = c.sw * clamp(landMask[ij], 0.75, 1.25); }
+  if (sp.slope > 0.0) { c.sw = c.sw * (1.0 - beam + beam * slopeBeam(i, j)); }
+  if (!c.water) { c.sw = c.sw * clamp(land[2 * ij].x, 0.75, 1.25); }
   let T1 = a.x * c.exS;
   c.lwClear = clearEps(a.y, c.ps, T1) * SIGMA * p4(T1) + sky.lw;
-  let uu = uC(i, j, 0) + sp.frameU;
-  let vv = vC(i, j, 0) + sp.frameV;
+  let uu = uC(i, j, k0) + sp.frameU;
+  let vv = vC(i, j, k0) + sp.frameV;
   c.wind2 = uu * uu + vv * vv;
   return c;
 }
@@ -308,24 +336,26 @@ fn energyStep(
 
 fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
   let nxny = i32(sp.nx) * i32(sp.ny);
-  let N = i32(sp.mixed);
-  // Height over the ground of the middle of layer n is lev[n].w + lift.
-  let lift = c.z1 - sp.lev[0].w;
+  let N = mixedOf(ij);
+  // The layers are counted from the lowest open one.
+  let low = ij + k0 * nxny;
+  // Height over the ground of the middle of layer n is lev[k0 + n].w + lift.
+  let lift = c.z1 - sp.lev[k0].w;
   if (N < 2) { return c.z1; }
-  let wth = fx.h / (c.rho * CP) + 0.608 * warm[ij].x * fx.e / c.rho;
+  let wth = fx.h / (c.rho * CP) + 0.608 * warm[low].x * fx.e / c.rho;
   let ust3 = pow(fx.cdU * sqrt(c.wind2), 1.5);
-  let thv1 = thv(ij, 0);
+  let thv1 = thv(ij, k0);
   var excess = 0.0;
   if (wth > 0.0) {
     excess = clamp(6.5 * wth / max(cbrt(ust3 + 0.6 * G / thv1 * wth * 1000.0), 0.1), 0.05, 2.0);
   }
   let thvP = thv1 + excess;
-  var zi = lift + sp.lev[N - 1].w;
+  var zi = lift + sp.lev[k0 + N - 1].w;
   var prev = thv1;
   for (var n = 1; n < N; n = n + 1) {
-    let cur = thv(ij, n);
+    let cur = thv(ij, k0 + n);
     if (cur > thvP) {
-      zi = lift + mix(sp.lev[n - 1].w, sp.lev[n].w, clamp((thvP - prev) / max(1e-6, cur - prev), 0.0, 1.0));
+      zi = lift + mix(sp.lev[k0 + n - 1].w, sp.lev[k0 + n].w, clamp((thvP - prev) / max(1e-6, cur - prev), 0.0, 1.0));
       break;
     }
     prev = cur;
@@ -344,20 +374,21 @@ fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
   a[0] = 0.0;
   for (var n = 0; n < N; n = n + 1) {
     // Solve for the change from the lowest cell, so f32 keeps its digits.
-    x[n] = warm[ij + n * nxny].xy - warm[ij].xy;
+    let k = k0 + n;
+    x[n] = warm[low + n * nxny].xy - warm[low].xy;
     if (n == N - 1) { cc[n] = 0.0; break; }
-    let zf = lift + sp.lev[n].w + 0.5 * sp.lev[n].x;
-    let perGap = sp.lev[n + 1].z;
+    let zf = lift + sp.lev[k].w + 0.5 * sp.lev[k].x;
+    let perGap = sp.lev[k + 1].z;
     var K = 0.0;
     if (zf < zi) {
       let ws = cbrt(ust3 + 8.0 * KAPPA * wst3 * (zf / zi));
       let q = 1.0 - zf / zi;
       K = KAPPA * ws * zf * q * q * share;
     }
-    let du = (uC(i, j, n + 1) - uC(i, j, n)) * perGap;
-    let dv = (vC(i, j, n + 1) - vC(i, j, n)) * perGap;
+    let du = (uC(i, j, k + 1) - uC(i, j, k)) * perGap;
+    let dv = (vC(i, j, k + 1) - vC(i, j, k)) * perGap;
     let S2 = du * du + dv * dv;
-    let N2 = G / thv1 * (thv(ij, n + 1) - thv(ij, n)) * perGap;
+    let N2 = G / thv1 * (thv(ij, k + 1) - thv(ij, k)) * perGap;
     let l = KAPPA * zf / (1.0 + KAPPA * zf / 100.0);
     var loc = 0.0;
     if (N2 < 0.0) {
@@ -368,9 +399,9 @@ fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
     }
     K = min(1000.0, max(K, loc) * sp.mixAmt) + 0.1;
     ground[nxny * ${GROUND_STRIDE} + ij + n * nxny] = K;
-    let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * dt * perGap;
-    cc[n] = m * sp.lev[n].y / colThermo[n].z;
-    a[n + 1] = m * sp.lev[n + 1].y / colThermo[n + 1].z;
+    let m = 0.5 * (colThermo[k].z + colThermo[k + 1].z) * K * dt * perGap;
+    cc[n] = m * sp.lev[k].y / colThermo[k].z;
+    a[n + 1] = m * sp.lev[k + 1].y / colThermo[k + 1].z;
   }
   for (var n = 0; n < N; n = n + 1) {
     b[n] = 1.0 + a[n] + cc[n];
@@ -380,11 +411,11 @@ fn mixColumn(i: i32, j: i32, ij: i32, fx: Flux, c: Col, dt: f32) -> f32 {
       x[n] = x[n] + w * x[n - 1];
     }
   }
-  let base = warm[ij].xy;
+  let base = warm[low].xy;
   for (var n = N - 1; n >= 0; n = n - 1) {
     if (n < N - 1) { x[n] = x[n] + cc[n] * x[n + 1]; }
     x[n] = x[n] / b[n];
-    let id = ij + n * nxny;
+    let id = low + n * nxny;
     var ww = warm[id];
     ww.x = base.x + x[n].x;
     ww.y = max(0.0, base.y + x[n].y);
@@ -404,21 +435,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ij = i + j * nx;
   let o = ij * ${GROUND_STRIDE};
   findSun(i, j);
+  k0 = floorAt(ij);
+  // Its lowest open cell.
+  let low = ij + k0 * nx * ny;
   if (ground[o] < 1.0) {
-    let soil = sp.soil0;
+    let paint = land[2 * ij + 1];
+    let soil = paint.y;
     let c = fillColumn(i, j, ij, soil, cloudColumn(ij, 290.0, 0.0));
-    let tAir = warm[ij].x * c.exS;
-    var ts = tAir;
+    let tAir = warm[low].x * c.exS;
+    var ts = select(tAir, paint.x, c.water && paint.x > 0.0);
+    let deep = select(tAir, ts, c.water);
     var h = 0.0;
     if (!c.water) {
       for (var n = 0; n < 20; n = n + 1) {
-        let fx = energyStep(c, ts, tAir, soil, warm[ij].x, warm[ij].y, h, 500.0, 1800.0 * sp.pace, 0.0);
+        let fx = energyStep(c, ts, tAir, soil, warm[low].x, warm[low].y, h, 500.0, 1800.0 * sp.pace, 0.0);
         ts = 0.5 * (ts + fx.ts);
         h = fx.h;
       }
     }
     ground[o] = ts;
-    ground[o + 1] = tAir;
+    ground[o + 1] = deep;
     ground[o + 2] = soil;
     ground[o + 3] = rainAccum[ij];
     ground[o + 4] = h;
@@ -430,9 +466,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sky = cloudColumn(ij, ground[o], h);
     let rain = max(0.0, rainAccum[ij] - ground[o + 3]);
     ground[o + 3] = rainAccum[ij];
-    let mass = colThermo[0].z * sp.lev[0].x;
+    let mass = colThermo[k0].z * sp.lev[k0].x;
     // Heat, evaporation and mixing over land all run on the sun's clock (stepSurfaceEnergy).
-    let water = sp.landWater > 0.5 && landMask[ij] < 0.2;
+    let water = isWater(ij);
     let clock = h * select(sp.pace, 1.0, water);
     let parts = max(1, i32(ceil(clock / ${MAX_GROUND_STEP.toFixed(1)})));
     let span = clock / f32(parts);
@@ -440,8 +476,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let soil = ground[o + 2];
       let c = fillColumn(i, j, ij, soil, sky);
       let fx = energyStep(
-        c, ground[o], ground[o + 1], soil, warm[ij].x, warm[ij].y,
-        ground[o + 4], ground[o + 5], span, span * sp.lev[0].y,
+        c, ground[o], ground[o + 1], soil, warm[low].x, warm[low].y,
+        ground[o + 4], ground[o + 5], span, span * sp.lev[k0].y,
       );
       if (!c.water) {
         ground[o + 1] = ground[o + 1] + (ground[o] - ground[o + 1]) * span / 86400.0;
@@ -451,33 +487,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       ground[o + 4] = fx.h;
       ground[o + 6] = fx.cdU * sp.drag;
       ground[o + 7] = LV * fx.e;
-      var ww = warm[ij];
+      var ww = warm[low];
       ww.x = ww.x + fx.h * span / (CP * mass * c.ex1);
       ww.y = max(0.0, ww.y + fx.e * span / mass);
-      warm[ij] = ww;
+      warm[low] = ww;
       ground[o + 5] = mixColumn(i, j, ij, fx, c, span);
     }
   }
   // Thermals: same kick and random value as stirThermals() on the CPU.
-  let flux = ground[o + 4] / (colThermo[0].z * CP);
+  let flux = ground[o + 4] / (colThermo[k0].z * CP);
   let zi = ground[o + 5];
   if (flux > 0.005 && zi > 100.0 && sp.dxMin <= ${THERMAL_MAX_DX}.0) {
-    let wStar = pow(G / warm[ij].x * flux * zi, 1.0 / 3.0);
+    let wStar = pow(G / warm[low].x * flux * zi, 1.0 / 3.0);
     let kick = min(0.5, ${THERMAL_SPREAD} * flux / wStar * sqrt(min(1.0, sp.dt * wStar / zi)));
     var r = (u32(i + 1) * 73856093u) ^ (u32(j + 1) * 19349663u) ^ (u32(sp.tick + 1.0) * 83492791u);
     r = (r ^ (r >> 16u)) * 0x45d9f3bu;
     r = (r ^ (r >> 16u)) * 0x45d9f3bu;
     r = r ^ (r >> 16u);
     let d = kick * (f32(r & 0xffffu) / 32768.0 - 1.0);
-    for (var k = 0; k < nz; k = k + 1) {
-      if (k > 0 && sp.lev[k].w > 0.5 * zi) { break; }
+    let bottom = sp.lev[k0].w - 0.5 * sp.lev[k0].x;
+    for (var k = k0; k < nz; k = k + 1) {
+      if (k > k0 && sp.lev[k].w - select(0.0, bottom, k0 > 0) > 0.5 * zi) { break; }
       let id = ij + k * nx * ny;
       warm[id] = warm[id] + vec4<f32>(d, 0.0, 0.0, 0.0);
     }
   }
   let rate = sp.clearRate * sp.dt;
   if (rate > 0.0) {
-    for (var k = i32(sp.coolFrom); k < nz; k = k + 1) {
+    for (var k = k0 + coolFrom(ij); k < nz; k = k + 1) {
       let id = ij + k * nx * ny;
       var ww = warm[id];
       if (ww.z + cold[id].x > 5e-5) { continue; }
@@ -498,23 +535,26 @@ ${params}
 @group(1) @binding(2) var<storage, read> ground: array<f32>;
 @group(1) @binding(3) var<storage, read> colThermo: array<vec4<f32>>;
 
+${landWgsl(4)}
 const LEVELS = ${PBL_MAX_LEVELS};
 var<private> x: array<f32, LEVELS>;
-
-fn near(i: i32, n: i32) -> i32 {
-  let side = i32(sp.wrap) * n;
-  return clamp(i + select(0, side, i < 0) - select(0, side, i >= n), 0, n - 1);
-}
 
 fn cell(i: i32, j: i32) -> i32 {
   return near(i, i32(sp.nx)) + near(j, i32(sp.ny)) * i32(sp.nx);
 }
 
-/** Solves x, one column of wind faces between cells a and b. */
-fn mixColumn(N: i32, a: i32, b: i32, frame: f32) {
+/** The one of two columns whose ground is higher: the wind between them starts there. */
+fn higher(a: i32, b: i32) -> i32 { return select(a, b, floorAt(b) > floorAt(a)); }
+
+/** Eddy diffusivity n layers over the ground of column c. */
+fn eddies(c: i32, n: i32) -> f32 {
   let nxny = i32(sp.nx) * i32(sp.ny);
-  let kBase = nxny * ${GROUND_STRIDE};
-  let drag = 0.5 * (ground[a * ${GROUND_STRIDE} + 6] + ground[b * ${GROUND_STRIDE} + 6]) * sp.dt * sp.lev[0].y;
+  return select(0.0, ground[nxny * ${GROUND_STRIDE} + c + min(n, LEVELS - 1) * nxny], n < LEVELS);
+}
+
+/** Solves x, one column of wind faces between cells a and b from layer k0 up. */
+fn mixColumn(N: i32, k0: i32, a: i32, b: i32, frame: f32) {
+  let drag = 0.5 * (ground[a * ${GROUND_STRIDE} + 6] + ground[b * ${GROUND_STRIDE} + 6]) * sp.dt * sp.lev[k0].y;
   var diag: array<f32, LEVELS>;
   var up: array<f32, LEVELS>;
   var lo = 0.0;
@@ -523,10 +563,11 @@ fn mixColumn(N: i32, a: i32, b: i32, frame: f32) {
     var c = 0.0;
     var next = 0.0;
     if (n < N - 1) {
-      let K = 0.5 * (ground[kBase + a + n * nxny] + ground[kBase + b + n * nxny]);
-      let m = 0.5 * (colThermo[n].z + colThermo[n + 1].z) * K * sp.dt * sp.lev[n + 1].z;
-      c = m * sp.lev[n].y / colThermo[n].z;
-      next = m * sp.lev[n + 1].y / colThermo[n + 1].z;
+      let k = k0 + n;
+      let K = 0.5 * (eddies(a, k - floorAt(a)) + eddies(b, k - floorAt(b)));
+      let m = 0.5 * (colThermo[k].z + colThermo[k + 1].z) * K * sp.dt * sp.lev[k + 1].z;
+      c = m * sp.lev[k].y / colThermo[k].z;
+      next = m * sp.lev[k + 1].y / colThermo[k + 1].z;
     }
     up[n] = c;
     diag[n] = 1.0 + lo + c + select(0.0, drag, n == 0);
@@ -549,19 +590,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let j = i32(gid.y);
   let nx = i32(sp.nx);
   let ny = i32(sp.ny);
-  let N = i32(sp.mixed);
   if (i <= nx && j < ny) {
-    let id = i + (nx + 1) * j;
     let layer = (nx + 1) * ny;
+    let top = higher(cell(i - 1, j), cell(i, j));
+    let N = mixedOf(top);
+    let id = i + (nx + 1) * j + layer * floorAt(top);
     for (var n = 0; n < N; n = n + 1) { x[n] = u[id + n * layer]; }
-    mixColumn(N, cell(i - 1, j), cell(i, j), sp.frameU);
+    mixColumn(N, floorAt(top), cell(i - 1, j), cell(i, j), sp.frameU);
     for (var n = 0; n < N; n = n + 1) { u[id + n * layer] = x[n]; }
   }
   if (i < nx && j <= ny) {
-    let id = i + nx * j;
     let layer = nx * (ny + 1);
+    let top = higher(cell(i, j - 1), cell(i, j));
+    let N = mixedOf(top);
+    let id = i + nx * j + layer * floorAt(top);
     for (var n = 0; n < N; n = n + 1) { x[n] = v[id + n * layer]; }
-    mixColumn(N, cell(i, j - 1), cell(i, j), sp.frameV);
+    mixColumn(N, floorAt(top), cell(i, j - 1), cell(i, j), sp.frameV);
     for (var n = 0; n < N; n = n + 1) { v[id + n * layer] = x[n]; }
   }
 }

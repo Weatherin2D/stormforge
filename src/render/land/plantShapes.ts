@@ -17,6 +17,10 @@ export interface Growth {
   greenAt(x: number, z: number): number;
   woodAt(x: number, z: number): number;
   heightAt(x: number, z: number): number;
+  /** Built on: nothing grows wild here. */
+  taken?(x: number, z: number): boolean;
+  /** Trees people planted in a square with this corner and side, m; `seed` is 0 to 1. */
+  planted?(x: number, z: number, side: number): { x: number; z: number; h: number; seed: number }[];
 }
 
 /** Smallest and tallest of each kind, m. */
@@ -62,6 +66,7 @@ export function growBlock(land: Growth, bx: number, bz: number): BlockTrees {
     const x = (ci + 0.1 + 0.8 * rnd(0)) * step;
     const z = (cj + 0.1 + 0.8 * rnd(1)) * step;
     if (!land.inside(x, z) || land.shoreAt(x, z) > -42) continue;
+    if (land.taken?.(x, z)) continue;
     const warm = land.warmthAt(x, z);
     const green = land.greenAt(x, z);
     const wood = land.woodAt(x, z);
@@ -81,6 +86,11 @@ export function growBlock(land: Growth, bx: number, bz: number): BlockTrees {
     // Trees at the edge of what they can bear stay small.
     const stunt = kind === "shrub" ? 1 : 0.55 + 0.45 * ease(0, 6, warm);
     (lists[kind] ??= []).push(x, y, z, (lo + (hi - lo) * r) * stunt, rnd(5) * Math.PI * 2, rnd(6), rnd(7) * 6.28, 0);
+  }
+  for (const t of land.planted?.(bx * BLOCK, bz * BLOCK, BLOCK) ?? []) {
+    let kind = treeFor(land.warmthAt(t.x, t.z), 0.45 + 0.3 * t.seed, (t.seed * 7.31) % 1);
+    if (kind === "acacia" || kind === "jungle") kind = "broadleaf";
+    (lists[kind] ??= []).push(t.x, land.heightAt(t.x, t.z), t.z, t.h, t.seed * 61, (t.seed * 13.7) % 1, t.seed * 6.28, 0);
   }
   const out: BlockTrees = {};
   for (const k of TREE_KINDS) if (lists[k]) out[k] = Float32Array.from(lists[k]!);

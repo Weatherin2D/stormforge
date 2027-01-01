@@ -1,3 +1,4 @@
+import { roadLine } from "../town/plan";
 import { MAP_PRODUCTS, MapProductId } from "../sim/mapProducts";
 import {
   VIEW_LEVEL_LABELS,
@@ -137,6 +138,8 @@ export class Radar2DView {
       bubbleRadius: 0,
       bubbles: [],
       coast: [],
+      roads: [],
+      places: [],
       land: null,
       nestBox: null,
       inNest: false,
@@ -796,8 +799,10 @@ export class Radar2DView {
   }
 
   /** The painted land of the whole area, row 0 at the south: hills, woods and water under the maps. */
-  setLand(land: Pick<SurfaceSpec, "terrain" | "water" | "veg"> | null): void {
+  setLand(land: Pick<SurfaceSpec, "terrain" | "water" | "veg" | "towns" | "roads"> | null, eastM = 1, northM = 1): void {
     const s = this.shared;
+    s.roads = (land?.roads ?? []).map((r) => roadLine(r.points, r.curve, eastM, northM, 200).map((m, k) => 0.5 + m / (k % 2 ? northM : eastM)));
+    s.places = (land?.towns ?? []).map((t) => ({ name: t.name, x: t.x, y: 1 - t.y, rx: t.radius / eastM, ry: t.radius / northM }));
     s.coast = [];
     s.land = landSheet(land?.terrain, land?.water, land?.veg);
     const water = land?.water;

@@ -20,6 +20,7 @@
 import type { Grid3D } from "./Grid3D";
 import { largestHail } from "./hailSize";
 import type { SimFields } from "./InitFromSounding";
+import { columnBaseK } from "./surface";
 import { TFromTheta } from "./thermo";
 import { updraftHelicity } from "./tornado";
 
@@ -156,7 +157,9 @@ const VIL_CAP = 10 ** 5.6;
 export function columnVil(grid: Grid3D, f: SimFields, c: number, hailMm: number): number {
   const nxny = grid.nx * grid.ny;
   let vil = 0;
-  for (let k = 0; k < grid.nz; k++) {
+  const i = c % grid.nx;
+  // What is inside a hill repeats the air above it and would count twice.
+  for (let k = columnBaseK(grid.nx, i, (c - i) / grid.nx); k < grid.nz; k++) {
     const z = cellZ(f, c + k * nxny, k, hailMm);
     if (z > 1) vil += 3.44e-6 * Math.pow(Math.min(z, VIL_CAP), 4 / 7) * grid.lv.h[k];
   }

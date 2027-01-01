@@ -51,6 +51,8 @@ export interface PlantView {
   flash: number;
   /** 1: everything; lower on a computer that cannot keep up. */
   quality: number;
+  /** Draws the depth of whatever else stands on the land, so that it hides the plants behind it. */
+  hide?: (renderer: THREE.WebGLRenderer, cam: THREE.PerspectiveCamera) => void;
 }
 
 export class Plants {
@@ -95,6 +97,11 @@ export class Plants {
     this.harms.set(storm);
   }
 
+  /** Whether a broken tree at a place has been replaced since; null where nobody plants any. */
+  setReplanted(f: ((x: number, z: number) => boolean) | null): void {
+    this.harms.replanted = f;
+  }
+
   /** How many trees lie or stand broken near the viewer, for tests. */
   damaged(): { down: number; stripped: number } {
     let down = 0;
@@ -108,6 +115,11 @@ export class Plants {
       }
     }
     return { down, stripped };
+  }
+
+  /** Whether the trees round the viewer are drawn from this height, m over the ground. */
+  shows(agl: number): boolean {
+    return this.land !== null && this.visible && this.ready && agl <= HIGHEST;
   }
 
   setLand(land: Growth | null): void {
@@ -317,7 +329,13 @@ export class Plants {
     renderer.getClearColor(this.clear);
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, true, false);
-    renderer.render(this.scene, cam);
+    if (v.hide) {
+      const auto = renderer.autoClear;
+      renderer.autoClear = false;
+      v.hide(renderer, cam);
+      renderer.render(this.scene, cam);
+      renderer.autoClear = auto;
+    } else renderer.render(this.scene, cam);
     renderer.setRenderTarget(null);
     renderer.setClearColor(this.clear, alpha);
     const auto = renderer.autoClear;

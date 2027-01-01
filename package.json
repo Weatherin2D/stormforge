@@ -62,6 +62,8 @@
     "smoke-point-air": "tsx scripts/smoke-point-air.ts",
     "smoke-surface": "tsx scripts/smoke-surface.ts",
     "smoke-land": "tsx scripts/smoke-land.ts",
+    "smoke-towns": "tsx scripts/smoke-towns.ts",
+    "smoke-town-damage": "tsx scripts/smoke-town-damage.ts",
     "smoke-sea": "tsx scripts/smoke-sea.ts",
     "smoke-surface-energy": "tsx scripts/smoke-surface-energy.ts",
     "smoke-wind-transport": "tsx scripts/smoke-wind-transport.ts",
@@ -72,6 +74,8 @@
     "smoke-highs-lows": "tsx scripts/smoke-highs-lows.ts",
     "smoke-webgpu-surface": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-surface",
     "smoke-webgpu-synoptic": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-synoptic",
+    "smoke-webgpu-land": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-land",
+    "smoke-hills": "tsx scripts/smoke-hills.ts",
     "smoke-webgpu-air": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-air",
     "preview": "vite preview",
     "smoke-dynamics-diagnostics": "tsx scripts/smoke-dynamics-diagnostics.ts"

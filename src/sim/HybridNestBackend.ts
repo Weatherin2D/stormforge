@@ -16,7 +16,7 @@ import { WebGPUBackend } from "./WebGPUBackend";
 import type { SynopticSetup } from "./synoptic";
 import type { TornadoState } from "./tornado";
 import type { BoundarySoundingSetup } from "./boundarySoundings";
-import { setupNeedsCpu, type SurfaceSpec } from "./surface";
+import type { SurfaceSpec } from "./surface";
 
 export class HybridNestBackend implements SimBackend {
   readonly kind: SolverKind = "gpu";
@@ -84,15 +84,6 @@ export class HybridNestBackend implements SimBackend {
   ): Promise<HybridNestBackend | FluidSolver | WebGPUBackend> {
     const surface = opts.surface as SurfaceSpec | null | undefined;
     const needsNest = !!(surface && surface.nest);
-    const complexTerrain = setupNeedsCpu(
-      surface ? { ...surface, nest: null } : null,
-    );
-
-    if (complexTerrain) {
-      const cpu = new FluidSolver(grid);
-      cpu.rebuild(grid, sounding, opts);
-      return cpu;
-    }
 
     const gpu = WebGPUBackend.take();
     await gpu.whenReady();
@@ -299,6 +290,12 @@ export class HybridNestBackend implements SimBackend {
   }
   get viewFields(): SimFields {
     return this.host.viewFields;
+  }
+  get displayOpenK(): Uint16Array | null {
+    return this.host.displayOpenK;
+  }
+  get viewOpenK(): Uint16Array | null {
+    return this.host.viewOpenK;
   }
   groundCoverOffset(): { east: number; north: number } {
     return this.host.frameOffset();
