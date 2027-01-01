@@ -28,6 +28,8 @@ export interface StormCell {
   y: number;
   /** Volume of rising air above the storm threshold, m³/s. */
   strength: number;
+  /** Radius of a circle as large as its updraft, m. */
+  radius: number;
 }
 
 /** A cell followed over the ground. */
@@ -125,7 +127,7 @@ export function findCells(grid: Grid3D, lift: (column: number) => number): Storm
   rising.sort((a, b) => weight[b] - weight[a]);
   const at = (c: number) => ({ x: ((c % nx) + 0.5) * dx, y: (Math.floor(c / nx) + 0.5) * dy });
   // Strongest first: each column joins the nearest peak in reach, or is a new one.
-  const cells: { px: number; py: number; sx: number; sy: number; s: number }[] = [];
+  const cells: { px: number; py: number; sx: number; sy: number; s: number; n: number }[] = [];
   for (const c of rising) {
     const p = at(c);
     let best = null;
@@ -137,11 +139,12 @@ export function findCells(grid: Grid3D, lift: (column: number) => number): Storm
         bestD = d;
       }
     }
-    if (!best) cells.push((best = { px: p.x, py: p.y, sx: 0, sy: 0, s: 0 }));
+    if (!best) cells.push((best = { px: p.x, py: p.y, sx: 0, sy: 0, s: 0, n: 0 }));
     const w = weight[c] * area;
     best.sx += w * apart(p.x, best.px, xExtent, wrap);
     best.sy += w * apart(p.y, best.py, yExtent, wrap);
     best.s += w;
+    best.n++;
   }
   const inside = (a: number, side: number) => (wrap ? a - side * Math.floor(a / side) : a);
   return cells
@@ -149,6 +152,7 @@ export function findCells(grid: Grid3D, lift: (column: number) => number): Storm
       x: inside(c.px + c.sx / c.s, xExtent),
       y: inside(c.py + c.sy / c.s, yExtent),
       strength: c.s,
+      radius: Math.sqrt((c.n * area) / Math.PI),
     }))
     .sort((a, b) => b.strength - a.strength);
 }

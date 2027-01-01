@@ -11,6 +11,7 @@
 import { REFL_STOPS } from "./mapProducts";
 import { reflectivityWgsl } from "./reflectivity";
 import { calmEdgeWgsl } from "./edgeCalm";
+import { singleCellWgsl } from "./singleCell";
 import { LEVEL_ROWS } from "./levelsWgsl";
 import { GROUND_AIR } from "./fronts";
 import { landWgsl } from "./terrain";
@@ -43,6 +44,8 @@ struct Params {
   seeCloud: f32, seeLift: f32, seeHeat: f32, underCloud: f32, margin: f32, depth: f32,
   // Painted hills, see terrainParams().
   lift: f32, waves: f32, decay: f32, follow: f32, slopeWind: f32, buried: f32, _h0: f32, _h1: f32,
+  // Single-cell mode: middle of the storm that may grow and its room, m. No room: no such storm.
+  stormX: f32, stormY: f32, stormRoom: f32, _s0: f32,
   // Per layer: thickness, 1 / thickness, 1 / distance to the layer below, height of the middle.
   lev: array<vec4<f32>, ${LEVEL_ROWS}>,
   // Column solve of the pressure, see pressureTable().
@@ -659,6 +662,7 @@ ${packedParams}
 @group(1) @binding(6) var<storage, read> v0: array<f32>;
 
 ${calmEdgeWgsl}
+${singleCellWgsl}
 /** Share the layer under the lid takes out of level k in one step. */
 fn lidDamp(k: i32) -> f32 {
   let kSponge = i32(par.sponge0);
@@ -715,7 +719,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     ww = ww * (1.0 - damp);
     if (k > 0) { ww = ww * (1.0 - damp); }
   }
-  w[wid] = calmEdge(ww, dEdge);
+  ww = calmEdge(ww, dEdge);
+  // As holdToOneStorm() on the CPU.
+  let other = otherStorm(i, j, ww);
+  if (other > 0.0) {
+    if (ww > 0.0) {
+      let part = 1.0 - 1.0 / (1.0 + dt / OTHER_MIX * other);
+      let air = warm[wid];
+      warm[wid] = vec4<f32>(air.x + (colThermo[k].w - air.x) * part, air.y + (colThermo[k + nz].x - air.y) * part, air.z, air.w);
+    }
+    ww = ww / (1.0 + dt / OTHER_SLOW * other);
+  }
+  w[wid] = ww;
 }
 `;
 

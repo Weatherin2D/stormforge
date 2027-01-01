@@ -52,6 +52,7 @@ import { UpstreamAir } from "./upstreamAir";
 import { clearLargeScale, LATTICE, LargeScaleFollower, startLargeScale, updateLargeScale, warmInsideWgsl } from "./largeScale";
 import { freshAirTable, freshAirWgsl } from "./freshAir";
 import { overGround } from "./groundWinds";
+import { SingleStorm, type StormRoom } from "./singleCell";
 import { StormFollower, startingFrame } from "./stormFollow";
 import { CS, NU_CAP_FRAC } from "./turbulence";
 import { sampleWindWgsl } from "./advection";
@@ -168,7 +169,7 @@ const TILE_Y = 16;
 const G = 9.81;
 
 /** Numbers of the main uniform block that change from step to step. The tables of the layers follow them. */
-const PARAM_COUNT = 68;
+const PARAM_COUNT = 72;
 /** Longest uniform block: the numbers and two tables. */
 const UNIFORM_COUNT = PARAM_COUNT + 8 * LEVEL_ROWS;
 /** Cells per group in the one-dimensional kernels. */
@@ -939,6 +940,9 @@ export class WebGPUBackend implements SimBackend {
   hydrostatic: HydrostaticMode = "auto";
   private followStorm = false;
   private follower = new StormFollower();
+  private single = new SingleStorm();
+  /** Single-cell mode: the storm that may grow (singleCell.ts). */
+  stormRoom: StormRoom | null = null;
   /** Strongest updraft of every column, from the last step. */
   private colLift = new Float32Array(0);
   private stormLightningMemory: StormLightningMemory[] = [];
@@ -1434,7 +1438,8 @@ export class WebGPUBackend implements SimBackend {
     u[15] = g.nx * g.ny;
     u[16] = Math.cos(ff * dt);
     u[17] = -Math.sin(ff * dt);
-    u[18] = adv.spongeStrength;
+    // The kernel that calms the lid and the edges also keeps other storms small.
+    u[18] = getToggles().enableSponge ? adv.spongeStrength : 0;
     u[19] = Math.max(0.05, Math.min(0.6, adv.qvFloorFrac));
     const tau = Math.max(2, adv.profileNudgeTau) * 3600;
     u[20] = 1 - Math.exp(-dt / tau);
@@ -1479,6 +1484,7 @@ export class WebGPUBackend implements SimBackend {
     u[50] = g.zTop;
     u.set(clearAirParams(g, dt), 51);
     u.set(terrainParams(dt), 60);
+    if (this.stormRoom) u.set([this.stormRoom.x, this.stormRoom.y, this.stormRoom.room], 68);
     this.dev().queue.writeBuffer(this.b!.uniforms, 0, u.buffer, u.byteOffset, u.byteLength);
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
@@ -2015,6 +2021,11 @@ export class WebGPUBackend implements SimBackend {
       (this.hydrostatic === "auto" && Math.min(g.dx, g.dy) > 4000);
     this.uploadBalancedEnvironment();
     if (!this.peakWindFresh) await this.reduceWinds();
+    this.stormRoom = null;
+    if (this.single.works(g, isHydrostatic)) {
+      if (this.single.due(this.time)) this.single.look(this.time, g, (ij) => this.colLift[ij], this.frameOffset());
+      this.stormRoom = this.single.room(this.time, g, this.frameOffset());
+    }
     const cflSafe = 0.5 * Math.max(0.5, Math.min(1.5, adv.cflSafety));
     const cflLen = isHydrostatic
       ? Math.min(g.dx, g.dy)
@@ -2233,7 +2244,7 @@ export class WebGPUBackend implements SimBackend {
         microLeft -= mh;
       }
 
-      if (tog.enableSponge) {
+      if (tog.enableSponge || this.stormRoom) {
         dispatch("sponge", g.nx, g.ny, g.nz, [
           b.u, b.v, b.w, b.warmPack, b.colThermo, b.u0, b.v0,
         ]);
