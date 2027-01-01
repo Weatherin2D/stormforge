@@ -2263,11 +2263,13 @@ export class CloudRainRenderer {
   }
 
   /** Light that lightning near the viewer throws on what stands on the land. */
-  private flashNear(): number {
-    if (!this.lightningOn) return 0;
+  private flashNear(): Rgb {
+    if (!this.lightningOn) return [0, 0, 0];
     let near = this.crowdNear;
     for (let i = 0; i < FLASH_SLOTS; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
-    return Math.min(1, near) * 0.35;
+    const k = Math.min(1, near) * 0.37;
+    const c = this.flashColour();
+    return [c[0] * k, c[1] * k, c[2] * k];
   }
 
   /** Draws towns and roads over the land; the picture the clouds go in front of. */
