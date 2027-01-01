@@ -48,6 +48,7 @@ import { MILD, type LandClimate } from "./render/land/LandMap";
 import { FrameStore } from "./sim/FrameStore";
 import { asSimSpeed, downloadSave, parseSave, saveFile, SIM_SPEEDS, StormforgeSave } from "./sim/SaveFile";
 import type { SimSpeed } from "./sim/SaveFile";
+import { asPace, type RepairPace } from "./town/harm";
 import {
   getAdvanced,
   getToggles,
@@ -174,6 +175,10 @@ export class App {
   private showTornadoes = true;
   /** Storms harm trees and ground. */
   private showDamage = false;
+  /** The user has used the switch; until then it goes on by itself for a run with a city. */
+  private damageChosen = false;
+  private repairs: RepairPace = "fast";
+  private townNewsMs = 0;
   private tornadoLogKey = "";
   /** Domain Galilean frame follows estimated storm motion. */
   private followStorm = false;
@@ -331,7 +336,16 @@ export class App {
               <button type="button" id="btn-droplets" class="sf-chip active" title="Rain and snow particles">Rain and snow</button>
               <button type="button" id="btn-tornadoes" class="sf-chip active" title="Funnels and debris under rotating storms">Tornadoes</button>
               <h3>Ground</h3>
-              <button type="button" id="btn-damage" class="sf-chip" aria-pressed="false" title="Storms harm the land: wind strips, breaks and uproots trees, hail shreds their leaves, and tornadoes tear off bark and scour the ground. Turn off to make everything whole again.">Damage</button>
+              <button type="button" id="btn-damage" class="sf-chip" aria-pressed="false" title="Storms harm the land: wind strips, breaks and uproots trees, hail shreds their leaves, and tornadoes tear off bark and scour the ground. In cities, buildings break and suburbs lose power. Turn off to make everything whole again.">Damage</button>
+              <label class="sim-layers__field hidden" id="repairs-field" title="Storm time a city needs until the power is back and the worst broken buildings stand again">
+                <span>City repairs</span>
+                <select id="sel-repairs">
+                  <option value="fast" selected>Fast: about an hour</option>
+                  <option value="day">Within a day</option>
+                  <option value="real">Realistic: days to months</option>
+                  <option value="never">Never</option>
+                </select>
+              </label>
               <button type="button" id="btn-radar3d" class="sf-chip" title="Radar plane in the 3D view">Radar</button>
               <button type="button" id="btn-winds" class="sf-chip" title="Surface wind arrows">Wind arrows</button>
               <button type="button" id="btn-swath" class="sf-chip" title="Accumulated precipitation swath">Rain swath</button>
@@ -372,6 +386,7 @@ export class App {
             <span id="player-where">0.0 km E · 0.0 km N · 2 m</span>
             <span id="wx-hud" class="wx-hud"></span>
             <span id="tornado-hud" class="wx-hud wx-hud--tornado" hidden></span>
+            <span id="town-hud" class="wx-hud" role="status" hidden></span>
             <span id="thunder-hud" class="wx-hud wx-hud--thunder" hidden></span>
           </div>
           <div class="crosshair" id="view-crosshair" aria-hidden="true"></div>
@@ -1422,6 +1437,7 @@ export class App {
     });
     q("#btn-damage").addEventListener("click", () => {
       this.showDamage = !this.showDamage;
+      this.damageChosen = true;
       this.syncLayers();
     });
     q("#btn-to-tornado").addEventListener("click", () => {
@@ -1510,6 +1526,10 @@ export class App {
     this.simScreen.addEventListener("change", (e) => {
       const t = e.target as HTMLElement;
       if (byMouse && t.matches("select, input[type=range], input[type=checkbox]")) t.blur();
+    });
+    q("#sel-repairs").addEventListener("change", () => {
+      this.repairs = asPace((q("#sel-repairs") as HTMLSelectElement).value);
+      this.syncDamage();
     });
     q("#sel-field").addEventListener("change", () => {
       const v = (q("#sel-field") as HTMLSelectElement).value;
@@ -1957,6 +1977,7 @@ export class App {
           : `Funnel cloud · ${at}`;
       }
     }
+    this.showTownNews();
     const thEl = this.simScreen.querySelector("#thunder-hud") as HTMLElement | null;
     if (thEl) {
       const t = h.thunder;
@@ -2061,6 +2082,7 @@ export class App {
     this.setToolsOpen(false);
     this.tools.setWarmth(values.bubbleStrength);
     this.pendingSetup = values;
+    if (!this.damageChosen) this.showDamage = !!values.towns?.length;
     this.outputIntervalSec = Math.max(0.5, values.outputIntervalSec);
     this.frameStore = null;
     this.batchCancel = false;
@@ -2226,11 +2248,32 @@ export class App {
     }
   }
 
+  /** Where the power is out and how much of a city is broken. */
+  private showTownNews(): void {
+    const now = performance.now();
+    if (now - this.townNewsMs < 1000) return;
+    this.townNewsMs = now;
+    const el = this.simScreen.querySelector("#town-hud") as HTMLElement | null;
+    if (!el) return;
+    const news = (this.renderer?.townState() ?? []).map((t) => {
+      const say: string[] = [];
+      if (t.dark.length) say.push(t.dark.length === t.suburbs ? "power out everywhere" : `power out in ${t.dark.length > 3 ? `${t.dark.length} of ${t.suburbs} suburbs` : t.dark.join(", ")}`);
+      if (t.broken > 0) say.push(`${t.broken < 0.01 ? "under 1" : Math.round(t.broken * 100)}% of the city damaged`);
+      return `${t.name}: ${say.join(" · ")}`;
+    });
+    el.hidden = !news.length;
+    el.textContent = news.slice(0, 2).join("  |  ");
+  }
+
   /** Shows the Damage switch and tells the 3D view about it. */
   private syncDamage(): void {
     const btn = this.simScreen.querySelector("#btn-damage");
     btn?.classList.toggle("active", this.showDamage);
     btn?.setAttribute("aria-pressed", String(this.showDamage));
+    this.simScreen.querySelector("#repairs-field")?.classList.toggle("hidden", !this.showDamage || !this.pendingSetup?.towns?.length);
+    const pace = this.simScreen.querySelector("#sel-repairs") as HTMLSelectElement | null;
+    if (pace) pace.value = this.repairs;
+    this.renderer?.setRepairs(this.repairs);
     this.renderer?.setDamage(this.showDamage);
   }
 
@@ -2623,6 +2666,7 @@ export class App {
         showSurfaceWinds: this.showSurfaceWinds,
         showDroplets: this.showDroplets,
         showDamage: this.showDamage,
+        repairs: this.repairs,
         showSwath: this.showSwath,
         showColdPool: this.showColdPool,
         showTornadoes: this.showTornadoes,
@@ -2689,6 +2733,8 @@ export class App {
     this.showSurfaceWinds = v.showSurfaceWinds;
     this.showDroplets = v.showDroplets !== false;
     this.showDamage = v.showDamage === true;
+    this.damageChosen = true;
+    this.repairs = asPace(v.repairs);
     this.showSwath = v.showSwath === true;
     this.showColdPool = v.showColdPool === true;
     this.showTornadoes = v.showTornadoes !== false;

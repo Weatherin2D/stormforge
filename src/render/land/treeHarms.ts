@@ -50,6 +50,9 @@ export class TreeHarms {
   private epoch = 0;
   private anchor: { key: string; x: number; z: number } | null = null;
   private next = 0;
+  /** Whether a tree that was broken here has been replaced by now; streets and gardens are planted again. */
+  replanted: ((x: number, z: number) => boolean) | null = null;
+  private look = 0;
 
   set(storm: Storm | null): void {
     if (!storm && !this.storm) return;
@@ -83,6 +86,7 @@ export class TreeHarms {
   /** Brings the blocks up to date, a few per frame, each in its turn. `time` is the shader's clock, s. */
   update(blocks: BlockHarm[], time: number): void {
     const start = performance.now();
+    if (this.replanted) for (let n = 0; n < Math.min(3, blocks.length); n++) this.replant(blocks[this.look++ % blocks.length]);
     for (let n = 0; n < blocks.length; n++) {
       const b = blocks[(this.next + n) % blocks.length];
       if (b.rev === this.rev) continue;
@@ -90,6 +94,18 @@ export class TreeHarms {
       if (performance.now() - start < BUDGET) continue;
       this.next = (this.next + n + 1) % blocks.length;
       return;
+    }
+  }
+
+  private replant(b: BlockHarm): void {
+    for (const t of Object.values(b.trees)) {
+      for (let o = 0; o < t.now.length; o += 4) {
+        if ((t.now[o + 1] === 0 && t.now[o + 2] === 0) || !this.replanted!(t.trees[o * 2], t.trees[o * 2 + 2])) continue;
+        t.now[o + 1] = t.now[o + 2] = 0;
+        // What comes later can break the new one.
+        t.gust[o / 4] = t.hail[o / 4] = 0;
+        t.attribute.needsUpdate = true;
+      }
     }
   }
 

@@ -37,6 +37,7 @@ import { TornadoView, type TornadoSight } from "./fx/tornadoView";
 import { PathSlots } from "./fx/pathSlots";
 import { Farmland } from "./land/Farmland";
 import { TownView } from "./town/TownView";
+import type { RepairPace, TownState } from "../town/harm";
 import { pathLines, type PathLine, type StormMarks } from "../sim/damage";
 import type { OverlayField } from "./fields";
 import { brightness, course, type LightningCourse } from "./lightning";
@@ -921,7 +922,23 @@ export class CloudRainRenderer {
   }
 
   private tellPlants(): void {
-    this.plants?.setDamage(this.damageOn ? { lines: this.paths, marks: this.marks, spanX: this.spanX, spanZ: this.spanZ } : null);
+    const storm = this.damageOn ? { lines: this.paths, marks: this.marks, spanX: this.spanX, spanZ: this.spanZ } : null;
+    this.plants?.setDamage(storm);
+    const town = this.town?.active ? this.town : null;
+    this.plants?.setReplanted(town ? (x, z) => town.replanted(x, z) : null);
+    this.town?.setStorm(storm);
+  }
+
+  /** How long the towns take to mend what storms broke. */
+  setRepairs(pace: RepairPace): void {
+    this.repairs = pace;
+    this.town?.setPace(pace);
+  }
+  private repairs: RepairPace = "fast";
+
+  /** What is broken and where the power is out, town by town. */
+  townState(): TownState[] {
+    return this.damageOn && this.town?.active ? this.town.state() : [];
   }
 
   /** Plants for the painted land, or trees on the farmland for a storm to break. */
@@ -955,6 +972,7 @@ export class CloudRainRenderer {
     this.paths = [];
     this.marks = null;
     this.slots.clear();
+    this.town?.calm();
     this.growAgain();
     this.rainWrap.clear();
     this.wrapNext = null;
@@ -1024,6 +1042,7 @@ export class CloudRainRenderer {
     this.seaStarts = 2;
     this.climate = climate;
     this.marks = null;
+    this.town?.calm();
     this.setTowns(spec, part);
     this.growAgain();
     if (this.town?.active && agl < 60) [p.x, p.z] = this.town.outdoors(p.x, p.z);
@@ -1044,6 +1063,8 @@ export class CloudRainRenderer {
     const u = this.presentMat.uniforms;
     if (!this.town) {
       this.town = new TownView(u, this.bloom.back);
+      this.town.setPace(this.repairs);
+      this.town.setTime(this.simTime);
       u.uTaken.value = this.town.mask.uTaken.value;
       u.uTakenAt.value = this.town.mask.uTakenAt.value;
     }
@@ -1087,6 +1108,7 @@ export class CloudRainRenderer {
   setSimTime(t: number): void {
     const step = t - this.simTime;
     this.simTime = t;
+    this.town?.setTime(t);
     if (step < -1 || step > 3600) {
       this.sea.restart();
       this.seaStarts = 2;

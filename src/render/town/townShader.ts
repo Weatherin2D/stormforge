@@ -4,9 +4,63 @@
  * streets (windows, bricks, tiles, lane lines, lamp light) is worked out per pixel from sizes in metres.
  */
 import { M, SURFACE } from "../../town/buildings";
+import { CALM, HOLD, LIMITS, SNAP, type Limits } from "../../town/harm";
 import { FLAG, ROAD_SURFACE } from "../../town/roadMesh";
 import { plantHead } from "../land/plantShader";
 import { DAYLIGHT_GLSL, NOISE_GLSL } from "../shaft/shaftShader";
+
+const n = (v: number) => v.toFixed(1);
+
+/** What storms did to the town, kept in harm.ts, and how far it is mended. */
+const harm = /* glsl */ `
+/** Gust (m/s), where it blew to, when (s), hail (mm). */
+uniform sampler2D uHarm;
+/** Number of the circuit that feeds a place, in two bytes. */
+uniform sampler2D uWires;
+/** Power on every circuit, 0 to 1. */
+uniform sampler2D uPower;
+/** xy: corner of the town's map from the viewer, m; z: places per metre; w: places along a side, 0: no town here. */
+uniform vec4 uTile;
+/** First place of it in the maps. */
+uniform vec2 uTileAt;
+/** x: time of the run, s; y: longest repair, s; z: 1 when anything is broken; w: 1 when a circuit is dark. */
+uniform vec4 uMend;
+float chance(vec2 p) {
+  uvec2 q = uvec2(ivec2(floor(p * 8.0)) + 65536);
+  uint h = q.x * 1597334677u ^ q.y * 3812015801u;
+  h = (h ^ (h >> 15)) * 2246822519u;
+  h ^= h >> 13;
+  return float(h & 0xffffffu) / 16777216.0;
+}
+bool inTile(vec2 q) { return uTile.w > 0.5 && q.x >= 0.0 && q.y >= 0.0 && q.x < uTile.w && q.y < uTile.w; }
+/** At a place from the viewer. */
+vec4 hitAt(vec2 at) {
+  vec2 q = (at - uTile.xy) * uTile.z;
+  if (uMend.z < 0.5 || !inTile(q)) return vec4(0.0);
+  return texelFetch(uHarm, ivec2(q + uTileAt), 0);
+}
+float powerOf(vec2 q) {
+  if (!inTile(q)) return 1.0;
+  vec2 id = floor(texelFetch(uWires, ivec2(q + uTileAt), 0).rg * 255.0 + 0.5);
+  return texelFetch(uPower, ivec2(int(id.x + id.y * 256.0), 0), 0).r;
+}
+float powerAt(vec2 at) { return uMend.w < 0.5 ? 1.0 : powerOf((at - uTile.xy) * uTile.z); }
+/** x: gust whose damage is left, m/s; y: hail; z: how far the repair is. \`firm\`: 1 for usual strength; \`luck\`: how long it waits. */
+vec3 leftOf(vec4 hit, float firm, float luck) {
+  float age = uMend.x - hit.z;
+  if (hit.z <= 0.0 || age < 0.0) return vec3(0.0);
+  float done = 0.0;
+  if (uMend.y > 0.0) {
+    float size = max(smoothstep(28.0, 85.0, hit.x), 0.4 * smoothstep(25.0, 100.0, hit.w));
+    done = clamp((age / (uMend.y * (0.25 + 0.75 * size) * (0.55 + 0.45 * luck)) - 0.15) / 0.85, 0.0, 1.0);
+  }
+  return vec3(done < 1.0 && hit.x > 0.0 ? mix(hit.x / firm, ${n(CALM - 4)}, done) : 0.0, hit.w * (1.0 - done), done);
+}
+`;
+
+const limits = (f: (l: Limits) => string) =>
+  `(hold < 0.5 ? ${f(LIMITS.house)} : hold < 1.5 ? ${f(LIMITS.light)} : hold < 2.5 ? ${f(LIMITS.block)} : ${f(LIMITS.tower)})`;
+const pair = (p: [number, number]) => `vec2(${n(p[0])}, ${n(p[1])})`;
 
 const place = /* glsl */ `
 /** Where the piece of town this belongs to lies, from the viewer, m. */
@@ -65,13 +119,15 @@ void main() {
 }
 `;
 
-export const partVertex = /* glsl */ `${litHead}
+export const partVertex = /* glsl */ `${litHead}${harm}
 /** x, y, z, turn */
 in vec4 iAt;
 /** width, height, depth, material */
 in vec4 iSize;
 /** colour, seed, depth of the foot in the ground, height of the foot over it */
 in vec4 iLook;
+/** x and z of what it belongs to, how firm that is, lean */
+in vec4 iFoot;
 out vec3 vN;
 /** From the middle of its foot, m; y from the ground. */
 out vec3 vL;
@@ -79,6 +135,12 @@ flat out vec3 vSize;
 out vec3 vNl;
 flat out vec4 vLook;
 flat out float vMat;
+/** Share of the glass gone, share of the roof cover gone, how far the repair is, and how high the walls still are, m. */
+flat out vec4 vHurt;
+/** Power in its wires; the roof over it is gone; luck of the whole building. */
+flat out vec3 vLive;
+/** Turns v by a round the level direction k. */
+vec3 tip(vec3 v, vec3 k, float a) { return v * cos(a) + cross(k, v) * sin(a) + k * dot(k, v) * (1.0 - cos(a)); }
 void main() {
   vec3 p = position * iSize.xyz;
   float c = cos(iAt.w);
@@ -86,18 +148,90 @@ void main() {
   mat3 turn = mat3(c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c);
   vNl = normalize(normal / max(iSize.xyz, vec3(0.01)));
   vN = turn * vNl;
+  float hold = iFoot.z;
+  float luck = chance(iFoot.xy);
+  vec2 foot = iFoot.xy + uOff.xz;
+  vLive = vec3(1.0, 0.0, luck);
+  if (hold != ${n(HOLD.fixed)}) vLive.x = step(fract(luck * 7.13), powerAt(foot) * 1.001 - 0.0005);
+  float high = iSize.y - iLook.z;
+  vHurt = vec4(0.0, 0.0, 0.0, 1e4);
+  bool gone = false;
+  vec3 at = iAt.xyz + uOff;
+  vec3 move = vec3(0.0);
+  vec4 hit = hitAt(foot);
+  if (hit.z > 0.0 && uMend.x >= hit.z && hold != ${n(HOLD.fixed)}) {
+    vec3 left = leftOf(hit, 0.85 + 0.3 * fract(luck * 31.7), fract(luck * 17.3));
+    float g = left.x;
+    float way = hit.y + (fract(luck * 57.1) - 0.5) * 0.9;
+    vec3 wind = vec3(cos(way), 0.0, sin(way));
+    vec3 axis = vec3(wind.z, 0.0, -wind.x);
+    vHurt.z = left.z;
+    if (hold == ${n(HOLD.debris)}) {
+      // Cleared away bit by bit before anything is rebuilt.
+      gone = left.z > 0.04 + 0.4 * iLook.y || hit.x < ${n(CALM)};
+      p = tip(p, vec3(1.0, 0.0, 0.0), iFoot.w);
+      vN = turn * tip(vNl, vec3(1.0, 0.0, 0.0), iFoot.w);
+    } else if (hold == ${n(HOLD.pole)}) {
+      if (g > ${n(SNAP.pole)}) {
+        float a = 1.5 - 0.5 * fract(luck * 91.0) * step(g, 62.0);
+        vec3 foot3 = vec3(foot.x, at.y - iLook.w, foot.y);
+        vec3 arm = at + turn * p - foot3;
+        move = tip(arm, axis, a) - arm;
+        vN = tip(vN, axis, a);
+        vLive.x = 0.0;
+      }
+    } else if (hold == ${n(HOLD.car)}) {
+      float first = mix(hit.x, 0.0, step(0.999, left.z)) / (0.85 + 0.3 * fract(luck * 31.7));
+      if (first > ${n(SNAP.car)}) {
+        // Rolled on its side or roof and pushed along, later towed away, and in the end another one stands there.
+        gone = left.z > 0.03 + 0.25 * fract(luck * 23.0);
+        float half_ = fract(luck * 11.0) < 0.5 ? 1.5708 : 3.14159;
+        float far = (first - ${n(SNAP.car)}) * (0.1 + 0.5 * fract(luck * 43.0));
+        vec3 foot3 = vec3(foot.x, at.y - iLook.w, foot.y);
+        vec3 arm = at + turn * p - foot3;
+        vec3 nose = vec3(c, 0.0, -s);
+        move = tip(arm, nose, half_) - arm + wind * far;
+        move.y += half_ > 2.0 ? 1.44 : 0.9;
+        vN = tip(vN, nose, half_);
+      }
+      vHurt.x = 0.9 * smoothstep(40.0, 62.0, g) + smoothstep(45.0, 90.0, left.y);
+    } else if (hold == ${n(HOLD.fence)}) {
+      if (g > ${n(SNAP.fence)}) p.y *= iLook.z / iSize.y + 0.06 * fract(iLook.x * 0.37 + iAt.x * 3.1);
+    } else {
+      vec2 glass = ${limits((l) => pair(l.glass))};
+      vec2 cover = ${limits((l) => pair(l.cover))};
+      vec2 walls = ${limits((l) => pair(l.walls))};
+      float roof = ${limits((l) => n(l.roof))};
+      float stub = ${limits((l) => l.stub.toFixed(2))};
+      bool roofing = iSize.w == ${n(M.tiles)} || iSize.w == ${n(M.metal)};
+      vHurt.x = max(smoothstep(glass.x, glass.y, g), 0.45 * smoothstep(38.0, 95.0, left.y));
+      vHurt.y = max(smoothstep(cover.x, cover.y, g), 0.6 * smoothstep(42.0, 100.0, left.y));
+      vLive.y = step(roof, g);
+      float k = 1.0 - (1.0 - stub) * smoothstep(walls.x, walls.y, g);
+      if (vLive.y > 0.5) {
+        vLive.x = 0.0;
+        if (iLook.w > 0.3) gone = true;
+        else {
+          vHurt.w = high * k * (high < 2.0 ? 0.3 : 1.0);
+          // Without a lid one looks down on the floor.
+          if (normal.y > 0.9) p.y = iLook.z + 0.25;
+          else p.y = min(p.y, iLook.z + vHurt.w);
+        }
+      } else if (hold > 1.5 && iSize.w == ${n(M.plant)}) gone = g > 46.0 + 22.0 * iLook.y;
+    }
+  } else if (hold == ${n(HOLD.debris)}) gone = true;
   vL = vec3(p.x, p.y - iLook.z, p.z);
-  vSize = vec3(iSize.x, iSize.y - iLook.z, iSize.z);
+  vSize = vec3(iSize.x, high, iSize.z);
   vLook = iLook;
   vMat = iSize.w;
-  vec3 at = iAt.xyz + uOff;
-  vec3 rel = at + turn * p;
+  vec3 rel = at + turn * p + move;
   light(rel, vec3(at.x, rel.y, at.z));
-  put(rel, 0.0);
+  if (gone) gl_Position = vec4(0.0, 0.0, -10.0, 1.0);
+  else put(rel, 0.0);
 }
 `;
 
-export const crownVertex = /* glsl */ `${litHead}
+export const crownVertex = /* glsl */ `${litHead}${harm}
 /** x, y, z, height */
 in vec4 iAt;
 in float iSeed;
@@ -108,8 +242,12 @@ out vec3 vL;
 out float vSeed;
 /** 1 for the trunk. */
 out float vTrunk;
+/** Share of its leaves that is gone. */
+flat out float vBare;
 void main() {
   vec3 at = iAt.xyz + uOff;
+  vec3 left = leftOf(hitAt(at.xz), 0.85 + 0.3 * fract(iSeed * 31.7), fract(iSeed * 17.3));
+  vBare = max(smoothstep(26.0, 62.0, left.x), 0.75 * smoothstep(30.0, 90.0, left.y));
   float size = 1.0;
 #ifndef DEPTH_ONLY
   if (uNear > 0.0) size = smoothstep(uNear * 0.86, uNear, length(at));
@@ -119,7 +257,9 @@ void main() {
   float s = sin(a);
   mat3 turn = mat3(c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c);
   float wide = mix(0.75, 1.15, fract(iSeed * 7.7));
-  vec3 p = turn * (position * vec3(wide, 1.0, wide)) * iAt.w * size;
+  // Felled ones lie flat; new ones grow up in their place.
+  vec3 lie = left.x > 42.0 ? vec3(wide, 0.16, wide * 1.3) : vec3(wide, 1.0, wide);
+  vec3 p = turn * (position * lie) * iAt.w * size;
   vN = turn * normal;
   vL = position * 3.0 + iSeed * 17.0;
   vSeed = iSeed;
@@ -244,9 +384,7 @@ void finish(vec3 c, float dist) {
 }
 `;
 
-const n = (v: number) => v.toFixed(1);
-
-export const groundFragment = /* glsl */ `${fragHead}
+export const groundFragment = /* glsl */ `${fragHead}${harm}
 in vec2 vUv;
 flat in vec2 vKind;
 flat in vec4 vRoad;
@@ -455,10 +593,50 @@ void main() {
     if (rim < 0.32) alb = vec3(0.36, 0.34, 0.30);
     else {
       float f = 0.04 + 0.7 * pow(1.0 - face, 5.0);
-      glow += mirrored(rd, n) * f + vec3(0.02, 0.10, 0.12) * uNight * 0.6;
+      glow += mirrored(rd, n) * f + vec3(0.02, 0.10, 0.12) * uNight * 0.6 * powerAt(vRel.xz);
     }
   } else {
     alb = slabs(vUv, vec2(1.1, 0.8), p, foot, vec3(0.24, 0.225, 0.20));
+  }
+
+  // Splinters, bricks and mud where buildings broke up, until they are swept away.
+  if (uMend.z > 0.5) {
+    vec2 q = (vRel.xz - uTile.xy) * uTile.z - 0.5;
+    if (inTile(q)) {
+      vec2 f = fract(q);
+      ivec2 i = ivec2(q + uTileAt);
+      vec3 left = vec3(0.0);
+      for (int k = 0; k < 4; k++) {
+        ivec2 d = ivec2(k & 1, k >> 1);
+        vec2 w = mix(1.0 - f, f, vec2(d));
+        left += w.x * w.y * leftOf(texelFetch(uHarm, i + d, 0), 1.0, 0.5);
+      }
+      float mess = smoothstep(44.0, 78.0, left.x) * (1.0 - smoothstep(0.05, 0.45, left.z));
+      float leaves = smoothstep(28.0, 40.0, max(left.x, 0.55 * left.y)) * (1.0 - smoothstep(0.0, 0.3, left.z));
+      if (mess + leaves > 0.0) {
+        float g1 = grm(p, 1.7, foot).a;
+        float g2 = grm(p.yx, 0.43, foot).b;
+        float g3 = grm(p, 11.0, foot).g;
+        float hard = kind < 10.5 || kind == ${n(SURFACE.parking)} || kind == ${n(SURFACE.concrete)} || kind == ${n(SURFACE.paving)} ? 1.0 : 0.0;
+        alb = mix(alb, uTurf * 0.7, leaves * mix(0.55, 0.4, hard) * smoothstep(0.55, 0.75, 0.55 * g2 + 0.45 * grm(p, 0.17, foot).a + 0.12 * g3 - 0.06 * hard));
+        float g4 = grm(p.yx, 71.0, foot).g;
+        // Mud and torn turf below, splinters, plaster and broken brick on top; streets are blown cleaner.
+        vec3 mud = mix(vec3(0.125, 0.100, 0.072), vec3(0.175, 0.150, 0.110), g4);
+        // Chips a hand long: every one of its own stuff and turned its own way.
+        vec2 c1 = mat2(0.8, 0.6, -0.6, 0.8) * p / vec2(0.34, 0.11) + 3.0 * g3;
+        float h1 = hash(vec3(floor(c1), 11.0));
+        vec2 c2 = mat2(0.5, -0.866, 0.866, 0.5) * p / vec2(0.19, 0.13) + 2.0 * g4;
+        float h2 = hash(vec3(floor(c2), 12.0));
+        vec3 stuff = mix(vec3(0.235, 0.18, 0.12), vec3(0.31, 0.29, 0.26), step(0.6, h1)) * (0.6 + 0.6 * fract(h1 * 13.0));
+        stuff = mix(stuff, vec3(0.20, 0.11, 0.08) * (0.6 + 0.8 * fract(h2 * 17.0)), step(0.72, h2));
+        float some = max(step(0.5, fract(h1 * 7.0)), step(0.72, h2));
+        float far = smoothstep(0.05, 0.3, foot);
+        vec3 bits = mix(mix(mud, stuff, some), mix(mud, vec3(0.215, 0.18, 0.14), 0.6), far);
+        bits = mix(mud, bits, 0.3 + 0.7 * smoothstep(0.36, 0.60, 0.55 * g3 + 0.3 * g4 + 0.15 * g1));
+        float much = mess * (1.0 - 0.38 * hard);
+        alb = mix(alb, bits * (0.7 + 0.6 * g2), 0.92 * smoothstep(0.80 - 0.62 * much, 1.02 - 0.55 * much, 0.45 * g3 + 0.25 * g1 + 0.25 * g2 + 0.25 * g4) * smoothstep(0.0, 0.25, much));
+      }
+    }
   }
 
   // Wet, snowy, lit.
@@ -477,6 +655,14 @@ void main() {
     c = mix(c, mix(vFog.rgb, vAmbL * 0.6, 0.3), clamp(wet * gloss * (0.06 + 0.9 * f) * (0.5 + 0.8 * puddle), 0.0, 0.85) * (1.0 - snow));
   }
   if (uNight > 0.01) {
+    float power = 1.0;
+    vec2 wq = (vRel.xz - uTile.xy) * uTile.z - 0.5;
+    if (uMend.w > 0.5 && inTile(wq)) {
+      vec2 f = fract(wq);
+      wq = floor(wq);
+      power = mix(mix(powerOf(wq), powerOf(wq + vec2(1.0, 0.0)), f.x), mix(powerOf(wq + vec2(0.0, 1.0)), powerOf(wq + 1.0), f.x), f.y);
+    }
+    power *= 1.0 - smoothstep(${n(SNAP.pole * 0.9)}, ${n(SNAP.pole * 1.15)}, leftOf(hitAt(vRel.xz), 1.0, 0.5).x);
     float lamp = 0.0;
     float gap = vMore.z;
     if (kind < 12.5 && gap > 1.0) {
@@ -497,7 +683,7 @@ void main() {
     } else if (kind == 8.0 || kind == ${n(ROAD_SURFACE.walk)}) lamp = has(${n(FLAG.lampR)}) ? 0.24 : 0.0;
     else if (kind > 19.5) lamp = 0.05;
     vec3 tone = vKind.y < 1.5 ? vec3(0.95, 0.93, 0.86) : vec3(1.0, 0.70, 0.40);
-    c += (alb + 0.02 * wet * gloss) * tone * lamp * uNight * 1.9;
+    c += (alb + 0.02 * wet * gloss) * tone * lamp * power * uNight * 1.9;
   }
   finish(c, dist);
 }
@@ -509,6 +695,10 @@ flat in vec3 vSize;
 in vec3 vNl;
 flat in vec4 vLook;
 flat in float vMat;
+flat in vec4 vHurt;
+flat in vec3 vLive;
+/** Lights that are on in this building: only with power. */
+float gNight;
 
 float seedOf(float k) { return fract(vLook.y * 91.7 + k * 0.618); }
 float rand2(vec2 c) { return hash(vec3(c, vLook.y * 53.0)); }
@@ -556,6 +746,7 @@ Pane panes(float u, float y, float W, float bay, float storey, vec2 win, float s
 void main() {
   float dist = length(vRel);
   behindHills(dist);
+  gNight = uNight * vLive.x;
   vec3 rd = vRel / dist;
   vec3 n = normalize(vN);
   vec3 nl = normalize(vNl);
@@ -569,6 +760,10 @@ void main() {
   float W = sideX ? vSize.z : vSize.x;
   float u = (sideX ? vL.z : vL.x) + 0.5 * W;
   float y = vL.y;
+  bool open = vLive.y > 0.5;
+  // Through a lost roof or a broken wall one sees the rooms.
+  bool inside = open && !top && dot(n, rd) > 0.0;
+  if (inside) n = -n;
   // The street side.
   bool front = !sideX && nl.z < 0.0;
   vec3 alb = col;
@@ -621,7 +816,7 @@ void main() {
       w.glass = 0.0;
       w.frame = max(stripe(x, 0.58, wide(u)) * step(y, 2.2) - d, 0.0);
       alb = mix(alb, paint, d);
-      glow += vec3(1.0, 0.65, 0.35) * uNight * 0.10 * exp(-(x * x + (y - 2.4) * (y - 2.4)) * 0.5) * step(0.35, seedOf(6.0));
+      glow += vec3(1.0, 0.65, 0.35) * gNight * 0.10 * exp(-(x * x + (y - 2.4) * (y - 2.4)) * 0.5) * step(0.35, seedOf(6.0));
     }
     if (!front && !row && rand2(w.id + 9.0) < 0.35) w.glass = w.frame = 0.0;
   } else if (mat == ${M.flats}) {
@@ -667,7 +862,7 @@ void main() {
       float on = stripes(u, 9.0, 3.4, wide(u)) * stripe(y - 3.92, 0.32, wide(y));
       sign_ = mix(sign_, vec3(dot(sign_, vec3(0.333))), 0.45) * mix(0.35, 1.0, rand2(vec2(part_, 71.0)));
       alb = mix(alb, sign_ * 0.34 + 0.02, on);
-      glow += sign_ * on * uNight * 0.45;
+      glow += sign_ * on * gNight * 0.45;
     } else alb *= 0.92 + 0.16 * stripes(u, 1.2, 0.58, wide(u));
   } else if (mat == ${M.shed}) {
     float rib = stripes(u, 0.32, 0.1, wide(u));
@@ -690,7 +885,7 @@ void main() {
     alb = col * (0.8 + 0.3 * stripes(y, 0.25, 0.08, wide(y)));
   } else if (mat == ${M.lamp}) {
     alb = col * 0.75;
-    glow += col * uNight * (max(vSize.x, vSize.z) > 1.0 ? 1.1 : 5.0);
+    glow += col * gNight * (max(vSize.x, vSize.z) > 1.0 ? 1.1 : 5.0);
   } else if (mat == ${M.signal}) {
     alb = vec3(0.02);
     if (sideX && nl.x > 0.0) {
@@ -699,7 +894,7 @@ void main() {
         float on = k == 0 ? go : k == 2 ? 1.0 - go : 0.0;
         float d = length(vec2(u - 0.5 * W, y - 0.17 - 0.33 * float(k)));
         vec3 c = k == 0 ? vec3(0.03, 0.85, 0.35) : k == 1 ? vec3(0.9, 0.5, 0.03) : vec3(1.0, 0.06, 0.03);
-        glow += c * (0.03 + 1.6 * on) * (1.0 - smoothstep(0.10, 0.12 + foot, d));
+        glow += c * (0.03 + 1.6 * on * vLive.x) * (1.0 - smoothstep(0.10, 0.12 + foot, d));
       }
     }
   } else if (mat == ${M.car}) {
@@ -726,6 +921,84 @@ void main() {
     if (vSize.x < 0.2 || vSize.z < 0.2) alb *= 0.72 + 0.4 * stripes(u, 0.15, 0.065, wide(u));
   }
 
+  if (vHurt.x + vHurt.y > 0.0 || open) {
+    bool mending = vHurt.z > 0.04 + 0.1 * vLive.z;
+    vec3 wood = vec3(0.27, 0.20, 0.13) * (0.72 + 0.5 * grm(vec2(u, y), 1.9, foot).a);
+    if (roofed && nl.y > 0.2) {
+      // Tiles or sheets go in patches, the edges first; where more is lost the sky shows between the rafters.
+      vec2 q = sideX ? vec2(vL.z, vL.x) : vec2(vL.x, vL.z);
+      vec2 e = 0.5 * vSize.xz - abs(vL.xz);
+      float held = 0.62 * grm(q + vLive.z * 37.0, 9.0, foot).g + 0.38 * grm(q.yx, 2.1, foot).a + 0.10 * smoothstep(0.0, 2.0, min(e.x, e.y)) - 0.05;
+      float lost = mix(0.16, 0.95, vHurt.y) * step(0.001, vHurt.y);
+      float bare = smoothstep(held - 0.015, held + 0.015, lost);
+      float through = smoothstep(held + 0.24, held + 0.26, lost);
+      float rafter = stripes(q.x, 0.6, 0.06, wide(q.x));
+      if (mending && lost < 0.62) {
+        // Blue sheets over the holes until the roofers come.
+        vec2 b = vec2(3.6, 2.9);
+        vec2 f2 = abs(fract(q / b) - 0.5);
+        vec3 tarp = vec3(0.035, 0.13, 0.36) * (0.75 + 0.5 * grm(q, 2.3, foot).g);
+        float sheet = smoothstep(held - 0.10, held - 0.08, lost) * step(max(f2.x, f2.y), 0.485);
+        alb = mix(mix(alb, wood, bare), vLive.z < 0.7 ? tarp : wood, sheet);
+        glow *= 1.0 - bare;
+      } else {
+        if (through > 0.5 && rafter < 0.5) discard;
+        alb = mix(alb, wood * mix(0.75, 1.25, stripes(q.y, 0.24, 0.11, wide(q.y))), bare);
+        if (through > 0.5) alb = wood * 0.8;
+        glow *= 1.0 - bare;
+      }
+    } else if (top && open) {
+      // Floors: rooms of other colours, buried in what fell on them.
+      vec2 room = floor(vL.xz / 3.3 + vLive.z * 9.0);
+      float h = hash(vec3(room, 4.0));
+      alb = mix(vec3(0.24, 0.17, 0.11), vec3(0.30, 0.29, 0.27), step(0.5, h)) * (0.7 + 0.4 * h);
+      vec2 f2 = abs(fract(vL.xz / 3.3 + vLive.z * 9.0) - 0.5);
+      alb = mix(alb, vec3(0.42, 0.40, 0.37), smoothstep(0.478, 0.485, max(f2.x, f2.y)));
+      float heap = smoothstep(0.38, 0.52, grm(vL.xz, 5.0, foot).g + 0.3 * grm(vL.xz, 0.9, foot).a - 0.2);
+      vec3 bits = mix(wood, mix(vec3(0.36, 0.34, 0.31), vec3(0.20, 0.10, 0.07), step(0.55, grm(vL.zx, 1.3, foot).b)), step(0.5, grm(vL.xz, 0.7, foot).a));
+      alb = mix(alb, mix(bits, vec3(0.17, 0.14, 0.11), 0.5) * 0.85, mending ? 0.0 : heap);
+    } else if (!top && !roofed) {
+      if (open) {
+        // Ragged edge where the walls broke off.
+        float bite = (grm(vec2(u + vLive.z * 50.0, sideX ? nl.x * 3.0 : nl.z * 3.0), 19.0, foot).g - 0.38) * 2.0 + 0.22 * grm(vec2(floor(u / 0.25) * 0.25, 3.0), 2.9, 0.3).a;
+        // Where only the roof went the walls still end in a straight line.
+        bite *= 0.12 + 1.1 * (1.0 - vHurt.w / max(vSize.y, 0.1));
+        float edge = vHurt.w * (1.0 - (mending ? 0.0 : clamp(bite, 0.0, 0.85)));
+        if (y > edge) discard;
+        if (w.glass > 0.5) discard;
+        if (mending && y > 0.3) {
+          // New timber frame.
+          float post = max(stripes(u, 0.6, 0.05, wide(u)), stripes(y, 1.35, 0.05, wide(y)));
+          alb = mix(wood * 0.85, wood * 1.25, post);
+          w.frame = 0.0;
+        } else if (inside) {
+          alb = mix(vec3(0.40, 0.38, 0.34), vec3(0.33, 0.37, 0.38), step(0.5, rand2(vec2(floor(u / 3.3), 8.0)))) * (0.7 + 0.4 * grm(vec2(u, y), 2.7, foot).g);
+          w.frame = 0.0;
+        }
+      } else if (w.glass > 0.0 && vMat != ${n(M.carGlass)} && rand2(w.id + 77.0) < vHurt.x * 1.02) {
+        // Holes, then boards, then new panes.
+        bool boards = mending && mat != ${M.glass};
+        alb = mix(alb, boards ? wood * 1.25 : vec3(0.012, 0.012, 0.013), w.glass);
+        w.glass = 0.0;
+      } else if (vMat == ${n(M.carGlass)}) {
+        float web = smoothstep(0.45, 0.5, grm(vec2(u, y), 0.9, foot).b);
+        if (rand2(vec2(sideX ? 1.0 : 2.0, sign(nl.x + nl.z))) < vHurt.x) { w.glass = 0.25; alb = mix(vec3(0.02), vec3(0.4), web); }
+      }
+      // Cladding torn off in strips.
+      if (!open && vHurt.y > 0.35 && vMat != ${n(M.carGlass)} && vMat != ${n(M.car)}) {
+        float panel = mat == ${M.glass} || mat == ${M.office} ? 1.0 : 0.0;
+        // Towers lose whole panels, other walls strips of cladding.
+        vec2 pn = vec2(floor(u / 3.2), floor(y / 3.8));
+        float torn = panel > 0.5
+          ? step(0.5 * rand2(pn + 15.0) + 0.5 * grm(pn * vec2(1.3, 2.1) + vLive.z * 60.0, 31.0, 1.0).g, 0.52 * vHurt.y - 0.14)
+          : smoothstep(0.50, 0.53, 0.55 * grm(vec2(u, y * 1.7) + vLive.z * 90.0, 23.0, foot).g + 0.45 * grm(vec2(u * 0.6, y), 6.0, foot).a + (mat == ${M.terrace} || mat == ${M.mill} ? 0.26 : 0.33) * (vHurt.y - 1.15));
+        vec3 under = mat == ${M.glass} || mat == ${M.office} ? vec3(0.16, 0.155, 0.145) * (0.5 + 0.8 * stripes(y, 3.8, 0.35, wide(y))) : wood * 0.8;
+        alb = mix(alb, under, torn);
+        w.glass *= 1.0 - torn;
+        w.frame *= 1.0 - torn;
+      }
+    }
+  }
   alb = mix(alb, frame, w.frame);
   // Rain runs down under the windows, dust settles near the street.
   if (!top && !roofed) alb *= 0.80 + 0.20 * smoothstep(0.0, 1.6, y + vLook.w);
@@ -764,11 +1037,13 @@ void main() {
       float on = step(r0, lit);
       vec3 warm = mix(vec3(1.0, 0.62, 0.30), mat == ${M.glass} || mat == ${M.office} ? vec3(0.86, 0.93, 1.0) : vec3(1.0, 0.80, 0.55), r1);
       float level_ = (0.22 + 0.5 * fract(r1 * 9.0)) * (0.72 + 0.4 * w.up) * mix(1.0, 0.45, blind);
-      pane += warm * uNight * mix(on * level_, lit * 0.42, far * 0.6);
+      pane += warm * gNight * mix(on * level_, lit * 0.42, far * 0.6);
+      // A candle or a torch here and there when the power is out.
+      pane += vec3(1.0, 0.55, 0.22) * (uNight - gNight) * 0.05 * step(r0, 0.07) * (1.0 - far) * step(shine, 1.5);
     }
     c = mix(c, pane, glass);
   }
-  if (uNight > 0.01 && !top && !roofed) c += alb * vec3(1.0, 0.70, 0.40) * uNight * 0.085 * exp(-(y + vLook.w) / 6.0);
+  if (gNight > 0.01 && !top && !roofed) c += alb * vec3(1.0, 0.70, 0.40) * gNight * 0.085 * exp(-(y + vLook.w) / 6.0);
   finish(c, dist);
 }
 `;
@@ -777,6 +1052,7 @@ export const crownFragment = /* glsl */ `${fragHead}
 in vec3 vL;
 in float vSeed;
 in float vTrunk;
+flat in float vBare;
 void main() {
   float dist = length(vRel);
   behindHills(dist);
@@ -787,7 +1063,7 @@ void main() {
   vec3 alb;
   if (vTrunk > 0.5) alb = vec3(0.085, 0.066, 0.05);
   else {
-    if (abs(dot(n, rd)) < 0.7 * (k - 0.3)) discard;
+    if (abs(dot(n, rd)) < 0.7 * (k - 0.3) || k < 0.72 * vBare) discard;
     alb = mix(uTurf * vec3(0.42, 0.50, 0.42), vec3(0.036, 0.062, 0.018), 0.55) * mix(vec3(0.75, 0.85, 0.8), vec3(1.4, 1.2, 0.9), vSeed) * (0.45 + 1.1 * smoothstep(0.2, 0.8, k));
   }
   float up = dot(n, uSun);
@@ -802,9 +1078,11 @@ void main() {
 `;
 
 /** Lamps: a glowing dot that never gets smaller than a pixel, so a city still sparkles from far away. */
-export const glowVertex = /* glsl */ `${plantHead}${place}
+export const glowVertex = /* glsl */ `${plantHead}${place}${harm}
 in vec4 iAt;
 in vec3 iTone;
+/** Foot of its pole. */
+in vec2 iFoot;
 uniform float uNight;
 uniform vec3 uRight;
 uniform vec3 uUp;
@@ -820,6 +1098,11 @@ void main() {
   float r = max(real, dist * uPixel * 1.3);
   bool signal_ = iAt.w < 0.2;
   float on = signal_ ? 0.55 + 0.45 * uNight : uNight;
+  // The same rules as for its pole above.
+  float luck = chance(iFoot);
+  vec2 foot = iFoot + uOff.xz;
+  on *= step(fract(luck * 7.13), powerAt(foot) * 1.001 - 0.0005);
+  if (leftOf(hitAt(foot), 0.85 + 0.3 * fract(luck * 31.7), fract(luck * 17.3)).x > ${n(SNAP.pole)}) on = 0.0;
   float k = real / r;
   vC = iTone * on * (signal_ ? 1.3 : 6.5) * mix(k * k, k, 0.45);
   vC *= exp(-dist / max(uUnit, 1.0) * 0.018 * (0.4 + uHaze));

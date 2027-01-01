@@ -3,6 +3,7 @@
  * Every building is a handful of simple solids; walls, windows and tiles are drawn on them by the shader.
  */
 import { dice, type SuburbKind, type TownSpec, type TownStyle } from "./specs";
+import { HOLD } from "./harm";
 import { FLAT, type Block, type Ground, type TownCell } from "./plan";
 
 export const SHAPES = ["box", "gable", "hip", "drum", "taper"] as const;
@@ -43,8 +44,8 @@ export const SURFACE = {
   gardenPath: 29,
 } as const;
 
-/** Numbers per solid: x, y, z, turn, width, height, depth, material, colour, seed, depth of its foot in the ground, height of its foot over the street. */
-export const PART = 12;
+/** Numbers per solid: x, y, z, turn, width, height, depth, material, colour, seed, depth of its foot in the ground, height of its foot over the street, then the x and z of what it belongs to, how that stands up to wind (HOLD), and a lean. */
+export const PART = 16;
 
 type Rgb = [number, number, number];
 export const pack = (c: Rgb, k = 1): number => {
@@ -117,6 +118,14 @@ class Plot {
     this.y = ground.height(x, z);
   }
 
+  /** What is added from now on stands or falls together: how firm it is, and its middle. */
+  hold = HOLD.house as number;
+  private foot: [number, number] = [0, 0];
+  firm(hold: number, lx: number, lz: number): void {
+    this.hold = hold;
+    this.foot = this.spot(lx, lz);
+  }
+
   spot(lx: number, lz: number): [number, number] {
     const c = Math.cos(this.yaw);
     const s = Math.sin(this.yaw);
@@ -127,7 +136,7 @@ class Plot {
   add(shape: Shape, lx: number, lz: number, w: number, h: number, d: number, up: number, mat: number, color: number, seed = 0, turn = 0): void {
     const [x, z] = this.spot(lx, lz);
     const sink = up > 0.01 ? 0 : 0.4 + this.fall(Math.max(w, d) / 2);
-    this.out.parts[shape].push(x, this.y + up - sink, z, this.yaw + turn, w, h + sink, d, mat, color, seed, sink, up);
+    this.out.parts[shape].push(x, this.y + up - sink, z, this.yaw + turn, w, h + sink, d, mat, color, seed, sink, up, this.foot[0], this.foot[1], this.hold, 0);
   }
 
   private fallen = -1;
@@ -160,7 +169,7 @@ class Plot {
     for (let k = 0; k < n; k++) {
       const [x, z] = this.spot(...at((k + 0.5) / n - 0.5));
       const y = high((k + 0.5) / n - 0.5);
-      this.out.parts.box.push(x, y - 0.4, z, this.yaw, along ? long / n : w, h + 0.4, along ? d : long / n, M.plain, color, 0.5, 0.4, 0);
+      this.out.parts.box.push(x, y - 0.4, z, this.yaw, along ? long / n : w, h + 0.4, along ? d : long / n, M.plain, color, 0.5, 0.4, 0, x, z, HOLD.fence, 0);
     }
   }
 
@@ -182,9 +191,9 @@ export function addCar(parts: Built["parts"], x: number, y: number, z: number, y
   const len = van ? 5.1 : 4.1 + ((r * 91) % 1) * 0.7;
   const c = Math.cos(yaw);
   const s = Math.sin(yaw);
-  parts.box.push(x, y + 0.03, z, yaw, len, van ? 1.2 : 0.87, 1.82, M.car, color, r, 0, 0.03);
+  parts.box.push(x, y + 0.03, z, yaw, len, van ? 1.2 : 0.87, 1.82, M.car, color, r, 0, 0.03, x, z, HOLD.car, 0);
   const back = van ? -0.25 : -0.2;
-  parts.taper.push(x + back * c, y + (van ? 1.23 : 0.9), z + back * s, yaw, len * (van ? 0.86 : 0.58), van ? 0.85 : 0.56, 1.7, M.carGlass, color, r, 0, 0.9);
+  parts.taper.push(x + back * c, y + (van ? 1.23 : 0.9), z + back * s, yaw, len * (van ? 0.86 : 0.58), van ? 0.85 : 0.56, 1.7, M.carGlass, color, r, 0, 0.9, x, z, HOLD.car, 0);
 }
 
 const STOREY = 3.1;
@@ -282,6 +291,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     const roof = pack(sheet ? pick(SHEETS) : pick(TILES), between(0.85, 1.1));
     const mat = sheet ? M.metal : M.tiles;
     const lz = front + bd / 2;
+    p.firm(HOLD.house, lx, lz);
     p.add("box", lx, lz, bw, h, bd, 0, M.house, wall, seed);
     const eave = 0.55;
     const pitch = between(0.36, 0.5);
@@ -353,6 +363,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     const wall = style();
     const roof = pack(pick(TILES), between(0.8, 1.1));
     const seed = rnd();
+    p.firm(HOLD.house, 0, front + d / 2);
     for (let q = 0; q < units; q++) {
       const lx = -w / 2 + uw * (q + 0.5);
       p.add("box", lx, front + d / 2, uw - 0.05, h, d, 0, M.terrace, pack(rnd() < 0.35 ? style() : wall, between(0.85, 1.12)), seed + q * 0.13);
@@ -383,6 +394,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     const shops = rnd() < 0.3;
     const seed = rnd();
     const wall = pack(rnd() < 0.5 ? style() : pick(STONE), between(0.9, 1.15));
+    p.firm(floors > 5 ? HOLD.tower : HOLD.block, 0, front + bd / 2);
     if (shops) p.add("box", 0, front + bd / 2, bw + 0.4, 4, bd + 0.4, 0, M.shop, wall, seed);
     p.add("box", 0, front + bd / 2, bw, h, bd, 0, M.flats, wall, seed);
     if (rnd() < 0.5) p.add("box", 0, front + bd / 2 + 0.8, bw - 4, STOREY, bd - 4, h, M.glass, pack(pick(GLASS), 1.3), seed);
@@ -411,6 +423,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     const mat = shine && h > 26 ? M.glass : M.office;
     const color = pack(mat === M.glass ? pick(GLASS) : rnd() < 0.6 ? pick(STONE) : style(), between(0.85, 1.2));
     const stone = pack(pick(STONE), between(0.85, 1.1));
+    p.firm(h > 20 ? HOLD.tower : HOLD.block, 0, lz);
     p.add("box", 0, lz, w, 4.6, d, 0, M.shop, stone, seed);
     if (slim) p.add("box", 0, lz, w - 0.3, base - 4.6, d - 0.3, 4.6, M.office, stone, seed);
     const foot = slim ? base : 4.6;
@@ -460,6 +473,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     const wall = pack(rnd() < 0.5 ? [0.58, 0.56, 0.52] : style(), between(0.9, 1.1));
     const seed = rnd();
     const lz = deep - bd / 2 - 2;
+    p.firm(HOLD.light, 0, lz);
     p.add("box", 0, lz, bw, h, bd, 0, M.shop, wall, seed);
     const sign = pack(pick(SIGNS));
     p.add("box", 0, lz - bd / 2 - 0.2, bw * between(0.3, 0.6), 1.9, 0.5, h - 1, M.lamp, sign, seed, 0);
@@ -468,6 +482,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     p.footprint(0, lz, bw, bd);
     parking(p, 0, (deep - bd - 4) / 2 + 0.5, bw, deep - bd - 6);
     const px = -bw / 2 - 1;
+    p.firm(HOLD.pole, px, 1.6);
     p.add("box", px, 1.6, 0.3, 7, 0.3, 0, M.plant, pack(GREY));
     p.add("box", px, 1.6, 2.6, 2, 0.4, 6, M.lamp, sign, seed);
   };
@@ -482,6 +497,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     const lx = -(w - bw) / 2 + 2.5;
     const lz = deep - bd / 2 - 3;
     const mill = rnd() < 0.22;
+    p.firm(mill ? HOLD.block : HOLD.light, lx, lz);
     p.patch(SURFACE.yard, 0, deep / 2, w - 1, deep - 1, 1, rnd());
     if (mill) {
       // An old brick works with a sawtooth roof and a chimney.
@@ -512,6 +528,7 @@ export function buildCell(cell: TownCell, o: BuildOptions, out: Built = emptyBui
     const wall = pack(town.style === "mixed" ? pick([...STONE, ...WALLS.brick]) : style());
     const seed = rnd();
     const lz = deep * 0.42;
+    p.firm(HOLD.block, 0, lz);
     p.add("box", 0, lz, bw, h, bd, 0, M.office, wall, seed);
     const wing = (rnd() < 0.5 ? 1 : -1) * (bw / 2 - 8);
     p.add("box", wing, lz + bd * 0.9, 16, h * 0.75, bd * 1.2, 0, M.office, wall, seed);

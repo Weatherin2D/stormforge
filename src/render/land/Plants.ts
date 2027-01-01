@@ -97,6 +97,11 @@ export class Plants {
     this.harms.set(storm);
   }
 
+  /** Whether a broken tree at a place has been replaced since; null where nobody plants any. */
+  setReplanted(f: ((x: number, z: number) => boolean) | null): void {
+    this.harms.replanted = f;
+  }
+
   /** How many trees lie or stand broken near the viewer, for tests. */
   damaged(): { down: number; stripped: number } {
     let down = 0;

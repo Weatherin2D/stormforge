@@ -4,6 +4,9 @@
  */
 import * as THREE from "three";
 import { SHAPES, buildCell, emptyBuilt, type Built, type Shape, type TownTree, PART } from "../../town/buildings";
+import { LITTER, layDebris } from "../../town/debris";
+import { TownHarm, type RepairPace, type TownState } from "../../town/harm";
+import type { PathLine, StormMarks } from "../../sim/damage";
 import { planRoads, type Ground, type RoadPlan, type TownCell } from "../../town/plan";
 import { GROUND_VERTEX, GroundMesh, layEdge, layNode, layPatch, sections, type Glow } from "../../town/roadMesh";
 import type { RoadSpec, TownSpec } from "../../town/specs";
@@ -68,6 +71,10 @@ interface Chunk {
   high: number;
   trees: TownTree[];
   footprints: number[];
+  /** What lies about, and the state of the harm it was made for. */
+  debris: Drawn[];
+  litter: number;
+  harmRev: number;
 }
 
 export interface TownFrame {
@@ -134,6 +141,13 @@ export class TownView {
   private readonly frustum = new THREE.Frustum();
   private readonly matrix = new THREE.Matrix4();
   private readonly ball = new THREE.Sphere();
+  /** What storms have done here; null without a town. */
+  harm: TownHarm | null = null;
+  private storm: { lines: PathLine[]; marks: StormMarks | null; spanX: number; spanZ: number } | null = null;
+  private pace: RepairPace = "fast";
+  private time = 0;
+  private harmRev = -1;
+  private litterMs = 0;
   private ready = false;
   private building = false;
   /** Meshes in the last frame, for tests. */
@@ -158,6 +172,10 @@ export class TownView {
     uRight: { value: new THREE.Vector3() },
     uUp: { value: new THREE.Vector3() },
     uPixel: { value: 0.001 },
+    uHarm: { value: null as THREE.DataTexture | null },
+    uWires: { value: null as THREE.DataTexture | null },
+    uPower: { value: null as THREE.DataTexture | null },
+    uMend: { value: new THREE.Vector4() },
   };
 
   /** `shared`: uniforms of the land pass; `under`: the land it has drawn. */
@@ -185,7 +203,7 @@ export class TownView {
         defines: { ...(shared.uSkyC ? { SKY_TABLE: "" } : {}), ...(depthOnly ? { DEPTH_ONLY: "" } : {}) },
         vertexShader,
         fragmentShader: depthOnly ? depthFragment : fragmentShader,
-        uniforms: { ...shared, ...this.own, uOff: { value: new THREE.Vector3() } },
+        uniforms: { ...shared, ...this.own, uOff: { value: new THREE.Vector3() }, uTile: { value: new THREE.Vector4() }, uTileAt: { value: new THREE.Vector2() } },
         side: THREE.DoubleSide,
         blending: THREE.NoBlending,
         ...(depthOnly ? { colorWrite: false } : {}),
@@ -247,6 +265,9 @@ export class TownView {
     // Streets past the edge of the view are left out below; the plan itself needs the whole map.
     const plan = planRoads(this.towns, this.roads, site.mapW, site.mapH, site.ground);
     this.plan = plan;
+    this.harm = new TownHarm(this.towns, plan.cells);
+    this.harm.setPace(this.pace, this.time);
+    this.mapHarm();
     const inside = (x: number, z: number) => Math.abs(x) < site.spanX / 2 && Math.abs(z) < site.spanZ / 2;
     const at = (x: number, z: number): Piece => {
       const i = Math.floor(x / SIDE);
@@ -281,8 +302,120 @@ export class TownView {
     this.pieces.clear();
     this.blocks.clear();
     this.plan = null;
+    this.harm = null;
+    this.mapHarm();
     this.mask.uTakenAt.value.z = 0;
     this.shadeStale = true;
+  }
+
+  // Storms --------------------------------------------------------------------
+
+  /** Maps for the shaders, as large as the towns need. */
+  private mapHarm(): void {
+    const o = this.own;
+    for (const u of [o.uHarm, o.uWires, o.uPower]) {
+      u.value?.dispose();
+      u.value = null;
+    }
+    this.harmRev = -1;
+    const h = this.harm;
+    // Something must be bound even where there is no town.
+    const make = (data: Float32Array | Uint8Array, w: number, n: number, format: THREE.PixelFormat, type: THREE.TextureDataType) => {
+      const t = new THREE.DataTexture(data as Float32Array<ArrayBuffer>, w, n, format, type);
+      t.needsUpdate = true;
+      return t;
+    };
+    const wires = new Uint8Array(2 * (h ? h.wires.length : 1));
+    h?.wires.forEach((w, k) => {
+      wires[k * 2] = w & 255;
+      wires[k * 2 + 1] = w >> 8;
+    });
+    o.uHarm.value = make(h?.data ?? new Float32Array(4), h?.width ?? 1, h?.height ?? 1, THREE.RGBAFormat, THREE.FloatType);
+    o.uWires.value = make(wires, h?.width ?? 1, h?.height ?? 1, THREE.RGFormat, THREE.UnsignedByteType);
+    o.uPower.value = make(new Float32Array((h?.circuits.length ?? 0) + 1).fill(1), (h?.circuits.length ?? 0) + 1, 1, THREE.RedFormat, THREE.FloatType);
+    o.uMend.value.set(0, 0, 0, 0);
+  }
+
+  /** What storms do; null makes everything whole again. */
+  setStorm(storm: TownView["storm"]): void {
+    if (!storm) this.calm();
+    this.storm = storm;
+  }
+
+  /** A new start: nothing has happened yet. */
+  calm(): void {
+    this.storm = null;
+    this.harm?.clear();
+  }
+
+  setPace(pace: RepairPace): void {
+    this.pace = pace;
+    this.harm?.setPace(pace, this.time);
+  }
+
+  /** Time of the run, s. */
+  setTime(t: number): void {
+    this.time = t;
+  }
+
+  /** What is broken and dark, town by town. */
+  state(): TownState[] {
+    return this.harm?.state(this.towns, this.time) ?? [];
+  }
+
+  /** Whether a planted tree here has been replaced since it was broken. */
+  replanted(x: number, z: number): boolean {
+    return !!this.harm?.hurt && this.harm.at(x, z, this.time).done >= 1;
+  }
+
+  private debrisOf(c: Chunk, p: number[]): Drawn[] {
+    return this.solid(c.piece, "box", p, Array.from({ length: p.length / PART }, (_, k) => k * PART), "small", 0);
+  }
+
+  private updateHarm(): void {
+    const h = this.harm;
+    if (!h) return;
+    if (this.storm) h.update(this.storm, this.time);
+    const o = this.own;
+    if (this.harmRev !== h.rev) {
+      this.harmRev = h.rev;
+      o.uHarm.value!.needsUpdate = true;
+      this.shadeStale = true;
+    }
+    let dark = 0;
+    const power = o.uPower.value!.image.data as unknown as Float32Array;
+    let changed = false;
+    h.circuits.forEach((_, k) => {
+      const on = h.hurt ? Math.min(1, h.power(k, this.time)) : 1;
+      if (on < 1) dark = 1;
+      if (Math.abs(power[k + 1] - on) > 1e-4) {
+        power[k + 1] = on;
+        changed = true;
+      }
+    });
+    if (changed) o.uPower.value!.needsUpdate = true;
+    o.uMend.value.set(this.time, h.longest, h.hurt ? 1 : 0, dark);
+    this.litter();
+  }
+
+  /** Lays out debris round broken buildings near the viewer, one piece at a time. */
+  private litter(): void {
+    const h = this.harm!;
+    const now = performance.now();
+    if (now - this.litterMs < 120) return;
+    for (const c of this.chunks.values()) {
+      if (c.level > 0 || c.harmRev === h.rev) continue;
+      this.litterMs = now;
+      c.harmRev = h.rev;
+      const at = (x: number, z: number) => h.fresh(x, z, this.time, LITTER);
+      let sum = 0;
+      if (h.hurt) for (let k = 0; k < c.footprints.length; k += 5) sum += at(c.footprints[k], c.footprints[k + 1]).gust;
+      if (Math.abs(sum - c.litter) < 1) continue;
+      c.litter = sum;
+      this.scrap(c, c.debris);
+      if (sum > 0) c.debris = this.debrisOf(c, layDebris(c.footprints, at, this.ground).parts.box);
+      return;
+    }
   }
 
   // What others ask -----------------------------------------------------------
@@ -412,6 +545,43 @@ export class TownView {
     return built;
   }
 
+  /** Puts a mesh of a piece in the scene. */
+  private place(piece: Piece, g: THREE.BufferGeometry, main: THREE.Material, depth: THREE.Material | null, sort: Drawn["sort"], count: number, tall = count): Drawn {
+    const m = new THREE.Mesh(g, main);
+    m.frustumCulled = false;
+    const h = this.harm;
+    const t = h?.tileAt(piece.x, piece.z, SIDE / 2) ?? null;
+    m.onBeforeRender = (_r, _s, _c, _g, material) => {
+      const u = (material as THREE.ShaderMaterial).uniforms;
+      (u.uOff.value as THREE.Vector3).set(piece.x, 0, piece.z).add(this.origin);
+      const tile = u.uTile.value as THREE.Vector4;
+      if (t && h) {
+        tile.set(t.x + this.origin.x, t.z + this.origin.z, 1 / t.cell, h.side);
+        (u.uTileAt.value as THREE.Vector2).set(t.col, t.row);
+      } else tile.w = 0;
+      (material as THREE.ShaderMaterial).uniformsNeedUpdate = true;
+    };
+    (sort === "glow" ? this.glowScene : this.scene).add(m);
+    return { mesh: m, main, depth, sort, count, tall };
+  }
+
+  /** Solids as copies of one shape. `q`: where each of them starts in `p`. */
+  private solid(piece: Piece, shape: Shape, p: readonly number[], list: readonly number[], sort: "big" | "small", tallest: number): Drawn[] {
+    if (!list.length) return [];
+    const v = new Float32Array(list.length * PART);
+    list.forEach((q, k) => {
+      for (let i = 0; i < PART; i++) v[k * PART + i] = p[q + i];
+      for (const i of [0, 12]) {
+        v[k * PART + i] -= piece.x;
+        v[k * PART + i + (i ? 1 : 2)] -= piece.z;
+      }
+    });
+    const g = copies(this.shapes[shape], list.length);
+    const data = new THREE.InstancedInterleavedBuffer(v, PART);
+    ["iAt", "iSize", "iLook", "iFoot"].forEach((name, k) => g.setAttribute(name, new THREE.InterleavedBufferAttribute(data, 4, 4 * k)));
+    return [this.place(piece, g, this.mats.part, this.mats.partDepth, sort, list.length, tallest)];
+  }
+
   private build(piece: Piece, level: number): Chunk {
     const items: Drawn[] = [];
     let low = 1e9;
@@ -420,17 +590,7 @@ export class TownView {
     const glows: Glow[] = [];
     const built = this.fill(piece, mesh, glows, level > 1 && !piece.runs.length);
     if (level < 2) for (const p of built.patches) if (level === 0 || p.layer === 0 || p.kind === 24) layPatch(mesh, p, this.ground);
-    const add = (g: THREE.BufferGeometry, main: THREE.Material, depth: THREE.Material | null, sort: Drawn["sort"], count: number, tall = count) => {
-      const m = new THREE.Mesh(g, main);
-      m.frustumCulled = false;
-      m.onBeforeRender = (_r, _s, _c, _g, material) => {
-        const u = (material as THREE.ShaderMaterial).uniforms.uOff.value as THREE.Vector3;
-        u.set(piece.x, 0, piece.z).add(this.origin);
-        (material as THREE.ShaderMaterial).uniformsNeedUpdate = true;
-      };
-      (sort === "glow" ? this.glowScene : this.scene).add(m);
-      items.push({ mesh: m, main, depth, sort, count, tall });
-    };
+    const add = (...a: Parameters<TownView["place"]> extends [Piece, ...infer R] ? R : never) => items.push(this.place(piece, ...a));
     if (mesh.index.length) {
       const data = new THREE.InterleavedBuffer(Float32Array.from(mesh.v), GROUND_VERTEX);
       const g = new THREE.BufferGeometry();
@@ -460,23 +620,8 @@ export class TownView {
       const height = (q: number) => p[q + 5] + p[q + 11];
       big.sort((a, b) => height(b) - height(a));
       const tall = big.filter((q) => height(q) > TALL).length;
-      const lay = (list: number[], sort: "big" | "small", tallest: number) => {
-        if (!list.length) return;
-        const v = new Float32Array(list.length * PART);
-        list.forEach((q, k) => {
-          for (let i = 0; i < PART; i++) v[k * PART + i] = p[q + i];
-          v[k * PART] -= piece.x;
-          v[k * PART + 2] -= piece.z;
-        });
-        const g = copies(this.shapes[s], list.length);
-        const data = new THREE.InstancedInterleavedBuffer(v, PART);
-        g.setAttribute("iAt", new THREE.InterleavedBufferAttribute(data, 4, 0));
-        g.setAttribute("iSize", new THREE.InterleavedBufferAttribute(data, 4, 4));
-        g.setAttribute("iLook", new THREE.InterleavedBufferAttribute(data, 4, 8));
-        add(g, this.mats.part, this.mats.partDepth, sort, list.length, tallest);
-      };
-      lay(level > 1 ? big.slice(0, tall) : big, "big", tall);
-      if (level === 0) lay(small, "small", 0);
+      items.push(...this.solid(piece, s, p, level > 1 ? big.slice(0, tall) : big, "big", tall));
+      if (level === 0) items.push(...this.solid(piece, s, p, small, "small", 0));
     }
     if (built.trees.length && level < 2) {
       // Any first part of the list is spread over the whole piece.
@@ -497,29 +642,38 @@ export class TownView {
     if (glows.length) {
       const v = new Float32Array(glows.length * 4);
       const c = new Float32Array(glows.length * 3);
+      const feet = new Float32Array(glows.length * 2);
       glows.forEach((l, k) => {
         v.set([l.x - piece.x, l.y, l.z - piece.z, l.size], k * 4);
         c.set(l.c, k * 3);
+        feet.set([l.fx - piece.x, l.fz - piece.z], k * 2);
       });
       const g = copies(this.card, glows.length);
       g.setAttribute("iAt", new THREE.InstancedBufferAttribute(v, 4));
       g.setAttribute("iTone", new THREE.InstancedBufferAttribute(c, 3));
+      g.setAttribute("iFoot", new THREE.InstancedBufferAttribute(feet, 2));
       add(g, this.mats.glow, null, "glow", glows.length);
     }
     this.shadeStale = true;
-    return { piece, level, items, low, high, trees: built.trees, footprints: built.footprints };
+    return { piece, level, items, low, high, trees: built.trees, footprints: built.footprints, debris: [], litter: 0, harmRev: -1 };
   }
 
   /** From a place in the plan to the viewer. */
   private readonly origin = new THREE.Vector3();
 
-  private drop(c: Chunk): void {
-    for (const i of c.items) {
+  private scrap(c: Chunk, what: Drawn[]): void {
+    for (const i of what) {
       i.mesh.removeFromParent();
       i.mesh.geometry.dispose();
     }
-    c.items = [];
+    if (what === c.debris) c.debris = [];
+    else c.items = [];
     this.shadeStale = true;
+  }
+
+  private drop(c: Chunk): void {
+    this.scrap(c, c.items);
+    this.scrap(c, c.debris);
   }
 
   /** Builds what has come near, for `ms` milliseconds. */
@@ -579,7 +733,7 @@ export class TownView {
         this.ball.radius = Math.hypot(SIDE * 0.95, (c.high - c.low) / 2);
         seen = f.intersectsSphere(this.ball);
       }
-      for (const i of c.items) {
+      for (const i of [...c.items, ...c.debris]) {
         let on = seen;
         if (i.sort === "small") on &&= near < (depth ? 260 : SMALL);
         if (depth) on &&= i.depth !== null;
@@ -637,7 +791,7 @@ export class TownView {
         this.shadeTarget.viewport.set(k * SHADE, 0, SHADE, SHADE);
         renderer.setRenderTarget(this.shadeTarget);
         this.pick(null, p, r * 1.5, true);
-        for (const c of this.chunks.values()) for (const i of c.items) if (k === 1 && i.sort === "small") i.mesh.visible = false;
+        for (const c of this.chunks.values()) for (const i of [...c.items, ...c.debris]) if (k === 1 && i.sort === "small") i.mesh.visible = false;
         renderer.render(this.scene, this.shadeCam);
       }
       renderer.autoClear = auto;
@@ -653,6 +807,7 @@ export class TownView {
     this.origin.set(-p.x, v.floor - p.y, -p.z);
     // The first look may take a little longer than what comes near later.
     this.stream(p.x, p.z, this.chunks.size < 6 ? 60 : 5);
+    this.updateHarm();
     if (!this.building && this.chunks.size) this.compile(renderer);
     if (v.agl < 45) this.updateMask(p.x, p.z);
     if (!this.ready) return false;
@@ -705,6 +860,7 @@ export class TownView {
     this.clear();
     this.target.dispose();
     this.mask.uTaken.value.dispose();
+    for (const u of [this.own.uHarm, this.own.uWires, this.own.uPower]) u.value?.dispose();
     this.shadeTarget.depthTexture?.dispose();
     this.shadeTarget.dispose();
     for (const m of Object.values(this.mats)) m.dispose();

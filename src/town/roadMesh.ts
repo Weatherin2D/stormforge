@@ -2,6 +2,7 @@
  * Roads, junctions, sidewalks and plots as triangles, and what stands along them: street lights,
  * traffic lights, crash barriers, bridge piers, parked cars and street trees.
  */
+import { HOLD } from "./harm";
 import { M, SURFACE, addCar, pack, type Built, type GroundPatch } from "./buildings";
 import { armSides, cornerOf, type Ground, type RoadEdge, type RoadNode, type RoadPlan } from "./plan";
 import { ROAD_KINDS, type TownSpec } from "./specs";
@@ -73,6 +74,9 @@ export interface Glow {
   c: [number, number, number];
   /** Radius of the lamp itself, m. */
   size: number;
+  /** Foot of its pole. */
+  fx: number;
+  fz: number;
 }
 
 export class GroundMesh {
@@ -269,9 +273,9 @@ export function layEdge(plan: RoadPlan, id: number, i0: number, i1: number, town
     const y = p.y - p.gap - 2;
     for (const q of wide > 14 ? [-0.27, 0.27] : [0]) {
       const c = spot(s, (edgeR - edgeL) / 2 + q * wide);
-      parts.drum.push(c.x, y, c.z, p.yaw, 1.7, p.gap + 1.2, 1.7, M.concrete, pack([0.42, 0.41, 0.39]), 0.5, 0, 0);
+      parts.drum.push(c.x, y, c.z, p.yaw, 1.7, p.gap + 1.2, 1.7, M.concrete, pack([0.42, 0.41, 0.39]), 0.5, 0, 0, c.x, c.z, HOLD.fixed, 0);
     }
-    parts.box.push(p.x, p.y - 2.3, p.z, p.yaw, 1.9, 1, wide * 0.86, M.concrete, pack([0.42, 0.41, 0.39]), 0.5, 0, 3);
+    parts.box.push(p.x, p.y - 2.3, p.z, p.yaw, 1.9, 1, wide * 0.86, M.concrete, pack([0.42, 0.41, 0.39]), 0.5, 0, 3, p.x, p.z, HOLD.fixed, 0);
   });
 
   if (st.lights !== "none") {
@@ -283,12 +287,12 @@ export function layEdge(plan: RoadPlan, id: number, i0: number, i1: number, town
         const out = st.half + ((side > 0 ? st.walkR : st.walkL) > 0 ? 0.55 : 0.9);
         const p = spot(s, out * side);
         const base = p.y + KERB;
-        parts.drum.push(p.x, base, p.z, 0, 0.17, h, 0.17, M.plant, POLE, 0.1, 0, 0);
+        parts.drum.push(p.x, base, p.z, 0, 0.17, h, 0.17, M.plant, POLE, 0.1, 0, 0, p.x, p.z, HOLD.pole, 0);
         const arm = spot(s, (out - 1.05) * side);
-        parts.box.push(arm.x, base + h - 0.1, arm.z, arm.yaw, 0.09, 0.09, 2.1, M.plant, POLE, 0.1, 0, h);
+        parts.box.push(arm.x, base + h - 0.1, arm.z, arm.yaw, 0.09, 0.09, 2.1, M.plant, POLE, 0.1, 0, h - 0.1, p.x, p.z, HOLD.pole, 0);
         const lamp = spot(s, (out - 2) * side);
-        parts.box.push(lamp.x, base + h - 0.16, lamp.z, lamp.yaw, 0.32, 0.13, 0.75, M.lamp, pack(color), 0.1, 0, h);
-        o.glows.push({ x: lamp.x, y: base + h - 0.25, z: lamp.z, c: color, size: 0.3 });
+        parts.box.push(lamp.x, base + h - 0.16, lamp.z, lamp.yaw, 0.32, 0.13, 0.75, M.lamp, pack(color), 0.1, 0, h - 0.16, p.x, p.z, HOLD.pole, 0);
+        o.glows.push({ x: lamp.x, y: base + h - 0.25, z: lamp.z, c: color, size: 0.3, fx: p.x, fz: p.z });
       });
     }
   }
@@ -298,7 +302,7 @@ export function layEdge(plan: RoadPlan, id: number, i0: number, i1: number, town
     each(6, 3, (s) => {
       for (const [w, side] of [[edgeL, -1], [edgeR, 1]]) {
         const p = spot(s, side * (w + 0.2));
-        if (p.gap < 4) parts.box.push(p.x, p.y - 0.5, p.z, p.yaw, 0.12, 1.25, 0.12, M.plant, POLE, 0.1, 0, 0);
+        if (p.gap < 4) parts.box.push(p.x, p.y - 0.5, p.z, p.yaw, 0.12, 1.25, 0.12, M.plant, POLE, 0.1, 0, 0, p.x, p.z, HOLD.fixed, 0);
       }
     });
   }
@@ -462,16 +466,16 @@ export function layNode(plan: RoadPlan, id: number, o: RoadParts): void {
       const z = a.z - a.dx * out;
       const yaw = Math.atan2(a.dz, a.dx);
       const y = a.y + UP + KERB;
-      built.parts.drum.push(x, y, z, 0, 0.16, 5.6, 0.16, M.plant, POLE, 0.1, 0, 0);
+      built.parts.drum.push(x, y, z, 0, 0.16, 5.6, 0.16, M.plant, POLE, 0.1, 0, 0, x, z, HOLD.pole, 0);
       const reach = Math.min(5.5, a.half * 0.6);
       const r = (d: number) => [x - a.dz * d, z + a.dx * d];
       const [bx, bz] = r(reach / 2);
-      built.parts.box.push(bx, y + 5.5, bz, yaw, 0.12, 0.12, reach, M.plant, POLE, 0.1, 0, 5);
+      built.parts.box.push(bx, y + 5.5, bz, yaw, 0.12, 0.12, reach, M.plant, POLE, 0.1, 0, 5.5, x, z, HOLD.pole, 0);
       const go = k % 2;
       for (const [d, h] of [[reach, 4.8], [0, 2.8]]) {
         const [sx, sz] = r(d);
-        built.parts.box.push(sx + a.dx * 0.1, y + h, sz + a.dz * 0.1, yaw, 0.28, 1, 0.36, M.signal, 0, go ? 0.75 : 0.25, 0, h);
-        o.glows.push({ x: sx + a.dx * 0.3, y: y + h + (go ? 0.17 : 0.83), z: sz + a.dz * 0.3, c: go ? [0.05, 0.9, 0.4] : [1, 0.08, 0.03], size: 0.12 });
+        built.parts.box.push(sx + a.dx * 0.1, y + h, sz + a.dz * 0.1, yaw, 0.28, 1, 0.36, M.signal, 0, go ? 0.75 : 0.25, 0, h, x, z, HOLD.pole, 0);
+        o.glows.push({ x: sx + a.dx * 0.3, y: y + h + (go ? 0.17 : 0.83), z: sz + a.dz * 0.3, c: go ? [0.05, 0.9, 0.4] : [1, 0.08, 0.03], size: 0.12, fx: x, fz: z });
       }
     });
   }
