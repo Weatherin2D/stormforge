@@ -99,7 +99,7 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
    - **Road**: pick one of eight types from motorway to walking path, click its points, and press Enter. Curve, lanes, condition, street lights, sidewalks, median, guard rails and trees can be changed at any time under **Change**. Intersections, traffic lights, bridges and motorway ramps are made where roads meet.
    - Scroll to enlarge the map, and drag with the right mouse button to move it. Saved maps (`.sft`) and setups keep cities and roads.
    - A run with a city starts in one of its streets. Its map cannot follow the storm.
-   - `src/town` turns the settings into streets (`plan.ts`), houses (`buildings.ts`) and road surfaces (`roadMesh.ts`). `src/render/town` builds them in pieces round the viewer and draws them between the land and the clouds, so rain, haze and lightning cover them too. Test: `npm run smoke-towns`.
+   - `src/town` turns the settings into streets (`plan.ts`), houses (`buildings.ts`) and road surfaces (`roadMesh.ts`). `src/render/town` builds them in pieces round the viewer and draws them between the land and the clouds, so rain, haze and lightning cover them too. Past about 4 km `FarTown.ts` takes over and reaches to the horizon: one box for a building, flat blocks, and roads as bands that never get thinner than a pixel, with a few drawing calls for each 2.5 km. Test: `npm run smoke-towns`.
 
 ## Dynamics
 

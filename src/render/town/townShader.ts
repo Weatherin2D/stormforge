@@ -9,10 +9,10 @@ import { FLAG, ROAD_SURFACE } from "../../town/roadMesh";
 import { plantHead } from "../land/plantShader";
 import { DAYLIGHT_GLSL, NOISE_GLSL } from "../shaft/shaftShader";
 
-const n = (v: number) => v.toFixed(1);
+export const n = (v: number) => v.toFixed(1);
 
 /** What storms did to the town, kept in harm.ts, and how far it is mended. */
-const harm = /* glsl */ `
+export const harm = /* glsl */ `
 /** Gust (m/s), where it blew to, when (s), hail (mm). */
 uniform sampler2D uHarm;
 /** Number of the circuit that feeds a place, in two bytes. */
@@ -58,9 +58,9 @@ vec3 leftOf(vec4 hit, float firm, float luck) {
 }
 `;
 
-const limits = (f: (l: Limits) => string) =>
+export const limits = (f: (l: Limits) => string) =>
   `(hold < 0.5 ? ${f(LIMITS.house)} : hold < 1.5 ? ${f(LIMITS.light)} : hold < 2.5 ? ${f(LIMITS.block)} : ${f(LIMITS.tower)})`;
-const pair = (p: [number, number]) => `vec2(${n(p[0])}, ${n(p[1])})`;
+export const pair = (p: [number, number]) => `vec2(${n(p[0])}, ${n(p[1])})`;
 
 const place = /* glsl */ `
 /** Where the piece of town this belongs to lies, from the viewer, m. */
@@ -81,7 +81,7 @@ void put(vec3 rel, float layer) {
 }
 `;
 
-const litHead = /* glsl */ `${plantHead}${place}
+export const litHead = /* glsl */ `${plantHead}${place}
 out vec3 vRel;
 out float vOpen;
 void light(vec3 rel, vec3 foot) {
@@ -277,7 +277,7 @@ out vec4 o;
 void main() { o = vec4(0.0); }
 `;
 
-const fragHead = /* glsl */ `
+export const fragHead = /* glsl */ `
 precision highp float;
 precision highp sampler2D;
 uniform vec3 uCam;
