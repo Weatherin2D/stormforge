@@ -17,7 +17,7 @@ interface Shown {
   wind: number;
   spin: 1 | -1;
   dust: number;
-  /** Where the funnel ends inside the cloud, m above the ground. */
+  /** Where the funnel ends inside the cloud, m above the bottom of the model. */
   base: number;
   /** Offset of the drawn cloud from the simulated top, m. */
   hangX: number;
@@ -52,6 +52,8 @@ export class TornadoView {
   readonly b = slots();
   readonly c = slots();
   readonly turn = new Float32Array(TORNADO_SLOTS);
+  /** Height of the land under each, storm units. */
+  readonly ground = new Float32Array(TORNADO_SLOTS);
   count = 0;
 
   /** Latest positions. `west` and `south` are the map corner of the 3D area, m. */
@@ -95,8 +97,8 @@ export class TornadoView {
     this.count = 0;
   }
 
-  /** Ease toward the latest state and fill the shader values. `roofAt` finds the drawn cloud near a world point. */
-  update(dt: number, unit: number, roofAt: (x: number, z: number) => { x: number; z: number; base: number } | null, camX: number, camZ: number): void {
+  /** Ease toward the latest state and fill the shader values. `roofAt` finds the drawn cloud near a world point, `landAt` the height of the land there, m. */
+  update(dt: number, unit: number, roofAt: (x: number, z: number) => { x: number; z: number; base: number } | null, camX: number, camZ: number, landAt: (x: number, z: number) => number): void {
     const near = 1 - Math.exp(-dt / 0.45);
     const slow = 1 - Math.exp(-dt / 1.4);
     for (const s of this.shown) {
@@ -135,8 +137,10 @@ export class TornadoView {
     );
     for (const s of order.filter((s) => s.base > 0 && s.roofed > 0.03).slice(0, TORNADO_SLOTS)) {
       const n = this.count++;
+      const land = landAt(s.x, s.z);
+      this.ground[n] = land / unit;
       this.a[n].set(s.x / unit, s.z / unit, Math.max(15, s.core) / unit, s.wind);
-      this.b[n].set((s.topX + s.hangX) / unit, (s.topZ + s.hangZ) / unit, s.base / unit, s.spin);
+      this.b[n].set((s.topX + s.hangX) / unit, (s.topZ + s.hangZ) / unit, Math.max(50, s.base - land) / unit, s.spin);
       this.c[n].set(s.dust * s.roofed, s.roofed, s.rope, (s.id * 2.399) % 6.283);
       this.turn[n] = s.turn;
     }

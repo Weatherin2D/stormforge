@@ -1,8 +1,8 @@
-/** Where trees and grass stand in the picture, so that what falls can pass behind them. */
+/** Where trees and grass, and hills and buildings, stand in the picture, so that what falls can pass behind them. */
 import * as THREE from "three";
+import { SCENE_FAR_GLSL, type SceneFar } from "../shaft/sceneFar";
 
-export interface PlantMask {
-  [name: string]: THREE.IUniform;
+export interface PlantMask extends SceneFar {
   /** Colour of the plants (its alpha is the share of the pixel they fill) and their depth. */
   uPl: { value: THREE.Texture | null };
   uPd: { value: THREE.Texture | null };
@@ -10,11 +10,11 @@ export interface PlantMask {
   uPz: { value: THREE.Vector3 };
 }
 
-export function plantMask(): PlantMask {
-  return { uPl: { value: null }, uPd: { value: null }, uPz: { value: new THREE.Vector3(0.1, 1000, 0) } };
+export function plantMask(far: SceneFar): PlantMask {
+  return { ...far, uPl: { value: null }, uPd: { value: null }, uPz: { value: new THREE.Vector3(0.1, 1000, 0) } };
 }
 
-export const PLANT_MASK_GLSL = /* glsl */ `
+export const PLANT_MASK_GLSL = /* glsl */ `${SCENE_FAR_GLSL}
 uniform highp sampler2D uPl,uPd;uniform vec3 uPz;
 /** Plants in this pixel: how far ahead (m, along the view axis) and the share they fill. */
 vec2 plantHere(){

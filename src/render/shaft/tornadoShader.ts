@@ -58,6 +58,8 @@ uniform vec4 uTorA[${TORNADO_SLOTS}];
 uniform vec4 uTorB[${TORNADO_SLOTS}];
 /** Dust 0..1, share of its density (0 without cloud above), rope 0..1, seed. */
 uniform vec4 uTorC[${TORNADO_SLOTS}];
+/** Height of the land it stands on over the bottom of the model, storm units. Heights in uTorB count from there. */
+uniform float uTorG[${TORNADO_SLOTS}];
 /** How far the cloud pattern has turned, radians. */
 uniform float uTorTurn[${TORNADO_SLOTS}];
 
@@ -96,6 +98,8 @@ float torRadius(int i, float y) {
 
 /** Cloud (x) and dust (y) of tornado i, as extinction per storm unit. */
 vec2 torDens(int i, vec3 p, vec2 q, float lod) {
+  // On a slope part of it reaches below its middle.
+  p.y = max(p.y, 0.0);
   vec4 a = uTorA[i];
   vec4 c = uTorC[i];
   float r = length(q);
@@ -150,11 +154,13 @@ vec2 torHit(vec3 ro, vec3 rd, vec2 c, float R, float y0, float y1) {
 vec4 torMarch(int i, vec3 roW, vec3 rd, float te, float jit, vec3 amb, vec3 S, out float dist) {
   dist = 1e9;
   vec3 ro = toLocal(roW);
+  float ground = uTorG[i];
+  ro.y -= ground;
   vec4 a = uTorA[i];
   vec4 b = uTorB[i];
   vec4 c = uTorC[i];
   float R = 0.5 * length(a.xy - b.xy) + a.z * 6.5 + b.z * mix(0.03, 0.15, c.z);
-  vec2 h = torHit(ro, rd, 0.5 * (a.xy + b.xy), R, 0.0, b.z + 0.1);
+  vec2 h = torHit(ro, rd, 0.5 * (a.xy + b.xy), R, ground > 0.0 ? -min(ground, 0.5 * R) : 0.0, b.z + 0.1);
   h.y = min(h.y, te / uUnit);
   if (h.y <= h.x || a.w < 8.0) return vec4(0.0, 0.0, 0.0, 1.0);
   float lod = max(sampleLod(h.x * uUnit, uUnit) + log2(0.16 / max(a.z, 0.01)), 0.0);
@@ -165,7 +171,7 @@ vec4 torMarch(int i, vec3 roW, vec3 rd, float te, float jit, vec3 amb, vec3 S, o
   float cs = dot(rd, uSun);
   float fwd = 0.07 + 0.35 * hg(cs, 0.35);
   vec3 span = span3();
-  vec3 mid = vec3(b.x, b.z * 0.5, b.y);
+  vec3 mid = vec3(b.x, b.z * 0.5 + ground, b.y);
   vec3 fl = flashLightAt(mid * uUnit + vec3(0.0, uBoxMin.y, 0.0));
   vec3 col = vec3(0.0);
   float T = 1.0;
@@ -178,7 +184,7 @@ vec4 torMarch(int i, vec3 roW, vec3 rd, float te, float jit, vec3 amb, vec3 S, o
     vec2 e = torDens(i, p, q, lod);
     float ext = e.x + e.y;
     if (ext > 0.01) {
-      vec3 w = p * uUnit;
+      vec3 w = (p + vec3(0.0, ground, 0.0)) * uUnit;
       vec3 lv = lightVol(clamp((w - vec3(uBoxMin.x, 0.0, uBoxMin.z)) / span, 0.0, 1.0));
       // Under a storm most of the light comes in sideways from the bright horizon.
       float open = 0.35 + 0.65 * exp(-lv.z * SC * uDens * 0.5);

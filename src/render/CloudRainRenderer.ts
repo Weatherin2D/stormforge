@@ -58,6 +58,7 @@ import {
   type BoltTree,
 } from "./shaft/boltTree";
 import { BoltMesh, detailBolt, quickBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
+import { sceneFar } from "./shaft/sceneFar";
 
 const FLASH_SLOTS = BOLT_SLOTS;
 /** Furthest the crossfade may run past the latest pack (1 = the pack itself). */
@@ -369,7 +370,8 @@ export class CloudRainRenderer {
 
   private readonly light: ShaftLight;
   private readonly bloom = new ShaftBloom();
-  private readonly bolts = new BoltMesh(this.bloom.boltOcclusion);
+  private readonly far = sceneFar();
+  private readonly bolts = new BoltMesh(this.bloom.boltOcclusion, this.far);
   private readonly boltShows: (BoltShow | null)[] = Array.from({ length: FLASH_SLOTS }, () => null);
   /** Light volumes of the latest and the previous pack; they swap with the packs. */
   private lightVol = ShaftLight.createTarget();
@@ -415,7 +417,7 @@ export class CloudRainRenderer {
   /** Local weather read from the volume, near-field particles and sound. */
   private readonly lw = new LocalWeather();
   /** Lets the rain, hail and snow pass behind trees and grass. */
-  private readonly mask = plantMask();
+  private readonly mask = plantMask(this.far);
   /** The colours of the picture, which the rain, hail and snow in front of it take on. */
   private readonly tones = new SceneTones();
   private readonly curtains = new Curtains();
@@ -646,6 +648,7 @@ export class CloudRainRenderer {
         uTorA: { value: this.tornadoes.a },
         uTorB: { value: this.tornadoes.b },
         uTorC: { value: this.tornadoes.c },
+        uTorG: { value: this.tornadoes.ground },
         uPath: { value: this.slots.at },
         uPathS: { value: this.slots.along },
         uPathN: { value: 0 },
@@ -2172,7 +2175,7 @@ export class CloudRainRenderer {
     this.bloom.nextFrame(this.temporal, u.uGrid.value as number);
     u.uDither.value = this.bloom.dither;
     this.uploadFlashes();
-    this.tornadoes.update(dt, Math.max(this.unit, 1), (x, z) => this.cloudRoofAt(x, z), this.camera.position.x, this.camera.position.z);
+    this.tornadoes.update(dt, Math.max(this.unit, 1), (x, z) => this.cloudRoofAt(x, z), this.camera.position.x, this.camera.position.z, this.landHeight);
     u.uTorN.value = this.cloudsOn && this.tornadoPassReady() ? this.tornadoes.count : 0;
 
     u.uPathN.value = this.slots.count;
@@ -2185,6 +2188,8 @@ export class CloudRainRenderer {
     const built = this.drawTowns();
     u.uBack.value = built.textures[0];
     u.uHazeSky.value = built.textures[1];
+    this.far.uFar.value = built.textures[1];
+    this.far.uFarK.value.set(this.unit, this.bloom.jitter.x, this.bloom.jitter.y);
     if (u.uTorN.value > 0) {
       this.renderer.setRenderTarget(this.tornadoTarget);
       this.renderer.render(this.tornadoScene, this.presentCam);
@@ -2216,7 +2221,8 @@ export class CloudRainRenderer {
       });
     } else this.bolts.active = false;
     this.bloom.present(this.renderer, this.bloomAmt, this.bolts.active ? this.bolts.target.texture : null);
-    this.overlays.render(this.renderer, this.camera);
+    const hide = this.town?.active ? (r: THREE.WebGLRenderer, cam: THREE.PerspectiveCamera) => this.town!.hide(r, cam, this.camera.position) : undefined;
+    this.overlays.render(this.renderer, this.camera, hide);
     this.plants?.render(this.renderer, {
       camera: this.camera,
       fwd: this.camFwd,
@@ -2226,7 +2232,7 @@ export class CloudRainRenderer {
       height: this.outVec.y,
       flash: this.flashNear(),
       quality: this.autoRes ? this.resScale / this.resMax : 1,
-      hide: this.town?.active ? (r, cam) => this.town!.hide(r, cam, this.camera.position) : undefined,
+      hide,
     });
     this.drawNearField(dt);
   }
@@ -2570,9 +2576,14 @@ export class CloudRainRenderer {
       t.uSunL.value.set(1, 0.95 - 0.42 * low, 0.88 - 0.68 * low).multiplyScalar(0.62 * M.sun);
     }
     this.curtains.step(fdt, windX, windZ, mx, mz, sinkSpeed(flaky), on && this.wx.rainAll > 0);
+    // Slope of the ground round the viewer, for what lies and blows along it.
+    const here = this.surfaceYAt(cam.x, cam.z);
+    const rise = this.land ? (dx: number, dz: number) => this.surfaceYAt(cam.x + dx, cam.z + dz) - here : null;
     this.veil.render(this.renderer, this.presentCam, {
       dt: fdt,
       agl,
+      slopeX: rise ? (rise(20, 0) - rise(-20, 0)) / 40 : 0,
+      slopeZ: rise ? (rise(0, 20) - rise(0, -20)) / 40 : 0,
       right: this.camRight,
       up: this.camUp,
       fwd: this.camFwd,
@@ -2598,6 +2609,7 @@ export class CloudRainRenderer {
       fwd: this.camFwd,
       tanHalfFov: Math.tan((this.camera.fov * Math.PI) / 360),
       viewH: this.outVec.y,
+      viewW: this.outVec.x,
       aspect: this.outVec.x / Math.max(1, this.outVec.y),
       windX,
       windZ,
@@ -2612,6 +2624,7 @@ export class CloudRainRenderer {
       streak: this.precip.streak,
       opacity: opacity * this.precip.opacity,
       ext: M.ext * thick,
+      riseAt: rise,
       woodAt: wood ? (dx, dz) => wood.woodAt(cam.x + dx, cam.z + dz) : null,
       onHail: doHail,
     });
@@ -3645,7 +3658,7 @@ export class CloudRainRenderer {
     return (b.tint ??= this.boltTint(b));
   }
 
-  /** Share of the light from x, y, z that comes through the cloud and hills between it and the eye, 0..1. */
+  /** Share of the light from x, y, z that comes through the cloud between it and the eye, 0..1. */
   private seeThrough(x: number, y: number, z: number): number {
     const vol = this.volumeData;
     if (!vol || this.volumeClear) return 1;
@@ -3664,7 +3677,6 @@ export class CloudRainRenderer {
       const px = cam.x + ((x - cam.x) * k) / STEPS;
       const py = cam.y + ((y - cam.y) * k) / STEPS;
       const pz = cam.z + ((z - cam.z) * k) / STEPS;
-      if (this.land && py < this.surfaceYAt(px, pz)) return 0;
       const i = Math.floor((px / this.spanX + 0.5) * nx);
       const l = Math.floor((pz / this.spanZ + 0.5) * nz);
       const j = Math.floor((py - this.groundY) / dy);
@@ -3947,7 +3959,8 @@ export class CloudRainRenderer {
       }
     };
     const keyDown = (e: KeyboardEvent) => {
-      if (typingTarget(e.target)) return;
+      // Ctrl+S and the like belong to the browser.
+      if (typingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (setMoveKey(e.code, true)) e.preventDefault();
     };
     const keyUp = (e: KeyboardEvent) => {
@@ -4014,6 +4027,8 @@ export class CloudRainRenderer {
     const agl = p.y - this.surfaceYAt(p.x, p.z);
     p.x = Math.min(halfX, Math.max(-halfX, p.x + dx));
     p.z = Math.min(halfZ, Math.max(-halfZ, p.z + dz));
+    // Walls are solid. At flying pace a step is longer than a house, so there one only never stops inside.
+    if (this.town?.active && agl < this.eyeM + 3) [p.x, p.z] = this.town.keepOut(p.x, p.z, 0.45);
     // On foot the way goes up and down the slopes; in the air it stays level and only clears the hills.
     const ground = this.surfaceYAt(p.x, p.z);
     p.y = agl < this.eyeM + 8 ? ground + Math.max(this.eyeM, agl) : Math.max(p.y, ground + this.eyeM);

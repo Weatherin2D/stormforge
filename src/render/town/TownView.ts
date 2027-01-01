@@ -533,6 +533,37 @@ export class TownView {
     return [x, z];
   }
 
+  /** The place itself, or the nearest one outside when it is within `gap` metres of a wall or inside a building. */
+  keepOut(x: number, z: number, gap: number): [number, number] {
+    // Out of one house can be into the next.
+    for (let pass = 0; pass < 3; pass++) {
+      const from = [x, z];
+      for (let i = -1; i <= 1; i++)
+        for (let j = -1; j <= 1; j++) {
+          const f = this.standing(from[0] + i * SIDE, from[1] + j * SIDE)?.footprints ?? [];
+          for (let k = 0; k < f.length; k += 5) {
+            const dx = x - f[k];
+            const dz = z - f[k + 1];
+            const reach = f[k + 2] + f[k + 3] + 2 * gap;
+            if (Math.abs(dx) > reach || Math.abs(dz) > reach) continue;
+            const c = Math.cos(f[k + 4]);
+            const s = Math.sin(f[k + 4]);
+            let a = dx * c + dz * s;
+            let b = dz * c - dx * s;
+            const inA = f[k + 2] + gap - Math.abs(a);
+            const inB = f[k + 3] + gap - Math.abs(b);
+            if (inA <= 0 || inB <= 0) continue;
+            if (inA < inB) a += inA * (a < 0 ? -1 : 1);
+            else b += inB * (b < 0 ? -1 : 1);
+            x = f[k] + a * c - b * s;
+            z = f[k + 1] + a * s + b * c;
+          }
+        }
+      if (x === from[0] && z === from[1]) break;
+    }
+    return [x, z];
+  }
+
   // Building ------------------------------------------------------------------
 
   /** Everything in a piece; `mesh` also gets the ground when there is one. */

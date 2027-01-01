@@ -78,6 +78,7 @@ export function stepSaturationAdjustment(
 ): void {
   const { nx, ny, nz } = grid;
   const nxny = nx * ny;
+  const { theta, qv, qc } = f;
   for (let k = 0; k < nz; k++) {
     const p0 = f.p0[k];
     const ex = exner[k];
@@ -87,10 +88,10 @@ export function stepSaturationAdjustment(
       for (let i = 0; i < nx; i++) {
         if (openK && k < openK[i + j * nx]) continue;
         const id = row + i;
-        const q = f.qv[id];
-        const c = f.qc[id];
+        const q = qv[id];
+        const c = qc[id];
         // Clear air below saturation stays as it is.
-        if (c === 0 && q >= 0 && q <= Math.max(1e-6, mixingRatio(esatFast(f.theta[id] * ex), p0))) continue;
+        if (c === 0 && q >= 0 && q <= Math.max(1e-6, mixingRatio(esatFast(theta[id] * ex), p0))) continue;
         const out = adjustCellSaturation(
           f.theta[id],
           q,

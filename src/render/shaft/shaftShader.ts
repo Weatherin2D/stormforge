@@ -1285,7 +1285,6 @@ void main() {
 export const shaftFragmentShader = /* glsl */ `${shaftCommon}
 uniform sampler2D uBack;
 uniform sampler2D uHazeSky;
-uniform vec4 uLandK;
 /** The tornado pass: light and see-through share, and distance in metres. */
 uniform sampler2D uTorTex;
 uniform sampler2D uTorDist;
@@ -1602,8 +1601,6 @@ void main() {
 
   for (int k = 0; k < 4; k++) {
     if (te < boltDepth[k]) boltT[k] = min(boltT[k], T);
-    // A hill in front hides the bolt.
-    if (uLandK.y > 1.0 && tg < boltDepth[k] * 0.9) boltT[k] = 0.0;
   }
 
   float tAv = hw > 1e-4 ? ht / hw : 0.0;

@@ -17,7 +17,7 @@
  */
 import * as THREE from "three";
 import type { LocalWx } from "./localWeather";
-import { BEHIND, BOXF, BOXH, BOXR, CAMERA_GLSL, CROWN_LOW, CROWN_TOP, RainField, SNH, SnowField, WOODS, type FallStep } from "./fallField";
+import { AROUND_GLSL, BEHIND, BOXF, BOXH, BOXR, CAMERA_GLSL, CROWN_LOW, CROWN_TOP, RainField, SNH, SnowField, WOODS, type FallStep } from "./fallField";
 import { GpuTimer } from "../gpuTimer";
 import { PLANT_MASK_GLSL, type PlantMask } from "./plantMask";
 import { TONES_GLSL, type Tones } from "./tones";
@@ -120,6 +120,10 @@ export interface FxFrame {
   opacity: number;
   /** 1 in a wood, 0 in the open, at metres east / south of the viewer. Null where no land is painted. */
   woodAt: ((dx: number, dz: number) => number) | null;
+  /** How much higher the ground is there than under the viewer, m. Null where it is level. */
+  riseAt: ((dx: number, dz: number) => number) | null;
+  /** Width of the picture, pixels. */
+  viewW: number;
   /** Called when a stone lands: size cm, impact speed, offset east/south from the camera (m). */
   onHail?: (Dcm: number, vin: number, dx: number, dz: number) => void;
 }
@@ -198,11 +202,11 @@ void look(){
 }
 ${BEHIND}`;
 
-const RVS = /* glsl */ `${CAMERA_GLSL}
+const RVS = /* glsl */ `${CAMERA_GLSL}${AROUND_GLSL}
 uniform float uM;in vec4 aR;out vec2 vq;out float vA,vZ;
 void main(){
   vec2 cn=position.xy*2.-1.;
-  vec3 w=vec3(aR.x+cn.x*aR.w,.012,aR.y+cn.y*aR.w);vec3 c=camv(w);vq=cn;vZ=c.z;vA=(uM>.5?aR.z:(1.-aR.z)*(1.-aR.z)*.7)*hazed(w,3.,3.,.1);
+  vec3 w=vec3(aR.x+cn.x*aR.w,.012,aR.y+cn.y*aR.w);w.y+=aroundAt(w.xz).y;vec3 c=camv(w);vq=cn;vZ=c.z;vA=(uM>.5?aR.z:(1.-aR.z)*(1.-aR.z)*.7)*hazed(w,3.,3.,.1);
   if(c.z<.1){gl_Position=vec4(2.,2.,2.,1.);return;}
   gl_Position=vec4(c.x/(c.z*uTN*uAsp),c.y/(c.z*uTN),0.,1.);}`;
 
@@ -235,6 +239,9 @@ export class NearFieldFX {
     uH: { value: 1 },
     uAsp: { value: 1 },
     uExt: { value: 0 },
+    /** Size of the picture, pixels, and how far it opens to the sides and up (tangents). */
+    uView: { value: new THREE.Vector2(1, 1) },
+    uSee: { value: new THREE.Vector2(1, 1) },
   };
 
   private ibuf = new Float32Array(0);
@@ -248,7 +255,7 @@ export class NearFieldFX {
   private shadeGeo = quad();
   private readonly rain: RainField;
   private readonly snow: SnowField;
-  private readonly woodland = { uWood: { value: [] as number[] }, uWooded: { value: 0 }, uFloor: { value: 0 } };
+  private readonly woodland = { uAround: { value: [] as number[] }, uWooded: { value: 0 }, uFloor: { value: 0 } };
   /** Share of the particles the graphics card has time for, and of the stones the processor has. */
   private share = 1;
   private stoneShare = 1;
@@ -264,6 +271,8 @@ export class NearFieldFX {
   private readonly rips: Ripple[] = [];
   /** Woodland round the viewer, and whether there is any. */
   private readonly woods = new Float32Array(WOODS * WOODS);
+  /** How much higher the land is there than under the viewer, m. */
+  private readonly rises = new Float32Array(WOODS * WOODS);
   private wooded = false;
   private hailAcc = 0;
   /** Landing drops still to be given a ripple and a splash. */
@@ -302,12 +311,12 @@ export class NearFieldFX {
       this.materials.push(m);
       return mesh;
     };
-    mk(this.shadeGeo, RVS, RFS, 0, { uM: { value: 1 } });
-    mk(this.ripGeo, RVS, RFS, 1, { uM: { value: 0 } });
+    mk(this.shadeGeo, RVS, RFS, 0, { uM: { value: 1 }, uAround: this.woodland.uAround });
+    mk(this.ripGeo, RVS, RFS, 1, { uM: { value: 0 }, uAround: this.woodland.uAround });
     mk(this.stoneGeo, SVS, SFS, 3);
     this.reserve(HM + LM + CM, HM + LM, RM);
     const falling = { ...this.shared, ...mask, ...tones, ...this.woodland };
-    this.woodland.uWood.value = new Array<number>(WOODS * WOODS).fill(0);
+    this.woodland.uAround.value = new Array<number>(WOODS * WOODS * 2).fill(0);
     this.rain = new RainField(this.scene, { ...falling, ...curtains });
     this.snow = new SnowField(this.scene, falling);
   }
@@ -352,15 +361,17 @@ export class NearFieldFX {
     }
   }
 
-  private lookForWoods(at: FxFrame["woodAt"]): void {
+  /** Woods and slopes round the viewer. `slopes`: 1 on the ground, 0 aloft, where the floor is not the land. */
+  private lookAround(wood: FxFrame["woodAt"], rise: FxFrame["riseAt"], slopes: number): void {
     this.wooded = false;
-    this.woodland.uWooded.value = 0;
-    if (!at) return;
+    const around = this.woodland.uAround.value;
     for (let o = 0; o < this.woods.length; o++) {
-      const v = at(((o % WOODS) / (WOODS - 1) - 0.5) * 2 * BOXF, (Math.floor(o / WOODS) / (WOODS - 1) - 0.5) * 2 * BOXF);
-      this.woods[o] = v;
+      const dx = ((o % WOODS) / (WOODS - 1) - 0.5) * 2 * BOXF;
+      const dz = (Math.floor(o / WOODS) / (WOODS - 1) - 0.5) * 2 * BOXF;
+      const v = wood ? wood(dx, dz) : 0;
       if (v > 0.01) this.wooded = true;
-      this.woodland.uWood.value[o] = v;
+      around[o * 2] = this.woods[o] = v;
+      around[o * 2 + 1] = this.rises[o] = rise && slopes > 0 ? rise(dx, dz) * slopes : 0;
     }
     this.woodland.uWooded.value = this.wooded ? 1 : 0;
   }
@@ -368,6 +379,10 @@ export class NearFieldFX {
   /** Share of what falls that the treetops catch, at x, z and y metres over the ground. */
   private caught(x: number, y: number, z: number): number {
     if (!this.wooded || y > CROWN_TOP) return 0;
+    return 0.75 * this.around(this.woods, x, z) * (1 - ss(CROWN_LOW, CROWN_TOP, y));
+  }
+
+  private around(w: Float32Array, x: number, z: number): number {
     const s = (WOODS - 1) / (2 * BOXF);
     const a = clamp((x + BOXF) * s, 0, WOODS - 1.001);
     const b = clamp((z + BOXF) * s, 0, WOODS - 1.001);
@@ -376,9 +391,7 @@ export class NearFieldFX {
     const u = a - i;
     const v = b - j;
     const o = j * WOODS + i;
-    const w = this.woods;
-    const wood = (w[o] * (1 - u) + w[o + 1] * u) * (1 - v) + (w[o + WOODS] * (1 - u) + w[o + WOODS + 1] * u) * v;
-    return 0.75 * wood * (1 - ss(CROWN_LOW, CROWN_TOP, y));
+    return (w[o] * (1 - u) + w[o + 1] * u) * (1 - v) + (w[o + WOODS] * (1 - u) + w[o + WOODS + 1] * u) * v;
   }
 
   // ------------------------------------------------------------ particle spawn
@@ -530,7 +543,7 @@ export class NearFieldFX {
     const op = f.opacity;
     const force = clamp(f.force, 0, 1);
 
-    this.lookForWoods(f.woodAt);
+    this.lookAround(f.woodAt, f.riseAt, 1 - ss(ALOFT_AT, ALOFT_REF, cy));
     // Height of the particle floor over the ground, m.
     const floor = cy - cyP;
 
@@ -668,7 +681,8 @@ export class NearFieldFX {
     let n = 0;
     const put = (x: number, y: number, z: number, vx: number, vy: number, vz: number, w: number, ex: number, al: number, ty: number, sd?: number, sp?: number) => {
       const o = n * STR;
-      ibuf[o] = x; ibuf[o + 1] = y; ibuf[o + 2] = z; ibuf[o + 3] = w;
+      const rise = this.around(this.rises, x, z);
+      ibuf[o] = x; ibuf[o + 1] = rise + y * (1 - rise / Math.max(HH, 2 * rise)); ibuf[o + 2] = z; ibuf[o + 3] = w;
       ibuf[o + 4] = vx; ibuf[o + 5] = vy; ibuf[o + 6] = vz; ibuf[o + 7] = ex;
       ibuf[o + 8] = al; ibuf[o + 9] = ty; ibuf[o + 10] = sd || 0; ibuf[o + 11] = sp || 0;
       n++;
@@ -706,6 +720,8 @@ export class NearFieldFX {
     sh.uH.value = f.viewH;
     sh.uAsp.value = f.aspect;
     sh.uExt.value = f.ext;
+    sh.uView.value.set(f.viewW, f.viewH);
+    sh.uSee.value.set(f.tanHalfFov * f.aspect, f.tanHalfFov);
 
     let m = 0;
     for (const r of this.rips) {

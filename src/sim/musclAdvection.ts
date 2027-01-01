@@ -357,6 +357,38 @@ function faceRow(
   }
 }
 
+/**
+ * One row of cells without ground in the way, from the values on their faces: `x` faces along the row, `y` from
+ * `s` south and from `n` north, `below` and `z` under and over it. `rD`, `rU`: air density there relative to here.
+ * `flux` keeps the whole flux (condensate); otherwise it carries the difference from the cell's own value.
+ */
+function cellRow(
+  dst: Float32Array, src: Float32Array, row: number, nx: number, dt: number, flux: boolean, nonNeg: boolean,
+  u: Float32Array, uRow: number, x: Float64Array, dx: number,
+  v: Float32Array, vRow: number, y: Float64Array, s: number, n: number, dy: number,
+  w: Float32Array, wRow: number, wTop: number, below: Float64Array, col: number, z: Float64Array,
+  rD: number, rU: number, dz: number,
+): void {
+  let uL = u[uRow];
+  let xL = x[0];
+  for (let i = 0; i < nx; i++) {
+    const own = src[row + i];
+    const from = flux ? 0 : own;
+    const up = z[i];
+    const uR = u[uRow + i + 1];
+    const xR = x[i + 1];
+    const tend =
+      -((uR * (xR - from) - uL * (xL - from)) / dx +
+        (v[vRow + nx + i] * (y[n + i] - from) - v[vRow + i] * (y[s + i] - from)) / dy +
+        (rU * w[wTop + i] * (up - from) - rD * w[wRow + i] * (below[col + i] - from)) / dz);
+    const next = own + tend * dt;
+    dst[row + i] = nonNeg && next <= 0 ? 0 : next;
+    below[col + i] = up;
+    uL = uR;
+    xL = xR;
+  }
+}
+
 /** Kept between calls, for the grid they were last used on. */
 const work = {
   /** Faces along x, one row. */
@@ -527,10 +559,15 @@ export function musclAdvectScalars(
         belowK[j] = k;
 
         // --- cells ---
-        if (isCondensate) {
+        if (!openK) {
+          cellRow(
+            dst, src, row, nx, dt, isCondensate, isCondensate || isQv, u, uRow, fx, dx, v, vRow, fy, lower, upper, dy,
+            w, wRow, wRow + nxny, below, col, fz, rD, rU, dz,
+          );
+        } else if (isCondensate) {
           // Flux form keeps it positive, and the fluxes carry air mass so its ratio does not thin as it rises.
           for (let i = 0; i < nx; i++) {
-            if (openK && k < openK[col + i]) {
+            if (k < openK[col + i]) {
               dst[row + i] = 0;
               continue;
             }
@@ -548,7 +585,7 @@ export function musclAdvectScalars(
           // enters the next, and leftover divergence in the wind makes no heat or water. The mean wind
           // times the difference across the cell does make heat wherever the wind varies between faces.
           for (let i = 0; i < nx; i++) {
-            if (openK && k < openK[col + i]) {
+            if (k < openK[col + i]) {
               dst[row + i] = base;
               continue;
             }

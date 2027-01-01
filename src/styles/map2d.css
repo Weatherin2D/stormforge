@@ -262,6 +262,8 @@
 /* Recorded runs have their own playback bar underneath. */
 .map2d.recorded {
   bottom: 56px;
+  /* Covers the 3D view behind that bar. */
+  box-shadow: 0 56px 0 var(--bg);
 }
 
 .map2d.recorded .map2d__time {

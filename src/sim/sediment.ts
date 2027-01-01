@@ -22,6 +22,15 @@ export function sediment(
   const { nx, ny, nz, dz } = grid;
   const nxny = nx * ny;
   const { rho0 } = f;
+  // Most of the time some kinds are nowhere at all.
+  let none = true;
+  for (let id = 0, end = nxny * nz; id < end; id++) {
+    if (field[id] !== 0) {
+      none = false;
+      break;
+    }
+  }
+  if (none) return;
   if (!grid.lv.even) {
     fallThrough(grid, f, field, dt, accum, speed, onGround, openK);
     return;
