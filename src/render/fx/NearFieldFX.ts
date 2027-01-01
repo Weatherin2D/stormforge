@@ -269,7 +269,7 @@ export class NearFieldFX {
   /** Landing drops still to be given a ripple and a splash. */
   private landAcc = 0;
 
-  constructor(mask: PlantMask, tones: Tones) {
+  constructor(mask: PlantMask, tones: Tones, curtains: Record<string, THREE.IUniform>) {
     const mk = (
       geo: THREE.BufferGeometry,
       vs: string,
@@ -308,7 +308,7 @@ export class NearFieldFX {
     this.reserve(HM + LM + CM, HM + LM, RM);
     const falling = { ...this.shared, ...mask, ...tones, ...this.woodland };
     this.woodland.uWood.value = new Array<number>(WOODS * WOODS).fill(0);
-    this.rain = new RainField(this.scene, falling);
+    this.rain = new RainField(this.scene, { ...falling, ...curtains });
     this.snow = new SnowField(this.scene, falling);
   }
 

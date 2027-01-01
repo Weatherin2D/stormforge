@@ -40,7 +40,7 @@ vec3 soften(vec3 c){return c/(1.+.8*max(lumOf(c)-.68,0.));}
 vec3 murkLight(vec3 c){
   // With ice in the rain it is a dull grey-green instead of blue.
   float l=lumOf(uVeil);vec3 own=mix(uVeil/max(l,1e-4),vec3(.955,1.025,.96),uIce);
-  return l*mix(own,hueOf(c),(.6-.3*uIce)*smoothstep(.015,.09,lumOf(c)));
+  return l*mix(own,hueOf(c),(.8-.5*uIce)*smoothstep(.015,.09,lumOf(c)));
 }
 /** The picture near q (0..1 across and up), without the rain in front of it. */
 vec3 toneRaw(vec2 q){return textureLod(uTone,clamp(q,vec2(.02,.03),vec2(.98,.97)),0.).rgb;}
