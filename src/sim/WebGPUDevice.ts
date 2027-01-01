@@ -20,6 +20,27 @@ export interface WebGPULimits {
   maxStorageBufferBindingsPerComputeStage: number;
 }
 
+/**
+ * Waits for the graphics card, but not forever: a hung driver neither answers nor fails. Counts seconds the
+ * worker was awake, so a computer waking from sleep is not taken for a hung one. A new value of
+ * `progress` starts the count again.
+ */
+export function withPatience<T>(work: Promise<T>, seconds: number, what: string, progress?: () => unknown): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let waited = 0;
+    let last = progress?.();
+    const tick = setInterval(() => {
+      const now = progress?.();
+      if (now !== last) waited = 0;
+      last = now;
+      if (++waited < seconds) return;
+      clearInterval(tick);
+      reject(new Error(`${what} did not finish`));
+    }, 1000);
+    work.then(resolve, reject).finally(() => clearInterval(tick));
+  });
+}
+
 /** Preferred compute workgroup tile (x, y). Kept within every device's limits. */
 export const WORKGROUP_TILE_X = 16;
 export const WORKGROUP_TILE_Y = 16;

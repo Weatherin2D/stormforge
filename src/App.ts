@@ -444,6 +444,10 @@ export class App {
               <div class="leave-sim-actions"><button type="button" id="btn-keys-close">Close</button></div>
             </div>
           </div>
+          <div id="run-notice" class="run-notice" role="status" hidden>
+            <span></span>
+            <button type="button" id="btn-run-notice-close" class="icon-btn" aria-label="Close message">×</button>
+          </div>
           <div id="leave-sim-confirm" class="leave-sim-confirm hidden" role="dialog" aria-modal="true" aria-labelledby="leave-sim-title">
             <div class="leave-sim-card">
               <h3 id="leave-sim-title">Leave sim?</h3>
@@ -1345,6 +1349,10 @@ export class App {
       }
     });
 
+    q("#btn-run-notice-close").addEventListener("click", () => {
+      this.runNoticeClosed = q("#run-notice span").textContent ?? "";
+      q("#run-notice").hidden = true;
+    });
     q("#btn-batch-cancel").addEventListener("click", () => {
       if (this.batchFailed) {
         this.returnToMenu();
@@ -2151,6 +2159,7 @@ export class App {
     this.liveCloud = null;
     this.liveVolumeSeen = false;
     this.liveRetry = 0;
+    this.runNoticeClosed = "";
     this.liveNestGridKey = "";
     this.simFronts = [];
     this.lastEditorSetup = null;
@@ -3089,6 +3098,7 @@ export class App {
       };
       this.live.onSolverKind = (kind, volumeCaps) => {
         this.setSolverBadge(kind);
+        this.refreshRunNotice();
         if (!volumeCaps || !this.solver || !this.renderer) return;
         const prev = getVolumeDisplayCaps();
         const same =
@@ -3115,6 +3125,20 @@ export class App {
       0.35,
       Math.max(0.15, 0.05 + 0.3 * Math.min(1, (rate - 1) / 39)),
     );
+  }
+
+  private runNoticeClosed = "";
+
+  /** Says so when the run had to leave the graphics card, or cannot run at all. */
+  private refreshRunNotice(): void {
+    const box = this.simScreen.querySelector("#run-notice") as HTMLElement;
+    const text = this.live?.failed && this.liveRetry >= 2
+      ? "The simulation could not start. Reload the page (Ctrl+F5) to get the newest version, then start the run again."
+      : this.live?.cardFailed
+        ? "The graphics card stopped working for the physics, so this run is on the processor and may be slower. Reload the page to try the graphics card again."
+        : "";
+    box.hidden = !text || text === this.runNoticeClosed;
+    box.querySelector("span")!.textContent = text;
   }
 
   private setSolverBadge(kind: "cpu" | "gpu"): void {
@@ -3711,6 +3735,9 @@ export class App {
         live.reboot();
         live.rebuild(this.livePayload);
         if (this.followStorm) live.followStorm(true);
+        this.refreshRunNotice();
+      } else if (live.failed && !live.busy && this.liveRetry >= 2) {
+        this.refreshRunNotice();
       }
       this.feedLive();
     } else if (

@@ -36,6 +36,7 @@ import {
   WebGPUBackend,
 } from "./WebGPUBackend";
 import { HybridNestBackend } from "./HybridNestBackend";
+import { withPatience } from "./WebGPUDevice";
 import { runBatch } from "./BatchRunner";
 import { setAdvanced, setToggles } from "./AdvancedSettings";
 import { GroundHail } from "./groundHail";
@@ -53,6 +54,9 @@ type LiveSolver = SimBackend;
 let lastSolverKind: "cpu" | "gpu" = "cpu";
 
 let solver: LiveSolver | null = null;
+
+/** Why this run is on the processor although there is a graphics card, if so. */
+let cardFailure: string | null = null;
 
 interface StepMsg {
   type: "step";
@@ -379,7 +383,10 @@ async function buildSolver(
   sounding: SoundingLevel[],
   opts: InitOptions,
   hydrostatic: HydrostaticMode = "auto",
+  noGpu = false,
 ): Promise<LiveSolver> {
+  cardFailure = null;
+  if (noGpu) return buildCpuSolver(grid, sounding, opts);
   if (preferHybridNestSolver(grid, hydrostatic, opts.surface ?? null)) {
     try {
       const hybrid = await HybridNestBackend.create(grid, sounding, opts);
@@ -405,6 +412,7 @@ async function buildSolver(
             "WebGPU rebuild failed, falling back to CPU:",
             gpu.initFailure,
           );
+          cardFailure = gpu.initFailure ?? "unknown";
           return buildCpuSolver(grid, sounding, opts);
         }
         gpu.hydrostatic = hydrostatic;
@@ -415,6 +423,7 @@ async function buildSolver(
         "WebGPU unavailable, falling back to CPU:",
         gpu.initFailure ?? "unknown",
       );
+      if (gpu.failedOnCard) cardFailure = gpu.initFailure ?? "unknown";
     } catch (err) {
       console.warn("WebGPU init failed, falling back to CPU:", err);
     }
@@ -576,6 +585,8 @@ async function handleMessage(msg: unknown): Promise<void> {
         radiation: RadiationOptions;
         clockPaused: boolean;
         hydrostatic?: "on" | "off" | "auto";
+        /** The graphics card failed before: stay on the processor. */
+        noGpu?: boolean;
       }
     | { type: "reset"; sounding: SoundingLevel[]; opts: InitOptions }
     | { type: "bubble"; strength: number; at?: MapSpot; radiusFrac?: number }
@@ -613,7 +624,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     try {
       const grid = new Grid3D(data.grid);
       const hydro = data.hydrostatic ?? "auto";
-      solver = await buildSolver(grid, data.sounding, data.opts, hydro);
+      solver = await buildSolver(grid, data.sounding, data.opts, hydro, data.noGpu);
       clearStormWatch();
       inWorld = !!data.opts.largeScale;
       solver.setRadiation(data.radiation);
@@ -635,6 +646,7 @@ async function handleMessage(msg: unknown): Promise<void> {
       (self as unknown as { postMessage(message: unknown): void }).postMessage({
         type: "solver",
         kind: lastSolverKind,
+        cardFailure,
         volumeCaps:
           lastSolverKind === "gpu"
             ? { nx: 256, ny: 256, nz: 96 }
@@ -751,10 +763,12 @@ async function handleMessage(msg: unknown): Promise<void> {
       // do not batch repeated outer steps here to fake speed.
       if (data.dt > 1e-6) {
         solver.setVortices?.(tornadoes.report().active);
+        const before = solver.time;
         const result = solver.step(data.dt, data.viewNext ? readAhead : undefined) as void | Promise<void>;
         if (result && typeof (result as Promise<void>).then === "function") {
-          await result;
+          await withPatience(result, 90, "A step on the graphics card");
         }
+        if (!(solver.time > before)) throw new Error("The storm time did not move on");
       }
       const live = asLive(solver);
       publish({
@@ -770,6 +784,15 @@ async function handleMessage(msg: unknown): Promise<void> {
       else if (!ahead && performance.now() - lastFieldSyncMs < fieldGap()) publishLightningMap();
     } catch (err) {
       console.error("Stormforge step failed", err);
+      if (lastSolverKind === "gpu") {
+        // A lost or full graphics card fails every step after this one too. The page starts the run again without it.
+        (self as unknown as { postMessage(message: unknown): void }).postMessage({
+          type: "error",
+          cardFailed: true,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
       publish({
         volume: null,
         map: null,
