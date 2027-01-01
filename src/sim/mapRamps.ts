@@ -208,3 +208,6 @@ export function rampCss(id: RampId): string {
   const parts = RAMPS[id].map(([t, r, g, b]) => `#${hex(r)}${hex(g)}${hex(b)} ${(t * 100).toFixed(2)}%`);
   return `linear-gradient(90deg,${parts.join(",")})`;
 }
+
+/** The temperature scale by degrees Celsius, a colour every 5 °C. Every map of a temperature paints with it. */
+export const TEMP_STOPS: RampStop[] = RAMPS.temp.map(([t, r, g, b]) => [Math.round(t * 75 - 30), r, g, b]);
