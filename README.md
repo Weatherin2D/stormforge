@@ -110,6 +110,17 @@ Two regimes share the same fields and maps:
 
 Drawn highs, lows, and fronts set the **initial** air mass and a geostrophic / steering wind. They are not relaxed back onto the fields every step. Nested grids always run in storm mode inside the parent.
 
+### Fronts
+
+A drawn front (`src/sim/fronts.ts`) is a sloping boundary between two air masses. The sounding is the warm air.
+
+- **Shape.** Cold air lies in a wedge that gets deeper behind the line: steep at a cold front, a long ramp at a warm one, on both sides of an occluded one. An outflow is a shallow pool that spreads by its own weight, a dryline is deep dry air without a wedge. Sizes are in metres, so they do not change with the map.
+- **Lift.** The cold air moves with the front and the warm air toward it. Most of the contrast is held in balance by the wind; the rest is free to weigh on the air, just enough for the speed of the front. The warm air has to climb, and the pressure solver finds how fast. Nothing sets a vertical wind.
+- **Motion.** A front goes the way its symbols point: cold fronts at the set speed, occluded ones at 80 %, warm ones at 55 %, drylines at 50 %, stationary ones not at all. A front that starts at a low travels with it, and its cold front swings round it and catches up with the warm one.
+- **The weather acts back.** Once a minute each line is looked up in the simulated air near the ground and steered to where the temperature (or moisture) really changes. Cold pools push it ahead, and sun, rain and mixing weaken or sharpen it. Where a cold front has passed a warm one, the map draws an occluded front.
+- **Strength.** Each front has its own slider in the list beside the map, from 25 to 200 % of a typical front of its kind. It scales how much colder or drier the air is, and with that the weight of the air and the lift. "Front strength" in Settings scales all of them together.
+- Tests: `npm run smoke-all -- front`, and `npm run smoke-all -- --gpu fronts` for the graphics card.
+
 Surface fluxes, a K-profile boundary layer (coarse grids), and gray longwave cooling from liquid/ice water path run on a slow clock (~2 minutes of simulated time). The sun runs on simulated time too: **Day length** sets how many storm hours a full day takes (2 h to start with, 24 h for a true day), and on short days the graphics solver updates the ground up to four times as often. Heating, evaporation and boundary-layer mixing over land run on the sun's clock, so a short day warms the air as much as a true one; sea, wind and cloud keep to storm time, and with the clock paused so does the land.
 
 The Earth is round for the sun: latitude and time belong to the middle of the map, and every other place gets the sun of its own true distance and direction from there (`sunAt` in `SurfaceRadiation.ts`), so on a 10,000 km map morning and evening happen side by side. Maps with wrapped edges have one sun. In synoptic mode `balanceColumns` finds the pressure at the lid that lets as much air leave a column as enters it; without it, coarse maps draw hot air down from the lid. `smoke-daylight` checks all of this.

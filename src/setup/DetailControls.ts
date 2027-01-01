@@ -62,7 +62,7 @@ export const LAYER_PRESETS: Record<Level, LayerPlan & { nz: number }> = {
 export const CLEAR_PRESETS: Record<Level, ClearAirPlan> = {
   low: { ...DEFAULT_CLEAR_AIR, block: 6, marginM: 2000, depthM: 300, cloud: 0.03, lift: 2.5, heat: 1.5, settleS: 40, every: 8 },
   balanced: DEFAULT_CLEAR_AIR,
-  high: { ...DEFAULT_CLEAR_AIR, block: 3, marginM: 5000, depthM: 1000, cloud: 0.003, lift: 1, heat: 0.5, settleS: 120, every: 3 },
+  high: { ...DEFAULT_CLEAR_AIR, block: 3, marginM: 5000, depthM: 1000, cloud: 0.003, lift: 0.8, heat: 0.5, settleS: 120, every: 3 },
   extreme: { ...DEFAULT_CLEAR_AIR, block: 2, marginM: 8000, depthM: 1500, cloud: 0.001, lift: 0.5, heat: 0.3, settleS: 300, every: 2 },
 };
 

@@ -31,7 +31,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
 
 - Hills are steps of whole layers that must not show. `src/sim/terrain.ts` holds the land table and keeps the cells
   inside a hill equal to the lowest open one, so a step is no wall. Readings near the ground use the painted height
-  (`nearSurface.ts`). Run `smoke-hills` and `smoke-webgpu-land`.
+  (`nearSurface.ts`). Run `smoke-hills`, `smoke-slope-clouds` and `smoke-webgpu-land`.
+- Buoyancy and pressure make the slope winds by themselves. Do not push air up a slope on top of that.
 - New kernels must honour the wrap flag (`grid.wrap`, `par.wrap`).
 - Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), and integer `%` in
   shared neighbour helpers.
@@ -55,6 +56,9 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   `wholePixel()` and `uRes * uGrid`, not `gl_FragCoord` and `uRes`.
 - In the processor solver, work a face or a level out once and use it for all its cells, and allocate
   nothing per cell.
+- On Windows the browser builds a 3D shader in the background for one output only. With two outputs it builds it a second
+  time at the first draw, and nothing is drawn for those 10 to 30 seconds. So big shaders write one packed picture
+  (`packedMain()` in `shaftShader.ts`, `drawPacked()`). `scripts/freeze-probe.cjs` shows what holds up the picture.
 - Graphics timings drift with heat and with whatever else is running. Let the old and new version take
   turns inside one run, frame by frame, instead of comparing two runs.
 

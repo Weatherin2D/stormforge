@@ -299,6 +299,23 @@
   background: var(--raised-hover);
 }
 
+.front-name {
+  flex: 1 0 auto;
+}
+
+.front-row .front-force {
+  flex: 0 1 130px;
+  min-width: 60px;
+  margin: 0;
+}
+
+.front-force-val {
+  flex: none;
+  width: 5ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .front-swatch {
   flex: none;
   width: 12px;

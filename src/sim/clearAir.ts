@@ -34,7 +34,7 @@ export interface ClearAirPlan {
 }
 
 export const DEFAULT_CLEAR_AIR: ClearAirPlan = {
-  block: 4, marginM: 3000, depthM: 600, cloud: 0.01, lift: 1.5, heat: 0.7, under: true, topM: 0, settleS: 60, every: 4,
+  block: 4, marginM: 3000, depthM: 600, cloud: 0.01, lift: 1, heat: 0.7, under: true, topM: 0, settleS: 60, every: 4,
 };
 
 /** Within the limits the kernels are made for. */

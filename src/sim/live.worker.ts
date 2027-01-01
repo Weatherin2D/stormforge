@@ -116,6 +116,10 @@ function frontPositions(): DrawnFront[] {
       kind: f.kind,
       enabled: f.enabled,
       points: f.points.map((p) => ({ x: p.x, y: p.y })),
+      strength: f.strength,
+      weight: f.weight,
+      leaving: f.leaving,
+      pull: f.pull && [...f.pull],
     }));
 }
 
@@ -517,7 +521,7 @@ self.onmessage = (ev: MessageEvent) => {
     return;
   }
   if ((ev.data as { type?: string })?.type === "warm") {
-    WebGPUBackend.warm();
+    void WebGPUBackend.warm().finally(() => (self as unknown as { postMessage(message: unknown): void }).postMessage({ type: "warmed" }));
     return;
   }
   handleChain = handleChain

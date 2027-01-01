@@ -4,6 +4,7 @@
  * Needs a graphics card (npm run smoke-webgpu-land). Name cases on the command line to test only those.
  */
 import { Grid3D, type GridConfig } from "../src/sim/Grid3D";
+import { setAdvanced } from "../src/sim/AdvancedSettings";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend, preferWebGpuSolver } from "../src/sim/WebGPUBackend";
 import { DEFAULT_CLEAR_AIR } from "../src/sim/clearAir";
@@ -20,10 +21,11 @@ const fail = (msg: string): never => {
 };
 const { nz: _nz, ...fine } = LAYER_PRESETS.balanced;
 
-interface Case { name: string; land: LandscapeId; grid?: Partial<GridConfig>; storm?: boolean; minutes: number }
+interface Case { name: string; land: LandscapeId; grid?: Partial<GridConfig>; storm?: boolean; minutes: number; slopeWind?: number }
 const CASES: Case[] = [
   { name: "peak", land: "peak", minutes: 10 },
-  { name: "range-storm", land: "range", storm: true, minutes: 24 },
+  { name: "peak-slope-winds", land: "peak", minutes: 10, slopeWind: 2.5 },
+  { name: "range-storm", land: "range", storm: true, minutes: 28 },
   { name: "coast", land: "coast", minutes: 10 },
   { name: "lakes-wrapped", land: "lakes", grid: { wrap: true }, minutes: 10 },
   { name: "forest", land: "forest", minutes: 5 },
@@ -38,6 +40,7 @@ if (!gpu.available) fail(`WebGPU unavailable (${gpu.initFailure ?? "unknown"})`)
 
 for (const c of CASES.filter((q) => !picked.length || picked.includes(q.name))) {
   const g = new Grid3D({ nx: 24, ny: 24, nz: 28, zTop: 14000, xExtent: 36000, yExtent: 36000, ...c.grid });
+  setAdvanced({ slopeWind: c.slopeWind ?? 1 });
   const many = SURFACE_N * SURFACE_N;
   const blank = () => new Float32Array(many);
   const land: LandFields = { terrain: blank(), water: blank(), kind: blank(), waterTemp: blank(), soil: blank(), veg: blank() };

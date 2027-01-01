@@ -69,6 +69,9 @@ export interface SimFields {
    * the departure from it, so the large-scale flow stays put instead of
    * rotating as one. Captured lazily when absent.
    */
+  /** Share of the drawn pattern in uBal and vBal, which moves with it. */
+  patternU?: Float32Array;
+  patternV?: Float32Array;
   uBal?: Float32Array;
   vBal?: Float32Array;
 }

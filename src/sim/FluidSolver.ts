@@ -26,7 +26,11 @@ import {
   advanceSynoptic,
   setActiveSynoptic,
   setPatternScale,
+  followFronts,
+  frontsToFollow,
+  LOOK_EVERY,
 } from "./synoptic";
+import { groundAir } from "./fronts";
 import type { SynopticSetup } from "./synoptic";
 import type { TornadoState } from "./tornado";
 import { prepareVortices, stepVortexForce } from "./vortexForce";
@@ -90,7 +94,7 @@ import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale 
 import { exchangeAir, freshAirTable } from "./freshAir";
 import { overGround } from "./groundWinds";
 import { StormFollower, startingFrame } from "./stormFollow";
-import { bubbleOverLand, bubbleWaitsForLand, fillHillAir, fillHillWind } from "./terrain";
+import { bubbleOverLand, bubbleWaitsForLand, fillHillAir, fillHillWind, slopeWindPush } from "./terrain";
 import { stirThermals } from "./thermals";
 import {
   initSurfaceState,
@@ -632,7 +636,7 @@ export class FluidSolver implements SimBackend {
     setActiveSynoptic(setup);
     // Put the new pattern on the fields that are already running: only the
     // difference is applied, so the weather that has developed so far stays.
-    applySynopticPattern(this.grid, this.fields, previous, setup);
+    applySynopticPattern(this.grid, this.fields, previous, getActiveSynoptic());
     this.lastBubbleOpts = { ...this.lastBubbleOpts, synoptic: setup };
     this.refreshLandMask();
   }
@@ -878,11 +882,12 @@ export class FluidSolver implements SimBackend {
             this.fields,
             slowDt,
             this.openK,
-            this.balanced.liftK,
+            this.balanced.lift,
           );
         }
         if (!this.nestChild && tog.enableSynoptic) {
-          advanceSynoptic(slowDt, this.grid.xExtent, this.grid.yExtent);
+          advanceSynoptic(slowDt);
+          this.lookForFronts(slowDt);
         }
         if (!this.nestChild) this.followLargeScale();
         if (tog.enableCharge) this.updateCharge(slowDt);
@@ -1036,10 +1041,21 @@ export class FluidSolver implements SimBackend {
     }
   }
 
+  /** Time since the fronts were last looked for in the air (s). */
+  private lookClock = 0;
+
+  /** The simulated air moves the drawn fronts. */
+  private lookForFronts(dt: number): void {
+    this.lookClock += dt;
+    if (this.lookClock < LOOK_EVERY || !frontsToFollow()) return;
+    followFronts(groundAir(this.grid, this.fields, this.openK), this.lookClock);
+    this.lookClock = 0;
+  }
+
   /**
    * The drawn fronts and pressure centers are a balanced environment.
-   * Buoyancy is the departure from that pattern, and the front only gets
-   * a deep upglide where the column has CAPE.
+   * Buoyancy is the departure from that pattern, and from the share of a front
+   * that no balanced wind holds up (FrontShape.loose).
    */
   private refreshBalancedEnvironment(): void {
     const tog = getToggles();
@@ -2645,7 +2661,7 @@ export class FluidSolver implements SimBackend {
     if (this.nestChild) return;
     setActiveWater(oceanMaskOf(spec), oceanTempOf(spec));
     const sfc = interpolateProfile(sounding, 0);
-    setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p);
+    setPatternScale(this.grid.nx * this.grid.dx, this.grid.ny * this.grid.dy, sfc.T, sfc.p, Math.max(this.grid.dx, this.grid.dy));
   }
 
   private finishSurface(
@@ -2760,7 +2776,8 @@ export class FluidSolver implements SimBackend {
     child.nestChild = true;
     child.rebuild(cg, sounding, {
       bubbleStrength: opts.bubbleStrength,
-      synoptic: opts.synoptic,
+      // As the pattern is now: the nest shares it with the map around it.
+      synoptic: getActiveSynoptic(),
     });
     child.hydrostatic = "off";
     child.setRadiation(this.radiation);
@@ -2790,7 +2807,7 @@ export class FluidSolver implements SimBackend {
     child.nestChild = true;
     child.rebuild(cg, sounding, {
       bubbleStrength: this.lastBubbleOpts.bubbleStrength,
-      synoptic: this.lastBubbleOpts.synoptic,
+      synoptic: getActiveSynoptic(),
     });
     child.hydrostatic = "off";
     child.setRadiation(this.radiation);
@@ -2956,7 +2973,7 @@ export class FluidSolver implements SimBackend {
 
   /**
    * How painted hills act on the air after the pressure:
-   *  - warm slopes draw air up, cold ones let it drain
+   *  - slope winds are made stronger or weaker than they come by themselves, if the settings ask for it
    *  - the wind through the sloping ground follows the painted height
    *  - cells inside the hills are made to fit the air above them (terrain.ts)
    * Friction, heat, and moisture exchange with the ground live in surfaceEnergy.ts.
@@ -2971,13 +2988,13 @@ export class FluidSolver implements SimBackend {
     const { nx, ny, dx, dy } = g;
     const S = getAdvanced();
     const T = getToggles();
-    const push = T.enableSlopeWinds ? S.slopeWind * Math.min(1, dt) : 0;
+    const push = slopeWindPush(dt);
     const at = (i: number, j: number) => g.nearI(i) + nx * g.nearJ(j);
     const east = (i: number, j: number) => (height[at(i + 1, j)] - height[at(i - 1, j)]) / (2 * dx);
     const north = (i: number, j: number) => (height[at(i, j + 1)] - height[at(i, j - 1)]) / (2 * dy);
-    const warmth = (s: number) => f.theta[s + nx * ny * open[s]] - f.theta0[open[s]];
+    const warmth = (s: number) => Math.max(-20, Math.min(20, f.theta[s + nx * ny * open[s]] - f.theta0[open[s]]));
 
-    for (let j = 0; push > 0 && j < ny; j++) {
+    for (let j = 0; push !== 0 && j < ny; j++) {
       const jN = g.wrap ? g.nearJ(j + 1) : j + 1;
       for (let i = 0; i < nx; i++) {
         const iE = g.wrap ? g.nearI(i + 1) : i + 1;
@@ -2987,7 +3004,7 @@ export class FluidSolver implements SimBackend {
         const hy = north(i, j);
         if (Math.hypot(hx, hy) <= 1e-4) continue;
         // Warmer than the surroundings: uphill. Cold pools drain downhill. Half for each face.
-        const force = Math.max(-4, Math.min(4, warmth(s) * 0.085)) * G * push * 0.5;
+        const force = (warmth(s) / f.theta0[k]) * push * 0.5;
         // Not into a neighbour that stands higher.
         const free = (ii: number, jj: number) => k >= open[at(ii, jj)];
         if (free(i - 1, j)) f.u[g.uIdx(i, j, k)] += hx * force;
@@ -3007,10 +3024,8 @@ export class FluidSolver implements SimBackend {
         const lift = T.enableOrographic
           ? (g.uCenter(f.u, i, j, k) * hx + g.vCenter(f.v, i, j, k) * hy) * S.orographicLift
           : 0;
-        // Air that climbs a warm slope lifts at the ground.
-        const up = lift + Math.max(0, warmth(s)) * Math.hypot(hx, hy) * 0.15 * push;
-        f.w[s + nx * ny * k] = up;
-        for (let q = 0; q < k; q++) f.w[s + nx * ny * q] = this.stillHills ? 0 : up;
+        f.w[s + nx * ny * k] = lift;
+        for (let q = 0; q < k; q++) f.w[s + nx * ny * q] = this.stillHills ? 0 : lift;
       }
     }
     fillHillAir(g, f, open, this.stillHills);

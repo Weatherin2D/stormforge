@@ -72,6 +72,17 @@ export function fillHillAir(g: Grid3D, f: SimFields, open: Uint16Array | null, s
   }
 }
 
+/**
+ * Slope winds. Air warmer by θ' than the free air beside a slope is driven up it with g·θ'/θ·slope, and chilled air
+ * down it. Buoyancy and pressure on the steps of the hill already give exactly that, so at a setting of 1 nothing
+ * is added. Other settings add or take away their share at the ground. Gives g times that share times the time,
+ * halved because the slopes act twice in every step.
+ */
+export function slopeWindPush(dt: number): number {
+  const wanted = getToggles().enableSlopeWinds ? getAdvanced().slopeWind : 0;
+  return (wanted - 1) * 9.81 * 0.5 * dt;
+}
+
 /** Numbers 60 to 65 of the uniform block of the kernels: how the slopes act on the wind in a step of dt. */
 export function terrainParams(dt: number): number[] {
   const S = getAdvanced();
@@ -82,7 +93,7 @@ export function terrainParams(dt: number): number[] {
     T.enableLeeWaves ? Math.max(1, Math.min(6, Math.round(4 * S.leeWaveDepth))) : 0,
     0.85 / Math.max(0.5, S.leeWaveDepth),
     relaxFactor(dt, TERRAIN_TAU / Math.max(0.3, S.terrainTau)),
-    T.enableSlopeWinds ? S.slopeWind : 0,
+    slopeWindPush(dt),
     T.enableBuriedReset ? 1 : 0,
   ];
 }
@@ -242,8 +253,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let low = c + nx * ny * k0;
   let air = warm[low];
   let off = vec2<f32>(air.x - colThermo[k0].w, air.y - colThermo[k0 + nz].x);
-  // Air that climbs a warm slope lifts at the ground.
-  let up = liftAt(i, j, k0) + max(0.0, off.x) * length(slopeAt(i, j)) * 0.15 * par.slopeWind * min(1.0, par.dt);
+  let up = liftAt(i, j, k0);
   if (land[2 * c].z > 1e-3 || k0 > 0) { w[low] = up; }
   for (var k = 0; k < k0; k = k + 1) {
     let at = c + nx * ny * k;
@@ -256,7 +266,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
-/** Warm slopes draw air up, cold ones let it drain (first half of applyTerrain). */
+/** Slope winds stronger or weaker than they come by themselves, see slopeWindPush() (first half of applyTerrain). */
 export const terrainSlopeWgsl = (params: string) => /* wgsl */ `
 ${params}
 @group(1) @binding(0) var<storage, read_write> u: array<f32>;
@@ -270,8 +280,10 @@ fn push(i: i32, j: i32) -> vec2<f32> {
   let c = i + i32(par.nx) * j;
   let k = floorAt(c);
   let slope = slopeAt(i, j);
-  let warmth = warm[c + i32(par.nxny) * k].x - colThermo[k].w;
-  let force = clamp(warmth * 0.085, -4.0, 4.0) * 9.81 * par.slopeWind * min(1.0, par.dt) * 0.5;
+  let calm = colThermo[k].w;
+  let warmth = clamp(warm[c + i32(par.nxny) * k].x - calm, -20.0, 20.0);
+  // Half for each face.
+  let force = warmth / calm * par.slopeWind * 0.5;
   return select(vec2<f32>(0.0), slope * force, length(slope) > 1e-4);
 }
 @compute @workgroup_size(16, 16)

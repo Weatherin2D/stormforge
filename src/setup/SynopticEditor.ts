@@ -10,7 +10,10 @@ import {
   cloneSynoptic,
   defaultSynoptic,
   generateSynopticSystems,
+  PatternSampler,
 } from "../sim/synoptic";
+import { FORCE_MAX, FORCE_MIN, forceOf } from "../sim/fronts";
+import { drawFronts } from "../render/map2d/overlays";
 type Tool = "select" | FrontKind | "low" | "high";
 
 const KIND_LABEL = FRONT_LABELS;
@@ -33,6 +36,8 @@ export class SynopticEditor {
   readonly root: HTMLElement;
   /** Fired whenever the pattern changes, so the host can apply it. */
   onChange: ((setup: SynopticSetup) => void) | null = null;
+  /** Latitude of the run, which decides the way lows turn. */
+  latitude: (() => number) | null = null;
   /** Southeast-sea checkbox. The land map paints or clears the ocean. */
   onMarine: ((on: boolean) => void) | null = null;
   private canvas: HTMLCanvasElement;
@@ -59,6 +64,8 @@ export class SynopticEditor {
   private dragging: { id: string; dx: number; dy: number } | null = null;
   private seq = 10;
   private ro: ResizeObserver | null = null;
+  /** Small picture of the air at the ground, drawn large under the fronts. */
+  private tint: HTMLCanvasElement | null = null;
   /** When false, fronts are plain colored strokes (no triangles / scallops). */
   private showSymbols = true;
 
@@ -80,8 +87,10 @@ export class SynopticEditor {
         compact
           ? ""
           : `<p class="hint fronts-desc">
-        Draw a front where it should sit. The air on the left of your stroke
-        is the cold or dry side. Triangles point the way it will move.
+        Draw a front where it should sit. Its symbols point the way it moves, to the
+        right of your stroke. Blue shade is cold air at the ground, brown is dry air.
+        Warm air climbs over the cold air, and the running weather bends and weakens the front.
+        The slider beside each front in the list sets how strong it is.
       </p>`
       }
       <div class="front-tools" id="sf-front-tools">
@@ -89,6 +98,7 @@ export class SynopticEditor {
         <button type="button" data-tool="cold" class="active">Cold</button>
         <button type="button" data-tool="warm">Warm</button>
         <button type="button" data-tool="stationary">Stationary</button>
+        <button type="button" data-tool="occluded">Occluded</button>
         <button type="button" data-tool="dryline">Dryline</button>
         <button type="button" data-tool="outflow">Outflow</button>
         <button type="button" data-tool="low">Low</button>
@@ -118,10 +128,10 @@ export class SynopticEditor {
         </div>
         <label class="front-marine">
           <input id="sf-move-toggle" type="checkbox" checked />
-          Move from west to east
+          Let fronts, highs and lows move
         </label>
         <div class="front-strength" id="sf-move-row">
-          Front speed (km/h)
+          Cold front speed (km/h)
           <input id="sf-move-speed" type="range" min="0" max="160" step="5" value="35" />
           <span id="sf-move-speed-val">35</span>
         </div>
@@ -248,7 +258,7 @@ export class SynopticEditor {
       this.notify();
     });
     this.root.querySelector("#sf-gen-systems")!.addEventListener("click", () => {
-      this.setup = generateSynopticSystems();
+      this.setup = generateSynopticSystems({ latitudeDeg: this.latitude?.() ?? this.setup.latitudeDeg });
       this.selectedId = null;
       this.draft = null;
       if (this.marineInput) this.marineInput.checked = this.setup.marine !== false;
@@ -293,8 +303,22 @@ export class SynopticEditor {
       }
       this.selectedId = id;
       this.syncSelectionUi();
-      this.renderList();
+      // Drawing the list anew would take the slider out of the hand that holds it.
+      if ((e.target as HTMLElement).matches("input[type=range]")) {
+        for (const r of this.listEl.querySelectorAll<HTMLElement>("[data-id]")) r.classList.toggle("selected", r === row);
+      } else this.renderList();
       this.draw();
+    });
+    this.listEl.addEventListener("input", (e) => {
+      const slider = e.target as HTMLInputElement;
+      if (slider.type !== "range") return;
+      const row = slider.closest("[data-id]") as HTMLElement;
+      const front = this.setup.fronts.find((f) => f.id === row.dataset.id);
+      if (!front) return;
+      front.force = Number(slider.value) / 100;
+      row.querySelector(".front-force-val")!.textContent = `${slider.value}%`;
+      this.draw();
+      this.notify();
     });
 
     this.root.addEventListener("keydown", (e) => {
@@ -420,7 +444,7 @@ export class SynopticEditor {
   private renderList(): void {
     const rows: string[] = [];
     for (const f of this.setup.fronts) {
-      rows.push(this.rowHtml(f.id, KIND_LABEL[f.kind], f.enabled, KIND_COLOR[f.kind]));
+      rows.push(this.rowHtml(f.id, KIND_LABEL[f.kind], f.enabled, KIND_COLOR[f.kind], forceOf(f)));
     }
     for (const c of this.setup.centers) {
       const name = c.kind === "low" ? "Surface low" : "Surface high";
@@ -431,12 +455,17 @@ export class SynopticEditor {
       rows.join("") || `<p class="hint">No fronts yet. Pick a tool and draw on the map.</p>`;
   }
 
-  private rowHtml(id: string, label: string, enabled: boolean, color: string): string {
+  private rowHtml(id: string, label: string, enabled: boolean, color: string, force?: number): string {
     const sel = id === this.selectedId ? " selected" : "";
+    const now = Math.round((force ?? 1) * 100);
+    const slider = force === undefined ? "" : `
+      <input class="front-force" type="range" min="${FORCE_MIN * 100}" max="${FORCE_MAX * 100}" step="5" value="${now}"
+        title="Strength: how much colder or drier the air behind it is" aria-label="Strength of ${label}" />
+      <span class="front-force-val">${now}%</span>`;
     return `<div class="front-row${sel}" data-id="${id}">
       <input type="checkbox" ${enabled ? "checked" : ""} aria-label="Enable ${label}" />
       <span class="front-swatch" style="background:${color}"></span>
-      <span class="front-name">${label}</span>
+      <span class="front-name">${label}</span>${slider}
     </div>`;
   }
 
@@ -610,6 +639,7 @@ export class SynopticEditor {
         this.tool === "warm" ||
         this.tool === "stationary" ||
         this.tool === "dryline" ||
+        this.tool === "occluded" ||
         this.tool === "outflow")
     ) {
       this.paintFront(
@@ -632,55 +662,52 @@ export class SynopticEditor {
     return { x: p.x * w, y: (1 - p.y) * h };
   }
 
-  private previewMasses(xn: number, yn: number) {
-    const s = this.setup;
-    let cold = 0, dry = 0, low = 0, high = 0;
-    for (const c of s.centers) {
-      if (!c.enabled) continue;
-      const d = Math.hypot(c.x - xn, c.y - yn);
-      const v = Math.exp(-d * d / 0.01);
-      if (c.kind === "low") low += v * Math.min(1, Math.abs(c.hPa) / 20);
-      else high += v * Math.min(1, Math.abs(c.hPa) / 20);
-    }
-    for (const f of s.fronts) {
-      if (!f.enabled) continue;
-      let minD = 1;
-      for (const p of f.points) minD = Math.min(minD, Math.hypot(p.x - xn, p.y - yn));
-      const v = Math.exp(-minD * minD / 0.002);
-      if (f.kind === "cold") cold += v * 0.8;
-      else if ((f.kind as string) === "occluded") { cold += v * 0.6; dry += v * 0.4; }
-      else dry += v * 0.4;
-    }
-    return { cold, dry, low, high };
-  }
-
+  /** Shade the air at the ground as the run will have it: cold, dry, and under highs and lows. */
   private paintTint(w: number, h: number): void {
-    const n = 28;
-    const cw = w / n;
-    const ch = h / n;
+    const n = 64;
+    this.tint ??= document.createElement("canvas");
+    this.tint.width = n;
+    this.tint.height = n;
+    const ctx = this.tint.getContext("2d")!;
+    const img = ctx.createImageData(n, n);
+    // A map of a few hundred km shows the shape of every kind of front.
+    const air = new PatternSampler(
+      { ...this.setup, enabled: true, centers: [], marine: false, jetstream: false },
+      { width: 250e3, height: 250e3 },
+    );
     for (let j = 0; j < n; j++) {
       for (let i = 0; i < n; i++) {
         const xn = (i + 0.5) / n;
         const yn = 1 - (j + 0.5) / n;
-        const m = this.previewMasses(xn, yn);
-        if (m.cold > 0.2) {
-          this.ctx.fillStyle = `rgba(80, 150, 220, ${0.14 * m.cold})`;
-          this.ctx.fillRect(i * cw, j * ch, cw + 0.5, ch + 0.5);
+        const a = air.sample(xn, yn, 100);
+        let low = 0;
+        for (const c of this.setup.centers) {
+          if (!c.enabled) continue;
+          const v = Math.exp(-((c.x - xn) ** 2 + (c.y - yn) ** 2) / 0.01) * Math.min(1, Math.abs(c.hPa) / 12);
+          low += c.kind === "low" ? v : -v;
         }
-        if (m.dry > 0.2) {
-          this.ctx.fillStyle = `rgba(210, 150, 70, ${0.16 * m.dry})`;
-          this.ctx.fillRect(i * cw, j * ch, cw + 0.5, ch + 0.5);
+        const layers: [number, number, number, number][] = [
+          [80, 150, 220, 0.24 * Math.min(2, Math.max(0, -a.dTheta) / 7.5)],
+          [210, 150, 70, a.dTheta > 0 ? 0.3 * (1 - a.qScale) : 0],
+          [255, 80, 80, 0.2 * Math.max(0, low)],
+          [80, 160, 255, 0.2 * Math.max(0, -low)],
+        ];
+        let all = 0;
+        const mix = [0, 0, 0];
+        for (const [r, g, b, s] of layers) {
+          all += s;
+          mix[0] += r * s;
+          mix[1] += g * s;
+          mix[2] += b * s;
         }
-        if (m.low > 0.15) {
-          this.ctx.fillStyle = `rgba(255, 80, 80, ${0.12 * m.low})`;
-          this.ctx.fillRect(i * cw, j * ch, cw + 0.5, ch + 0.5);
-        }
-        if (m.high > 0.15) {
-          this.ctx.fillStyle = `rgba(80, 160, 255, ${0.12 * m.high})`;
-          this.ctx.fillRect(i * cw, j * ch, cw + 0.5, ch + 0.5);
-        }
+        const at = 4 * (i + n * j);
+        for (let c = 0; c < 3 && all > 0; c++) img.data[at + c] = mix[c] / all;
+        img.data[at + 3] = 255 * Math.min(0.5, all);
       }
     }
+    ctx.putImageData(img, 0, 0);
+    this.ctx.imageSmoothingEnabled = true;
+    this.ctx.drawImage(this.tint, 0, 0, w, h);
   }
 
   private paintMarine(w: number, h: number): void {
@@ -696,115 +723,18 @@ export class SynopticEditor {
   }
 
   private paintFront(f: DrawnFront, w: number, h: number, draft: boolean): void {
-    if (f.points.length < 1) return;
+    if (f.points.length < 2) return;
     const ctx = this.ctx;
-    const color = KIND_COLOR[f.kind];
-    const selected = f.id === this.selectedId;
     ctx.save();
     ctx.globalAlpha = f.enabled ? 1 : 0.35;
-    ctx.strokeStyle = color;
-    ctx.fillStyle = color;
+    const selected = f.id === this.selectedId;
     // Plain-line mode uses a heavier stroke so fronts stay readable without barbs.
-    ctx.lineWidth = this.showSymbols
-      ? selected
-        ? 3
-        : 2
-      : selected
-        ? 5
-        : 3.5;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
-    ctx.setLineDash(f.enabled ? [] : [5, 4]);
-    ctx.beginPath();
-    const p0 = this.toPx(f.points[0], w, h);
-    ctx.moveTo(p0.x, p0.y);
-    for (let i = 1; i < f.points.length; i++) {
-      const p = this.toPx(f.points[i], w, h);
-      ctx.lineTo(p.x, p.y);
-    }
-    ctx.stroke();
-    ctx.setLineDash([]);
-    if (this.showSymbols && !draft && f.points.length >= 2) {
-      this.paintSymbols(f, w, h);
-    }
+    drawFronts(ctx, (x, y) => [x * w, y * h], [f], {
+      raw: true,
+      symbols: this.showSymbols && !draft,
+      width: (this.showSymbols ? 2.5 : 3.5) + (selected ? 1.5 : 0),
+    });
     ctx.restore();
-  }
-
-  private paintSymbols(f: DrawnFront, w: number, h: number): void {
-    const ctx = this.ctx;
-    const spacing = 0.055;
-    let carry = spacing * 0.5;
-    let barb = 0;
-    for (let i = 0; i < f.points.length - 1; i++) {
-      const a = f.points[i];
-      const b = f.points[i + 1];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const len = Math.hypot(dx, dy);
-      if (len < 1e-4) continue;
-      const tx = dx / len;
-      const ty = dy / len;
-      const rx = ty;
-      const ry = -tx;
-      let d = carry;
-      while (d < len) {
-        const x = a.x + tx * d;
-        const y = a.y + ty * d;
-        const style = this.symbolKind(f.kind, barb);
-        this.paintBarb(style, x, y, tx, ty, rx, ry, w, h);
-        barb += 1;
-        d += spacing;
-      }
-      carry = d - len;
-    }
-  }
-
-  private symbolKind(kind: FrontKind, index: number): FrontKind {
-    if (kind !== "stationary") return kind;
-    return index % 2 === 0 ? "cold" : "warm";
-  }
-
-  private paintBarb(
-    kind: FrontKind,
-    x: number,
-    y: number,
-    tx: number,
-    ty: number,
-    rx: number,
-    ry: number,
-    w: number,
-    h: number,
-  ): void {
-    const ctx = this.ctx;
-    const tip = this.toPx({ x: x + rx * 0.03, y: y + ry * 0.03 }, w, h);
-    const left = this.toPx(
-      { x: x - tx * 0.012 - rx * 0.004, y: y - ty * 0.012 - ry * 0.004 },
-      w,
-      h,
-    );
-    const right = this.toPx(
-      { x: x + tx * 0.012 - rx * 0.004, y: y + ty * 0.012 - ry * 0.004 },
-      w,
-      h,
-    );
-    ctx.beginPath();
-    if (kind === "warm") {
-      ctx.moveTo(left.x, left.y);
-      ctx.quadraticCurveTo(tip.x, tip.y, right.x, right.y);
-      ctx.stroke();
-      return;
-    }
-    if (kind === "dryline") {
-      ctx.moveTo(left.x, left.y);
-      ctx.quadraticCurveTo(tip.x, tip.y, right.x, right.y);
-      ctx.stroke();
-      return;
-    }
-    ctx.moveTo(tip.x, tip.y);
-    ctx.lineTo(left.x, left.y);
-    ctx.lineTo(right.x, right.y);
-    ctx.closePath();
-    ctx.fill();
   }
 
   private paintCenter(c: PressureCenter, w: number, h: number): void {
