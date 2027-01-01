@@ -17,6 +17,7 @@ import {
 import { NearFieldFX, surplus } from "./fx/NearFieldFX";
 import { Overlays3D } from "./Overlays3D";
 import { plantMask } from "./fx/plantMask";
+import { Curtains } from "./fx/curtains";
 import { RainVeil, murk } from "./fx/RainVeil";
 import { SceneTones } from "./fx/tones";
 import type { PrecipLoad } from "../sim/precipLoad";
@@ -417,8 +418,9 @@ export class CloudRainRenderer {
   private readonly mask = plantMask();
   /** The colours of the picture, which the rain, hail and snow in front of it take on. */
   private readonly tones = new SceneTones();
-  private readonly fx = new NearFieldFX(this.mask, this.tones.uniforms);
-  private readonly veil = new RainVeil(this.mask, this.tones.uniforms);
+  private readonly curtains = new Curtains();
+  private readonly fx = new NearFieldFX(this.mask, this.tones.uniforms, this.curtains.uniforms);
+  private readonly veil = new RainVeil(this.mask, this.tones.uniforms, this.curtains.uniforms);
   /** How much rain, hail and snow hide per metre: here, its change per metre east / south, the most nearby. */
   private readonly murkNow = { ext: 0, gx: 0, gz: 0, max: 0, shade: 1, sun: 0 };
   private readonly tornadoes = new TornadoView();
@@ -1767,6 +1769,7 @@ export class CloudRainRenderer {
     const out = tex.image.data as Uint8Array;
     const deep = new Float32Array(nx * nz);
     const tower = new Float32Array(nx * nz);
+    const bulk = new Float32Array(nx * nz);
     const vol = this.volumeData;
     if (!empty && vol) {
       const dy = this.spanY / Math.max(1, nUp);
@@ -1785,14 +1788,17 @@ export class CloudRainRenderer {
           }
           deep[l * nx + i] = smooth(3000, 5000, most * dy);
           tower[l * nx + i] = smooth(3000, 5000, rooted * dy);
+          bulk[l * nx + i] = smooth(1200, 2600, most * dy);
         }
       }
     }
+    const massive = new Float32Array(nx * nz);
     for (let l = 0; l < nz; l++) {
       for (let i = 0; i < nx; i++) {
         // A tower's leaning sides and its low base belong to it too.
         let near = 0;
         let trunk = 0;
+        let mass = 0;
         for (let q = -1; q <= 1; q++) {
           for (let p = -1; p <= 1; p++) {
             const a = i + p;
@@ -1800,6 +1806,7 @@ export class CloudRainRenderer {
             if (a < 0 || b < 0 || a >= nx || b >= nz) continue;
             near = Math.max(near, deep[b * nx + a]);
             trunk = Math.max(trunk, tower[b * nx + a]);
+            mass = Math.max(mass, bulk[b * nx + a]);
           }
         }
         const o = (l * nx + i) * 4;
@@ -1807,18 +1814,20 @@ export class CloudRainRenderer {
         out[o + 3] = out[o + 2];
         out[o] = Math.round(near * 255);
         out[o + 2] = Math.round(trunk * 255);
+        massive[l * nx + i] = mass;
       }
     }
     tex.needsUpdate = true;
-    this.markTurning(out);
+    this.markTurning(out, massive);
   }
 
   /**
    * How far each place may be drawn in smooth stacked plates, in the free fourth slot of the edge pack.
    * Inside a storm tower only air that turns about the vertical has them, as in the mesocyclone of a
-   * supercell. Stratus and other sheets keep them everywhere.
+   * supercell. Stratus and other sheets keep them everywhere, but cloud a few kilometres thick (massive, 0..1 for
+   * each column) is no sheet: drawn quite smooth it looks like plastic, so it is let boil a little.
    */
-  private markTurning(storm: Uint8Array): void {
+  private markTurning(storm: Uint8Array, massive: Float32Array): void {
     const edge = this.air?.pack.edge;
     if (!edge) return;
     const nx = this.volNx;
@@ -1827,6 +1836,7 @@ export class CloudRainRenderer {
     for (let l = 0; l < nz; l++) {
       for (let i = 0; i < nx; i++) {
         const tower = storm[(l * nx + i) * 4] / 255;
+        const boils = Math.max(tower, 0.74 * massive[l * nx + i]);
         // Averaged over a few cells: a storm-wide turn stays, the thin lines of shear at cloud edges cancel.
         const w = Math.max(i - 1, 0);
         const e = Math.min(i + 1, nx - 1);
@@ -1836,11 +1846,11 @@ export class CloudRainRenderer {
           const at = (a: number, b: number) => ((b * nUp + j) * nx + a) * 4 + 2;
           const o = at(i, l);
           let turn = 1;
-          if (tower > 0) {
+          if (boils > 0) {
             const sum = 2 * edge[o] + edge[at(w, n)] + edge[at(e, n)] + edge[at(w, s)] + edge[at(e, s)];
             turn = smooth(TURN_LO, TURN_HI, Math.abs(sum / 6 - 128));
           }
-          edge[o + 1] = Math.round(255 * (1 - tower * (1 - turn)));
+          edge[o + 1] = Math.round(255 * (1 - boils * (1 - turn)));
         }
       }
     }
@@ -2545,10 +2555,9 @@ export class CloudRainRenderer {
       const low = 1 - smooth(0.02, 0.42, sy);
       t.uSunL.value.set(1, 0.95 - 0.42 * low, 0.88 - 0.68 * low).multiplyScalar(0.62 * M.sun);
     }
+    this.curtains.step(fdt, windX, windZ, mx, mz, on && this.wx.rainAll > 0);
     this.veil.render(this.renderer, this.presentCam, {
       dt: fdt,
-      moveX: mx,
-      moveZ: mz,
       agl,
       right: this.camRight,
       up: this.camUp,
@@ -3774,6 +3783,7 @@ export class CloudRainRenderer {
     this.fx.dispose();
     this.tones.dispose();
     this.veil.dispose();
+    this.curtains.dispose();
     this.audio.dispose();
     this.ro?.disconnect();
     this.ro = null;

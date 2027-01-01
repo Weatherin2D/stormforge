@@ -7,6 +7,7 @@
  * storm a hundred thousand.
  */
 import * as THREE from "three";
+import { CURTAIN_GLSL } from "./curtains";
 import { PLANT_MASK_GLSL } from "./plantMask";
 import { TONES_GLSL } from "./tones";
 
@@ -80,10 +81,10 @@ float through(vec3 p,float r){
 /** Draws what look() made, except where a plant stands in front of it. */
 export const BEHIND = /* glsl */ `void main(){look();vec2 p=plantHere();o.a*=1.-p.y*smoothstep(-.1,.2,vZ-p.x);if(o.a<.004)discard;}`;
 
-const RAIN_VS = /* glsl */ `${CAMERA_GLSL}${TONES_GLSL}${STREAK_GLSL}${WOOD_GLSL}
+const RAIN_VS = /* glsl */ `${CAMERA_GLSL}${TONES_GLSL}${STREAK_GLSL}${WOOD_GLSL}${CURTAIN_GLSL}
 in vec4 aO,aV;in vec2 aR;
-uniform float uT,uN,uCur,uAl,uWide,uLen,uFloor,uSheet;uniform vec2 uAt,uSwept;
-out vec3 vCore,vRim;
+uniform float uT,uN,uCur,uAl,uWide,uLen,uFloor,uSheet;uniform vec2 uAt;
+out vec3 vCore,vRim;out float vSd;
 float h21(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 void main(){
   float id=float(gl_InstanceID),age=mod(uT-aO.w+${CLOCK}.,${CLOCK}.);
@@ -95,33 +96,37 @@ void main(){
   // Fades out just before it is started anew and in again after, and toward the sides of the box.
   float q=mod(id-uCur,uN)/uN,e=max(abs(at.x),abs(at.y))/R;
   float a=smoothstep(0.,.03,q)*smoothstep(1.,.97,q)*(1.-smoothstep(.8,1.,e))*through(p+vec3(0.,uFloor,0.),fract(id*.618034));
-  // Gusts drive the rain in sheets: bands of dense and thin rain sweep past with the wind.
-  vec2 s=at-uSwept;
-  float band=.6*sin(s.x*.33+.9*sin(s.y*.27))*sin(s.y*.21+1.)+.4*sin(s.x*.13+s.y*.15+2.);
-  a*=uAl*aR.x*(1.+uSheet*.62*band)*hazed(p,1.,6.,.05);
-  if(a<.006||!streak(p,p-v*uLen,aV.w*uWide,1.3,uH*.0045,.4)){gl_Position=vec4(2.,2.,2.,1.);vA=0.;return;}
-  vA=min(vA*a,1.);
+  // Gusts drive the rain in sheets: in a curtain nearly every drop is there, between two of them only a few.
+  float lot=fract(id*.7548777),thick=sheetAt(at+v.xz/aV.y*(p.y+uFloor),2.);
+  a*=mix(1.,smoothstep(lot-.12,lot+.12,.1+.62*thick)*(.85+.25*min(thick,2.)),uSheet);
+  // In a white-out all but the nearest melt into the white.
+  a*=uAl*aR.x*hazed(p,1.,6.,.05)*(1.-.55*uMurk*smoothstep(3.,12.,length(p-uC)));
+  if(a<.006||!streak(p,p-v*uLen,aV.w*uWide,1.2,uH*.012,.4)){gl_Position=vec4(2.,2.,2.,1.);vA=0.;return;}
+  // Right before the eye a drop is out of focus: broad, soft and hardly there.
+  vA=min(vA*a*mix(1.,.3,smoothstep(uH*.003,uH*.011,vPx)),1.);vSd=aR.y;
   // A drop is a lens that takes in nearly half the world, upside down: mostly sky, some of what lies behind it.
   vec3 c=camv(p-v*uLen*.5),d=normalize(p-v*uLen*.5-uC);vec2 uv=inPicture(c);
   vec3 sky=skyTone(),back=toneAt(uv),across=toneAt(vec2(1.-uv.x,1.1-uv.y));
-  float vary=.8+.45*fract(aR.y*7.3);
-  vec3 lens=.4*sky+.32*across+.28*back,sun=sunThrough(d);
-  vCore=soften((asLight(lens)*1.45+.075)*vary)+sun*(.6+.8*fract(aR.y*31.7));
+  float vary=.7+.6*fract(aR.y*7.3);
+  vec3 lens=.36*sky+.3*across+.34*back,sun=sunThrough(d);
+  vCore=soften((asLight(lens)*1.3+back*.2+.05)*vary)+sun*(.4+1.6*pow(fract(aR.y*31.7),3.));
   // Its rim bends light in from the land and from far to the side, and is darker.
   vRim=mix(asLight(landTone()),lens,.45)*.9*vary+sun*.3;
 }`;
 
 const RAIN_FS = /* glsl */ `
 precision highp float;
-in vec2 vC;in float vA,vLw,vPx,vZ;in vec3 vCore,vRim;out vec4 o;
+in vec2 vC;in float vA,vLw,vPx,vZ,vSd;in vec3 vCore,vRim;out vec4 o;
 ${PLANT_MASK_GLSL}
 void look(){
-  float s=vC.y,d=length(vec2(vC.x,s-clamp(s,0.,vLw))),m=smoothstep(.5,.26,d);if(m<.01)discard;
+  float s=vC.y,wide=smoothstep(4.,10.,vPx),d=length(vec2(vC.x,s-clamp(s,0.,vLw))),m=smoothstep(.5,mix(.26,.02,wide),d);if(m<.01)discard;
   float t=clamp(s/max(vLw,.001),0.,1.);
   // Close enough to see into it: a bright core between dark edges.
   float near=smoothstep(3.,8.,vPx);
   vec3 c=mix(vCore,mix(vCore*1.12,vRim,smoothstep(.1,.4,abs(vC.x+.06))),near);
-  o=vec4(c,m*vA*mix(1.,.22,t));
+  // A falling drop wobbles, which shows as beads along its trail. Its light swells just behind the head and dies away.
+  float bead=1.+.3*near*(1.-wide)*sin(t*(14.+14.*vSd)+vSd*40.);
+  o=vec4(c*mix(1.,bead,.6),m*vA*bead*smoothstep(-.02,.1,t)*mix(1.12,.1,t*sqrt(t)));
 }
 ${BEHIND}`;
 
@@ -265,8 +270,6 @@ export class RainField {
   private clock = 0;
   private atX = 0;
   private atZ = 0;
-  private sweptX = 0;
-  private sweptZ = 0;
 
   constructor(scene: THREE.Scene, shared: Record<string, THREE.IUniform>) {
     this.u = {
@@ -279,7 +282,6 @@ export class RainField {
       uLen: { value: 0.085 },
       uSheet: { value: 0 },
       uAt: { value: new THREE.Vector2() },
-      uSwept: { value: new THREE.Vector2() },
     };
     this.pool = new Pool(layer(scene, RAIN_VS, RAIN_FS, this.u), 10, [["aO", 4], ["aV", 4], ["aR", 2]]);
   }
@@ -304,10 +306,13 @@ export class RainField {
     d[o + 2] = RND();
     d[o + 3] = this.clock;
     // A drop keeps the slant it sets out with, so a change of wind never swings them all at once.
-    d[o + 4] = s.windX * k;
-    d[o + 5] = fall * (0.82 + 0.36 * RND());
-    d[o + 6] = s.windZ * k;
-    d[o + 7] = 0.0032 + 0.0042 * RND();
+    const stray = () => (RND() - 0.5) * 0.1 * fall;
+    d[o + 4] = s.windX * k + stray();
+    // Most drops are small. The few big ones fall faster and are driven less.
+    const big = Math.pow(RND(), 2.4);
+    d[o + 5] = fall * (0.76 + 0.2 * RND() + 0.4 * big);
+    d[o + 6] = s.windZ * k + stray();
+    d[o + 7] = 0.0026 + 0.0068 * big;
     d[o + 8] = 0.45 + 0.55 * RND();
     d[o + 9] = RND();
   }
@@ -320,8 +325,6 @@ export class RainField {
     this.clock = (this.clock + s.dt) % CLOCK;
     this.atX = wrap(this.atX + s.moveX, RAIN_WRAP);
     this.atZ = wrap(this.atZ + s.moveZ, RAIN_WRAP);
-    this.sweptX = (this.sweptX + s.windX * s.dt - s.moveX) % 1e4;
-    this.sweptZ = (this.sweptZ + s.windZ * s.dt - s.moveZ) % 1e4;
     this.n = want;
     const { pool, u } = this;
     pool.mesh.visible = want > 0;
@@ -352,7 +355,6 @@ export class RainField {
     u.uLen.value = len;
     u.uSheet.value = sheet;
     (u.uAt.value as THREE.Vector2).set(this.atX, this.atZ);
-    (u.uSwept.value as THREE.Vector2).set(this.sweptX, this.sweptZ);
   }
 
   dispose(): void {
