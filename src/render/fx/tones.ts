@@ -26,11 +26,13 @@ export interface Tones {
   /** Sunlight that gets through to the viewer, and where it comes from. */
   uSunL: { value: THREE.Vector3 };
   uSunD: { value: THREE.Vector3 };
+  /** What all light in the shade is tinted with at sunrise and sunset, and how far: 1 then, 0 by day and by night. */
+  uDusk: { value: THREE.Vector4 };
 }
 
 /** For vertex and fragment shaders alike. Colours are as displayed, 0..1. */
 export const TONES_GLSL = /* glsl */ `
-uniform sampler2D uTone,uAll;uniform vec3 uLum,uVeil,uSunL,uSunD;uniform float uMurk,uIce;
+uniform sampler2D uTone,uAll;uniform vec3 uLum,uVeil,uSunL,uSunD;uniform float uMurk,uIce;uniform vec4 uDusk;
 float lumOf(vec3 c){return dot(c,vec3(.299,.587,.114));}
 /** Only the hue of a colour. Next to black there is none to speak of. */
 vec3 hueOf(vec3 c){float l=lumOf(c);return mix(vec3(1.),c/max(l,.02),smoothstep(.015,.09,l));}
@@ -39,16 +41,17 @@ vec3 soften(vec3 c){return c/(1.+.8*max(lumOf(c)-.68,0.));}
 /**
  * The hue that light of colour c gives to rain. In thick rain it bounces about between the drops until the blue of sky
  * and cloud has evened out to grey. The gold of a low sun is stronger than that and stays where it is bright; dim, it
- * would be brown. blue: how much of the blue is left.
+ * would be brown. At sunrise and sunset it evens out to rose, not grey. blue: how much of the blue is left.
  */
+vec3 duskTint(){return mix(vec3(1.),uDusk.rgb,uDusk.a);}
 vec3 rainHue(vec3 c,float blue){
   vec3 h=hueOf(c);
-  return mix(vec3(1.),h,mix(.1+.75*smoothstep(.36,.62,lumOf(c)),blue,smoothstep(-.12,.12,h.b-h.r)));
+  return mix(duskTint(),h,mix(.1+.75*smoothstep(.36-.2*uDusk.a,.62-.2*uDusk.a,lumOf(c)),blue*(1.-.6*uDusk.a),smoothstep(-.12,.12,h.b-h.r)));
 }
 /** The light inside the rain, hail or snow, where the picture is coloured c. */
 vec3 murkLight(vec3 c){
   // With ice in the rain it is a dull grey-green instead of blue.
-  float l=lumOf(uVeil);vec3 own=mix(uVeil/max(l,1e-4),vec3(.955,1.025,.96),uIce);
+  float l=lumOf(uVeil);vec3 own=mix(uVeil/max(l,1e-4),vec3(.955,1.025,.96),uIce*(1.-.5*uDusk.a))*duskTint();
   return l*mix(own,rainHue(c,.25),(.8-.5*uIce)*smoothstep(.015,.09,lumOf(c)));
 }
 /** The picture near q (0..1 across and up), without the rain in front of it. */
@@ -67,7 +70,7 @@ vec3 toneAt(vec2 q){vec3 c=toneRaw(q);return mix(c,soften(murkLight(mix(skyRaw()
  */
 vec3 sunThrough(vec3 d){
   float c=max(dot(d,uSunD),0.),k=c*c*c;
-  return mix(vec3(lumOf(uSunL)),uSunL,.1+.9*k)*(.1+.35*k+1.1*pow(c,24.));
+  return mix(lumOf(uSunL)*duskTint(),uSunL,.1+.9*k)*(.1+.35*k+1.1*pow(c,24.));
 }
 `;
 
@@ -135,6 +138,7 @@ export class SceneTones {
       uIce: { value: 0 },
       uSunL: { value: new THREE.Vector3() },
       uSunD: { value: new THREE.Vector3(0, 1, 0) },
+      uDusk: { value: new THREE.Vector4(1, 1, 1, 0) },
     };
   }
 

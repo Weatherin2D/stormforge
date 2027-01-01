@@ -10,6 +10,8 @@
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import type { LightningCandidate } from "../src/sim/FluidSolver";
+import { brightness, course } from "../src/render/lightning";
+import { drawStrength, newCharacter, stormPower, strengthRange, surge } from "../src/sim/stormCharacter";
 import { BURST_FROM, FlashSpawner, burstSize, burstsPerMinute, chainLength, insideShare } from "../src/sim/flashSpawn";
 import { sampleProxyLightning } from "../src/sim/proxyLightning";
 import { TFromTheta, defaultSounding } from "../src/sim/thermo";
@@ -78,7 +80,7 @@ function round(rate: number): LightningCandidate[] {
 
 /** Fires such a storm for some minutes, in steps of `dt` seconds, and counts what comes outside its bursts. */
 function fire(rate: number, minutes: number, dt: number) {
-  const spawner = new FlashSpawner();
+  const spawner = new FlashSpawner(Math.random, false);
   spawner.setCandidates(round(rate));
   let n = 0;
   let inside = 0;
@@ -144,6 +146,110 @@ const single = (rate: number) => crawlers(rate).filter((n) => n === 1).length / 
 const links = (rate: number) => mean(crawlers(rate).filter((n) => n > 1));
 check(single(5) === 1 && single(30) > 0.6 && single(400) > 0.6, `most crawlers stay ordinary: ${(100 * single(30)).toFixed(0)}% at 30/min, ${(100 * single(400)).toFixed(0)}% at 400/min`);
 check(links(30) > 2 && links(400) > 3 * links(30) && links(1e6) > 300, `the rest run on in chains: ${links(30).toFixed(1)} stretches at 30/min, ${links(400).toFixed(1)} at 400/min`);
+
+// The stronger the storm, the stronger its flashes, and the wider the range between the weakest and the strongest.
+const strengths = [3, 60, 2500].map((rate) => {
+  const spawner = new FlashSpawner();
+  spawner.setCandidates(round(rate));
+  const got: number[] = [];
+  let small = 0;
+  while (got.length < 3000) for (const h of spawner.spawn(20 / rate, 1000, 1000)) {
+    if (!h.burst) got.push(h.power ?? NaN);
+    if (h.flicker) small++;
+  }
+  got.sort((a, b) => a - b);
+  return { rate, low: got[150], mid: got[1500], high: got[2850], all: got.every((p) => p > 0), small };
+});
+check(strengths.every((s) => s.all), "every flash has a strength");
+check(
+  strengths.every((s, n) => !n || (s.mid > 1.2 * strengths[n - 1].mid && s.high - s.low > 1.3 * (strengths[n - 1].high - strengths[n - 1].low))),
+  `strength and its range grow with the storm: ${strengths.map((s) => `${s.low.toFixed(2)} to ${s.high.toFixed(2)} at ${s.rate}/min`).join(", ")}`,
+);
+check(strengths[0].small === 0 && strengths[2].small > 900, `only violent storms flicker in their tops: ${strengths.map((s) => s.small).join(", ")} of 3000`);
+check(strengthRange(stormPower(1e7)).strongest > 2 * strengthRange(stormPower(400)).strongest, "no ceiling on how strong");
+const plus = Array.from({ length: 4000 }, () => drawStrength(1, "poscg")).sort((a, b) => a - b)[2000];
+const minus = Array.from({ length: 4000 }, () => drawStrength(1, "negcg")).sort((a, b) => a - b)[2000];
+check(plus > 1.25 * minus, `positive strikes are stronger: ${plus.toFixed(2)} against ${minus.toFixed(2)}`);
+
+// No two storms of the same power flash alike, yet together they flash as often as their rate says.
+const tempos = Array.from({ length: 300 }, () => {
+  const spawner = new FlashSpawner();
+  spawner.setCandidates(round(18));
+  let n = 0;
+  for (let t = 0; t < 600; t += 0.5) n += spawner.spawn(0.5, 1000, 1000).length;
+  return n / 10;
+}).sort((a, b) => a - b);
+check(Math.abs(mean(tempos) - 18) < 1.5, `on average as often as they should: ${mean(tempos).toFixed(1)}/min for 18/min`);
+check(tempos[270] > 1.6 * tempos[30], `storms differ: ${tempos[30].toFixed(0)} to ${tempos[270].toFixed(0)}/min at the same power`);
+
+/** How far storms of this rate swing round their usual pace, over ten minutes. */
+function swings(rate: number): number {
+  let sum = 0;
+  for (let n = 0; n < 400; n++) {
+    const who = newCharacter(0, 0, 0, rate, Math.random);
+    const pace = Array.from({ length: 300 }, (_, k) => surge(who, k * 2));
+    if (pace.some((p) => p < 0)) return NaN;
+    sum += mean(pace.map((p) => (p - 1) ** 2));
+  }
+  return Math.sqrt(sum / 400);
+}
+const weakSwing = swings(5);
+const strongSwing = swings(1500);
+check(weakSwing > 0.3 && strongSwing < 0.6 * weakSwing, `lulls and surges: ${(100 * weakSwing).toFixed(0)}% in a weak storm, ${(100 * strongSwing).toFixed(0)}% in a violent one`);
+// And the flashes really follow it: far more of them in the surges than in the lulls.
+{
+  let high = 0;
+  let low = 0;
+  for (let n = 0; n < 60; n++) {
+    const spawner = new FlashSpawner();
+    spawner.setCandidates(round(19));
+    const who = (spawner as unknown as { known: Parameters<typeof surge>[0][] }).known[0];
+    for (let t = 0.5; t < 600; t += 0.5) {
+      const count = spawner.spawn(0.5, 1000, 1000).length;
+      const pace = surge(who, t);
+      if (pace > 1.2) high += count / pace;
+      else if (pace < 0.8) low += count;
+    }
+  }
+  check(high > 1.3 * low && low > 0, "flashes come in the surges and hold off in the lulls");
+}
+
+// A storm keeps its character while it drifts, whatever number it gets.
+{
+  const spawner = new FlashSpawner();
+  const seen = new Set<unknown>();
+  for (let n = 0; n < 30; n++) {
+    spawner.setCandidates(round(30).map((c) => ({ ...c, i: c.i + n, stormId: n + 1 })));
+    spawner.spawn(1, 1000, 1000);
+    for (const who of (spawner as unknown as { known: unknown[] }).known) seen.add(who);
+  }
+  check(seen.size === 1, "a drifting storm stays the same storm");
+}
+
+// Return strokes: the leader comes down, the light runs up, and before every later stroke a dart leader comes down.
+{
+  let rising = 0;
+  let wrong = 0;
+  let darts = 0;
+  let many = 0;
+  let few = 0;
+  for (let n = 0; n < 400; n++) {
+    const strike = { kind: "negcg", x: 0, y: 0, z: 5000, endX: 0, endY: 0, endZ: 0, seed: n } as unknown as Parameters<typeof course>[0];
+    const c = course(strike, Math.random);
+    many += course(strike, Math.random, 0, 1.6).strokes.length;
+    few += course(strike, Math.random, 0, 0.6).strokes.length;
+    for (const [k, s] of c.strokes.entries()) {
+      const at = (share: number) => brightness(c, true, s.at + share * (s.rise ?? 0));
+      if (at(0.2).front < at(0.7).front && at(0.7).front < 1 && at(1.01).front === 1) rising++;
+      else wrong++;
+      if (k && s.dart && brightness(c, true, s.at - s.dart * 0.2).dart > brightness(c, true, s.at - s.dart * 0.8).dart) darts++;
+      if (k && s.at - c.strokes[k - 1].at < 90) wrong++;
+    }
+  }
+  check(wrong === 0 && rising > 400, `every stroke runs up from the ground: ${rising} of them`);
+  check(darts > 300, `later strokes follow a dart leader: ${darts}`);
+  check(many > 1.4 * few, `strikes of strong storms flicker longer: ${(many / 400).toFixed(1)} strokes against ${(few / 400).toFixed(1)}`);
+}
 
 // One burst sweeps over the whole storm within a few seconds, and keeps to the kinds that are switched on.
 for (const crawlers of [true, false]) {

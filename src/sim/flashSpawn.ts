@@ -1,4 +1,5 @@
 import { isCgKind, type LightningCandidate, type LightningStrike } from "./FluidSolver";
+import { drawStrength, growth, leaning, newCharacter, stormPower, surge, type StormCharacter } from "./stormCharacter";
 
 /** Up to this storm rate, per minute, every flash shows a channel. */
 const ALL_CHANNELS = 60;
@@ -9,6 +10,13 @@ const RECHARGE_S = 1.5;
 const DRAINED_M = 2500;
 /** Longest flash that stays inside the cloud, m. */
 const INSIDE_REACH_M = 7000;
+/** Longest of the small flashes in the top of a tower, m. */
+const FLICKER_REACH_M = 2600;
+/** Share of the flashes that set off another one elsewhere in the storm a moment later. */
+const ANSWERED = 0.16;
+/** How long a storm that is not seen is remembered, s, and over how long its flash rate is averaged. */
+const FORGOTTEN_S = 40;
+const TREND_S = 25;
 /** Storms flashing faster than this, per minute, also throw bursts of flashes all over. */
 export const BURST_FROM = 20;
 /** Storms flashing faster than this send some of their crawlers on across the sky in chains. */
@@ -55,10 +63,19 @@ export function insideShare(rate: number): number {
   return rate > ALL_CHANNELS ? INSIDE_SHARE * (1 - ALL_CHANNELS / rate) : 0;
 }
 
+/** Share of the flashes inside the cloud that are small, quick ones in the top of the tower: the more violent the storm, the more. */
+export function flickerShare(power: number): number {
+  return Math.max(0, Math.min(0.7, 0.75 * (power - 0.75)));
+}
+
 interface Storm {
   rate: number;
+  power: number;
+  /** Product of its most active column. */
+  peak: number;
   cells: LightningCandidate[];
   weights: Float64Array;
+  who: StormCharacter;
 }
 
 /**
@@ -69,6 +86,9 @@ interface Storm {
  *
  * On top of that rate a strong storm throws bursts: many flashes all over it in one
  * short flurry. How often, how many and how powerful grow with the storm.
+ *
+ * How strong a storm is also decides how strong its flashes are. And no two storms flash alike: each keeps a
+ * character of its own, with lulls and surges, see stormCharacter.ts.
  */
 export class FlashSpawner {
   private storms: Storm[] = [];
@@ -77,7 +97,10 @@ export class FlashSpawner {
   /** Flashes of bursts under way, each with the time it is due. */
   private queue: { due: number; hit: LightningStrike }[] = [];
 
-  constructor(private readonly random: () => number = Math.random) {}
+  private known: StormCharacter[] = [];
+
+  /** lively: storms keep characters of their own. Without, each flashes exactly as often as its rate says at all times. */
+  constructor(private readonly random: () => number = Math.random, private readonly lively = true) {}
 
   /** Storm columns that can flash from now on. */
   setCandidates(candidates: LightningCandidate[]): void {
@@ -89,15 +112,63 @@ export class FlashSpawner {
       if (list) list.push(c);
       else byStorm.set(id, [c]);
     }
-    this.storms = [...byStorm.values()].map((cells) => ({
-      rate: cells[0].rate,
-      cells,
-      weights: Float64Array.from(cells, (c) => {
+    const taken = new Set<StormCharacter>();
+    this.storms = [...byStorm.values()].map((cells) => {
+      const rate = cells[0].rate;
+      const who = this.recognise(cells, rate, taken);
+      const growing = this.lively ? growth(who, rate) : 0;
+      let peak = 0.05;
+      const weights = Float64Array.from(cells, (c) => {
         const base = Math.max(0.05, c.product || c.score);
+        peak = Math.max(peak, base);
         // Plain in-cloud flashes stay possible, but the kinds with a visible channel come first.
-        return c.kind === "ic" ? base * 0.28 : base * 1.35;
-      }),
-    }));
+        return (c.kind === "ic" ? base * 0.28 : base * 1.35) * (this.lively ? leaning(who, c.kind, growing) : 1);
+      });
+      return { rate, power: stormPower(rate), peak, cells, weights, who };
+    });
+    this.known = this.known.filter((who) => this.clock - who.seen < FORGOTTEN_S);
+  }
+
+  /** The character of the storm in these columns: that of the storm which was there before, or a new one. */
+  private recognise(cells: LightningCandidate[], rate: number, taken: Set<StormCharacter>): StormCharacter {
+    let x = 0;
+    let y = 0;
+    let all = 0;
+    for (const c of cells) {
+      const w = Math.max(0.05, c.product || c.score);
+      x += c.i * w;
+      y += c.j * w;
+      all += w;
+    }
+    x /= all;
+    y /= all;
+    let who: StormCharacter | null = null;
+    let near = 8 + Math.sqrt(cells.length);
+    for (const k of this.known) {
+      const d = Math.hypot(k.x - x, k.y - y);
+      if (d < near && !taken.has(k)) {
+        near = d;
+        who = k;
+      }
+    }
+    if (!who) {
+      who = newCharacter(x, y, this.clock, rate, this.random);
+      this.known.push(who);
+    }
+    who.slow += (rate - who.slow) * (1 - Math.exp(-(this.clock - who.seen) / TREND_S));
+    who.x = x;
+    who.y = y;
+    who.seen = this.clock;
+    taken.add(who);
+    return who;
+  }
+
+  /** Power of the storm nearest to a column, or of the strongest when no column is given. Null without a storm. */
+  powerNear(i?: number, j?: number): number | null {
+    let best: Storm | null = null;
+    const far = (s: Storm) => (i === undefined || j === undefined ? -s.rate : Math.hypot(s.who.x - i, s.who.y - j));
+    for (const storm of this.storms) if (!best || far(storm) < far(best)) best = storm;
+    return best ? best.power : null;
   }
 
   /** The flashes of the next `wallSec` seconds. `dx` and `dy` are the cell sizes in m. */
@@ -106,16 +177,12 @@ export class FlashSpawner {
     this.clock += wallSec;
     const out: LightningStrike[] = [];
     for (const storm of this.storms) {
-      for (let n = poisson((storm.rate / 60) * wallSec, this.random); n > 0; n--) {
-        const hit = this.pick(storm, dx, dy);
-        this.recent.push({ i: hit.i, j: hit.j, at: this.clock });
-        if (inCloud && this.random() < insideShare(storm.rate)) {
-          out.push(this.inside(storm, hit, dx, dy));
-          continue;
-        }
-        out.push(hit.kind === "spider" ? { ...hit, chain: chainLength(storm.rate, this.random) } : hit);
-        if ((hit.kind === "poscg" || hit.kind === "anvil") && hit.score > 8 && this.random() < 0.08) {
-          out.push({ i: hit.i, j: hit.j, k: hit.k, kind: "sprite", polarity: 1, endI: hit.i, endJ: hit.j, endK: hit.endK });
+      const pace = this.lively ? (storm.who.tempo * surge(storm.who, this.clock)) / (1 + ANSWERED) : 1;
+      for (let n = poisson((storm.rate / 60) * pace * wallSec, this.random); n > 0; n--) {
+        out.push(...this.flash(storm, dx, dy, inCloud));
+        // One flash upsets the charge all over the storm, and now and then another answers it at once.
+        if (this.lively && this.random() < ANSWERED) {
+          for (const hit of this.flash(storm, dx, dy, inCloud)) this.queue.push({ due: this.clock + 0.06 + 0.45 * this.random(), hit });
         }
       }
       for (let n = poisson((burstsPerMinute(storm.rate) / 60) * wallSec, this.random); n > 0; n--) {
@@ -131,6 +198,28 @@ export class FlashSpawner {
       this.queue = later;
     }
     return out;
+  }
+
+  /** One flash of a storm, with the sprite it may set off high above. */
+  private flash(storm: Storm, dx: number, dy: number, inCloud: boolean): LightningStrike[] {
+    const cell = this.pick(storm, dx, dy);
+    this.recent.push({ i: cell.i, j: cell.j, at: this.clock });
+    // The busiest part of the storm also makes its strongest flashes.
+    const strong = (kind: LightningStrike["kind"]) =>
+      drawStrength(storm.power, kind, this.random) * (0.84 + (0.3 * Math.max(0.05, cell.product || cell.score)) / storm.peak);
+    if (inCloud && this.random() < insideShare(storm.rate)) {
+      const hit = this.inside(storm, cell, dx, dy);
+      return [{ ...hit, power: strong("ic") * (hit.flicker ? 0.8 : 1) }];
+    }
+    const { i, j, k, kind, polarity, endI, endJ, endK } = cell;
+    const power = strong(kind);
+    const hit: LightningStrike = { i, j, k, kind, polarity, endI, endJ, endK, power };
+    if (kind === "spider") hit.chain = chainLength(storm.rate, this.random);
+    if (isCgKind(kind)) hit.strokes = (this.lively ? storm.who.flicker : 1) * (0.65 + 0.4 * storm.power);
+    if ((kind === "poscg" || kind === "anvil") && cell.score > 8 && this.random() < 0.1 * power) {
+      return [hit, { i, j, k, kind: "sprite", polarity: 1, endI: i, endJ: j, endK, power }];
+    }
+    return [hit];
   }
 
   /** Sets off a burst in the storm that flashes fastest, however weak it is. False when there is none. */
@@ -168,7 +257,8 @@ export class FlashSpawner {
         const { i, j, k, kind, polarity, endI, endJ, endK } = cell;
         hit = { i, j, k, kind, polarity, endI, endJ, endK };
       }
-      this.queue.push({ due, hit: { ...hit, burst: true, power: fierce * (0.55 + 0.6 * this.random()) } });
+      const power = 1.45 * fierce * drawStrength(storm.power, hit.kind, this.random);
+      this.queue.push({ due, hit: { ...hit, burst: true, power, strokes: 0.8 } });
     }
   }
 
@@ -200,15 +290,17 @@ export class FlashSpawner {
   /** The same flash kept inside the cloud: from its column to another of the same storm close by. */
   private inside(storm: Storm, hit: LightningCandidate, dx: number, dy: number): LightningStrike {
     let to = hit;
+    const flicker = this.random() < flickerShare(storm.power);
+    const reach = flicker ? FLICKER_REACH_M : INSIDE_REACH_M;
     for (let n = 0; n < 6; n++) {
       const c = storm.cells[Math.floor(this.random() * storm.cells.length)];
-      if (c !== hit && Math.hypot((c.i - hit.i) * dx, (c.j - hit.j) * dy) <= INSIDE_REACH_M) {
+      if (c !== hit && Math.hypot((c.i - hit.i) * dx, (c.j - hit.j) * dy) <= reach) {
         to = c;
         break;
       }
     }
     const { i, j, k, polarity } = hit;
     const endK = isCgKind(to.kind) ? to.k : Math.max(to.k, to.endK);
-    return { i, j, k, kind: "ic", polarity, endI: to.i, endJ: to.j, endK, inside: true };
+    return { i, j, k, kind: "ic", polarity, endI: to.i, endJ: to.j, endK, inside: true, ...(flicker ? { flicker } : {}) };
   }
 }

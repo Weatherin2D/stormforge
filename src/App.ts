@@ -15,6 +15,7 @@ import { pictureInterval, pictureOwed, stepLength } from "./sim/pacing";
 import { LiveMeta } from "./sim/LiveMeta";
 import type { LightningKind, LightningStrike } from "./sim/FluidSolver";
 import { FlashSpawner } from "./sim/flashSpawn";
+import { drawStrength } from "./sim/stormCharacter";
 import type { SimBackend } from "./sim/SimBackend";
 import { LiveBridge, LiveState } from "./sim/LiveBridge";
 import { CloudRainRenderer } from "./render/CloudRainRenderer";
@@ -1708,7 +1709,7 @@ export class App {
       if (kind === "burst") {
         const g = this.liveStrikeGrid ?? this.solver?.grid;
         struck = !!g && this.flashes.burstNow(g.xExtent / g.nx, g.yExtent / g.ny, getToggles().enableIC, getToggles().enableSpider);
-      } else struck = this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value));
+      } else struck = this.renderer?.strikeNow(kind, strikeAuto.checked ? undefined : Number(strikeStrength.value), undefined, this.flashes.powerNear() ?? undefined);
       if (struck === false) {
         // Lightning only comes out of storm cloud, so before one has formed there is nothing to strike from.
         const btn = q("#btn-strike") as HTMLButtonElement;
@@ -1863,7 +1864,7 @@ export class App {
       const struck = this.renderer?.strikeNow("random", use.strength, {
         xn: (at.x - p.x0) / (p.x1 - p.x0),
         yn: (at.y - p.y0) / (p.y1 - p.y0),
-      });
+      }, this.flashes.powerNear() ?? undefined);
       if (struck === false) this.tools.answered("lightning", false);
     } else {
       this.live.onStirred = (kind, changed) => this.tools.answered(kind, changed);
@@ -3207,7 +3208,10 @@ export class App {
       kind: hit.kind,
       inside: hit.inside,
       chain: hit.chain,
-      strength: hit.power,
+      // Flashes from the solver itself do not know their storm.
+      strength: hit.power ?? drawStrength(this.flashes.powerNear(hit.i, hit.j) ?? 0.8, hit.kind),
+      strokes: hit.strokes,
+      flicker: hit.flicker,
       burst: hit.burst,
       polarity: hit.polarity,
       x: start.x,

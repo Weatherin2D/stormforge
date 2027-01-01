@@ -146,6 +146,10 @@ export interface LightningStrike {
   burst?: boolean;
   /** How powerful, 0 upward: above 1 is brighter and thicker than an ordinary flash. Left out: by chance. */
   power?: number;
+  /** How many strokes a ground strike has, next to the usual number. */
+  strokes?: number;
+  /** A small, quick flash high up in the tower, as violent storms make without pause. */
+  flicker?: boolean;
 }
 
 /** Column that can flash, with a wall-clock rate in flashes per minute. */

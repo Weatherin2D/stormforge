@@ -135,6 +135,11 @@ float dayK(float e) {
   return pow(smoothstep(-0.16, 0.18, e), 1.7);
 }
 
+/** 1 at sunrise and sunset, when all light is coloured, 0 by day and by night. */
+float duskK(float e) {
+  return exp(-pow((e - 0.01) * 5.0, 2.0)) * smoothstep(-0.2, -0.08, e);
+}
+
 vec3 ambC() {
   float e = uSun.y;
   float wH = mix(0.1, 0.5, smoothstep(0.0, 0.4, e));
@@ -1461,6 +1466,10 @@ ${packedMain(`void main() {
     float cs = dot(rd, uSun);
     // The sky low over the horizon on this side.
     vec3 horizon = texelFetch(uHazeSky, at, 0).rgb;
+    // At sunrise and sunset no light is white: what falls as rain or snow is gold where the sun reaches it, and in the
+    // shade it has the rose and mauve of the sky low down on that side.
+    float dusk = duskK(uSun.y);
+    vec3 duskHue = mix(clamp(horizon / max(dot(horizon, vec3(0.3, 0.59, 0.11)), 1e-4), vec3(0.55), vec3(1.7)), vec3(1.2, 0.87, 1.16), 0.6);
     float tauP = 0.0;
     vec2 tuP = vec2(0.0);
     // Sunlit air: light shafts between clouds, glow toward the sun.
@@ -1641,15 +1650,18 @@ ${packedMain(`void main() {
         // Higher up too, where it hangs beside a cloud and not in it, but less: it must not whiten the cloud behind it.
         float under = max(1.0 - smoothstep(uBase, uBase + 1.6, hU), 0.5 * (1.0 - smoothstep(0.03, 0.4, full)));
         vec3 side = horizon * under * mix(0.44, 0.3, clamp(hU / max(uBase, 0.5), 0.0, 1.0));
-        vec3 Lrn = (Sv * exp(-tau * 0.8) * mix(rph * 0.8, 0.075 + 0.35 * hg(cs, 0.5), snw) * v + am * mix(0.6, 1.3, snw) + side * mix(1.0, 0.5, snw));
+        vec3 sunny = Sv * exp(-tau * 0.8) * mix(rph * 0.8, 0.075 + 0.35 * hg(cs, 0.5), snw) * v;
+        vec3 Lrn = sunny + am * mix(0.6, 1.3, snw) + side * mix(1.0, 0.5, snw);
         // Between the drops light bounces about until the blue of the sky has evened out to grey, though far rain is
         // seen through blue air. Warm light evens out as well where there is little of it, or dim rain looks like mud;
         // in full evening sun it is stronger than that, and the rain stays golden.
         float grey = dot(Lrn, vec3(0.3, 0.59, 0.11));
         float hue = (Lrn.b - Lrn.r) / max(grey, 1e-4);
-        Lrn = mix(Lrn, grey * vec3(0.97, 1.0, 1.04), (1.0 - snw) * (hue > 0.0
-          ? mix(0.8, 0.4, smoothstep(1.5, 8.0, t / U)) * smoothstep(0.0, 0.3, hue)
-          : 0.92 * smoothstep(0.0, 0.12, -hue) * (1.0 - smoothstep(0.25, 0.8, grey * uExp))));
+        float sunlit = dusk * smoothstep(0.08, 0.5, dot(sunny, vec3(0.3, 0.59, 0.11)) / max(grey, 1e-4));
+        vec3 calm = grey * mix(vec3(0.97, 1.0, 1.04), duskHue, 0.9 * dusk);
+        Lrn = mix(Lrn, calm, mix(hue > 0.0
+          ? mix(mix(0.8, 0.4, smoothstep(1.5, 8.0, t / U)), 0.9, dusk) * smoothstep(0.0, 0.3, hue)
+          : 0.92 * smoothstep(0.0, 0.12, -hue) * (1.0 - smoothstep(0.25, 0.8, grey * uExp)) * (1.0 - 0.8 * sunlit), 0.55 * dusk * (1.0 - sunlit), snw));
         Lrn *= mix(vec3(1.0), vec3(0.9, 1.03, 0.9), G) * mix(1.0, 0.68 + 0.75 * gFall, 1.0 - snw);
         // Each sunlit drop sends its colour back, so the bow stands only in real, sunlit rain.
         Lrn += (1.0 - snw) * Sv * bow * exp(-tau * 1.1) * v;

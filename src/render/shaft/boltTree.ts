@@ -29,6 +29,8 @@ export interface BoltSeg3 {
   /** When the leader gets here, as a share of its whole way, 0..1, at both ends. */
   born: number;
   grown: number;
+  /** The same for the place where it, or what it hangs on, left the main channel. */
+  root: number;
   path: number;
 }
 
@@ -40,6 +42,8 @@ export interface BoltTree {
   strength: number;
   /** How far the leader has to come until it is complete, m. */
   reach: number;
+  /** How far down the channel it comes out of the cloud, 0..1. */
+  exit: number;
   /**
    * Where each kind of segment ends, for the thunder engine:
    * [0, e0) main channel, [e0, e1) forks, [e1, e2) twigs, [e2, e3) streamers,
@@ -152,6 +156,8 @@ interface Limb {
   path: number;
   /** 0 main channel, 1 fork, 2 twig, 3 streamer. */
   rank: number;
+  /** Way at which it left the main channel, m; none for a main channel itself. */
+  left: number | null;
   /** Way the leader had come at each point, m. */
   way: number[];
   /** Channel hanging on each point, m. */
@@ -172,7 +178,7 @@ export function genBoltTree(plan: BoltPlan): BoltTree {
   const grow = (pts: P3[], up: Limb | null, at: number, path: number, rank: number): Limb => {
     const way = [up ? up.way[at] : 0];
     for (let i = 1; i < pts.length; i++) way.push(way[i - 1] + away(pts[i - 1], pts[i]));
-    const limb: Limb = { pts, up, at, path, rank, way, load: [] };
+    const limb: Limb = { pts, up, at, path, rank, left: rank && up ? up.left ?? way[0] : null, way, load: [] };
     limbs.push(limb);
     return limb;
   };
@@ -344,6 +350,7 @@ export function genBoltTree(plan: BoltPlan): BoltTree {
           // Streamers wait for the leader to come near.
           born: rank === 3 ? 0.9 : Math.min(1, l.way[i - 1] / reach),
           grown: rank === 3 ? 1 : Math.min(1, l.way[i] / reach),
+          root: Math.min(1, (l.left ?? l.way[i - 1]) / reach),
           path: l.path,
         });
       }
@@ -351,13 +358,17 @@ export function genBoltTree(plan: BoltPlan): BoltTree {
     edges.push(segs.length);
   }
 
+  let exit = 0;
+  for (let i = 1; i <= out; i++) exit += away(trunk[i - 1], trunk[i]);
+  exit = Math.min(0.9, exit / reach);
+
   // Where its light comes from: a strike lights the cloud from inside and the rain from below it.
   const lights = new Float32Array(24);
   const on = (t: number): P3 => trunk[Math.max(0, Math.min(trunk.length - 1, Math.round(t * (trunk.length - 1))))];
   const tips = limbs.filter((l) => l.rank === 1).sort((a, b) => b.load[0] - a.load[0]).map((l) => l.pts[Math.floor(l.pts.length * 0.6)]);
-  const exit = out / Math.max(1, trunk.length - 1);
+  const gate = out / Math.max(1, trunk.length - 1);
   const samples: [P3, number][] = cg
-    ? [[A, 0.8], [on(exit * 0.5), 0.8], [on(exit), 0.9], [on(exit + (1 - exit) * 0.35), 0.5], [on(exit + (1 - exit) * 0.75), 0.4], [tips[0] ?? on(exit + (1 - exit) * 0.55), 0.3]]
+    ? [[A, 0.8], [on(gate * 0.5), 0.8], [on(gate), 0.9], [on(gate + (1 - gate) * 0.35), 0.5], [on(gate + (1 - gate) * 0.75), 0.4], [tips[0] ?? on(gate + (1 - gate) * 0.55), 0.3]]
     : [[A, 0.8], [on(0.35), 0.7], [on(0.7), 0.6], [B, 0.5], [tips[0] ?? on(0.5), 0.5], [tips[1] ?? on(0.2), 0.5]];
   samples.forEach(([p, w], i) => lights.set([p[0], p[1], p[2], kind === "sprite" ? w * 0.5 : w], i * 4));
 
@@ -367,6 +378,7 @@ export function genBoltTree(plan: BoltPlan): BoltTree {
     mid: cg ? [B[0], B[1], B[2]] : [(A[0] + B[0]) / 2, (A[1] + B[1]) / 2, (A[2] + B[2]) / 2],
     strength: kind === "sprite" ? s * 0.45 : s,
     reach,
+    exit,
     kindEdges: edges as BoltTree["kindEdges"],
   };
 }

@@ -21,7 +21,7 @@ const strike = (seed: number, strength: number, more: Partial<BoltPlan> = {}) =>
     strength, seed, cg: true, ground: hill, ...more,
   });
 
-let most = 0, start = 0, foot = 0, gap = 0, buried = 0, sideEnds = 0, sides = 0, down = 0, dim = 0, branchy = 0, passes = 0;
+let most = 0, start = 0, foot = 0, gap = 0, buried = 0, sideEnds = 0, sides = 0, down = 0, dim = 0, branchy = 0, passes = 0, rooted = 0;
 const N = 200;
 for (let n = 0; n < N; n++) {
   const t = strike(n / N, 0.1 + (0.9 * n) / N);
@@ -34,6 +34,7 @@ for (let n = 0; n < N; n++) {
   passes = Math.max(passes, Math.min(...main.map((q) => Math.hypot(q.bx - 700, q.by - 1300, q.bz - 300))));
   const side = t.segs.filter((q) => q.path === SIDE);
   if (side.length > 20) branchy++;
+  if (t.exit >= 0 && t.exit <= 0.9 && t.segs.every((q) => q.root >= 0 && q.root <= 1 && q.root <= q.grown + 1e-6)) rooted++;
   const channel = main.reduce((a, q) => a + q.bright, 0) / main.length;
   for (const q of side) {
     sides++;
@@ -49,6 +50,7 @@ check(passes < 400, `leaves the cloud where it should (off by at most ${passes.t
 check(foot < 40, `reaches the ground (off by at most ${foot.toFixed(1)} m)`);
 check(gap < 1, `no gap in the main channel (${gap.toFixed(2)} m)`);
 check(buried / sides < 0.03, `side branches end in the air (${((100 * buried) / sides).toFixed(1)}% touch the ground)`);
+check(rooted === N, "every branch knows where it left the main channel");
 check(sideEnds === 0, "every piece has a place, a width and a brightness");
 check(down / sides > 0.6, `side branches mostly reach down (${((100 * down) / sides).toFixed(0)}%)`);
 check(dim / sides > 0.9, `side branches are dimmer than the channel (${((100 * dim) / sides).toFixed(0)}%)`);
