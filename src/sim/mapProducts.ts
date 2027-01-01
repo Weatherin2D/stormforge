@@ -20,7 +20,7 @@ import {
   PLANNED_PRODUCT_META,
   type PlannedProductId,
 } from "./mapPlanned";
-import { CLEAR, RAMPS, rampCss, type RampId } from "./mapRamps";
+import { CLEAR, RAMPS, TEMP_STOPS, rampCss, type RampId } from "./mapRamps";
 import { lowestAir } from "./nearSurface";
 import { betweenLevels, mixLevels } from "./pressureLevels";
 import { surfacePressureBiasHpa } from "./synoptic";
@@ -258,24 +258,6 @@ const VEL_STOPS: RgbaStop[] = [
   [20, 220, 40, 50],
   [30, 183, 3, 39],
   [40, 250, 176, 92],
-];
-
-/** Pivotal Weather 2 m temperature, −30°C to 45°C. */
-const TEMP_STOPS: RgbaStop[] = [
-  [-30, 116, 169, 176],
-  [-20, 163, 190, 216],
-  [-10, 151, 149, 196],
-  [-2, 139, 97, 187],
-  [5, 35, 85, 166],
-  [10, 56, 92, 89],
-  [14, 122, 150, 124],
-  [18, 169, 175, 126],
-  [22, 248, 238, 162],
-  [26, 201, 163, 111],
-  [30, 146, 103, 71],
-  [34, 131, 50, 34],
-  [38, 89, 11, 11],
-  [45, 142, 92, 82],
 ];
 
 /** Pivotal Weather dewpoint: brown dry → cream → green → teal → purple. */
@@ -569,7 +551,7 @@ const SURFACE_LEGENDS = {
   slope: legendFromStops([MAP_BG, [5, 90, 140, 70], [15, 220, 170, 60], [30, 180, 50, 40]], 0, 30),
   aspect: legendFromStops([[0, 220, 65, 16], [90, 232, 209, 134], [180, 67, 96, 117], [270, 143, 108, 210], [360, 220, 65, 16]], 0, 360),
   orog: legendFromStops([[-5, 43, 108, 179], [0, 238, 238, 238], [5, 220, 65, 16]], -5, 5),
-  sst: legendFromStops([[-5, 43, 108, 179], [5, 167, 200, 206], [15, 232, 209, 134], [25, 226, 123, 18], [35, 180, 40, 30]], -5, 35),
+  sst: legendFromStops(TEMP_STOPS.filter(([t]) => t >= -5 && t <= 35), -5, 35),
   coast: legendFromStops([[-12, 43, 108, 179], [0, 238, 238, 238], [12, 220, 65, 16]], -12, 12),
   wkind: legendFromStops([[0, 120, 100, 70], [1, 140, 200, 214], [2, 18, 72, 120]], 0, 2),
   soilm: legendFromStops([[0, 150, 100, 52], [0.5, 90, 110, 130], [1, 30, 80, 170]], 0, 1),

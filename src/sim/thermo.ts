@@ -70,8 +70,15 @@ export function saturatedEvapLimit(
 
 /** Exner factor π = (p/p0)^(R/cp). Temperature is θ · exner. */
 export function exnerFromP(p: number): number {
-  return Math.pow(Math.max(p, 1) / P0, RD / CP);
+  // Loops over a level ask for the same pressure again and again.
+  if (p !== lastP) {
+    lastExner = Math.pow(Math.max(p, 1) / P0, RD / CP);
+    lastP = p;
+  }
+  return lastExner;
 }
+let lastP = Number.NaN;
+let lastExner = 1;
 
 /** Mixing ratio from vapor pressure and air pressure (kg/kg). */
 export function mixingRatio(e: number, p: number): number {

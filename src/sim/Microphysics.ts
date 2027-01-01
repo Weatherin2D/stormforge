@@ -40,6 +40,7 @@ export function stepMicrophysics(
   const nxny = nx * ny;
   const latHeat = LV / CP;
   f.precipRate.fill(0);
+  const { qc: cloud, qr: rain } = f;
 
   for (let k = 0; k < nz; k++) {
     const p0 = f.p0[k];
@@ -50,12 +51,11 @@ export function stepMicrophysics(
       const jBase = kBase + j * nx;
       for (let i = 0; i < nx; i++) {
         const id = jBase + i;
-        let qv = f.qv[id];
-        let qc = f.qc[id];
-        let qr = f.qr[id];
-        let th = f.theta[id];
-
+        let qc = cloud[id];
+        let qr = rain[id];
         if (qc < 1e-10 && qr < 1e-10) continue;
+        let qv = f.qv[id];
+        let th = f.theta[id];
 
         const T = th * ex;
         const qs = Math.max(1e-6, mixingRatio(esatFast(T), p0));
