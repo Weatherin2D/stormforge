@@ -377,7 +377,10 @@ export class SynopticEditor {
   }
 
   private nextId(prefix: string): string {
-    this.seq += 1;
+    // An opened file or a made pattern can already use the next number.
+    const taken = (id: string) => [...this.setup.fronts, ...this.setup.centers].some((x) => x.id === id);
+    do this.seq += 1;
+    while (taken(`${prefix}-${this.seq}`));
     return `${prefix}-${this.seq}`;
   }
 
@@ -633,6 +636,7 @@ export class SynopticEditor {
     const s = this.setup;
     let cold = 0, dry = 0, low = 0, high = 0;
     for (const c of s.centers) {
+      if (!c.enabled) continue;
       const d = Math.hypot(c.x - xn, c.y - yn);
       const v = Math.exp(-d * d / 0.01);
       if (c.kind === "low") low += v * Math.min(1, Math.abs(c.hPa) / 20);
