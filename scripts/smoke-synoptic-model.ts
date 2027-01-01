@@ -93,7 +93,7 @@ while (m.time < T0 + 2 * 3600) {
 const last = strong();
 // The storm simulation looks at the model every few minutes: a while without change lets it catch up.
 addLargeScaleFrame({ ...last, time: last.time + 900 });
-for (let t = 0; t < 2 * 3600 + 600; t += 60) cpu.step(60);
+for (let t = 0; t < 2 * 3600 + 1500; t += 60) cpu.step(60);
 const N = first.n;
 const at = (f: number, k: number, j: number, i: number) => (f * grid.nz + k) * N * N + j * N + i;
 const want = last.data[at(0, 10, 2, 0)] - first.data[at(0, 10, 2, 0)];
