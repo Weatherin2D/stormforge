@@ -109,7 +109,7 @@ const CT_NUM = 0.01206018;
 const LEVELS = ${PBL_MAX_LEVELS};
 
 struct Col {
-  water: bool, veg: f32, z1: f32, ps: f32, exS: f32, ex1: f32, rho: f32,
+  water: bool, veg: f32, z1: f32, off: f32, ps: f32, exS: f32, ex1: f32, rho: f32,
   z0: f32, z0h: f32, ct: f32, omega: f32, albedo: f32, sw: f32,
   lwClear: f32, lwScale: f32, evap: f32, wind2: f32,
 };
@@ -244,9 +244,14 @@ fn fillColumn(i: i32, j: i32, ij: i32, soil: f32, sky: Sky) -> Col {
   let paint = land[2 * ij + 1];
   c.water = isWater(ij);
   c.veg = select(paint.z, 0.0, c.water);
-  c.z1 = max(0.25 * sp.lev[k0].x, sp.lev[k0].w - land[2 * ij].z);
+  c.z1 = 0.5 * sp.lev[k0].x;
+  // Air half a layer over the painted ground, not over the step.
+  let high = land[2 * ij].z;
+  let gap = sp.lev[k0 + 1].w - sp.lev[k0].w;
+  let rise = select(0.0, clamp(high - sp.lev[k0].w + c.z1, -c.z1, c.z1), high > 0.0);
+  c.off = rise * max(0.0, warm[ij + (k0 + 1) * i32(sp.nx) * i32(sp.ny)].x - a.x) / gap;
   c.ex1 = colThermo[k0].y;
-  c.exS = c.ex1 + G * c.z1 / (CP * a.x);
+  c.exS = c.ex1 + G * max(0.0, sp.lev[k0].w - high) / (CP * a.x);
   c.ps = P0 * pow(c.exS, CP / RD);
   c.rho = c.ps / (RD * a.x * c.exS);
   let beam = (1.0 - diffuse) * sky.beam;
@@ -448,7 +453,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var h = 0.0;
     if (!c.water) {
       for (var n = 0; n < 20; n = n + 1) {
-        let fx = energyStep(c, ts, tAir, soil, warm[low].x, warm[low].y, h, 500.0, 1800.0 * sp.pace, 0.0);
+        let fx = energyStep(c, ts, tAir, soil, warm[low].x + c.off, warm[low].y, h, 500.0, 1800.0 * sp.pace, 0.0);
         ts = 0.5 * (ts + fx.ts);
         h = fx.h;
       }
@@ -476,7 +481,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let soil = ground[o + 2];
       let c = fillColumn(i, j, ij, soil, sky);
       let fx = energyStep(
-        c, ground[o], ground[o + 1], soil, warm[low].x, warm[low].y,
+        c, ground[o], ground[o + 1], soil, warm[low].x + c.off, warm[low].y,
         ground[o + 4], ground[o + 5], span, span * sp.lev[k0].y,
       );
       if (!c.water) {

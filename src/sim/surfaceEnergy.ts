@@ -249,6 +249,8 @@ interface Column {
   water: boolean;
   veg: number;
   z1: number;
+  /** What the air half a layer over the painted ground is warmer than the lowest open cell (K of potential temperature). */
+  off: number;
   ps: number;
   exS: number;
   /** Exner factor of the lowest open cell. */
@@ -484,9 +486,13 @@ function fillColumn(
   c.water = isWaterAt(ctx, s, F);
   c.veg = c.water ? 0 : effectiveVeg(ctx.veg ? ctx.veg[s] : 0);
   const h = ctx.height ? ctx.height[s] : 0;
-  c.z1 = Math.max(0.25 * lv.h[k0], lv.zc[k0] - h);
+  // The lowest layer lies on the slope, also between two steps: its air and the pressure follow the painted height.
+  // Otherwise every step would draw a ring around the hill.
+  c.z1 = 0.5 * lv.h[k0];
+  const rise = h > 0 ? clamp(h - lv.zf[k0], -c.z1, c.z1) : 0;
+  c.off = (rise * Math.max(0, f.theta[id + nx * ny] - f.theta[id])) / lv.hw[k0 + 1];
   c.ex1 = exnerAt(k0, f.p0[k0]);
-  c.exS = c.ex1 + (G * c.z1) / (CP * f.theta[id]);
+  c.exS = c.ex1 + (G * Math.max(0, lv.zc[k0] - h)) / (CP * f.theta[id]);
   c.ps = P0 * Math.pow(c.exS, CP / RD);
   c.rho = c.ps / (RD * f.theta[id] * c.exS);
   if (c.water) {
@@ -580,7 +586,7 @@ export function initSurfaceState(
       let ts = tAir;
       let h = 0;
       for (let n = 0; n < 20; n++) {
-        energyStep(col, F, ts, tAir, st.soil[s], f.theta[id], f.qv[id], h, 500, 1800 * F.pace, 0, flux);
+        energyStep(col, F, ts, tAir, st.soil[s], f.theta[id] + col.off, f.qv[id], h, 500, 1800 * F.pace, 0, flux);
         ts = 0.5 * (ts + flux.ts);
         h = flux.h;
       }
@@ -771,7 +777,7 @@ export function stepSurfaceEnergy(
           fillColumn(grid, f, ctx, F, s, i, j, k0, soil);
           energyStep(
             col, F, st.ts[s], st.t2[s], soil,
-            f.theta[id], f.qv[id], st.sh[s], st.zi[s], step, step / lv.h[k0], flux,
+            f.theta[id] + col.off, f.qv[id], st.sh[s], st.zi[s], step, step / lv.h[k0], flux,
           );
           if (!col.water) {
             st.t2[s] += ((st.ts[s] - st.t2[s]) * step) / 86400;

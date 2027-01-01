@@ -31,7 +31,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
 
 - Hills are steps of whole layers that must not show. `src/sim/terrain.ts` holds the land table and keeps the cells
   inside a hill equal to the lowest open one, so a step is no wall. Readings near the ground use the painted height
-  (`nearSurface.ts`). Run `smoke-hills` and `smoke-webgpu-land`.
+  (`nearSurface.ts`). Run `smoke-hills`, `smoke-slope-clouds` and `smoke-webgpu-land`.
+- Buoyancy and pressure make the slope winds by themselves. Do not push air up a slope on top of that.
 - New kernels must honour the wrap flag (`grid.wrap`, `par.wrap`).
 - Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), and integer `%` in
   shared neighbour helpers.
