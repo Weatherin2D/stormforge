@@ -68,7 +68,7 @@ import { ConditionsCard, compass } from "./render/ConditionsCard";
 import { FIELD_INFO, SWATH_COLORS } from "./render/fields";
 import type { AirRequest, AirSample } from "./sim/pointAir";
 import { StirPanel, stirAction, type ToolScene, type ToolUse } from "./render/StirPanel";
-import type { MapSpot } from "./sim/InitFromSounding";
+import { BUBBLE_RADIUS_FRAC, type MapSpot } from "./sim/InitFromSounding";
 import type { OverlayField } from "./render/fields";
 import { clampLat, worldObstacle, wrapLon, type Area } from "./synoptic/area";
 import { readWorld, SynopticModel, type SavedWorld } from "./synoptic/SynopticModel";
@@ -1335,6 +1335,7 @@ export class App {
         this.soundingFeed?.getState().synopticModel ?? false;
       const opts = {
         bubbleStrength: this.bubbleStrength,
+        bubbleRadiusFrac: BUBBLE_RADIUS_FRAC * (this.pendingSetup?.bubbleWidth ?? 1),
         bubbleAt: this.pendingSetup?.bubbleAt,
         synoptic: this.runSynoptic(),
         // Without it a new sounding would flatten the painted land.
@@ -2158,6 +2159,7 @@ export class App {
     const surface = this.surfaceOf(values);
     this.solver.rebuild(grid, this.sounding, {
       bubbleStrength: values.bubbleStrength,
+      bubbleRadiusFrac: BUBBLE_RADIUS_FRAC * (values.bubbleWidth ?? 1),
       bubbleAt: values.bubbleAt,
       synoptic,
       surface,
@@ -2201,6 +2203,7 @@ export class App {
       sounding: this.sounding,
       opts: {
         bubbleStrength: values.bubbleStrength,
+        bubbleRadiusFrac: BUBBLE_RADIUS_FRAC * (values.bubbleWidth ?? 1),
         bubbleAt: values.bubbleAt,
         synoptic,
         surface,
@@ -2480,6 +2483,10 @@ export class App {
     this.creator = new SoundingCreator({ compact: true });
     this.creator.setZTop(zTop);
     this.creator.setLevels(this.sounding);
+    // A restart with this sounding starts with the bubble it needs.
+    this.creator.onPreset = (width) => {
+      if (this.pendingSetup) this.pendingSetup.bubbleWidth = width;
+    };
     this.creator.onChange = () => {
       this.syncFreezingLevel();
     };
