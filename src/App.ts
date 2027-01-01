@@ -249,6 +249,8 @@ export class App {
   } | null = null;
   private outputIntervalSec = 5;
   private batchCancel = false;
+  /** The recording stopped with an error and waits to be closed. */
+  private batchFailed = false;
   private pendingSetup: SetupValues | null = null;
   private synoptic: SynopticSetup = defaultSynoptic();
   /** Where the fronts are in the running simulation (they drift east). */
@@ -471,6 +473,9 @@ export class App {
               <option value="1" selected>1×</option>
               <option value="2">2×</option>
               <option value="4">4×</option>
+              <option value="10">10×</option>
+              <option value="30">30×</option>
+              <option value="60">60×</option>
             </select>
             <span id="playback-meta" class="playback-meta">frame 0/0</span>
           </div>
@@ -1341,6 +1346,10 @@ export class App {
     });
 
     q("#btn-batch-cancel").addEventListener("click", () => {
+      if (this.batchFailed) {
+        this.returnToMenu();
+        return;
+      }
       this.batchCancel = true;
       this.live?.cancelBatch();
     });
@@ -1714,6 +1723,9 @@ export class App {
       this.scrubbingSolar = true;
     });
     liveHour.addEventListener("pointerup", () => {
+      this.scrubbingSolar = false;
+    });
+    liveHour.addEventListener("pointercancel", () => {
       this.scrubbingSolar = false;
     });
     liveHour.addEventListener("pointerleave", () => {
@@ -2513,6 +2525,7 @@ export class App {
   private async beginBatch(values: SetupValues): Promise<void> {
     if (!this.solver) return;
     this.batchCancel = false;
+    this.batchFailed = false;
     this.sessionMode = "batching";
     this.syncSessionControls();
 
@@ -2526,18 +2539,27 @@ export class App {
       "#batch-progress-meta",
     ) as HTMLElement | null;
 
+    const cancel = this.simScreen.querySelector("#btn-batch-cancel") as HTMLElement;
+    cancel.textContent = "Cancel";
+    const fail = () => {
+      this.batchFailed = true;
+      if (status) status.textContent = "The recording stopped with an error.";
+      if (meta) meta.textContent = "Try again, or use fewer cells.";
+      cancel.textContent = "Back to setup";
+    };
+
     const live = this.ensureLive();
     const waitReady = async () => {
       const start = performance.now();
       while (!live.ready && !live.failed && !this.batchCancel) {
-        if (performance.now() - start > 20000) break;
+        if (performance.now() - start > 90000) break;
         await new Promise((r) => setTimeout(r, 40));
       }
     };
     await waitReady();
     if (this.batchCancel || live.failed || !live.ready) {
       if (this.batchCancel) this.returnToMenu();
-      else if (status) status.textContent = "Batch failed.";
+      else fail();
       return;
     }
 
@@ -2559,6 +2581,7 @@ export class App {
       }
     }
 
+    let watch = 0;
     try {
       const store = await new Promise<FrameStore>((resolve, reject) => {
         live.onBatchProgress = (p) => {
@@ -2571,14 +2594,14 @@ export class App {
         };
         live.onBatchDone = (done) => resolve(done);
         live.onBatchCancelled = () => reject(new Error("Batch cancelled"));
-        const prevError = live.onState;
         const started = live.batch({
           durationSec: values.durationSec,
           outputIntervalSec: values.outputIntervalSec,
         });
         if (!started) reject(new Error("Batch worker busy"));
-        void prevError;
-      });
+        // A solver that breaks down reports that, and nothing more about the recording.
+        watch = window.setInterval(() => live.failed && reject(new Error(live.failed)), 500);
+      }).finally(() => window.clearInterval(watch));
       if (this.batchCancel) {
         this.returnToMenu();
         return;
@@ -2589,8 +2612,7 @@ export class App {
         this.returnToMenu();
         return;
       }
-      if (status) status.textContent = "Batch failed.";
-      if (meta) meta.textContent = "Return to main menu and try again.";
+      fail();
     }
   }
 
@@ -2829,7 +2851,7 @@ export class App {
   }
 
   private leaveSim(): void {
-    if (this.sessionMode === "batching") {
+    if (this.sessionMode === "batching" && !this.batchFailed) {
       // Let beginBatch observe cancel and tear down safely
       this.batchCancel = true;
       const status = this.simScreen.querySelector(
@@ -2859,6 +2881,7 @@ export class App {
     this.pendingLoadSave = null;
     this.flashes.setCandidates([]);
     this.batchCancel = false;
+    this.batchFailed = false;
     this.renderer?.dispose();
     this.renderer = null;
     this.radar2d?.dispose();
@@ -3639,21 +3662,22 @@ export class App {
     }
 
     if (this.sessionMode === "playback") {
-      if (this.playbackPlaying && this.frameStore && this.frameStore.length > 1) {
+      const playing = this.playbackPlaying && !!this.frameStore && this.frameStore.length > 1;
+      this.renderer?.setRainFallSpeed(playing ? 9 * getAdvanced().rainFallVisual * Math.min(40, Math.max(1, this.playbackSpeed)) : 0);
+      let drawn = false;
+      if (playing) {
         const frameMs = (this.outputIntervalSec * 1000) / this.playbackSpeed;
         this.playbackAccumMs += dtMs;
         while (this.playbackAccumMs >= frameMs) {
           this.playbackAccumMs -= frameMs;
-          if (this.playbackIndex >= this.frameStore.length - 1) {
-            this.playbackIndex = 0;
-          } else {
-            this.playbackIndex += 1;
-          }
-          this.showPlaybackFrame(this.playbackIndex);
+          this.playbackIndex = (this.playbackIndex + 1) % this.frameStore!.length;
+          drawn = true;
         }
-      } else if (this.renderer && !this.showRadar2d) {
-        this.renderer.render();
+        if (drawn) this.showPlaybackFrame(this.playbackIndex);
       }
+      // Between two frames of the recording the viewer still walks and looks around.
+      if (!drawn && !this.showRadar2d) this.renderer?.render();
+      this.refreshPlayerHud();
       return;
     }
 

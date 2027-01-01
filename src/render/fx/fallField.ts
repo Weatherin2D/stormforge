@@ -67,19 +67,34 @@ bool streak(vec3 hd,vec3 tl,float size,float mn,float mx,float thin){
 vec2 inPicture(vec3 c){return c.xy/max(c.z,.1)/uTN/vec2(uAsp,1.)*.5+.5;}
 `;
 
-const WOOD_GLSL = /* glsl */ `
-uniform float uWood[${WOODS * WOODS}],uWooded;
+/** The squares round the viewer: how wooded, and how much higher (m) the land is there than under the viewer. */
+export const AROUND_GLSL = /* glsl */ `
+uniform vec2 uAround[${WOODS * WOODS}];
+vec2 aroundAt(vec2 p){
+  vec2 g=clamp((p+${BOXF}.)*${((WOODS - 1) / (2 * BOXF)).toFixed(6)},0.,${WOODS - 1}.-.001);ivec2 i=ivec2(g);vec2 f=g-vec2(i);int o=i.y*${WOODS}+i.x;
+  return mix(mix(uAround[o],uAround[o+1],f.x),mix(uAround[o+${WOODS}],uAround[o+${WOODS + 1}],f.x),f.y);
+}
+/** Height y in a box h metres high, whose floor lies on the land and whose top is level. */
+float onLand(float y,float rise,float h){rise=clamp(rise,-2.*h,.7*h);return rise+y*(1.-rise/h);}
+`;
+
+const WOOD_GLSL = /* glsl */ `${AROUND_GLSL}
+uniform float uWooded;
 /** 1 for a drop that gets through the treetops, 0 for one they catch: r decides which. y: metres over the ground. */
 float through(vec3 p,float r){
   if(uWooded<.5||p.y>${CROWN_TOP}.)return 1.;
-  vec2 g=clamp((p.xz+${BOXF}.)*${((WOODS - 1) / (2 * BOXF)).toFixed(6)},0.,${WOODS - 1}.-.001);ivec2 i=ivec2(g);vec2 f=g-vec2(i);int o=i.y*${WOODS}+i.x;
-  float w=mix(mix(uWood[o],uWood[o+1],f.x),mix(uWood[o+${WOODS}],uWood[o+${WOODS + 1}],f.x),f.y);
+  float w=aroundAt(p.xz).x;
   return 1.-smoothstep(r-.06,r+.06,.75*w*(1.-smoothstep(${CROWN_LOW}.,${CROWN_TOP}.,p.y))*1.06-.06);
 }
 `;
 
-/** Draws what look() made, except where a plant stands in front of it. */
-export const BEHIND = /* glsl */ `void main(){look();vec2 p=plantHere();o.a*=1.-p.y*smoothstep(-.1,.2,vZ-p.x);if(o.a<.004)discard;}`;
+/**
+ * Draws what look() made, except where a plant, a hill or a building stands in front of it. What lies on the
+ * ground may seem a little way under it: far off, one pixel of ground is metres deep.
+ */
+export const BEHIND = /* glsl */ `uniform vec2 uView,uSee;
+void main(){look();vec2 p=plantHere(),at=gl_FragCoord.xy/uView;o.a*=1.-p.y*smoothstep(-.1,.2,vZ-p.x);if(o.a<.004)discard;
+  o.a*=unhidden(at,vZ*length(vec3((at*2.-1.)*uSee,1.)),.3+.06*vZ);if(o.a<.004)discard;}`;
 
 const RAIN_VS = /* glsl */ `${CAMERA_GLSL}${TONES_GLSL}${STREAK_GLSL}${WOOD_GLSL}${CURTAIN_GLSL}
 in vec4 aO,aV;in vec2 aR;
@@ -96,8 +111,9 @@ void main(){
   // Fades out just before it is started anew and in again after, and toward the sides of the box.
   float q=mod(id-uCur,uN)/uN,e=max(abs(at.x),abs(at.y))/R;
   float a=smoothstep(0.,.03,q)*smoothstep(1.,.97,q)*(1.-smoothstep(.8,1.,e))*through(p+vec3(0.,uFloor,0.),fract(id*.618034));
+  p.y=onLand(p.y,aroundAt(at).y,${BOXH}.);
   // Gusts drive the rain in sheets: in a curtain nearly every drop is there, between two of them only a few.
-  float lot=fract(id*.7548777),thick=sheetAt(at+v.xz/aV.y*(p.y+uFloor),2.);
+  float lot=fract(id*.7548777),thick=sheetAt(at+v.xz/aV.y*(fell-turn*${BOXH}.+uFloor),2.);
   a*=mix(1.,smoothstep(lot-.12,lot+.12,.1+.62*thick)*(.85+.25*min(thick,2.)),uSheet);
   // In a white-out all but the nearest melt into the white.
   a*=uAl*aR.x*hazed(p,1.,6.,.05)*(1.-.55*uMurk*smoothstep(3.,12.,length(p-uC)));
@@ -141,8 +157,9 @@ void main(){
   vec2 at=mod(aO.xy+uAt+toss+R,2.*R)-R;
   float y=mod(aO.z*H-aV.x*uT-uEddy*.5*cos(uT*.9+ph+aO.x*.4),H);
   vec3 p=vec3(at.x,y+uLift,at.y),v=vec3(uWind.x,-aV.x,uWind.y);
-  float far=length(at)/R,top=smoothstep(1.,.86,y/H)*smoothstep(0.,.03,y/H+uLift);
-  float a=uAl*max(1.-smoothstep(.72,1.,far),0.)*top*through(p+vec3(0.,uFloor,0.),fract(id*.618034))*hazed(p,1.,6.,.05);
+  float far=length(at)/R,over=p.y+uFloor,top=smoothstep(1.,.86,y/H)*smoothstep(0.,.03,y/H+uLift);
+  float a=uAl*max(1.-smoothstep(.72,1.,far),0.)*top*through(vec3(p.x,over,p.z),fract(id*.618034));
+  p.y=onLand(p.y,aroundAt(at).y,H+uLift);a*=hazed(p,1.,6.,.05);
   float len=max(length(v)*uLen,aO.w);
   if(a<.006||!streak(p,p-normalize(v)*len,aO.w,1.7,uLen>.004?uH*.0045:1e4,.65)){gl_Position=vec4(2.,2.,2.,1.);vA=0.;return;}
   vA*=a;vSd=aV.z;vPh=ph+uT*(.4+mod(id,5.)*.2);

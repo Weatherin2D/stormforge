@@ -162,8 +162,11 @@
   left: 12px;
   bottom: 12px;
   z-index: 7;
+  /* Ends before the conditions card in the other corner. */
+  max-width: max(200px, calc(100% - 256px));
   display: flex;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 2px 14px;
   padding: 6px 12px;
   border-radius: var(--radius);
   background: var(--glass);
@@ -211,6 +214,11 @@
 #viewport:has(> .stir-panel:not(.hidden)) .sim-corner,
 #viewport:has(> .teleport-panel:not(.hidden)) .sim-corner {
   right: 324px;
+}
+
+#viewport:has(> .stir-panel:not(.hidden)) .sim-status,
+#viewport:has(> .teleport-panel:not(.hidden)) .sim-status {
+  max-width: max(200px, calc(100% - 568px));
 }
 
 .playback-mode .sim-layers {
@@ -681,6 +689,10 @@
   .sim-corner {
     width: 176px;
     bottom: 60px;
+  }
+
+  .sim-status {
+    max-width: calc(100% - 24px);
   }
 }
 

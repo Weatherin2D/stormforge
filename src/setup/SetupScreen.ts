@@ -276,7 +276,7 @@ export class SetupScreen {
               <input id="sf-follow-storm" type="checkbox" />
               Move with the storm
             </label>
-            <p class="hint" id="sf-land-hint" hidden>Painted land stays put, so the map cannot move with the storm. The run also uses the processor instead of the graphics card, which is slower.</p>
+            <p class="hint" id="sf-land-hint" hidden></p>
             <p class="hint" id="sf-wrap-hint" hidden>With wrapped edges, fronts, highs and lows are left out and no outside air comes in.</p>
           </section>
 
@@ -554,7 +554,7 @@ export class SetupScreen {
       const maxStateBytes = 2 * 1024 * 1024 * 1024;
       if (stateBytes > maxStateBytes) {
         this.warnEl.textContent =
-          `Estimated state ~${(stateBytes / (1024 * 1024 * 1024)).toFixed(1)} GB exceeds the 2 GB soft cap. Lower resolution, shrink the extent, or enable tiled/WebGPU execution.`;
+          `Estimated state ~${(stateBytes / (1024 * 1024 * 1024)).toFixed(1)} GB exceeds the 2 GB soft cap. Use fewer cells.`;
         this.warnEl.classList.add("visible");
         return;
       }
@@ -572,7 +572,7 @@ export class SetupScreen {
         );
         if (bytes > BATCH_MEMORY_CAP_BYTES) {
           this.warnEl.textContent =
-            `Batch strip ~${(bytes / (1024 * 1024)).toFixed(0)} MB exceeds the ${(BATCH_MEMORY_CAP_BYTES / (1024 * 1024)).toFixed(0)} MB cap. Increase “Output every”, shorten duration, or lower resolution.`;
+            `Batch strip ~${(bytes / (1024 * 1024)).toFixed(0)} MB exceeds the ${(BATCH_MEMORY_CAP_BYTES / (1024 * 1024)).toFixed(0)} MB cap. Raise “Save every”, shorten duration, or lower resolution.`;
           this.warnEl.classList.add("visible");
           return;
         }
@@ -682,20 +682,8 @@ export class SetupScreen {
     ) as SimScale;
     const extentXKm = this.readExtentKm("sf-extentx");
     const extentYKm = this.readExtentKm("sf-extenty");
-    const nx = Math.max(
-      8,
-      Math.min(
-        512,
-        Number((this.root.querySelector("#sf-nx") as HTMLInputElement).value),
-      ),
-    );
-    const ny = Math.max(
-      8,
-      Math.min(
-        512,
-        Number((this.root.querySelector("#sf-ny") as HTMLInputElement).value),
-      ),
-    );
+    const nx = this.readNumber("#sf-nx", 8, 512, 64);
+    const ny = this.readNumber("#sf-ny", 8, 512, 64);
     const dxKm = extentXKm / nx;
     const dyKm = extentYKm / ny;
     const hydrostatic = (
@@ -708,7 +696,7 @@ export class SetupScreen {
         "Stormforge Run",
       nx,
       ny,
-      nz: Number((this.root.querySelector("#sf-nz") as HTMLInputElement).value),
+      nz: this.readNumber("#sf-nz", 8, 96, 40),
       zTop: Number(
         (this.root.querySelector("#sf-ztop") as HTMLInputElement).value,
       ),
@@ -729,12 +717,8 @@ export class SetupScreen {
         Number((this.root.querySelector("#sf-day") as HTMLInputElement).value)
       ],
       runMode,
-      durationSec: Number(
-        (this.root.querySelector("#sf-duration") as HTMLInputElement).value,
-      ),
-      outputIntervalSec: Number(
-        (this.root.querySelector("#sf-outint") as HTMLInputElement).value,
-      ),
+      durationSec: this.readNumber("#sf-duration", 30, 7200, 300),
+      outputIntervalSec: this.readNumber("#sf-outint", 1, 120, 5),
       sounding: this.sounding.map((l) => ({ ...l })),
       edgeTargets: feed.edges,
       synopticModelFeed: feed.synopticModel,
@@ -756,6 +740,13 @@ export class SetupScreen {
       ...this.detail?.read(),
       ...this.terrain.exportSurface(),
     };
+  }
+
+  /** A whole number from a box that may be empty or out of range while it is being typed in. */
+  private readNumber(id: string, min: number, max: number, empty: number): number {
+    const { value } = this.checkbox(id);
+    const v = value.trim() === "" ? empty : Number(value);
+    return Number.isFinite(v) ? Math.round(Math.min(max, Math.max(min, v))) : empty;
   }
 
   private writeLatitude(lat: number): void {
@@ -1106,9 +1097,7 @@ export class SetupScreen {
     this.detail?.sync(grid.lv, Math.min(grid.dx, grid.dy), v.hydrostatic === true, painted);
     const landHint = this.root.querySelector("#sf-land-hint") as HTMLElement;
     landHint.hidden = !this.terrain.isFixed();
-    landHint.textContent = painted
-      ? "Painted land stays put, so the map cannot move with the storm. The run also uses the processor instead of the graphics card, which is slower."
-      : "Cities and roads stay put, so the map cannot move with the storm.";
+    landHint.textContent = `${painted ? "Painted land stays" : "Cities and roads stay"} put, so the map cannot move with the storm.`;
     this.checkbox("#sf-follow-storm").disabled = this.terrain.isFixed();
     this.terrain.setExtent(v.extentXKm ?? 64, v.extentYKm ?? 64);
 
@@ -1141,7 +1130,7 @@ export class SetupScreen {
     const maxStateGB = 2;
     if (stateGB > maxStateGB) {
       msgs.push(
-        `Estimated state ~${stateGB.toFixed(1)} GB exceeds the ${maxStateGB} GB soft cap — lower resolution, shrink the extent, or enable tiled/WebGPU execution.`,
+        `Estimated state ~${stateGB.toFixed(1)} GB exceeds the ${maxStateGB} GB soft cap — use fewer cells.`,
       );
     } else if (stateGB > maxStateGB * 0.6) {
       msgs.push(
@@ -1155,7 +1144,7 @@ export class SetupScreen {
       const bytes = estimateBatchBytes(disp.nx, disp.ny, disp.nz, frames);
       if (bytes > BATCH_MEMORY_CAP_BYTES) {
         msgs.push(
-          `Batch strip ~${(bytes / (1024 * 1024)).toFixed(0)} MB exceeds the ${(BATCH_MEMORY_CAP_BYTES / (1024 * 1024)).toFixed(0)} MB cap. Increase “Output every”, shorten duration, or lower resolution.`,
+          `Batch strip ~${(bytes / (1024 * 1024)).toFixed(0)} MB exceeds the ${(BATCH_MEMORY_CAP_BYTES / (1024 * 1024)).toFixed(0)} MB cap. Raise “Save every”, shorten duration, or lower resolution.`,
         );
       } else if (bytes > BATCH_MEMORY_CAP_BYTES * 0.6) {
         msgs.push(

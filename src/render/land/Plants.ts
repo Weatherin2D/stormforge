@@ -175,7 +175,7 @@ export class Plants {
         glslVersion: THREE.GLSL3,
         vertexShader: shaftVertexShader,
         fragmentShader: layFragment,
-        uniforms: { uSrc: { value: this.target.texture } },
+        uniforms: { ...this.mask, uSrc: { value: this.target.texture }, uOpen: this.open },
         depthTest: false,
         depthWrite: false,
         transparent: true,
@@ -340,12 +340,15 @@ export class Plants {
     renderer.setClearColor(this.clear, alpha);
     const auto = renderer.autoClear;
     renderer.autoClear = false;
+    const up = v.hide ? Math.tan((cam.fov * Math.PI) / 360) : 0;
+    this.open.value.set(up * cam.aspect, up);
+    this.mask.uPz.value.z = 1;
     renderer.render(this.layScene, cam);
     renderer.autoClear = auto;
-    this.mask.uPz.value.z = 1;
   }
 
   private readonly clear = new THREE.Color();
+  private readonly open = { value: new THREE.Vector2() };
 
   dispose(): void {
     this.setLand(null);
