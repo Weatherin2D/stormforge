@@ -399,7 +399,7 @@ export class StirPanel {
     }
     ctx.drawImage(this.base, 0, 0);
     const me = s.renderer.playerState();
-    drawViewer(ctx, me.xn * w, (1 - me.yn) * h);
+    drawViewer(ctx, me.xn * w, (1 - me.yn) * h, me.facingDeg);
     const p = s.part ?? WHOLE;
     const r = this.radiusM();
     const rx = (r / (s.grid.xExtent * (p.x1 - p.x0))) * w;
