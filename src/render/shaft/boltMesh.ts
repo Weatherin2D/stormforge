@@ -33,6 +33,9 @@ function shownThrough(sunk: number): number {
   return sunk > 480 ? 0 : Math.exp(-Math.max(0, sunk - 20) / 75);
 }
 
+/** Path and root of a piece in one number, as the shader reads them: the root in the part behind the point. */
+const lane = (path: number, root: number): number => path + 0.499 * Math.max(0, Math.min(1, root));
+
 /** Turns a grown flash into finely kinked channels, with the hairs that leave them on all sides. */
 export function detailBolt(
   tree: BoltTree,
@@ -113,18 +116,19 @@ export function detailBolt(
       const br = q.bright * f * (1 + 0.13 * Math.sin(swell) + 0.09 * Math.sin(swell * 2.7));
       const born = q.born + ((q.grown - q.born) * (k - 1)) / N;
       const w = q.width * (0.35 + 0.65 * Math.sqrt(f));
-      put(pts[k - 1], pts[k], born, q.path, br, w);
+      const root = q.path === SIDE ? q.root : born;
+      put(pts[k - 1], pts[k], born, lane(q.path, root), br, w);
       if (o.blown && q.path !== SIDE) {
         for (let c = 1; c < 4; c++) {
           const x = o.blown[0] * c;
           const z = o.blown[1] * c;
-          put([pts[k - 1][0] + x, pts[k - 1][1], pts[k - 1][2] + z], [pts[k][0] + x, pts[k][1], pts[k][2] + z], born, q.path, br * (0.75 - 0.15 * c), w * 0.8);
+          put([pts[k - 1][0] + x, pts[k - 1][1], pts[k - 1][2] + z], [pts[k][0] + x, pts[k][1], pts[k][2] + z], born, lane(q.path, root), br * (0.75 - 0.15 * c), w * 0.8);
         }
       }
       if (R() * apart < L / N) {
         const h = pts[k - 1];
         const room = o.cg ? Math.max(20, pts[k][1] - o.ground(pts[k][0], pts[k][2])) * 0.45 : Infinity;
-        hair(pts[k], unit([pts[k][0] - h[0], pts[k][1] - h[1], pts[k][2] - h[2]]), Math.min(room, long * (0.03 + 0.4 * R() ** 3.2)), born, q.path === SECOND_FOOT ? SECOND_FOOT : SIDE, q.bright * (q.path === SIDE ? 0.3 + 0.4 * R() : 0.07 + 0.2 * R()), q.width * 0.45, 0);
+        hair(pts[k], unit([pts[k][0] - h[0], pts[k][1] - h[1], pts[k][2] - h[2]]), Math.min(room, long * (0.03 + 0.4 * R() ** 3.2)), born, lane(q.path === SECOND_FOOT ? SECOND_FOOT : SIDE, root), q.bright * (q.path === SIDE ? 0.3 + 0.4 * R() : 0.07 + 0.2 * R()), q.width * 0.45, 0);
       }
     }
   }
@@ -150,7 +154,7 @@ export function quickBolt(tree: BoltTree, seed: number, sunk: (x: number, y: num
       const bx = h ? q.bx : mx, by = h ? q.by : my, bz = h ? q.bz : mz;
       const bright = q.bright * shownThrough(sunk(bx, by, bz));
       if (bright < 0.012) continue;
-      out.set([ax - O.x, ay - O.y, az - O.z, h ? (q.born + q.grown) / 2 : q.born, bx - O.x, by - O.y, bz - O.z, q.path, bright, q.width], n * STRIDE);
+      out.set([ax - O.x, ay - O.y, az - O.z, h ? (q.born + q.grown) / 2 : q.born, bx - O.x, by - O.y, bz - O.z, lane(q.path, q.root), bright, q.width], n * STRIDE);
       n++;
     }
   }
@@ -173,6 +177,10 @@ uniform float uW, uReveal, uFI;
 uniform vec4 uLit;
 /** x: how far the channel has broken up into beads, y: its length, m. */
 uniform vec2 uBead;
+/** x: how far up from the ground a return stroke has come, in lengths of the channel, y: how lit what lies beyond it is. */
+uniform vec2 uFront;
+/** x: how far down a dart leader has come, y: length of its trail, z: how lit it is. */
+uniform vec3 uDart;
 #endif
 uniform mat3 uB;
 uniform float uTN, uH, uAsp;
@@ -211,7 +219,17 @@ void main() {
 #ifdef CROWD
   float lit = aB.w > 2.5 ? s0.z : 1.0;
 #else
-  float lit = uLit[int(aB.w + 0.5)];
+  int path = int(aB.w);
+  float lit = uLit[path];
+  // The way from the ground to here: up the main channel, and out along the branch.
+  float root = fract(aB.w) / 0.499;
+  float up = 1.0 - root + max(aA.w - root, 0.0);
+  if (up > uFront.x) lit *= uFront.y;
+  else if (uFront.x < 1.7) lit *= 1.0 + 0.9 * exp((up - uFront.x) * 14.0);
+  if (uDart.z > 0.0 && path < 3) {
+    float behind = uDart.x - aA.w;
+    if (behind > 0.0 && behind < uDart.y) lit = max(lit, uDart.z * exp(-2.5 * behind / uDart.y));
+  }
   if (uBead.x > 0.0) {
     float way = aA.w * uBead.y / 62.0;
     lit *= mix(1.0, 0.03 + 1.5 * smoothstep(0.25, 0.9, 0.5 + 0.5 * sin(way * 6.2832 + 1.6 * sin(way * 1.7))), uBead.x);
@@ -335,6 +353,10 @@ export interface BoltShow {
   width: number;
   /** Length of the channel, m. */
   reach: number;
+  /** A return stroke on its way up: how far it is, in lengths of the channel, and how lit the rest still is. */
+  front: [number, number];
+  /** A dart leader on its way down: how far it is, the length of its trail, and how lit it is. */
+  dart: [number, number, number];
 }
 
 export interface BoltCamera {
@@ -542,6 +564,8 @@ export class BoltMesh {
           uReveal: { value: 1 },
           uLit: { value: new THREE.Vector4(1, 1, 1, 1) },
           uBead: { value: new THREE.Vector2() },
+          uFront: { value: new THREE.Vector2(2, 1) },
+          uDart: { value: new THREE.Vector3() },
           uEye: { value: 0 },
           uLoss: { value: new THREE.Vector3() },
           uFI: { value: 0 },
@@ -611,6 +635,8 @@ export class BoltMesh {
       u.uReveal.value = b.reveal;
       (u.uLit.value as THREE.Vector4).set(...b.lit);
       (u.uBead.value as THREE.Vector2).set(b.bead, b.reach);
+      (u.uFront.value as THREE.Vector2).set(...b.front);
+      (u.uDart.value as THREE.Vector3).set(...b.dart);
       u.uEye.value = c.eye;
       (u.uLoss.value as THREE.Vector3).set(...c.loss);
       u.uFI.value = b.fi;

@@ -13,7 +13,19 @@ export interface Flash {
   tle?: { kind: 'sprite' | 'halo'; ratio: number; height: number }
 }
 
-export interface Course { leader: number; strokes: { at: number; peak: number; cc: number; ccLength: number; path: 0 | 1 }[]; end: number }
+export interface Stroke {
+  at: number
+  peak: number
+  cc: number
+  ccLength: number
+  path: 0 | 1
+  /** How long its bright front takes to run up the channel from the ground, ms. Real ones take a ten-thousandth of a second; this can be seen. */
+  rise?: number
+  /** How long before it a dart leader comes down the old channel, ms. */
+  dart?: number
+}
+
+export interface Course { leader: number; strokes: Stroke[]; end: number }
 
 // Export LightningCourse for compatibility with existing code
 export type LightningCourse = Course
@@ -24,7 +36,8 @@ const KINK_SPREAD = .22
 const NEW_CONTACT = .2
 const CRAWL_MS_PER_KM = 10, CRAWL_MAX = 600
 
-export function course(flash: Flash, rng: () => number, extent = 0): Course {
+/** strokesMore: how many strokes a ground strike has, next to the usual number. */
+export function course(flash: Flash, rng: () => number, extent = 0, strokesMore = 1): Course {
   const crawl = Math.min(CRAWL_MAX, extent * CRAWL_MS_PER_KM)
   if (flash.kind === 'SPIDER') {
     const leader = Math.max(220 + rng() * 380, Math.min(CRAWL_MAX, Math.max(180, extent * 22)))
@@ -36,6 +49,8 @@ export function course(flash: Flash, rng: () => number, extent = 0): Course {
       cc: 0,
       ccLength: 0,
       path: 0 as const,
+      // In the cloud a pulse runs back from the tips to where it all began.
+      rise: 70 + 60 * rng(),
     })).sort((a, b) => a.at - b.at)
     return { leader, strokes, end: end + 80 }
   }
@@ -43,25 +58,26 @@ export function course(flash: Flash, rng: () => number, extent = 0): Course {
     const leader = Math.max(60 + rng() * 90, crawl)
     const end = Math.max(200 + rng() * 300, leader + 150 + rng() * 300)
     const n = 3 + Math.floor(rng() * 8)
-    const strokes = Array.from({ length: n }, (_, k) => ({ at: k ? leader + rng() * (end - leader) : leader, peak: .4 + rng() * .35, cc: 0, ccLength: 0, path: 0 as const })).sort((a, b) => a.at - b.at)
+    const strokes = Array.from({ length: n }, (_, k) => ({ at: k ? leader + rng() * (end - leader) : leader, peak: .4 + rng() * .35, cc: 0, ccLength: 0, path: 0 as const, rise: 34 + 30 * rng() })).sort((a, b) => a.at - b.at)
     return { leader, strokes, end: end + 120 }
   }
   const positive = flash.charge > 0
-  const leader = positive ? Math.max(100 + rng() * 100, crawl) : 45 + rng() * 45
-  const counts = [.18, .15, .17, .16, .12, .09, .07, .06]
-  let n = 1
-  if (!positive) { let r = rng(); for (n = 1; n < counts.length && r > counts[n - 1]; n++) r -= counts[n - 1] }
-  const strokes: Course['strokes'] = []
+  const leader = positive ? Math.max(130 + rng() * 110, crawl) : 95 + rng() * 75
+  // One stroke in a fifth of them, usually three to five, now and then many more.
+  const more = Math.max(.3, strokesMore)
+  const n = positive || rng() < .2 / more ? 1 : Math.min(18, 2 + Math.floor(-Math.log(1 - rng()) * 2.3 * more))
+  const strokes: Stroke[] = []
   let at = leader, forked = false
   for (let k = 0; k < n; k++) {
-    if (k) at += Math.min(300, Math.max(5, 60 * Math.exp(.8 * normal(rng))))
-    const cc = positive ? .35 : k && rng() < .11 ? .25 : 0, ccLength = positive ? 100 + rng() * 150 : cc ? 40 + rng() * 110 : 0
+    // Long enough for the channel to go dark in between, or the flicker would not be seen.
+    if (k) at += Math.min(380, Math.max(95, 125 * Math.exp(.5 * normal(rng))))
+    const cc = positive ? .4 : k && rng() < .14 ? .3 : 0, ccLength = positive ? 120 + rng() * 200 : cc ? 60 + rng() * 160 : 0
     let path: 0 | 1 = 0
     if (k && !forked && rng() < NEW_CONTACT) { path = 1; forked = true } else if (k && forked && rng() < .6) path = 1
-    strokes.push({ at, peak: k ? .6 + rng() * .3 : 1, cc, ccLength, path })
+    strokes.push({ at, peak: k ? .5 + rng() * .5 : 1, cc, ccLength, path, rise: k ? 24 : 42, dart: k ? 26 : 0 })
     at += ccLength
   }
-  return { leader, strokes, end: at + 220 }
+  return { leader, strokes, end: at + 240 }
 }
 
 const normal = (rng: () => number) => Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng())
@@ -73,20 +89,32 @@ const dying = (after: number, fade: number) => .74 * Math.exp(-after / fade) + .
  * Light of a flash t ms after it began: of its channel (main), its branches, and of the two ways to the ground (old,
  * fork). open: how long this frame took, ms. A stroke that fell within it shows in full, as it would on film, or on a
  * slow computer most strokes would go unseen.
+ *
+ * While a stroke runs up the channel, front is how far it has come (0..1) and before how bright the rest still is. dart
+ * is how far down the next dart leader has come (0..1, -1 when there is none), and trail how much of its way one frame shows.
  */
 export function brightness(c: Course, cg: boolean, t: number, slow = false, open = 0) {
   const reveal = Math.min(1, t / c.leader), fade = slow ? 3 : 26
   let main = t < c.leader ? slow ? .35 : c.leader > 100 ? .22 : .16 : 0, branch = main, old = main, fork = 0
+  let front = 1, before = 0, dart = -1, trail = 0
   for (const [k, s] of c.strokes.entries()) {
-    if (t < s.at) continue
-    const after = Math.max(0, t - s.at - open), now = Math.max(s.peak * dying(after, fade), after < s.ccLength ? s.cc : s.cc * Math.exp(-(after - s.ccLength) / 30))
+    if (t < s.at) {
+      if (s.dart && dart < 0 && t > s.at - s.dart) { dart = (t - s.at) / s.dart + 1; trail = Math.max(.3, open / s.dart) }
+      continue
+    }
+    const rise = s.rise ?? 0, since = t - s.at, after = Math.max(0, since - rise - open)
+    // A current that goes on flowing does not do so evenly: it swells again and again.
+    const flow = s.cc * (1 + .8 * Math.max(0, Math.sin(after * .085 + k)) ** 3)
+    const now = Math.max(s.peak * dying(after, fade), after < s.ccLength ? flow : s.cc * Math.exp(-(after - s.ccLength) / 30))
+    front = 1
+    if (since < rise) { front = Math.min(1, (since + .3 * open) / rise); before = Math.max(main, k ? .07 : .16) }
     main = Math.max(main, now)
     if (s.path) fork = Math.max(fork, now); else old = Math.max(old, now)
     if (!cg) branch = main
     else if (k === 0) branch = Math.max(branch, .85 * dying(after, slow ? 2 : 18))
   }
   if (!cg && t >= c.leader) main = branch = old = Math.max(main, .18)
-  return { main, branch, reveal, old, fork }
+  return { main, branch, reveal, old, fork, front, before, dart, trail }
 }
 
 interface Shown { flash: Flash; course: Course; start: number; rate: number; slot: number }
