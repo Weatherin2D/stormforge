@@ -357,7 +357,7 @@ function waterPath(
   pick: (id: number) => number,
 ): number {
   let path = 0;
-  for (let k = 0; k < grid.nz; k++) {
+  for (let k = columnBaseK(grid.nx, i, j); k < grid.nz; k++) {
     path += f.rho0[k] * Math.max(0, pick(grid.idx(i, j, k))) * grid.lv.h[k] * 1000;
   }
   return path;
@@ -874,7 +874,7 @@ function packHydrometeorClass(grid: Grid3D, f: SimFields, out: Uint8Array): void
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       mass.fill(0);
-      for (let k = 0; k < nz; k++) {
+      for (let k = columnBaseK(nx, i, j); k < nz; k++) {
         const id = grid.idx(i, j, k);
         species.forEach((q, n) => (mass[n] += f.rho0[k] * q[id] * grid.lv.h[k]));
       }

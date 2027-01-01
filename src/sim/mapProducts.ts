@@ -2196,7 +2196,7 @@ function packCloudLwc(grid: Grid3D, f: SimFields, out: Uint8Array): void {
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       let lwc = 0;
-      for (let k = 0; k < nz; k++) {
+      for (let k = columnBaseK(nx, i, j); k < nz; k++) {
         const qc = Math.max(0, f.qc[grid.idx(i, j, k)]);
         if (qc > lwc) lwc = qc;
       }
@@ -2221,7 +2221,7 @@ function packLiquidWaterPath(
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       let lwp = 0;
-      for (let k = 0; k < nz; k++) {
+      for (let k = columnBaseK(nx, i, j); k < nz; k++) {
         const id = grid.idx(i, j, k);
         lwp += f.rho0[k] * Math.max(0, f.qc[id]) * lv.h[k] * 1000;
       }
@@ -2496,7 +2496,7 @@ function precipTypeCode(
   if (hailMm >= HAIL_ON_GROUND_MM && f.qh[grid.idx(i, j, kGround)] * f.rho0[kGround] > HAIL_ON_GROUND) return 4;
 
   let kLow = -1;
-  for (let k = 0; k < nz; k++) {
+  for (let k = kGround; k < nz; k++) {
     const id = grid.idx(i, j, k);
     if (
       f.qr[id] + f.qi[id] + f.qs[id] + f.qg[id] + f.qh[id] >
@@ -2506,8 +2506,7 @@ function precipTypeCode(
       break;
     }
   }
-  const s = i + j * grid.nx;
-  const tSfc = TFromTheta(f.theta[s], f.p0[0]) - 273.15;
+  const tSfc = TFromTheta(f.theta[grid.idx(i, j, kGround)], f.p0[kGround]) - 273.15;
 
   if (kLow >= 0) {
     const id = grid.idx(i, j, kLow);
