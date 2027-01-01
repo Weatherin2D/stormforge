@@ -56,9 +56,15 @@ function hash(x: number, y: number, z: number, q: number): number {
 
 type Noise = (x: number, y: number, z: number) => number;
 
-/** Tileable Worley billows, f cells per tile, 1 at the feature points. */
+/** How rare small puffs are: the higher, the fewer. */
+const SIZES = 1.6;
+
+/**
+ * Tileable Worley billows, f cells per tile, 1 at the feature points. No two are the same size: small ones sit between
+ * and on top of large ones, as the heads of a real cloud do. Of one size they look like gravel.
+ */
 function worley(f: number, q: number): Noise {
-  const pts = new Float32Array(f * f * f * 3);
+  const pts = new Float32Array(f * f * f * 4);
   let n = 0;
   for (let z = 0; z < f; z++) {
     for (let y = 0; y < f; y++) {
@@ -66,6 +72,9 @@ function worley(f: number, q: number): Noise {
         pts[n++] = hash(x, y, z, q);
         pts[n++] = hash(y, z, x, q + 1);
         pts[n++] = hash(z, x, y, q + 2);
+        // One over the radius, in cells. None reaches further than the cells next door, where it is looked for.
+        const small = hash(x + 5, y + 3, z + 1, q + 7);
+        pts[n++] = 1 / (1 - 0.62 * small ** SIZES);
       }
     }
   }
@@ -76,19 +85,21 @@ function worley(f: number, q: number): Noise {
     const ix = Math.floor(x);
     const iy = Math.floor(y);
     const iz = Math.floor(z);
-    let m = 9;
+    let m = 1;
     for (let k = -1; k <= 1; k++) {
       for (let j = -1; j <= 1; j++) {
         for (let i = -1; i <= 1; i++) {
           const o = (((iz + k + f) % f) * f + ((iy + j + f) % f)) * f + ((ix + i + f) % f);
-          const dx = ix + i + pts[o * 3] - x;
-          const dy = iy + j + pts[o * 3 + 1] - y;
-          const dz = iz + k + pts[o * 3 + 2] - z;
-          m = Math.min(m, dx * dx + dy * dy + dz * dz);
+          const dx = ix + i + pts[o * 4] - x;
+          const dy = iy + j + pts[o * 4 + 1] - y;
+          const dz = iz + k + pts[o * 4 + 2] - z;
+          const r = pts[o * 4 + 3];
+          m = Math.min(m, (dx * dx + dy * dy + dz * dz) * r * r);
         }
       }
     }
-    return 1 - Math.min(1, Math.sqrt(m) * 1.15);
+    // With small puffs among them there are more creases: this keeps as much cloud as with puffs of one size.
+    return (1 - Math.sqrt(m)) ** 0.8;
   };
 }
 
@@ -144,7 +155,7 @@ export function createShaftDetail(n = 48): {
 
 let detailCache: ReturnType<typeof shaftDetailData> | null = null;
 
-function shaftDetailData(n: number): { data: Uint8Array<ArrayBuffer>; erosion: Float32Array } {
+export function shaftDetailData(n: number): { data: Uint8Array<ArrayBuffer>; erosion: Float32Array } {
   const v3 = valueNoise(3, 1);
   const v6 = valueNoise(6, 2);
   const v12 = valueNoise(12, 3);
