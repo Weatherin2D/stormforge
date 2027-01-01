@@ -39,6 +39,9 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   `smoke-synoptic-model`, `smoke-synoptic-shaping` and, on a graphics card, `smoke-webgpu-synoptic`.
 - Layers may differ in thickness: never use `g.dz` for a height or a slope, but `g.lv` (`levels.ts`) or `lev` and
   `line` in WGSL. Run `smoke-layers`, `smoke-clear-air`, `smoke-webgpu-layers` and `smoke-webgpu-clear-air`.
+- On the graphics card a field and its `Next` buffer trade places (`trade()`) instead of being copied, and the packed and
+  single copies of the moisture fields are brought in line only when something reads them (`passedOn()`). Call it before
+  a new pass reads the other kind. A dispatch takes at most 65535 groups per axis: use `rowsOfGroups()`.
 - For a change that should only be faster, compare the fields bit by bit before and after. Fix
   `Math.random` first: the land mask is drawn at random on every rebuild.
 

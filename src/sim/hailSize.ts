@@ -2,7 +2,7 @@ import { getAdvanced } from "./AdvancedSettings";
 import type { Grid3D } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import { CD, RHO_H } from "./coldMicrophysics";
-import { TFromTheta } from "./thermo";
+import { exnerFromP } from "./thermo";
 
 /** Largest stone ever shown, m. The record is about 20 cm. */
 const D_LIMIT = 0.2;
@@ -26,7 +26,7 @@ const FALL2 = (4 * 9.81 * RHO_H) / (3 * CD);
  * heavy for the strongest updraft in the growth layer (-5 to -35 C), or after
  * `seconds`, when it has drifted out of the core.
  */
-function growStone(grid: Grid3D, f: SimFields, ij: number, seconds: number): number {
+function growStone(grid: Grid3D, f: SimFields, exner: Float64Array, ij: number, seconds: number): number {
   const { nx, ny, nz } = grid;
   const nxy = nx * ny;
   const peak = 1 + HIDDEN_PEAK * Math.min(1, Math.max(grid.dx, grid.dy) / 1000);
@@ -36,7 +36,7 @@ function growStone(grid: Grid3D, f: SimFields, ij: number, seconds: number): num
   let air = 0;
   for (let k = 1; k < nz - 1; k++) {
     const id = ij + nxy * k;
-    const tc = TFromTheta(f.theta[id], f.p0[k]) - 273.15;
+    const tc = f.theta[id] * exner[k] - 273.15;
     if (tc > -5) continue;
     if (tc < -35) break;
     const w = 0.5 * (f.w[id] + f.w[id + nxy]);
@@ -77,6 +77,7 @@ export function largestHail(
   const nxy = nx * ny;
   const out = new Float32Array(nxy);
   const column = new Float32Array(nxy);
+  const exner = Float64Array.from({ length: nz }, (_, k) => exnerFromP(f.p0[k]));
   const limit = 10 * getAdvanced().hailLimitCm;
   for (let k = 0; k < nz; k++) {
     for (let ij = 0; ij < nxy; ij++) {
@@ -99,7 +100,7 @@ export function largestHail(
       const cj = (ij / nx) | 0;
       peak = Math.max(peak, column[ij]);
       const spin = rotation ? Math.min(1, Math.abs(rotation[ij]) / 600) : 0;
-      biggest = Math.max(biggest, growStone(grid, f, ij, 900 + 1500 * spin));
+      biggest = Math.max(biggest, growStone(grid, f, exner, ij, 900 + 1500 * spin));
       for (let nj = Math.max(0, cj - 1); nj <= Math.min(ny - 1, cj + 1); nj++) {
         for (let ni = Math.max(0, ci - 1); ni <= Math.min(nx - 1, ci + 1); ni++) {
           const nij = ni + nj * nx;
@@ -111,7 +112,7 @@ export function largestHail(
     }
     for (const ij of cells) {
       let k0 = 0;
-      while (k0 < nz - 1 && TFromTheta(f.theta[ij + nxy * k0], f.p0[k0]) > 273.15) k0++;
+      while (k0 < nz - 1 && f.theta[ij + nxy * k0] * exner[k0] > 273.15) k0++;
       const d = biggest * Math.pow(column[ij] / peak, 0.3);
       out[ij] = Math.min(limit, 1000 * Math.max(0, d - meltLoss(d, lv.zf[k0])));
     }
