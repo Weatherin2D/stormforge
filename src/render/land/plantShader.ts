@@ -73,7 +73,7 @@ void lightAt(vec3 p, vec3 rel) {
   vSunL = sunC() * sh * vis(p.y) * 0.18 * smoothstep(-0.02, 0.02, uSun.y);
   float dist = length(rel);
   float tgU = dist / max(uUnit, 1.0);
-  vec3 fogC = sky(normalize(vec3(rel.x, 0.02 * length(rel.xz) + 1e-3, rel.z)));
+  vec3 fogC = sky(normalize(vec3(rel.x, 0.02 * length(rel.xz) + 1e-3, rel.z)), 0.0);
   float under = (1.0 - skyVis) * exp(-tgU * 0.05);
   fogC = mix(fogC, vec3(dot(fogC, vec3(0.25, 0.6, 0.15))) * vec3(0.40, 0.42, 0.45), under);
   vFog = vec4(fogC, 1.0 - exp(-tgU * 0.018 * (0.4 + uHaze)));

@@ -370,7 +370,7 @@ vec3 mirrored(vec3 rd, vec3 n) {
   vec3 r = reflect(rd, n);
   float up = r.y;
   r.y = abs(r.y) + 0.02;
-  vec3 s = sky(normalize(r));
+  vec3 s = sky(normalize(r), 1.0);
   s = mix(vec3(dot(s, vec3(0.25, 0.6, 0.15))) * vec3(0.42, 0.45, 0.49), s, vOpen);
   // Toward the ground it mirrors the street and the houses across it.
   return mix(s, (vAmbL + 0.3 * vSunL) * vec3(0.10, 0.10, 0.095), smoothstep(0.05, -0.12, up));
