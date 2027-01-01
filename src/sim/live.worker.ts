@@ -39,6 +39,7 @@ import { HybridNestBackend } from "./HybridNestBackend";
 import { withPatience } from "./WebGPUDevice";
 import { runBatch } from "./BatchRunner";
 import { setAdvanced, setToggles } from "./AdvancedSettings";
+import { setSingleCell } from "./singleCell";
 import { GroundHail } from "./groundHail";
 import { largestHail } from "./hailSize";
 import { precipLoad, type PrecipLoad } from "./precipLoad";
@@ -592,7 +593,7 @@ async function handleMessage(msg: unknown): Promise<void> {
     | { type: "bubble"; strength: number; at?: MapSpot; radiusFrac?: number }
     | { type: "tornado"; wind: number; spin?: 1 | -1; at?: MapSpot }
     | { type: "stir"; action: StirAction }
-    | { type: "stormSettings"; tornadoStrength: number; hailLimitCm: number; enableTornadoes: boolean }
+    | { type: "stormSettings"; tornadoStrength: number; hailLimitCm: number; enableTornadoes: boolean; singleCell: boolean }
     | { type: "radiation"; radiation: Partial<RadiationOptions> }
     | { type: "clock"; paused: boolean }
     | { type: "ltgPause"; paused: boolean }
@@ -618,6 +619,7 @@ async function handleMessage(msg: unknown): Promise<void> {
   if (data.type === "stormSettings") {
     setAdvanced({ tornadoStrength: data.tornadoStrength, hailLimitCm: data.hailLimitCm });
     setToggles({ enableTornadoes: data.enableTornadoes });
+    setSingleCell(data.singleCell);
     return;
   }
   if (data.type === "rebuild") {

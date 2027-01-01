@@ -93,6 +93,7 @@ import { UpstreamAir } from "./upstreamAir";
 import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale } from "./largeScale";
 import { exchangeAir, freshAirTable } from "./freshAir";
 import { overGround } from "./groundWinds";
+import { SingleStorm, holdToOneStorm, type StormRoom } from "./singleCell";
 import { StormFollower, startingFrame } from "./stormFollow";
 import { bubbleOverLand, bubbleWaitsForLand, fillHillAir, fillHillWind, slopeWindPush } from "./terrain";
 import { stirThermals } from "./thermals";
@@ -254,6 +255,9 @@ export class FluidSolver implements SimBackend {
   /** Domain follows the storm (Galilean frame). */
   private followStorm = false;
   private follower = new StormFollower();
+  private single = new SingleStorm();
+  /** The storm that may grow (singleCell.ts), on this grid. A nest gets it from its parent. */
+  private stormRoom: StormRoom | null = null;
   /** Frame velocity over the ground (u east, v north), m/s. */
   private frameU = 0;
   private frameV = 0;
@@ -515,8 +519,8 @@ export class FluidSolver implements SimBackend {
     setBoundaryFrameShift(-this.frameU, -this.frameV);
   }
 
-  private steerFrame(): void {
-    if (!this.follower.due(this.time)) return;
+  /** Strongest updraft of every column, m/s. */
+  private columnLift(): Float32Array {
     const { nx, ny, nz } = this.grid;
     const w = this.fields.w;
     const nxny = nx * ny;
@@ -525,6 +529,30 @@ export class FluidSolver implements SimBackend {
       const base = k * nxny;
       for (let ij = 0; ij < nxny; ij++) if (w[base + ij] > lift[ij]) lift[ij] = w[base + ij];
     }
+    return lift;
+  }
+
+  /** Single-cell mode: find the storm that may grow. */
+  private findStorm(hydrostatic: boolean): void {
+    if (this.nestChild) return;
+    const s = this.single;
+    this.stormRoom = null;
+    if (!s.works(this.grid, hydrostatic)) return;
+    if (s.due(this.time)) {
+      const lift = this.columnLift();
+      s.look(this.time, this.grid, (ij) => lift[ij], this.frameOffset());
+    }
+    this.stormRoom = s.room(this.time, this.grid, this.frameOffset());
+  }
+
+  /** The storm found by the solver that runs the whole map, when this one only runs its nest. */
+  setStormRoom(room: StormRoom | null): void {
+    this.stormRoom = room;
+  }
+
+  private steerFrame(): void {
+    if (!this.follower.due(this.time)) return;
+    const lift = this.columnLift();
     const d = this.follower.steer(this.time, this.grid, (ij) => lift[ij], this.frameVelocity(), this.frameOffset());
     this.moveFrame(d.u, d.v);
   }
@@ -764,6 +792,8 @@ export class FluidSolver implements SimBackend {
     this.stillHills = isHydrostatic;
     const vortices = isHydrostatic ? null : prepareVortices(this.grid, f, this.vortices);
 
+    this.findStorm(isHydrostatic);
+
     for (let s = 0; s < sub; s++) {
       if (isHydrostatic) {
         stepHydrostaticDynamics(
@@ -905,6 +935,7 @@ export class FluidSolver implements SimBackend {
           calmEdges(this.grid, f.w, h, calmCells(this.grid, isHydrostatic), adv.spongeStrength);
         }
       }
+      if (this.stormRoom) holdToOneStorm(this.grid, f, this.stormRoom, h, this.openK);
       this.applyTerrain(h);
       if (!this.nestChild && !this.clockPaused) {
         this.radiation.solarHour = advanceSolarHour(
@@ -3068,6 +3099,11 @@ export class FluidSolver implements SimBackend {
     child.placeIn(this.grid, nest);
     child.frameU = this.frameU;
     child.frameV = this.frameV;
+    child.stormRoom = this.stormRoom && {
+      ...this.stormRoom,
+      x: this.stormRoom.x - Math.min(nest.x0, nest.x1) * this.grid.xExtent,
+      y: this.stormRoom.y - Math.min(nest.y0, nest.y1) * this.grid.yExtent,
+    };
     const n = nest.refinement >= 3 ? 3 : 2;
     const h = dt / n;
     for (let s = 0; s < n; s++) {
