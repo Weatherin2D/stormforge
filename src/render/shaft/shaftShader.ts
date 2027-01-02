@@ -596,6 +596,11 @@ void followAir(vec3 uv) {
 
 /** Turns the small puffs against the big ones, so that the two never fall into step along the axes of the noise. */
 const mat3 TURN = mat3(0.36, 0.48, -0.8, -0.8, 0.6, 0.0, 0.48, 0.64, 0.6);
+/**
+ * Turns the heads against the map. The noise repeats every few kilometres along its axes, and the sides of a storm often lie
+ * along those of the map: there the same head stood in row after row.
+ */
+const mat3 ASKEW = mat3(0.5846, 0.7952, 0.1613, -0.6725, 0.3636, 0.6447, 0.4540, -0.4853, 0.7473);
 const mat3 STAY = mat3(1.0);
 
 /** Detail noise that has been carried along with the air: turn and s scale the place, o moves it, stretch is what q was stretched by. */
@@ -692,7 +697,7 @@ vec2 thick(vec3 p, float ahead) {
   falls += rainOf(t.b, cloud) * uRain * (0.6 + 0.45 * exp(-pl.y * 1.5));
   if (cloud < 0.004) return vec2(0.0, falls);
   float icy = iceOf(t);
-  vec4 d = det(pl + gWarp, vec3(1.0), STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
+  vec4 d = det(pl + gWarp, vec3(1.0), ASKEW, 0.31, 0.0, max(gLod - 2.1, 0.0));
   float e = mix(heads(billow(d), head), SMALL, gKnob) * mix(0.69, 0.95, gStorm) * mix(1.0, 0.15, gSmooth);
   float c = carve(cloud, mix(0.75 + 0.6 * (d.r - 0.5), 1.0, gSmooth), e, crispness(gSmooth));
   // Ice is far thinner than cloud of drops.
@@ -755,8 +760,9 @@ void dens(vec3 p, out float c, out float r) {
   // Bend the lookup by a fraction of a sim cell: the grid's boxy outlines turn into natural ones.
   // It fades out at the ground, where the drops around the viewer read the pack directly.
   vec3 cellU = span3() / vec3(textureSize(uTex, 0));
-  vec4 wide = textureLod(uDet, pl * 0.083 + 0.17, 1.0);
-  vec4 near = textureLod(uDet, pl * 0.21 + 0.4, 1.0);
+  vec3 as = ASKEW * pl;
+  vec4 wide = textureLod(uDet, as * 0.083 + 0.17, 1.0);
+  vec4 near = textureLod(uDet, as * 0.21 + 0.4, 1.0);
   vec3 wa = wide.gba + 0.45 * near.bag - 0.62;
   gWarp = 0.25 * sin(pl.zxy * vec3(0.41, 0.53, 0.47) + vec3(0.3, 2.1, 4.0));
   gKnob = mix(0.4, 0.65, smoothstep(0.25, 0.6, wide.b));
@@ -776,7 +782,7 @@ void dens(vec3 p, out float c, out float r) {
   gSwell *= push;
   gSwellSmall *= push;
   gGain = mix(2.9, clamp(0.91 / steep, 0.4, 5.0), even);
-  if (gStorm > 0.02) gHeadSun = dot(near.gb - textureLod(uDet, (pl + uFace * 0.5) * 0.21 + 0.4, 1.0).gb, vec2(1.3, 0.8));
+  if (gStorm > 0.02) gHeadSun = dot(near.gb - textureLod(uDet, (as + ASKEW * uFace * 0.5) * 0.21 + 0.4, 1.0).gb, vec2(1.3, 0.8));
   if (aired) wa *= mix(0.8, 0.12, gSmooth);
   gBend = wa * vec3(1.5, 0.8, 1.5) * min(cellU, vec3(1300.0, 500.0, 1300.0)) / span3() * smoothstep(0.3, 1.4, pl.y);
   // Undersides: reading the cloud a little higher up under each pouch lets it sag there. Round
@@ -872,8 +878,8 @@ void dens(vec3 p, out float c, out float r) {
       float sx = aired ? 1.0 : ice > gDice ? 0.15 : pl.y > 9.0 ? 0.5 : 1.0;
       vec3 st = vec3(sx, 1.0, 1.0);
       vec3 q = vec3(pl.x * sx, uBase + (pl.y - uBase) * ragY, pl.z) + w + gWarp;
-      vec4 d1 = det(q, st, STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
-      gC = clamp((billow(det(q + uFace * 0.2, st, STAY, 0.31, 0.0, max(gLod - 2.1, 0.0))) - billow(d1)) * mix(1.0, 0.6, gStorm) + 0.45 * gStorm * gHeadSun, -0.4, 0.4);
+      vec4 d1 = det(q, st, ASKEW, 0.31, 0.0, max(gLod - 2.1, 0.0));
+      gC = clamp((billow(det(q + uFace * 0.2, st, ASKEW, 0.31, 0.0, max(gLod - 2.1, 0.0))) - billow(d1)) * mix(1.0, 0.6, gStorm) + 0.45 * gStorm * gHeadSun, -0.4, 0.4);
       dn = 0.75 + 0.6 * (d1.r - 0.5);
       const vec4 OCT = vec4(0.0, 0.5, 0.3, 0.2);
       // Tatters below the base and the rims of calm sheets are shredded into fibres. Puffs are round to their very edge.
