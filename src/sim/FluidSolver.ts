@@ -97,6 +97,7 @@ import { UpstreamAir } from "./upstreamAir";
 import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale } from "./largeScale";
 import { exchangeAir, freshAirTable } from "./freshAir";
 import { overGround } from "./groundWinds";
+import { clearUpperCloud } from "./clearing";
 import { SingleStorm, holdToOneStorm, type StormRoom } from "./singleCell";
 import { StormFollower, startingFrame } from "./stormFollow";
 import { bubbleOverLand, bubbleWaitsForLand, fillHillAir, fillHillWind, slopeWindPush } from "./terrain";
@@ -952,6 +953,7 @@ export class FluidSolver implements SimBackend {
           calmEdges(this.grid, f.w, h, calmCells(this.grid, isHydrostatic), adv.spongeStrength);
         }
       }
+      clearUpperCloud(this.grid, f, h, this.heightGrid, this.openK);
       if (this.stormRoom) holdToOneStorm(this.grid, f, this.stormRoom, h, this.openK);
       this.applyTerrain(h);
       if (!this.nestChild && !this.clockPaused) {

@@ -45,7 +45,9 @@ struct Params {
   // Painted hills, see terrainParams().
   lift: f32, waves: f32, decay: f32, follow: f32, slopeWind: f32, buried: f32, _h0: f32, _h1: f32,
   // Single-cell mode: middle of the storm that may grow and its room, m. No room: no such storm.
-  stormX: f32, stormY: f32, stormRoom: f32, _s0: f32,
+  stormX: f32, stormY: f32, stormRoom: f32,
+  // Share of the middle and high cloud that goes per second, see clearing.ts.
+  clearing: f32,
   // Per layer: thickness, 1 / thickness, 1 / distance to the layer below, height of the middle.
   lev: array<vec4<f32>, ${LEVEL_ROWS}>,
   // Column solve of the pressure, see pressureTable().

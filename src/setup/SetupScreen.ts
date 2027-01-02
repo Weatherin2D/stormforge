@@ -134,6 +134,8 @@ export interface SetupValues {
   followStorm?: boolean;
   /** Single-cell mode: one storm at a time (singleCell.ts). */
   singleCell?: boolean;
+  /** Clearing of middle and high cloud, 0 to 1 (clearing.ts). Set while a run goes on. */
+  clearing?: number;
   /** Multi resolution: thin layers at the ground, thick ones aloft. Absent or null: all the same. */
   layers?: LayerPlan | null;
   /** Lower resolution in clear air. Absent or null: the same everywhere. */

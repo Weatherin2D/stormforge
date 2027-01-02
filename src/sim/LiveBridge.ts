@@ -14,6 +14,7 @@ import type { OverlayField } from "../render/fields";
 import type { ColumnProbe, SectionImage, SectionRequest, ProbeRequest } from "./inspect";
 import { FrameStore } from "./FrameStore";
 import { getAdvanced, getToggles } from "./AdvancedSettings";
+import { clearing } from "./clearing";
 import { singleCellOn } from "./singleCell";
 import type { RainPatches } from "./rainWrap";
 import type { TornadoReport } from "./tornado";
@@ -303,11 +304,11 @@ export class LiveBridge {
     this.worker.postMessage({ type: "reset", sounding, opts });
   }
 
-  /** Pass on the tornado and hail settings, and whether only one storm may grow. */
+  /** Pass on the tornado and hail settings, whether only one storm may grow, and the clearing of high cloud. */
   stormSettings(): void {
     const { tornadoStrength, hailLimitCm } = getAdvanced();
     const { enableTornadoes } = getToggles();
-    this.worker.postMessage({ type: "stormSettings", tornadoStrength, hailLimitCm, enableTornadoes, singleCell: singleCellOn() });
+    this.worker.postMessage({ type: "stormSettings", tornadoStrength, hailLimitCm, enableTornadoes, singleCell: singleCellOn(), clearing: clearing() });
   }
 
   /** Drop a tornado with this wind (m/s) under the strongest updraft. */

@@ -10,6 +10,7 @@ import {
   gridFromExtentAndResolution,
   setVolumeDisplayCaps,
 } from "./sim/Grid3D";
+import { clearing, halfGoneIn, setClearing } from "./sim/clearing";
 import { setSingleCell, singleCellFits } from "./sim/singleCell";
 import { pictureInterval, pictureOwed, stepLength } from "./sim/pacing";
 import { LiveMeta } from "./sim/LiveMeta";
@@ -345,6 +346,10 @@ export class App {
               <button type="button" id="btn-clouds" class="sf-chip active" title="3D cloud volume">Clouds</button>
               <button type="button" id="btn-droplets" class="sf-chip active" title="Rain and snow particles">Rain and snow</button>
               <button type="button" id="btn-tornadoes" class="sf-chip active" title="Rotating storms can make tornadoes. Off ends them at once, and they no longer act on the storm">Tornadoes</button>
+              <label class="sim-layers__field" title="Slowly removes middle and high cloud over the whole map, from about 2 km above the ground up. Low cloud, rain and the updrafts of storms stay.">
+                <span>Clear upper clouds: <output id="clearing-val">off</output></span>
+                <input id="rng-clearing" type="range" min="0" max="1" step="0.01" value="0" />
+              </label>
               <h3>Ground</h3>
               <button type="button" id="btn-damage" class="sf-chip" aria-pressed="false" title="Storms harm the land: wind strips, breaks and uproots trees, hail shreds their leaves, and tornadoes tear off bark and scour the ground. In cities, buildings break and suburbs lose power. Turn off to make everything whole again.">Damage</button>
               <label class="sim-layers__field hidden" id="repairs-field" title="Storm time a city needs until the power is back and the worst broken buildings stand again">
@@ -1502,6 +1507,13 @@ export class App {
       this.live?.stormSettings();
       this.syncLayers();
     });
+    q("#rng-clearing").addEventListener("input", (e) => {
+      setClearing(Number((e.target as HTMLInputElement).value));
+      // A run that has to start again keeps it.
+      if (this.pendingSetup) this.pendingSetup.clearing = clearing();
+      this.live?.stormSettings();
+      this.syncClearing();
+    });
     const setWalk = (on: boolean) => {
       this.walkPace = on;
       this.renderer?.setWalkMode(on);
@@ -2142,6 +2154,8 @@ export class App {
     this.followStorm = values.followStorm === true && !fixed;
     this.singleCell = values.singleCell === true;
     setSingleCell(this.singleCell);
+    setClearing(values.clearing ?? 0);
+    this.syncClearing();
     const single = this.simScreen.querySelector("#btn-single-cell") as HTMLButtonElement;
     single.classList.toggle("active", this.singleCell);
     single.setAttribute("aria-pressed", String(this.singleCell));
@@ -2664,6 +2678,15 @@ export class App {
     }
   }
 
+  /** Show how strongly the upper cloud is being cleared (clearing.ts). */
+  private syncClearing(): void {
+    const share = clearing();
+    (this.simScreen.querySelector("#rng-clearing") as HTMLInputElement).value = String(share);
+    this.simScreen.querySelector("#clearing-val")!.textContent = share
+      ? `half gone in ${halfGoneIn(share)}`
+      : "off";
+  }
+
   /** Push the live advanced slider/toggle stores into renderer (physics reads the store). */
   private applyAdvancedSettings(): void {
     const s = getAdvanced();
@@ -2722,6 +2745,7 @@ export class App {
       },
       followStorm: this.followStorm,
       singleCell: this.singleCell,
+      clearing: clearing(),
       // Radiation fields at save time (lat, month, startHour captured from solver)
       latitudeDeg: this.solver.radiation.latitudeDeg,
       month: this.solver.radiation.month,
