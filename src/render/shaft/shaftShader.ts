@@ -83,10 +83,15 @@ float nz(vec3 x) {
 
 /** Sun, sky and their colours through the day. Needs NOISE_GLSL, uSun, uMoon, uDawn, uTime, uBoxMin and EARTH_R. */
 export const DAYLIGHT_GLSL = /* glsl */ `
-float vis(float y) {
+/** Whether a light at this height (sine) still reaches height y over the curve of the earth. */
+float reaches(float y, float light) {
   float h = max(y - uBoxMin.y, 0.0);
   float d = sqrt(2.0 * h / EARTH_R);
-  return smoothstep(-d - 0.03, -d + 0.02, uSun.y);
+  return smoothstep(-d - 0.03, -d + 0.02, light);
+}
+
+float vis(float y) {
+  return reaches(y, uSun.y);
 }
 
 // Day / twilight colour keyed on sun elevation.
@@ -322,7 +327,7 @@ uniform sampler3D uDet;
  */
 uniform sampler3D uAir;
 uniform sampler3D uAirPrev;
-/** R: cloud edge, 0.5 = exactly saturated. G: how smoothly the air rises. */
+/** R: cloud edge, 0.5 = exactly saturated. G: how smoothly the air rises. B: how steep the edge is, or below 0.3 how idle the cold air. A: how far it may look stacked. */
 uniform sampler3D uEdge;
 uniform sampler3D uEdgePrev;
 /** Share of the first set in the picture; below 0 there is no air history. */
@@ -349,6 +354,10 @@ uniform sampler2D uCover;
 uniform vec3 uCam;
 uniform vec3 uSun;
 uniform vec3 uMoon;
+/** Where the light on clouds comes from: the sun, or once that is well down the moon. Behind it how strong the moon is, 0 by day. */
+uniform vec4 uLit;
+/** The same for the lit and dark sides of puffs, but shorter while the moon takes over from the sun, so that no side changes at once. */
+uniform vec3 uFace;
 uniform mat3 uB;
 uniform vec3 uBoxMin;
 uniform vec3 uBoxMax;
@@ -421,7 +430,7 @@ uniform float uFlashCap;
 
 /** Fixed loop lengths, as uniforms so the loops are not unrolled. */
 uniform int uN2;
-/** Where storms stand, seen from above: r, g the whole storm now and in the pack before, b, a its tower alone. */
+/** Where storms stand, seen from above: r now, g in the pack before. */
 uniform sampler2D uStorm;
 uniform int uN3;
 uniform int uN4;
@@ -445,8 +454,8 @@ float gSn = 0.0;
 float gUp = 0.0;
 /** 0..1: the last cloud sample was high ice, cirrus or anvil. */
 float gIce = 0.0;
-/** 0..1: inside the tower of a storm, at the last full sample. */
-float gTower = 0.0;
+/** Cold air here has stopped rising, so the wind draws its cloud out into threads. */
+float gIdle = 0.0;
 
 /** This pixel's place in the whole picture. */
 vec2 wholePixel() {
@@ -558,6 +567,8 @@ float gHeadSun = 0.0;
 /** How far heads may push the cloud's edge out here, and what the smaller ones on top of them do already. */
 float gSwell = 0.0;
 float gSwellSmall = 0.0;
+/** How quickly cloud gets dense behind its edge. */
+float gGain = 2.9;
 /** How finely knobbled the cloud is here. Most of it is smooth; the knobs sit on the heads and along their rims. */
 float gKnob = 0.3;
 /** The big puffs' slope toward the sun: above 0 there is less cloud on that side, so the place is lit. */
@@ -585,14 +596,22 @@ void followAir(vec3 uv) {
 
 /** Turns the small puffs against the big ones, so that the two never fall into step along the axes of the noise. */
 const mat3 TURN = mat3(0.36, 0.48, -0.8, -0.8, 0.6, 0.0, 0.48, 0.64, 0.6);
+/**
+ * Turns the big puffs of a storm against the map. The noise repeats every few kilometres along its axes, and the sides of a
+ * storm often lie along those of the map: there the same puff stood in row after row.
+ */
+const mat3 ASKEW = mat3(0.5846, 0.7952, 0.1613, -0.6725, 0.3636, 0.6447, 0.4540, -0.4853, 0.7473);
 const mat3 STAY = mat3(1.0);
 
-/** Detail noise that has been carried along with the air: turn and s scale the place, o moves it, stretch is what q was stretched by. */
-vec4 det(vec3 q, vec3 stretch, mat3 turn, float s, float o, float lod) {
+/**
+ * Detail noise that has been carried along with the air: turn and s scale the place, o moves it, stretch is what q was stretched
+ * by. at: q turned for the puffs that stand still.
+ */
+vec4 det(vec3 q, vec3 at, vec3 stretch, mat3 turn, float s, float o, float lod) {
   // Puffs that stand still. Where the two kinds meet they are blended, both of them for a short way only.
   vec4 still = vec4(0.0);
   if (gLoose > 0.01) {
-    still = textureLod(uDet, turn * q * s + o + 0.71, lod);
+    still = textureLod(uDet, at * s + o + 0.71, lod);
     if (gLoose > 0.99) return still;
   }
   bool useA = uAirShare > 0.001;
@@ -614,12 +633,12 @@ vec2 iceThreads(vec3 p) {
   ac += (bend.g - 0.43) * 1.7;
   al += (bend.b - 0.43) * 1.6 + p.y * 1.4;
   // Softer than the grid of rays can hold, or the threads turn into ripples.
-  float soft = 0.7 + 0.7 * gTight;
-  vec4 a = textureLod(uDet, vec3(al * 0.036, p.y * 0.12, ac * 0.42), max(gLod - 1.7, 0.0) + soft);
-  vec4 b = textureLod(uDet, vec3(al * 0.08 + 0.3, p.y * 0.2, ac * 1.15), gLod + soft);
-  // Whole patches with hardly any threads, others full of them.
-  float full_ = smoothstep(0.25, 0.65, bend.a * 0.6 + bend.r * 0.4);
-  return vec2(smoothstep(0.2, 0.7, a.g * 0.6 + a.b * 0.4) * (0.6 + 0.4 * full_), smoothstep(0.2, 0.7, b.g * 0.6 + b.b * 0.4));
+  float soft = 0.2 + 0.7 * gTight;
+  vec4 a = textureLod(uDet, vec3(al * 0.03, p.y * 0.4, ac * 0.6), max(gLod - 1.7, 0.0) + soft);
+  vec4 b = textureLod(uDet, vec3(al * 0.05 + 0.3, p.y * 0.8, ac * 1.9), gLod + soft);
+  // Whole patches are an even veil with hardly any threads, others full of them, or it would all look combed.
+  float combed = smoothstep(0.3, 0.6, bend.a * 0.6 + bend.r * 0.4);
+  return mix(vec2(0.36), smoothstep(0.2, 0.7, vec2(a.g * 0.6 + a.b * 0.4, b.g * 0.6 + b.b * 0.4)), 0.3 + 0.7 * combed);
 }
 
 /**
@@ -634,8 +653,8 @@ float gridCloud(vec3 wuv, vec4 t, float head) {
   float ed = mix(textureLod(uEdgePrev, wuv, 0.0).r, textureLod(uEdge, wuv, 0.0).r, clamp(uVolumeMix, 0.0, 1.6));
   float out_ = gSwell * (0.42 - head * head) + gSwellSmall;
   // Out of next to no cloud no head can grow, only flat shards and loose crumbs.
-  if (out_ > 0.0) out_ = min(out_, 0.5) * smoothstep(0.02, 0.38, t.r);
-  return max(clamp((2.0 * ed - 1.0 + gMoist + out_) * 2.9, 0.0, 1.0) * smoothstep(0.0, 0.03, t.r + t.g), cold);
+  if (out_ > 0.0) out_ = min(out_, 1.0) * smoothstep(0.02, 0.4, t.r);
+  return max(clamp((2.0 * ed - 1.0 + gMoist + out_) * gGain, 0.0, 1.0) * smoothstep(0.0, 0.03, t.r + t.g), cold);
 }
 
 /** Puffs, one inside the other: 0 on top of a puff, 1 in the creases. Squared, so that they are domes and not cones. */
@@ -649,9 +668,14 @@ float heads(float e, float h) {
   return mix(e, min(0.72 * e + 0.4 * h * h, 1.0), gStorm);
 }
 
+/** Share of cloud (t) that is drawn as threads of ice: cirrus, the anvils of storms and what is left of old ones. */
+float iceOf(vec4 t) {
+  return smoothstep(0.5, 0.85, t.g / (t.r + t.g + 1e-4)) * gIdle;
+}
+
 /** What is left of the grid's cloud once the puffs (e: 0 top, 1 crease) are carved out of it. */
 float carve(float cloud, float dn, float e, float crisp) {
-  float cut = 0.14 + e * 0.58;
+  float cut = 0.14 + e * 0.8;
   float c = clamp((cloud * dn - cut) / max(1.0 - cut, 1e-3) * crisp, 0.0, 1.0);
   return mix(c, c * c * (3.0 - 2.0 * c), 0.6);
 }
@@ -675,14 +699,15 @@ vec2 thick(vec3 p, float ahead) {
   float cloud = gridCloud(wuv, t, head);
   falls += rainOf(t.b, cloud) * uRain * (0.6 + 0.45 * exp(-pl.y * 1.5));
   if (cloud < 0.004) return vec2(0.0, falls);
-  float icy = smoothstep(5800.0, 8000.0, pl.y * max(uUnit, 1.0)) * smoothstep(0.5, 0.85, t.g / (t.r + t.g + 1e-4)) * (1.0 - gTower);
-  vec4 d = det(pl + gWarp, vec3(1.0), STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
-  float e = mix(heads(billow(d), head), SMALL, gKnob) * 0.95 * mix(1.0, 0.2, gSmooth);
+  float icy = iceOf(t);
+  vec3 q = pl + gWarp;
+  vec4 d = det(q, ASKEW * q, vec3(1.0), STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
+  float e = mix(heads(billow(d), head), SMALL, gKnob) * mix(0.69, 0.95, gStorm) * mix(1.0, 0.15, gSmooth);
   float c = carve(cloud, mix(0.75 + 0.6 * (d.r - 0.5), 1.0, gSmooth), e, crispness(gSmooth));
   // Ice is far thinner than cloud of drops.
   if (icy > 0.01) {
     float thin = 1.0 - smoothstep(0.3, 0.9, cloud);
-    c = mix(c, clamp(cloud * 1.1 - 0.45 * mix(0.1, 0.5, thin), 0.0, 1.0) * mix(0.7, 0.075, thin) * 0.58 * uCirrus, icy);
+    c = mix(c, clamp(cloud * 1.1 - 0.45 * mix(0.4, 0.8, thin), 0.0, 1.0) * mix(0.18, 0.015, thin) * 0.45 * uCirrus, icy);
   }
   return vec2(c, falls);
 }
@@ -705,21 +730,23 @@ void dens(vec3 p, out float c, out float r) {
   float high = pl.y * max(uUnit, 1.0);
   bool aired = uAirShare >= 0.0;
   float calm = 0.0;
+  float steep = 1.0;
   float storm = 0.0;
   float neck = 0.0;
-  gTower = 0.0;
+  gIdle = smoothstep(5800.0, 8000.0, high);
   gSmooth = 0.0;
   gStorm = 0.0;
   gMoist = 0.0;
   gLoose = aired ? 0.0 : 1.0;
   if (aired) {
     vec4 ed = mix(textureLod(uEdgePrev, uv, 0.0), textureLod(uEdge, uv, 0.0), clamp(uVolumeMix, 0.0, 1.6));
-    vec4 st4 = textureLod(uStorm, uv.xz, 0.0);
-    vec2 st = mix(st4.ga, st4.rb, clamp(uVolumeMix, 0.0, 1.0));
-    storm = st.x;
-    gTower = smoothstep(0.1, 0.7, st.y);
+    vec4 st = textureLod(uStorm, uv.xz, 0.0);
+    storm = mix(st.g, st.r, clamp(uVolumeMix, 0.0, 1.0));
     // Air lifted gently: a calm base, no tatters.
     calm = ed.y;
+    steep = max(ed.z - 0.3, 0.0) / 0.7;
+    steep = max(4.0 * steep * steep, 0.15);
+    gIdle = clamp(1.0 - ed.z / 0.3, 0.0, 1.0);
     // Smooth stacked plates belong to the turning, smoothly lifted air low in a mesocyclone. The rest of a storm is
     // puffy, however smoothly it rises. Stratus and other sheets away from storms are smooth too.
     neck = storm * smoothstep(3600.0, 5600.0, high);
@@ -728,7 +755,7 @@ void dens(vec3 p, out float c, out float r) {
     // A storm boils: its puffs stand where the air is now. The pattern the air has carried along is only for calm
     // cloud, and only until the wind has pulled it into smears.
     float loose = smoothstep(0.1, 0.6, storm);
-    if (loose < 1.0 || gSmooth > 0.02 || high > 5800.0) followAir(uv);
+    if (loose < 1.0 || gSmooth > 0.02 || gIdle > 0.01 || high > 5800.0) followAir(uv);
     loose = max(loose, smoothstep(0.35, 1.1, gTight)) * (1.0 - smoothstep(0.5, 0.9, gSmooth));
     gLoose = smoothstep(0.3, 0.7, loose);
   }
@@ -737,11 +764,13 @@ void dens(vec3 p, out float c, out float r) {
   // Bend the lookup by a fraction of a sim cell: the grid's boxy outlines turn into natural ones.
   // It fades out at the ground, where the drops around the viewer read the pack directly.
   vec3 cellU = span3() / vec3(textureSize(uTex, 0));
-  vec4 wide = textureLod(uDet, pl * 0.083 + 0.17, 1.0);
-  vec4 near = textureLod(uDet, pl * 0.21 + 0.4, 1.0);
+  vec3 turned = ASKEW * pl;
+  vec3 face = ASKEW * uFace;
+  vec4 wide = textureLod(uDet, turned * 0.083 + 0.17, 1.0);
+  vec4 near = textureLod(uDet, turned * 0.21 + 0.4, 1.0);
   vec3 wa = wide.gba + 0.45 * near.bag - 0.62;
-  gWarp = 0.6 * sin(pl.zxy * vec3(0.41, 0.53, 0.47) + vec3(0.3, 2.1, 4.0)) + 0.16 * sin(pl.yzx * vec3(1.13, 0.97, 1.31) + vec3(1.7, 5.2, 0.4));
-  gKnob = mix(0.55, 0.8, smoothstep(0.25, 0.6, wide.b));
+  gWarp = 0.25 * sin(pl.zxy * vec3(0.41, 0.53, 0.47) + vec3(0.3, 2.1, 4.0));
+  gKnob = mix(0.4, 0.65, smoothstep(0.25, 0.6, wide.b));
   // The bend above already shows where the heads are. A second look, toward the sun, tells their lit side.
   gHead = 1.0 - near.g;
   gHeadSun = 0.0;
@@ -751,7 +780,14 @@ void dens(vec3 p, out float c, out float r) {
   vec2 onTop = 1.0 - near.ba;
   gSwellSmall = gSwell * dot(0.42 - onTop * onTop, vec2(1.1, 0.9));
   gSwell *= 1.1;
-  if (gStorm > 0.02) gHeadSun = dot(near.gb - textureLod(uDet, (pl + uSun * 0.5) * 0.21 + 0.4, 1.0).gb, vec2(1.3, 0.8));
+  // Moisture falls off slowly at one side of a storm and at once at another. Without a correction the same puffs would be
+  // torn rags there and a smooth plastic skin here. So they are as deep as they are wide, wherever they sit.
+  float even = gStorm * (1.0 - gSmooth);
+  float push = mix(1.0, 0.75 * steep, even);
+  gSwell *= push;
+  gSwellSmall *= push;
+  gGain = mix(2.9, clamp(0.91 / steep, 0.4, 5.0), even);
+  if (gStorm > 0.02) gHeadSun = dot(near.gb - textureLod(uDet, (turned + face * 0.5) * 0.21 + 0.4, 1.0).gb, vec2(1.3, 0.8));
   if (aired) wa *= mix(0.8, 0.12, gSmooth);
   gBend = wa * vec3(1.5, 0.8, 1.5) * min(cellU, vec3(1300.0, 500.0, 1300.0)) / span3() * smoothstep(0.3, 1.4, pl.y);
   // Undersides: reading the cloud a little higher up under each pouch lets it sag there. Round
@@ -771,13 +807,30 @@ void dens(vec3 p, out float c, out float r) {
       gBend.y += (lobe - 0.35) * amp / span3().y * uUnit;
     }
   }
+  // Without air history the pattern drifts by itself.
+  vec3 w = aired ? vec3(0.0) : vec3(uTime * 0.06, 0.0, uTime * 0.02);
+  // Threads of ice, x broad and y fine. The wind has drawn each of them out as far as it happened to go.
+  vec2 f = vec2(0.0);
+  if (gIdle > 0.01) {
+    // One call in a loop whose length is not known beforehand. Written as branches, the graphics card
+    // worked out the threads for every sample of every cloud, ice or not.
+    bool both = uAirShare > 0.001 && uAirShare < 0.999;
+    int sets = both ? 2 : 1;
+    for (int k = 0; k < sets; k++) {
+      // Carried along by the high wind as a whole, with a gentle bend of its own from the air right here. Followed
+      // closely, the change of wind from one level of the grid to the next would cut the threads into bands.
+      bool setA = k == 0 && uAirShare > 0.001;
+      vec2 by = setA ? mix(uCarry.xy, gFromA.xz, 0.2) : mix(uCarry.zw, gFromB.xz, 0.2);
+      vec3 at = aired ? pl - vec3(by.x, 0.0, by.y) + (setA ? 0.0 : 7.3) : pl - w;
+      f += iceThreads(at) * (both ? (setA ? uAirShare : 1.0 - uAirShare) : 1.0);
+    }
+    gBend.xz += uHigh * (f.x * 0.4 + f.y * 0.6 - 0.45) * 2.0 * gIdle * uUnit / span3().xz;
+  }
   vec3 wuv = clamp(uv + gBend, 0.0, 1.0);
   vec4 t = pack(wuv, 0.0);
   float sp = snowPart(t, pl.y);
   float snow = snowOf(t.g * sp);
   t.g *= 1.0 - sp;
-  // Without air history the pattern drifts by itself.
-  vec3 w = aired ? vec3(0.0) : vec3(uTime * 0.06, 0.0, uTime * 0.02);
 
   // Moisture of the sheet of air here, about -0.5..0.5. The inflow is never evenly moist: it lies in thin sheets.
   // Each keeps its moisture as it is lifted, so it turns to cloud a little sooner or later than the next, which draws
@@ -795,8 +848,8 @@ void dens(vec3 p, out float c, out float r) {
   gFull = cloud;
 
   if (cloud > 0.004) {
-    // High ice: cirrus and the anvils of storms. The tower itself stays puffy to its very top.
-    float hiIce = smoothstep(5800.0, 8000.0, high) * smoothstep(0.5, 0.85, t.g / (t.r + t.g + 1e-4)) * (1.0 - gTower);
+    // A tower stays puffy to its very top while it still rises.
+    float hiIce = smoothstep(0.0, 0.7, iceOf(t));
     // Without air history the height alone tells cirrus, whose fibres lie along the wind.
     float ice = aired ? 0.0 : smoothstep(11.7, 12.1, pl.y);
     float ragY = 1.0;
@@ -830,17 +883,19 @@ void dens(vec3 p, out float c, out float r) {
       float sx = aired ? 1.0 : ice > gDice ? 0.15 : pl.y > 9.0 ? 0.5 : 1.0;
       vec3 st = vec3(sx, 1.0, 1.0);
       vec3 q = vec3(pl.x * sx, uBase + (pl.y - uBase) * ragY, pl.z) + w + gWarp;
-      vec4 d1 = det(q, st, STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
-      gC = clamp((billow(det(q + uSun * 0.2, st, STAY, 0.31, 0.0, max(gLod - 2.1, 0.0))) - billow(d1)) * mix(1.0, 0.6, gStorm) + 0.45 * gStorm * gHeadSun, -0.4, 0.4);
-      q += (d1.rgb - 0.5) * 0.55;
+      vec3 at = ASKEW * q;
+      vec4 d1 = det(q, at, st, STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
+      gC = clamp((billow(det(q + uFace * 0.2, at + face * 0.2, st, STAY, 0.31, 0.0, max(gLod - 2.1, 0.0))) - billow(d1)) * mix(1.0, 0.6, gStorm) + 0.45 * gStorm * gHeadSun, -0.4, 0.4);
       dn = 0.75 + 0.6 * (d1.r - 0.5);
       const vec4 OCT = vec4(0.0, 0.5, 0.3, 0.2);
       // Tatters below the base and the rims of calm sheets are shredded into fibres. Puffs are round to their very edge.
       float shred = (1.0 - smoothstep(0.12, 0.55, cloud)) * min(uWisp, 1.0) * (aired ? max(rag * bz, 0.6 * gSmooth) : 1.0);
-      float small = billow(det(q, st, TURN, 1.35, 0.0, gLod));
-      gB = clamp(billow(det(q + uSun * 0.06, st, TURN, 1.35, 0.0, gLod)) - small, -0.3, 0.3) * 2.0 * gKnob;
+      vec3 smallAt = TURN * q;
+      float small = billow(det(q, smallAt, st, TURN, 1.0, 0.0, gLod));
+      gB = clamp(billow(det(q + uFace * 0.06, smallAt + TURN * uFace * 0.06, st, TURN, 1.0, 0.0, gLod)) - small, -0.3, 0.3) * 2.0 * gKnob;
       if (shred > 0.05) {
-        vec4 fib = det(vec3(q.x + 0.35 * q.y, q.y * 2.2, q.z * 1.4), vec3(sx, 2.2, 1.4), STAY, 1.35, 0.0, gLod);
+        vec3 fq = vec3(q.x + 0.35 * q.y, q.y * 2.2, q.z * 1.4);
+        vec4 fib = det(fq, fq, vec3(sx, 2.2, 1.4), STAY, 1.35, 0.0, gLod);
         small = mix(small, min((1.0 - dot(fib, OCT)) * 1.25 + 0.06, 1.0), shred);
         gB *= 1.0 - shred;
       }
@@ -852,17 +907,17 @@ void dens(vec3 p, out float c, out float r) {
       // Close to a cloud: one finer octave of cauliflower, gone before it could alias.
       float nearK = 1.0 - smoothstep(0.2, 1.8, gLod);
       if (nearK > 0.02) {
-        vec4 d4 = det(q, st, STAY, 4.9, 0.37, gLod + 1.6);
+        vec4 d4 = det(q, at, st, STAY, 4.9, 0.37, gLod + 1.6);
         e += (0.52 - (d4.g * 0.5 + d4.b * 0.32 + d4.a * 0.18)) * 0.5 * gKnob * nearK;
       }
       gUp = clamp((cloud - cloudOf(pack(wuv + vec3(0.0, 0.013, 0.0), 1.0))) * 5.0, -1.0, 1.0);
     }
-    e *= 0.95;
+    e *= mix(0.69, 0.95, gStorm);
     // Ragged = heavy erosion, silky = barely any.
     e = mix(e, clamp(e * 1.45 + 0.18, 0.0, 1.0), rag * bz);
     e = mix(e, e * 0.48, silk * bz);
     if (aired) {
-      e *= mix(1.0 - 0.2 * calm * storm, 0.2, gSmooth);
+      e *= mix(1.0 - 0.2 * calm * storm, 0.15, gSmooth);
       dn = mix(dn, 1.0, gSmooth);
     }
     // Smooth cloud has no puffs to shade it: its light and dark come from the sheets.
@@ -880,27 +935,18 @@ void dens(vec3 p, out float c, out float r) {
     }
     c *= mix(1.0, 0.3 * uCirrus, ice);
     if (hiIce > 0.01) {
-      // One call in a loop whose length is not known beforehand. Written as branches, the graphics card
-      // worked out the threads for every sample of every cloud, ice or not.
-      bool both = uAirShare > 0.001 && uAirShare < 0.999;
-      int sets = both ? 2 : 1;
-      vec2 f = vec2(0.0);
-      for (int k = 0; k < sets; k++) {
-        // Carried along by the high wind as a whole, with a gentle bend of its own from the air right here. Followed
-        // closely, the change of wind from one level of the grid to the next would cut the threads into bands.
-        bool setA = k == 0 && uAirShare > 0.001;
-        vec2 by = setA ? mix(uCarry.xy, gFromA.xz, 0.2) : mix(uCarry.zw, gFromB.xz, 0.2);
-        vec3 at = aired ? pl - vec3(by.x, 0.0, by.y) + (setA ? 0.0 : 7.3) : pl - w;
-        f += iceThreads(at) * (both ? (setA ? uAirShare : 1.0 - uAirShare) : 1.0);
-      }
       // Thick by the storm, thinning outward until only threads are left of it.
-      float thin = 1.0 - smoothstep(0.3, 0.9, cloud);
+      // The grid blurred: how far inside the cloud this is, so that it fades out over a few cells and not at one.
+      float deep = min(pack(wuv, 1.5).g * uFieldGain, cloud);
+      float thin = 1.0 - smoothstep(0.2, 0.95, deep);
       float th = mix(f.x, f.x * 0.45 + f.y * 0.55, 0.55 + 0.4 * thin);
       th = mix(smoothstep(0.12, 0.85, th), 0.55, smoothstep(0.8, 2.4, gTight));
-      float ci = clamp(cloud * 1.1 - (1.0 - th) * mix(0.1, 0.5, thin), 0.0, 1.0);
+      float ci = clamp(deep * 1.1 - (1.0 - th) * mix(0.4, 0.8, thin), 0.0, 1.0);
       // Ice is far thinner than cloud of drops: the sky and the sun come through the outer anvil.
-      ci *= mix(0.7, 0.075, thin) * (0.25 + 1.1 * th * th) * uCirrus;
-      c = mix(c, min(ci, 1.0), hiIce);
+      ci *= mix(0.18, 0.015, sqrt(thin)) * (0.05 + 1.1 * th * th) * uCirrus;
+      // By factors: halfway between a puff and a thread a hundred times thinner would still look solid.
+      float less = min(ci / max(c, 1e-3), 1.0);
+      c = mix(c * mix(1.0, less, hiIce) * (1.0 - 0.75 * hiIce * (1.0 - hiIce)), min(ci, 1.0), hiIce * hiIce);
       gE = mix(gE, 0.8 - 0.65 * th, hiIce);
       gB *= 1.0 - 0.8 * hiIce;
       gIce = hiIce;
@@ -941,23 +987,23 @@ float ltau(vec3 p) {
   float U = max(uUnit, 1.0);
   for (int i = 0; i < uN2; i++) {
     float s = 0.24 * pow(1.9, float(i)) * U;
-    vec2 d = thick(p + uSun * (t + 0.5 * s), (t + 0.5 * s) / U);
+    vec2 d = thick(p + uLit.xyz * (t + 0.5 * s), (t + 0.5 * s) / U);
     // Close by, a puff throws a shadow as dense as the puff is drawn: that is what gives a cloud its relief.
     tau += (d.x * SC * uDens * mix(mix(1.2, 1.3, gStorm), 1.0, max(gSmooth, gIce)) + d.y * SR) * (s / U);
     t += s;
   }
-  vec3 q = p + uSun * t;
+  vec3 q = p + uLit.xyz * t;
   if (any(lessThan(q, uBoxMin)) || any(greaterThan(q, uBoxMax))) {
     // Outside the domain: carry on along the sun ray to where it enters the box,
     // so cloud shadows run on past the domain edge.
-    vec3 inv = 1.0 / (uSun + 1e-5);
+    vec3 inv = 1.0 / (uLit.xyz + 1e-5);
     vec3 a = (uBoxMin - q) * inv;
     vec3 b = (uBoxMax - q) * inv;
     vec3 lo = min(a, b);
     vec3 hi = max(a, b);
     float t0 = max(max(lo.x, lo.y), lo.z);
     if (t0 < 0.0 || t0 > min(min(hi.x, hi.y), hi.z)) return tau;
-    q += uSun * (t0 + 1.0);
+    q += uLit.xyz * (t0 + 1.0);
   }
   vec3 uq = (q - uBoxMin) / (uBoxMax - uBoxMin);
   if (all(greaterThanEqual(uq, vec3(0.0))) && all(lessThanEqual(uq, vec3(1.0)))) tau += lightVol(uq).x;
@@ -1492,11 +1538,12 @@ ${packedMain(`void main() {
     // blue and darker in front of it.
     float sunSide = dot(rd.xz, normalize(uSun.xz + 1e-4));
     vec3 lowSky = max(uSkyRound - uSkyToSun * sunSide * 0.5, 0.0);
-    // Moonlight: the moon is opposite the sun, soft and dim, only once the sky is dark.
-    float nightK = uMoonK * (1.0 - smoothstep(-0.2, -0.06, uSun.y)) * smoothstep(0.0, 0.15, uMoon.y);
-    float cm = dot(rd, uMoon);
-    vec3 moonL = vec3(0.62, 0.74, 1.0) * nightK * (0.058 + 0.29 * hg(cm, 0.55));
-    float cs = dot(rd, uSun);
+    // Once the sun is well down the moon takes its place, and lights the clouds just as the sun does, only dimmer.
+    bool moonlit = uLit.w > 0.0;
+    // The same light for the whole cloud: a low sun is redder at the foot of it than on top.
+    bool steady = moonlit || uSun.y > 0.46;
+    float level = moonlit ? 0.8 : 0.0;
+    float cs = dot(rd, uLit.xyz);
     // The sky low over the horizon on this side.
     vec3 horizon = texelFetch(uHazeSky, at, 0).rgb;
     // Some of the sky behind a cloud comes through it as well.
@@ -1504,23 +1551,24 @@ ${packedMain(`void main() {
     lowSky = mix(lowSky, skyBehind * 0.38, 0.42);
     vec3 amb = uSkyTop + lowSky;
     float rainAm = 0.6 + 0.3 * dusk;
-    // What falls as rain or snow then is gold where the sun reaches it, and in the shade it has the rose and mauve of the
-    // sky low down on that side.
-    vec3 duskHue = mix(clamp(horizon / max(dot(horizon, vec3(0.3, 0.59, 0.11)), 1e-4), vec3(0.55), vec3(1.7)), vec3(1.2, 0.87, 1.16), 0.6);
     float tauP = 0.0;
     vec2 tuP = vec2(0.0);
     // Sunlit air: light shafts between clouds, glow toward the sun.
     // Sunlit haze, less of it with a low sun so the cloud keeps its contrast against the glow.
-    vec3 airC = mix(0.55, 1.0, smoothstep(0.1, 0.4, uSun.y)) * S * (hg(cs, 0.65) * 0.9 + 0.02) * 0.0022 * uHaze;
+    float airK = mix(0.55, 1.0, smoothstep(0.1, 0.4, uSun.y)) * (hg(cs, 0.65) * 0.9 + 0.02) * 0.0022 * uHaze;
     // A softer forward lobe (g 0.8, more back-scatter): a tight one reads as polished silver edges.
     float ph0 = mix(hg(cs, 0.8), hg(cs, -0.3), 0.3)
-      * (1.0 + 1.5 * pow(max(cs, 0.0), 9.0) * (1.0 - smoothstep(0.0, 0.4, uSun.y)));
+      * (1.0 + (moonlit ? 0.0 : 1.5) * pow(max(cs, 0.0), 9.0) * (1.0 - smoothstep(0.0, 0.4, uSun.y)));
+    // The rim of a cloud in front of the moon is silver, never glaring white.
+    if (moonlit) {
+      ph0 /= 1.0 + 1.6 * ph0;
+      S = vec3(0.62, 0.74, 1.0) * uLit.w;
+    }
     float ph1 = mix(hg(cs, 0.4), hg(cs, -0.15), 0.25);
     float ph2 = mix(hg(cs, 0.2), hg(cs, -0.075), 0.25);
     float rph = hg(cs, 0.72) * 0.9 + 0.0239;
     // Rainbow: only possible with the sun behind the viewer and lower than about 42 deg.
-    vec3 bow = vec3(0.0);
-    if (uBow > 0.01 && cs < -0.55 && uSun.y > -0.01) bow = bowAt(degrees(acos(clamp(-cs, -1.0, 1.0)))) * uBow * 0.14;
+    bool bowed = uBow > 0.01 && cs < -0.55 && uSun.y > -0.01;
     // The last sample was empty, so a coarse look ahead is worth it.
     bool emp = true;
     // Nor had it more than the faint fringe of a cloud, so the cloud proper is still to be found.
@@ -1568,7 +1616,7 @@ ${packedMain(`void main() {
       // The sky has its own glow round the sun, so clear air adds only a little here, and air in a cloud's shadow
       // takes some away: the light and dark shafts. Faded toward the map's sides, or the box of it shows its corners
       // as lines down a clear sky.
-      if (uSun.y > -0.1) air = airC * (0.6 * exp(-lightVol(uvp).x) - 0.25) * exp(-t / U * 0.03) * vis(p.y)
+      if (uSun.y > -0.1) air = S * airK * (0.6 * exp(-lightVol(uvp).x) - 0.25) * exp(-t / U * 0.03) * vis(p.y)
         * (1.0 - smoothstep(0.3, 1.0, length(uvp.xz * 2.0 - 1.0)));
       if (emp) {
         // Known to be clear for a while: on in one go, but not so far that the light and dark shafts in the air suffer.
@@ -1655,8 +1703,9 @@ ${packedMain(`void main() {
           tauP = ltau(p);
           tuP = lightVol((p - uBoxMin) / span).yz;
         }
-        float tau = tauP;
-        float v = vis(p.y);
+        // The moon is low for most of the night, and light that level would comb a flat sheet into stripes.
+        float tau = mix(tauP, tuP.y * SC * uDens * 0.5, level * gSmooth);
+        float v = reaches(p.y, uLit.y);
         float hU = max(p.y - uBoxMin.y, 0.0) / U;
         vec3 Lc = vec3(0.0);
         if (sc > 0.004) {
@@ -1674,14 +1723,14 @@ ${packedMain(`void main() {
         am += vec3(0.30, 0.27, 0.19) * 0.06 * smoothstep(-0.1, 0.3, uSun.y)
           * exp(-hU * 0.45) * (0.55 + 1.3 * max(-upv, 0.0));
         float ee = uSun.y + sqrt(2.0 * hU * U / EARTH_R);
-        vec3 Sv = (uSun.y > 0.46) ? S : sunCol(ee);
+        vec3 Sv = steady ? S : sunCol(ee);
         // Cloud scatters light so often that the deep orange of a low sun comes out of it paler and pinker.
         Sv = mix(Sv, dot(Sv, vec3(0.3, 0.59, 0.11)) * vec3(1.5, 0.84, 0.66), 0.2 * dusk);
         // Thin ice glows white in the sun; thin drops at a puff's rim do not.
         float pd = mix(1.0, 1.0 - exp(-sc * 1.3), 0.8 * (1.0 - icy));
         // Puffs are bright on the side toward the sun, and dark in the creases between them. Only sunlight does that:
         // in the shade light comes from everywhere, and as strong a relief there would look like rock.
-        float relief = mix(1.08, 0.72, cre) * max(1.0 + 1.2 * bmp + crs, 0.45);
+        float relief = mix(1.08, 0.6, cre) * max(1.0 + 1.6 * bmp + 1.5 * crs, 0.45);
         // Low light comes in level, and every puff would stand out like a pebble.
         relief = mix(relief, 1.0, 0.6 * dusk);
         float shade = mix(1.06, 0.88, cre) * (1.0 + 0.2 * bmp + 0.25 * crs);
@@ -1696,7 +1745,6 @@ ${packedMain(`void main() {
         vec3 Lcl = lit
           * mix(vec3(1.0), vec3(0.88, 1.03, 0.86), G * smoothstep(0.4, 3.5, tau))
           * mix(vec3(1.0), vec3(0.93, 0.98, 1.06), smoothstep(1.5, 6.0, tau));
-        Lcl += moonL * (0.12 + 0.88 * exp(-tuP.y * SC * uDens * 0.55)) * mix(1.0, relief, 0.6);
         // Snow scatters light all ways and soaks up none of it: a white veil, not a grey curtain.
         // Drops soak up next to nothing, and below the base the light comes in from all around the horizon, not only
         // from the cloud overhead: rain is a grey veil, paler toward the ground, and takes the colour of the sky there.
@@ -1711,13 +1759,16 @@ ${packedMain(`void main() {
         float grey = dot(Lrn, vec3(0.3, 0.59, 0.11));
         float hue = (Lrn.b - Lrn.r) / max(grey, 1e-4);
         float sunlit = dusk * smoothstep(0.08, 0.5, dot(sunny, vec3(0.3, 0.59, 0.11)) / max(grey, 1e-4));
+        // At dusk what falls is gold where the sun reaches it, and in the shade it has the rose and mauve of the sky low
+        // down on that side.
+        vec3 duskHue = mix(clamp(horizon / max(dot(horizon, vec3(0.3, 0.59, 0.11)), 1e-4), vec3(0.55), vec3(1.7)), vec3(1.2, 0.87, 1.16), 0.6);
         vec3 calm = grey * mix(vec3(0.97, 1.0, 1.04), duskHue, 0.9 * dusk);
         Lrn = mix(Lrn, calm, mix(hue > 0.0
           ? mix(mix(0.8, 0.4, smoothstep(1.5, 8.0, t / U)), 0.9, dusk) * smoothstep(0.0, 0.3, hue)
           : 0.92 * smoothstep(0.0, 0.12, -hue) * (1.0 - smoothstep(0.25, 0.8, grey * uExp)) * (1.0 - 0.8 * sunlit), 0.55 * dusk * (1.0 - sunlit), snw));
         Lrn *= mix(vec3(1.0), vec3(0.9, 1.03, 0.9), G) * mix(1.0, 0.68 + 0.75 * gFall, 1.0 - snw);
         // Each sunlit drop sends its colour back, so the bow stands only in real, sunlit rain.
-        Lrn += (1.0 - snw) * Sv * bow * exp(-tau * 1.1) * v;
+        if (bowed && sr > 0.0) Lrn += (1.0 - snw) * Sv * bowAt(degrees(acos(clamp(-cs, -1.0, 1.0)))) * uBow * 0.14 * exp(-tau * 1.1) * v;
         // Patchy: drifting regions of the storm take the turquoise tint.
         vec3 pl = toLocal(p);
         float tq = 0.4 * uTurq * tqSun * clamp(smoothstep(0.8, 4.5, tau) * 0.85 + (sr / ext) * 0.7, 0.0, 1.0)

@@ -17,8 +17,6 @@ export interface PackSize {
 /** Rotation, in steps of the edge pack, where plates begin to show and where they are full: 0.0025 and 0.007 per second. */
 const TURN_LO = 8;
 const TURN_HI = 22.4;
-/** Deep cloud that starts below this height, m, is the tower of a storm and not its anvil. */
-const TOWER_ROOT = 4500;
 
 const ramp = (a: number, b: number, x: number): number => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
@@ -31,16 +29,13 @@ const texels = (vol: Uint8Array): Uint32Array => new Uint32Array(vol.buffer, vol
 /** Where storms stand: cloud kilometres deep, not a sheet. */
 export class StormMarks2D {
   private readonly deep: Float32Array;
-  private readonly tower: Float32Array;
   private readonly bulk: Float32Array;
-  /** The whole storm and its tower alone, without the anvil that spreads away from it, 0..255. */
+  /** The whole storm, 0..255. */
   readonly near: Uint8Array;
-  readonly trunk: Uint8Array;
   /** Cloud a few kilometres thick, 0..1. */
   readonly massive: Float32Array;
   private readonly run: Int32Array;
   private readonly most: Int32Array;
-  private readonly rooted: Int32Array;
   private readonly turn = new Float64Array(6 * 255 + 1);
 
   /** thick: bytes of cloud that count; dy: height of a texel, m. */
@@ -51,26 +46,22 @@ export class StormMarks2D {
   ) {
     const n = size.nx * size.nz;
     this.deep = new Float32Array(n);
-    this.tower = new Float32Array(n);
     this.bulk = new Float32Array(n);
     this.near = new Uint8Array(n);
-    this.trunk = new Uint8Array(n);
     this.massive = new Float32Array(n);
     this.run = new Int32Array(size.nx);
     this.most = new Int32Array(size.nx);
-    this.rooted = new Int32Array(size.nx);
     for (let s = 0; s < this.turn.length; s++) this.turn[s] = ramp(TURN_LO, TURN_HI, Math.abs(s / 6 - 128));
   }
 
   /** First pass: how deep the cloud of each column is. */
   measure(vol: Uint8Array, l0: number, l1: number): void {
     const { nx, nUp } = this.size;
-    const { run, most, rooted, dy, thick } = this;
+    const { run, most, dy, thick } = this;
     const any = texels(vol);
     for (let l = l0; l < l1; l++) {
       run.fill(0);
       most.fill(0);
-      rooted.fill(0);
       let t = l * nUp * nx;
       for (let j = 0; j < nUp; j++) {
         for (let i = 0; i < nx; i++, t++) {
@@ -80,13 +71,10 @@ export class StormMarks2D {
           }
           const r = ++run[i];
           if (r > most[i]) most[i] = r;
-          // Cloud that reaches up from low down. A thick anvil hangs over clear air instead.
-          if (r > rooted[i] && (j + 1 - r) * dy < TOWER_ROOT) rooted[i] = r;
         }
       }
       for (let i = 0; i < nx; i++) {
         this.deep[l * nx + i] = ramp(3000, 5000, most[i] * dy);
-        this.tower[l * nx + i] = ramp(3000, 5000, rooted[i] * dy);
         this.bulk[l * nx + i] = ramp(1200, 2600, most[i] * dy);
       }
     }
@@ -98,27 +86,24 @@ export class StormMarks2D {
     for (let l = 0; l < nz; l++) {
       for (let i = 0; i < nx; i++) {
         let near = 0;
-        let trunk = 0;
         let mass = 0;
         for (let b = Math.max(0, l - 1); b <= Math.min(nz - 1, l + 1); b++) {
           for (let a = Math.max(0, i - 1); a <= Math.min(nx - 1, i + 1); a++) {
             const c = b * nx + a;
             if (this.deep[c] > near) near = this.deep[c];
-            if (this.tower[c] > trunk) trunk = this.tower[c];
             if (this.bulk[c] > mass) mass = this.bulk[c];
           }
         }
         const o = l * nx + i;
         this.near[o] = Math.round(near * 255);
-        this.trunk[o] = Math.round(trunk * 255);
         this.massive[o] = mass;
       }
     }
   }
 
   /**
-   * How far each place may be drawn in smooth stacked plates, in the free fourth slot of the edge pack, which
-   * arrives full (255). Inside a storm tower only air that turns about the vertical has them, as in the mesocyclone
+   * How far each place may be drawn in smooth stacked plates, in the fourth slot of the edge pack, which takeIdle()
+   * has left full (255). Inside a storm tower only air that turns about the vertical has them, as in the mesocyclone
    * of a supercell. Stratus and other sheets keep them everywhere, but cloud a few kilometres thick is no sheet:
    * drawn quite smooth it looks like plastic, so it is let boil a little.
    */
@@ -148,6 +133,66 @@ export class StormMarks2D {
           const sum = 2 * edge[o] + edge[w + north] + edge[e + north] + edge[w + south] + edge[e + south];
           edge[o + 1] = Math.round(255 * (1 - boils[i] * (1 - turn[sum])));
         }
+      }
+    }
+  }
+}
+
+/** Added to how idle the air is (0..255) where there is cloud, so that a plain sum over neighbours also counts those with cloud. */
+const CLOUDY = 1 << 16;
+
+/**
+ * Where cold air has stopped rising arrives in the fourth slot of the edge pack (0 there, 255 elsewhere), which is needed for
+ * something else: takes it out and leaves the slot full. idle: for markSteepness(); nothing in clear air.
+ */
+export function takeIdle(edge: Uint8Array, vol: Uint8Array, idle: Uint32Array, size: PackSize, l0: number, l1: number): void {
+  const slice = size.nUp * size.nx;
+  for (let t = l0 * slice; t < l1 * slice; t++) {
+    const o = t * 4;
+    idle[t] = (vol[o] | vol[o + 1]) !== 0 ? CLOUDY + 255 - edge[o + 3] : 0;
+    edge[o + 3] = 255;
+  }
+}
+
+/** Change of moisture per storm unit that B = 255 in the edge pack stands for. */
+const STEEPEST = 4;
+/** Values of B below this say how idle the air is, and those above how steep the edge. */
+const IDLE_BELOW = 0.3;
+
+/**
+ * How steep the edge of the cloud is in every place, put in the third slot of the edge pack, which the turning of the air
+ * held until now. The shader makes puffs the same size with it on all sides of a storm. Where cold air has stopped rising
+ * there are no puffs, so the lowest values tell that instead. cell: size of a texel in storm units.
+ */
+export function markSteepness(
+  edge: Uint8Array, idle: Uint32Array, size: PackSize, cell: readonly number[], l0: number, l1: number,
+): void {
+  const { nx, nUp, nz } = size;
+  const row = nx * 4;
+  const slice = nUp * row;
+  // R runs from 0 to 255 for a moisture of -1 to 1, and each difference spans two texels.
+  const [kx, ky, kz] = cell.map((c) => 1 / (255 * c));
+  for (let l = l0; l < l1; l++) {
+    const north = l > 0 ? -slice : 0;
+    const south = l < nz - 1 ? slice : 0;
+    for (let j = 0; j < nUp; j++) {
+      const under = j > 0 ? -row : 0;
+      const over = j < nUp - 1 ? row : 0;
+      let o = l * slice + j * row;
+      for (let i = 0; i < nx; i++, o += 4) {
+        const west = i > 0 ? -4 : 0;
+        const east = i < nx - 1 ? 4 : 0;
+        const x = (edge[o + east] - edge[o + west]) * kx;
+        const y = (edge[o + over] - edge[o + under]) * ky;
+        const z = (edge[o + south] - edge[o + north]) * kz;
+        const steep = IDLE_BELOW + (1 - IDLE_BELOW) * Math.min(1, Math.sqrt(Math.sqrt(x * x + y * y + z * z) / STEEPEST));
+        // Blended with the cloud around it, or the last puffs would end in a hard outline behind the first threads. Clear
+        // air says nothing about the cloud beside it, whose rim reaches half way here, so it only follows that cloud.
+        const t = o >> 2;
+        const sum = 3 * idle[t] + idle[t + (west >> 2)] + idle[t + (east >> 2)] + idle[t + (under >> 2)] + idle[t + (over >> 2)]
+          + idle[t + (north >> 2)] + idle[t + (south >> 2)];
+        const rest = sum & (CLOUDY - 1);
+        edge[o + 2] = (rest === 0 ? 255 : 255 - rest / (sum >> 16)) * steep + 0.5;
       }
     }
   }
@@ -228,7 +273,8 @@ export class TopLayers {
     this.hides = new Float64Array(n);
   }
 
-  measure(vol: Uint8Array, l0: number, l1: number): void {
+  /** edge: its edge pack, once markSteepness() has been over it. */
+  measure(vol: Uint8Array, edge: Uint8Array | null, l0: number, l1: number): void {
     const { nx, nUp } = this.size;
     const { hi, lo, base, hides, dy, thin, gain, full, cirrus } = this;
     const any = texels(vol);
@@ -245,11 +291,12 @@ export class TopLayers {
           const cold = vol[(row + i) * 4 + 1];
           const v = Math.max(liquid, cold);
           if (v >= thin) {
-            // High ice is drawn far thinner than cloud of drops, the more so where there is little of it.
+            // Ice left to the wind is drawn far thinner than cloud of drops, the more so where there is little of it.
             const cloud = Math.min(1, v * gain);
-            const ice = high > 0 ? ramp(0.5, 0.85, cold / (liquid + cold + 1)) * high : 0;
+            const idle = edge ? Math.max(0, 1 - edge[(row + i) * 4 + 2] / (255 * IDLE_BELOW)) : high;
+            const ice = idle > 0 ? ramp(0, 0.7, ramp(0.5, 0.85, cold / (liquid + cold + 1)) * idle) : 0;
             const veil = 1 - ramp(0.3, 0.9, cloud);
-            const drawn = Math.max(0, cloud * 1.1 - 0.05 - 0.2 * veil) * (0.7 - 0.625 * veil) * 0.55 * cirrus;
+            const drawn = Math.max(0, cloud * 1.1 - 0.2 - 0.2 * veil) * (0.18 - 0.165 * veil) * 0.45 * cirrus;
             hides[c] += full * (0.8 * cloud + (drawn - 0.8 * cloud) * ice);
             if (v >= 1.4 * thin) base[c] = j;
             if (hi[c] < 0) hi[c] = j;
