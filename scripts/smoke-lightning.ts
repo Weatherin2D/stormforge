@@ -13,6 +13,7 @@ import type { LightningCandidate } from "../src/sim/FluidSolver";
 import { brightness, course } from "../src/render/lightning";
 import { drawStrength, newCharacter, stormPower, strengthRange, surge } from "../src/sim/stormCharacter";
 import { FlashSpawner, chainLength, insideShare } from "../src/sim/flashSpawn";
+import { assignStormLightning, thinnedOut } from "../src/sim/lightningStorms";
 import { sampleProxyLightning } from "../src/sim/proxyLightning";
 import { TFromTheta, defaultSounding } from "../src/sim/thermo";
 
@@ -245,6 +246,59 @@ check(weakSwing > 0.3 && strongSwing < 0.6 * weakSwing, `lulls and surges: ${(10
     }
   }
   check(stuck === 0, `crawlers keep changing until they are gone (${stuck} standstills)`);
+}
+// A large map looks at every second column only. One cloud must still be one storm there, and a sky full of storms
+// must not hold up the page.
+{
+  const n = 256;
+  const big = new Grid3D({ nx: n, ny: n, nz: 8, zTop: 14000, xExtent: 200000, yExtent: 200000 });
+  const sky = (apart: number, cloudy: (i: number, j: number) => boolean): LightningCandidate[] => {
+    const out: LightningCandidate[] = [];
+    for (let j = 0; j < n; j += apart) {
+      for (let i = 0; i < n; i += apart) if (cloudy(i, j)) out.push({ ...round(600, 1)[0], i, j, endI: i, endJ: j, product: 600, score: 600, stormId: 0 });
+    }
+    return out;
+  };
+  const storms = (list: LightningCandidate[]) => new Set(list.map((c) => c.stormId)).size;
+  const two = (i: number, j: number) => Math.hypot(i - 60, j - 60) < 20 || Math.hypot(i - 180, j - 180) < 30;
+  for (const apart of [1, 2]) {
+    const found = storms(assignStormLightning(big, sky(apart, two), [], apart).candidates);
+    check(found === 2, `two clouds are two storms with every ${apart === 1 ? "" : "second "}column looked at (${found})`);
+  }
+  for (const [name, cloudy] of [
+    ["one cloud over the whole map", () => true],
+    ["a thousand small storms", (i: number, j: number) => i % 8 < 3 && j % 8 < 3],
+  ] as [string, (i: number, j: number) => boolean][]) {
+    const all = assignStormLightning(big, sky(2, cloudy), [], 2).candidates;
+    const few = thinnedOut(all, 1000);
+    check(storms(few) === storms(all) && few.length <= 1000 + storms(all), `${name}: every storm stays in the sample (${few.length} of ${all.length} columns)`);
+    const spawner = new FlashSpawner();
+    const began = performance.now();
+    let fired = 0;
+    for (let round = 0; round < 3; round++) {
+      spawner.setCandidates(thinnedOut(all, 4000));
+      for (let frame = 0; frame < 30; frame++) fired += spawner.spawn(1 / 30, big.dx, big.dy).length;
+    }
+    const ms = performance.now() - began;
+    // It was over a minute.
+    check(ms < 8000, `${name}: ${fired} flashes in 3 s take ${ms.toFixed(0)} ms`);
+  }
+}
+
+// Where a cloud has just flashed the next flash is less likely, as if every column had been weighed up.
+{
+  const spawner = new FlashSpawner();
+  const row = Array.from({ length: 40 }, (_, i) => ({ ...round(600, 1)[0], i, j: 0, product: 100, score: 100, stormId: 1 }));
+  spawner.setCandidates(row);
+  const inner = spawner as unknown as { storms: unknown[]; recent: Map<number, unknown>; drain(x: number, y: number): void; pick(s: unknown, dx: number, dy: number): LightningCandidate };
+  let close = 0;
+  for (let k = 0; k < 20000; k++) {
+    inner.recent.clear();
+    inner.drain(10e6, 0);
+    if (inner.pick(inner.storms[0], 1e6, 1e6).i === 10) close++;
+  }
+  // A tenth of the charge is left: 0.1 of 39.1.
+  check(Math.abs(close / 20000 - 0.1 / 39.1) < 0.0015, `a drained column flashes as rarely as it should (${close} of 20000)`);
 }
 if (bad) {
   console.log("FAIL: lightning");

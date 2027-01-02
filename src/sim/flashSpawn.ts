@@ -8,12 +8,17 @@ const INSIDE_SHARE = 0.85;
 /** How long the air around a flash stays drained of charge, s, and how far that reaches, m. */
 const RECHARGE_S = 1.5;
 const DRAINED_M = 2500;
+/** No charge is missing any more this far from a flash, m, or this long after it, s. */
+const DRAINED_FAR_M = DRAINED_M * Math.sqrt(6);
+const DRAINED_LONG_S = 3 * RECHARGE_S;
 /** Longest flash that stays inside the cloud, m. */
 const INSIDE_REACH_M = 7000;
 /** Longest of the small flashes in the top of a tower, m. */
 const FLICKER_REACH_M = 2600;
 /** Share of the flashes that set off another one elsewhere in the storm a moment later. */
 const ANSWERED = 0.16;
+/** Columns tried for a flash before all of them are weighed up. */
+const TRIES = 24;
 /** How long a storm that is not seen is remembered, s, and over how long its flash rate is averaged. */
 const FORGOTTEN_S = 40;
 const TREND_S = 25;
@@ -63,8 +68,12 @@ interface Storm {
   peak: number;
   cells: LightningCandidate[];
   weights: Float64Array;
+  /** The weights added up to each column. */
+  sums: Float64Array;
   who: StormCharacter;
 }
+
+const squareOf = (x: number, y: number): number => Math.floor(x / DRAINED_FAR_M) + 65536 * Math.floor(y / DRAINED_FAR_M);
 
 /**
  * Turns the storms' flash rates into single flashes on the wall clock. There is no
@@ -77,7 +86,8 @@ interface Storm {
  */
 export class FlashSpawner {
   private storms: Storm[] = [];
-  private recent: { i: number; j: number; at: number }[] = [];
+  /** The latest flashes, by the square of the map they came from, DRAINED_FAR_M to a side. */
+  private recent = new Map<number, { x: number; y: number; at: number }[]>();
   private clock = 0;
   /** Flashes that answer another one, each with the time it is due. */
   private queue: { due: number; hit: LightningStrike }[] = [];
@@ -109,7 +119,9 @@ export class FlashSpawner {
         // Plain in-cloud flashes stay possible, but the kinds with a visible channel come first.
         return (c.kind === "ic" ? base * 0.28 : base * 1.35) * (this.lively ? leaning(who, c.kind, growing) : 1);
       });
-      return { rate, power: stormPower(rate), peak, cells, weights, who };
+      let sum = 0;
+      const sums = weights.map((w) => (sum += w));
+      return { rate, power: stormPower(rate), peak, cells, weights, sums, who };
     });
     this.known = this.known.filter((who) => this.clock - who.seen < FORGOTTEN_S);
   }
@@ -130,9 +142,10 @@ export class FlashSpawner {
     let who: StormCharacter | null = null;
     let near = 8 + Math.sqrt(cells.length);
     for (const k of this.known) {
-      const d = Math.hypot(k.x - x, k.y - y);
-      if (d < near && !taken.has(k)) {
-        near = d;
+      const dx = k.x - x;
+      const dy = k.y - y;
+      if (dx * dx + dy * dy < near * near && !taken.has(k)) {
+        near = Math.sqrt(dx * dx + dy * dy);
         who = k;
       }
     }
@@ -160,6 +173,11 @@ export class FlashSpawner {
   spawn(wallSec: number, dx: number, dy: number, inCloud = true): LightningStrike[] {
     if (wallSec <= 0) return [];
     this.clock += wallSec;
+    for (const [square, list] of this.recent) {
+      const still = list.filter((r) => this.clock - r.at < DRAINED_LONG_S);
+      if (still.length) this.recent.set(square, still);
+      else this.recent.delete(square);
+    }
     const out: LightningStrike[] = [];
     for (const storm of this.storms) {
       const pace = this.lively ? (storm.who.tempo * surge(storm.who, this.clock)) / (1 + ANSWERED) : 1;
@@ -185,7 +203,7 @@ export class FlashSpawner {
   /** One flash of a storm, with the sprite it may set off high above. */
   private flash(storm: Storm, dx: number, dy: number, inCloud: boolean): LightningStrike[] {
     const cell = this.pick(storm, dx, dy);
-    this.recent.push({ i: cell.i, j: cell.j, at: this.clock });
+    this.drain(cell.i * dx, cell.j * dy);
     // The busiest part of the storm also makes its strongest flashes.
     const strong = (kind: LightningStrike["kind"]) =>
       drawStrength(storm.power, kind, this.random) * (0.84 + (0.3 * Math.max(0.05, cell.product || cell.score)) / storm.peak);
@@ -204,29 +222,54 @@ export class FlashSpawner {
     return [hit];
   }
 
+  /** A flash at this place, m from the corner of the map, takes the charge around it. */
+  private drain(x: number, y: number): void {
+    const square = squareOf(x, y);
+    const list = this.recent.get(square);
+    const flash = { x, y, at: this.clock };
+    if (list) list.push(flash);
+    else this.recent.set(square, [flash]);
+  }
+
   private pick(storm: Storm, dx: number, dy: number): LightningCandidate {
-    const { cells, weights } = storm;
-    this.recent = this.recent.filter((r) => this.clock - r.at < 3 * RECHARGE_S);
-    const drained = this.recent.map((r) => 0.9 * Math.exp((r.at - this.clock) / RECHARGE_S));
-    const now = new Float64Array(cells.length);
-    let total = 0;
-    for (let c = 0; c < cells.length; c++) {
-      let w = weights[c];
-      for (let r = 0; r < drained.length; r++) {
-        const x = ((cells[c].i - this.recent[r].i) * dx) / DRAINED_M;
-        const y = ((cells[c].j - this.recent[r].j) * dy) / DRAINED_M;
-        const d2 = x * x + y * y;
-        if (d2 < 6) w *= 1 - drained[r] * Math.exp(-d2);
+    const { cells, weights, sums } = storm;
+    /** Share of its charge that a column still has. */
+    const left = (cell: LightningCandidate) => {
+      const x = cell.i * dx;
+      const y = cell.j * dy;
+      let share = 1;
+      for (let q = -1; q <= 1; q++) {
+        for (let p = -1; p <= 1; p++) {
+          const list = this.recent.get(squareOf(x + p * DRAINED_FAR_M, y + q * DRAINED_FAR_M));
+          if (!list) continue;
+          for (const r of list) {
+            const d2 = ((x - r.x) ** 2 + (y - r.y) ** 2) / DRAINED_M ** 2;
+            if (d2 < 6) share *= 1 - 0.9 * Math.exp((r.at - this.clock) / RECHARGE_S - d2);
+          }
+        }
       }
-      now[c] = w;
-      total += w;
+      return share;
+    };
+    /** First column up to which the weights add up to more than `at`. */
+    const find = (list: Float64Array, at: number) => {
+      let lo = 0;
+      let hi = list.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid] >= at) hi = mid;
+        else lo = mid + 1;
+      }
+      return lo;
+    };
+    // Draw a column by its weight and take it as often as it has charge left. That gives the same odds as weighing up
+    // every column, which takes far too long in a huge storm that flashes many times a second.
+    for (let n = 0; n < TRIES; n++) {
+      const cell = cells[find(sums, this.random() * sums[sums.length - 1])];
+      if (this.random() < left(cell)) return cell;
     }
-    let left = this.random() * total;
-    for (let c = 0; c < cells.length; c++) {
-      left -= now[c];
-      if (left <= 0) return cells[c];
-    }
-    return cells[cells.length - 1];
+    let total = 0;
+    const now = weights.map((w, c) => (total += w * left(cells[c])));
+    return cells[find(now, this.random() * total)];
   }
 
   /** The same flash kept inside the cloud: from its column to another of the same storm close by. */

@@ -14,7 +14,7 @@ import {
   type StormLightningMemory,
 } from "./lightningStorms";
 import type { SimFields } from "./InitFromSounding";
-import { TFromTheta } from "./thermo";
+import { exnerFromP } from "./thermo";
 
 /**
  * Display flashes for backends that do not keep a charge field (WebGPU).
@@ -43,6 +43,7 @@ export function sampleProxyLightning(
   const stride = nxny > 40_000 ? 2 : 1;
   const stepAway = (i: number, j: number, minCells: number, extra: number) =>
     stepBoltAway(i, j, nx, ny, dx, dy, minCells, extra);
+  const exner = Float64Array.from({ length: nz }, (_, k) => exnerFromP(fields.p0[k]));
   const cloudyCell = (ii: number, jj: number, kk: number) => {
     const id = ii + nx * (jj + ny * kk);
     return (
@@ -86,7 +87,7 @@ export function sampleProxyLightning(
         const ice = fields.qi[id] + fields.qs[id] + fields.qg[id] + fields.qh[id];
         const cond = fields.qc[id] + fields.qr[id] + ice;
         if (cond > 1e-4) topK = k;
-        const T = TFromTheta(fields.theta[id], fields.p0[k]) - 273.15;
+        const T = fields.theta[id] * exner[k] - 273.15;
         if (T > -12) shaft += fields.qr[id] + fields.qg[id] + fields.qh[id];
         const ww = 0.5 * (fields.w[id] + fields.w[id + nxny]);
         if (ww > wMax) wMax = ww;
@@ -202,7 +203,7 @@ export function sampleProxyLightning(
   }
 
   hits.sort((a, b) => b.score - a.score);
-  return assignStormLightning(grid, hits, memory);
+  return assignStormLightning(grid, hits, memory, stride);
 }
 
 export function rollProxyLightning(

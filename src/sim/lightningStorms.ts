@@ -125,11 +125,15 @@ export function stormFlashRate(productPeak: number): number {
   return productPeak;
 }
 
-/** Cluster electrified columns into storms and give each storm one flash rate. */
+/**
+ * Cluster electrified columns into storms and give each storm one flash rate. `apart`: how many columns lie from one
+ * that was looked at to the next. Large maps skip some, and those that are left still belong together.
+ */
 export function assignStormLightning(
   grid: Grid3D,
   raw: LightningCandidate[],
   memory: StormLightningMemory[],
+  apart = 1,
 ): StormLightningAssign {
   const { nx, ny } = grid;
   const product = new Float32Array(nx * ny);
@@ -173,8 +177,8 @@ export function assignStormLightning(
         sx += ci * v;
         sy += cj * v;
         wsum += v;
-        for (let dj = -1; dj <= 1; dj++) {
-          for (let di = -1; di <= 1; di++) {
+        for (let dj = -apart; dj <= apart; dj += apart) {
+          for (let di = -apart; di <= apart; di += apart) {
             if (!di && !dj) continue;
             const ni = ci + di;
             const nj = cj + dj;
@@ -229,4 +233,31 @@ export function assignStormLightning(
   }
 
   return { candidates, product, memory: nextMemory };
+}
+
+/**
+ * A sample of at most about `most` columns, for the thread that draws: under a sky full of storms there are tens of
+ * thousands, and just handing them over would stop the picture. Every storm keeps its share, its rate and its most
+ * active column. Each new copy of the fields brings another sample, so no place is left out for long.
+ */
+export function thinnedOut(candidates: LightningCandidate[], most: number, random: () => number = Math.random): LightningCandidate[] {
+  if (candidates.length <= most) return candidates;
+  const every = candidates.length / most;
+  const out: LightningCandidate[] = [];
+  // The columns of a storm lie one behind the other.
+  for (let from = 0; from < candidates.length; ) {
+    let to = from;
+    let top = from;
+    while (to < candidates.length && candidates[to].stormId === candidates[from].stormId) {
+      if (candidates[to].product > candidates[top].product) top = to;
+      to++;
+    }
+    out.push(candidates[top]);
+    for (let at = from + random() * every; at < to; at += every) {
+      const c = Math.floor(at);
+      if (c !== top) out.push(candidates[c]);
+    }
+    from = to;
+  }
+  return out;
 }
