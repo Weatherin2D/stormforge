@@ -361,8 +361,14 @@ uniform float uPaint;
 uniform float uDens;
 uniform float uRain;
 uniform float uExp;
-/** The glow of the sky at dusk that reaches the shaded side of everything, see duskGlow(). */
-uniform vec3 uDusk;
+/**
+ * The light the painted sky sheds on clouds, see skyLight() in skyColours.ts: from above, from low down all around, how
+ * much more of that comes from the sun's side than from the far side, and sunlight that cloud and ground have passed on.
+ */
+uniform vec3 uSkyTop;
+uniform vec3 uSkyRound;
+uniform vec3 uSkyToSun;
+uniform vec3 uSunFill;
 uniform float uLtn;
 uniform float uFieldGain;
 uniform float uTanHalfFov;
@@ -1462,12 +1468,9 @@ ${packedMain(`void main() {
     vec3 S = sunC();
     // 1 at sunrise and sunset, when no light is white.
     float dusk = duskK(uSun.y);
-    // Inside cloud, skylight has scattered many times and lost its blue: shade is slate grey, not blue.
-    vec3 amb = ambC();
-    // Less so at dusk, when the blue of the sky is all the shade has against the gold of the sun.
-    amb = mix(amb, dot(amb, vec3(0.25, 0.6, 0.15)) * vec3(0.94, 1.0, 1.09), mix(0.8, 0.4, dusk));
-    // Starlight and the glow of the air: a storm at night is dim and blue, not black.
-    amb += vec3(0.0009, 0.0013, 0.0022) * (1.0 - dayK(uSun.y));
+    // A face of a cloud turned to the viewer is lit by the sky behind the viewer: gold or rose across from a low sun,
+    // blue and darker in front of it.
+    vec3 skyRound = max(uSkyRound + uSkyToSun * dot(-rd.xz, normalize(uSun.xz + 1e-4)) * 0.5, 0.0);
     // Moonlight: the moon is opposite the sun, soft and dim, only once the sky is dark.
     float nightK = uMoonK * (1.0 - smoothstep(-0.2, -0.06, uSun.y)) * smoothstep(0.0, 0.15, uMoon.y);
     float cm = dot(rd, uMoon);
@@ -1475,6 +1478,10 @@ ${packedMain(`void main() {
     float cs = dot(rd, uSun);
     // The sky low over the horizon on this side.
     vec3 horizon = texelFetch(uHazeSky, at, 0).rgb;
+    // Some of the sky behind a cloud comes through it as well.
+    skyRound = mix(skyRound, mix(horizon, uSkyTop * 1.8, smoothstep(0.0, 0.4, rd.y)) * 0.38, 0.42);
+    // Under an anvil it is dark above, but the light from low down still comes in, most of all when the sun is low.
+    float below = mix(0.4, 0.1, smoothstep(0.1, 0.4, uSun.y));
     // What falls as rain or snow then is gold where the sun reaches it, and in the shade it has the rose and mauve of the
     // sky low down on that side.
     vec3 duskHue = mix(clamp(horizon / max(dot(horizon, vec3(0.3, 0.59, 0.11)), 1e-4), vec3(0.55), vec3(1.7)), vec3(1.2, 0.87, 1.16), 0.6);
@@ -1625,9 +1632,9 @@ ${packedMain(`void main() {
         }
         // Cloud overhead and at 45 deg = how much sky this point sees.
         vec3 kk = SC * uDens * 1.4 * mix(vec3(1.0), vec3(1.55, 1.0, 1.15), G);
-        vec3 am = amb * (0.2 + 0.8 * mix(exp(-tuP.x * kk), exp(-tuP.y * kk), 0.5));
-        // The glow of a low sun all around, rose at first and violet once the sun is down. In orange, shade would turn brown.
-        am += uDusk * exp(-hU * 0.2);
+        vec3 slant = exp(-tuP.y * kk);
+        vec3 open = mix(exp(-tuP.x * kk), slant, 0.5);
+        vec3 am = (uSkyTop + uSunFill) * (0.2 + 0.8 * open) + skyRound * mix(vec3(below), vec3(1.0), slant);
         am *= 1.0 + 0.3 * upv;
         // Warm bounce from the ground onto cloud bases.
         am += vec3(0.30, 0.27, 0.19) * 0.06 * smoothstep(-0.1, 0.3, uSun.y)
@@ -1679,7 +1686,7 @@ ${packedMain(`void main() {
         Lrn += (1.0 - snw) * Sv * bow * exp(-tau * 1.1) * v;
         // Patchy: drifting regions of the storm take the turquoise tint.
         vec3 pl = toLocal(p);
-        float tq = 0.4 * uTurq * tqSun * clamp(smoothstep(0.8, 4.5, tau) * 0.85 + (sr / ext) * 0.7, 0.0, 1.0)
+        float tq = 0.4 * uTurq * tqSun * smoothstep(-0.02, 0.2, uSun.y) * clamp(smoothstep(0.8, 4.5, tau) * 0.85 + (sr / ext) * 0.7, 0.0, 1.0)
           * (0.55 + 0.45 * sin(pl.x * 0.62 + pl.z * 0.35 + uTime * 0.01) * sin(pl.z * 0.5 - pl.x * 0.2 + 1.7));
         Lcl = turquoise(Lcl, tq);
         Lrn = turquoise(Lrn, tq * 0.9);

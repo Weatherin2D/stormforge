@@ -2,7 +2,7 @@ import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
-import { SKY_STOPS_ROUND, SKY_STOPS_UP, skyColours } from "./skyColours";
+import { SKY_STOPS_ROUND, SKY_STOPS_UP, skyColours, skyLight } from "./skyColours";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
 import { isCgKind, type LightningKind } from "../sim/FluidSolver";
@@ -223,13 +223,6 @@ function cloudGlow(b: LiveBolt): number {
   return b.isCg || b.kind === "sprite" ? 1 : 2.4;
 }
 
-/** The glow of the sky round a low sun, as it reaches what the sun itself does not: rose at sunset, violet later, then gone. */
-function duskGlow(sunY: number, out: THREE.Vector3): void {
-  const late = smooth(0.02, 0.11, -sunY);
-  const much = Math.exp(-((sunY * (sunY > 0 ? 4.5 : 8)) ** 2)) * 0.13;
-  out.set(0.8 - 0.42 * late, 0.5 - 0.14 * late, 0.62 + 0.1 * late).multiplyScalar(much);
-}
-
 /** Power of the storm that a strike set off by hand seems to come from, when there is no storm to ask. */
 const ORDINARY_STORM = 0.8;
 /** Steps in which the leader comes down below the cloud. */
@@ -327,7 +320,9 @@ export class CloudRainRenderer {
   private sunFrac = 0;
   private sunDir = new THREE.Vector3(0.25, 0.75, 0.2);
   /** The clear sky's colours for the sun at sine-of-elevation `skyFor`; null where the shaders have no room for them. */
-  private skyTable: Float32Array | null = null;
+  /** The clear sky's colours for the sun's height skyFor, and what that sky sheds on the clouds. */
+  private readonly skyTable = new Float32Array(SKY_STOPS_UP * SKY_STOPS_ROUND * 3);
+  private readonly skyShed = { top: new Float32Array(3), round: new Float32Array(3), toSun: new Float32Array(3), fill: new Float32Array(3) };
   private skyFor = Number.NaN;
   private cloudsOn = true;
   private timeSeconds = 0;
@@ -611,7 +606,10 @@ export class CloudRainRenderer {
         uTexPrev: { value: fallback },
         uVolumeMix: { value: 1 },
         uDet: { value: this.detailTex },
-        uDusk: { value: new THREE.Vector3() },
+        uSkyTop: { value: this.skyShed.top },
+        uSkyRound: { value: this.skyShed.round },
+        uSkyToSun: { value: this.skyShed.toSun },
+        uSunFill: { value: this.skyShed.fill },
         uAir: { value: fallback },
         uAirPrev: { value: fallback },
         uEdge: { value: fallback },
@@ -718,7 +716,6 @@ export class CloudRainRenderer {
     // 35 colours as plain numbers. Every graphics chip of the last many years has room; a very small one keeps the simpler sky.
     const room = this.renderer.capabilities;
     if (room.maxFragmentUniforms >= 512 && room.maxVertexUniforms >= 512) {
-      this.skyTable = new Float32Array(SKY_STOPS_UP * SKY_STOPS_ROUND * 3);
       this.presentMat.uniforms.uSkyC = { value: this.skyTable };
       this.backMat.defines = { SKY_TABLE: "" };
     }
@@ -2177,13 +2174,13 @@ export class CloudRainRenderer {
     hailAt.z = THREE.MathUtils.euclideanModulo(this.camera.position.x, HAIL_TILE);
     hailAt.w = THREE.MathUtils.euclideanModulo(this.camera.position.z, HAIL_TILE);
     (u.uSun.value as THREE.Vector3).copy(this.sunDir);
-    duskGlow(this.sunDir.y, u.uDusk.value as THREE.Vector3);
     (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
     // The sky's colours change fastest with the sun near the horizon.
     const y = this.sunDir.y;
-    if (this.skyTable && !(Math.abs(y - this.skyFor) < (Math.abs(y) < 0.2 ? 0.0012 : 0.008))) {
+    if (!(Math.abs(y - this.skyFor) < (Math.abs(y) < 0.2 ? 0.0012 : 0.008))) {
       skyColours((this.skyFor = y), this.skyTable);
     }
+    skyLight(this.skyTable, y, this.dawnShown, this.skyShed);
     u.uB.value = this.basis;
     u.uTime.value = this.timeSeconds;
     u.uFall.value = this.rainFallUnits;
