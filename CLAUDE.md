@@ -59,7 +59,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   physics goes to the card in pieces of about 8 ms (`gpuPace.ts`). Add new work on a pack as a step of `stage()`, and
   call `breathe()` after new passes. What comes back from the card goes through the small
   shared buffers of `GpuFetch`: a 512 x 512 x 40 map holds some 2.5 GB on the card, and when memory runs out the browser
-  restarts the graphics process. `scripts/big-grid-probe.cjs` counts late frames, `scripts/cloud-race.cjs` times the
+  restarts the graphics process. Never send part of a large 3D texture with
+  `texSubImage3D` from an array, only from a buffer (`volumeUpload.ts`, `scripts/upload-race.cjs`). `scripts/big-grid-probe.cjs` counts late frames, `scripts/cloud-race.cjs` times the
   clouds of two versions in turns.
 - Level of detail in the march: small puffs fade out with `gLod`, `ClearAir` tells rays how far they may jump, and when a
   large grid still takes too long `chooseGrid` traces one ray of every 3x3 block. What only shows close up should fade

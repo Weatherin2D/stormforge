@@ -6,6 +6,7 @@ import * as THREE from "three";
  */
 export class VolumeUpload {
   private readonly gl: WebGL2RenderingContext;
+  private way: WebGLBuffer | null = null;
 
   constructor(private readonly renderer: THREE.WebGLRenderer) {
     this.gl = renderer.getContext() as WebGL2RenderingContext;
@@ -29,7 +30,11 @@ export class VolumeUpload {
     return tex;
   }
 
-  /** Slices z0 up to z1 of `data`, which holds the whole texture. */
+  /**
+   * Slices z0 up to z1 of `data`, which holds the whole texture. They go by way of a buffer, from which the graphics
+   * card fetches them by itself. Sent straight into the texture, each piece makes Windows set aside room for all of it:
+   * gigabytes for one picture of a 512 x 512 grid.
+   */
   slices(tex: THREE.Data3DTexture, data: Uint8Array | Uint16Array, z0: number, z1: number): void {
     const { gl } = this;
     const { width, height } = tex.image;
@@ -38,10 +43,13 @@ export class VolumeUpload {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, (this.way ??= gl.createBuffer()));
+    gl.bufferData(gl.PIXEL_UNPACK_BUFFER, data.subarray(z0 * one, z1 * one), gl.STREAM_DRAW);
     gl.texSubImage3D(
       gl.TEXTURE_3D, 0, 0, 0, z0, width, height, z1 - z0, gl.RGBA,
-      data instanceof Uint16Array ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, data.subarray(z0 * one, z1 * one),
+      data instanceof Uint16Array ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, 0,
     );
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
     this.renderer.state.unbindTexture();
   }
 

@@ -68,6 +68,9 @@ const VOLUME_FADE_MAX_MS = 2500;
 const PACK_FRAME = 4;
 /** Frames over which a pack that came late is got ready. */
 const LATE_FRAMES = 6;
+/** Most that is done in a frame for a pack of a large grid: that much work, and no longer than this, ms. */
+const LARGE_FRAME = 10;
+const LARGE_MS = 6;
 /** No ray crosses more clear air than this in one step, storm units. */
 const CLEAR_FAR = 12;
 /** Bloom / glare strength. */
@@ -1847,12 +1850,13 @@ export class CloudRainRenderer {
     return s;
   }
 
-  /** Does up to `most` of the work on the staged pack. */
-  private workOnPack(most: number): void {
+  /** Does up to `most` of the work on the staged pack, and begins nothing new after `ms`. */
+  private workOnPack(most: number, ms = Infinity): void {
     const s = this.next;
     if (!s) return;
     let done = 0;
-    while (s.steps.length && done < most) {
+    const began = performance.now();
+    while (s.steps.length && done < most && performance.now() - began < ms) {
       const step = s.steps.shift()!;
       step.run();
       done += step.cost;
@@ -2180,7 +2184,9 @@ export class CloudRainRenderer {
         // Spread over the frames until this fade ends, less one to spare.
         const frames = ((1 - this.volumeMix) * fadeSec) / Math.max(dt, 1e-3) - 1;
         const due = this.volumeMix < 1 ? this.next.left / Math.max(1, frames) : Infinity;
-        this.workOnPack(Math.max(PACK_FRAME, Math.min(due, this.next.total / LATE_FRAMES)));
+        // Those of large grids come seconds apart. There a smooth picture counts for more than an early start.
+        if (this.packIsLarge()) this.workOnPack(LARGE_FRAME, LARGE_MS);
+        else this.workOnPack(Math.max(PACK_FRAME, Math.min(due, this.next.total / LATE_FRAMES)));
       }
       // The staged pack takes over exactly as this fade ends, keeping the overshoot.
       if (this.volumeMix >= 1 && this.next && !this.next.steps.length) this.showNext();
