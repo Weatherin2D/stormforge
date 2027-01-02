@@ -369,6 +369,9 @@ uniform vec3 uSkyTop;
 uniform vec3 uSkyRound;
 uniform vec3 uSkyToSun;
 uniform vec3 uSunFill;
+/** The sky halfway up as it is seen, away from the sun and on its side. */
+uniform vec3 uSkyFar;
+uniform vec3 uSkyNear;
 uniform float uLtn;
 uniform float uFieldGain;
 uniform float uTanHalfFov;
@@ -1475,7 +1478,8 @@ ${packedMain(`void main() {
     float dusk = duskK(uSun.y);
     // A face of a cloud turned to the viewer is lit by the sky behind the viewer: gold or rose across from a low sun,
     // blue and darker in front of it.
-    vec3 skyRound = max(uSkyRound + uSkyToSun * dot(-rd.xz, normalize(uSun.xz + 1e-4)) * 0.5, 0.0);
+    float sunSide = dot(rd.xz, normalize(uSun.xz + 1e-4));
+    vec3 skyRound = max(uSkyRound - uSkyToSun * sunSide * 0.5, 0.0);
     // Moonlight: the moon is opposite the sun, soft and dim, only once the sky is dark.
     float nightK = uMoonK * (1.0 - smoothstep(-0.2, -0.06, uSun.y)) * smoothstep(0.0, 0.15, uMoon.y);
     float cm = dot(rd, uMoon);
@@ -1484,9 +1488,10 @@ ${packedMain(`void main() {
     // The sky low over the horizon on this side.
     vec3 horizon = texelFetch(uHazeSky, at, 0).rgb;
     // Some of the sky behind a cloud comes through it as well.
-    skyRound = mix(skyRound, mix(horizon, uSkyTop * 1.8, smoothstep(0.0, 0.4, rd.y)) * 0.38, 0.42);
+    vec3 skyBehind = mix(horizon, mix(uSkyFar, uSkyNear, (0.5 + 0.5 * sunSide) * (0.5 + 0.5 * sunSide)), smoothstep(0.0, 0.25, rd.y));
+    skyRound = mix(skyRound, mix(skyBehind, uSkyTop * 1.8, smoothstep(0.35, 0.9, rd.y)) * 0.38, 0.42);
     // Under an anvil it is dark above, but the light from low down still comes in, most of all when the sun is low.
-    float below = mix(0.4, 0.1, smoothstep(0.1, 0.4, uSun.y));
+    float below = mix(0.45, 0.1, smoothstep(0.1, 0.4, uSun.y));
     // What falls as rain or snow then is gold where the sun reaches it, and in the shade it has the rose and mauve of the
     // sky low down on that side.
     vec3 duskHue = mix(clamp(horizon / max(dot(horizon, vec3(0.3, 0.59, 0.11)), 1e-4), vec3(0.55), vec3(1.7)), vec3(1.2, 0.87, 1.16), 0.6);
@@ -1675,7 +1680,7 @@ ${packedMain(`void main() {
         float under = max(1.0 - smoothstep(uBase, uBase + 1.6, hU), 0.5 * (1.0 - smoothstep(0.03, 0.4, full)));
         vec3 side = horizon * under * mix(0.44, 0.3, clamp(hU / max(uBase, 0.5), 0.0, 1.0));
         vec3 sunny = Sv * exp(-tau * 0.8) * mix(rph * 0.8, 0.075 + 0.35 * hg(cs, 0.5), snw) * v;
-        vec3 Lrn = sunny + am * mix(0.6, 1.3, snw) + side * mix(1.0, 0.5, snw);
+        vec3 Lrn = sunny + am * mix(0.6 + 0.3 * dusk, 1.3, snw) + side * mix(1.0, 0.5, snw);
         // Between the drops light bounces about until the blue of the sky has evened out to grey, though far rain is
         // seen through blue air. Warm light evens out as well where there is little of it, or dim rain looks like mud;
         // in full evening sun it is stronger than that, and the rain stays golden.

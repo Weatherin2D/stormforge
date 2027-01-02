@@ -2,7 +2,7 @@ import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
-import { SKY_STOPS_ROUND, SKY_STOPS_UP, skyColours, skyLight } from "./skyColours";
+import { SKY_STOPS_ROUND, SKY_STOPS_UP, darkSky, skyColours, skyLight } from "./skyColours";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
 import { Grid3D, volumeDisplaySize } from "../sim/Grid3D";
 import { isCgKind, type LightningKind } from "../sim/FluidSolver";
@@ -324,7 +324,7 @@ export class CloudRainRenderer {
   /** The clear sky's colours for the sun at sine-of-elevation `skyFor`; null where the shaders have no room for them. */
   /** The clear sky's colours for the sun's height skyFor, and what that sky sheds on the clouds. */
   private readonly skyTable = new Float32Array(SKY_STOPS_UP * SKY_STOPS_ROUND * 3);
-  private readonly skyShed = { top: new Float32Array(3), round: new Float32Array(3), toSun: new Float32Array(3), fill: new Float32Array(3) };
+  private readonly skyShed = darkSky();
   private skyFor = Number.NaN;
   private cloudsOn = true;
   private timeSeconds = 0;
@@ -612,6 +612,8 @@ export class CloudRainRenderer {
         uSkyRound: { value: this.skyShed.round },
         uSkyToSun: { value: this.skyShed.toSun },
         uSunFill: { value: this.skyShed.fill },
+        uSkyFar: { value: this.skyShed.far },
+        uSkyNear: { value: this.skyShed.near },
         uAir: { value: fallback },
         uAirPrev: { value: fallback },
         uEdge: { value: fallback },
