@@ -510,6 +510,21 @@ export class TornadoSystem {
     this.lastSeen = -Infinity;
   }
 
+  /**
+   * End every vortex at once, for when tornadoes are switched off. Nothing of
+   * them acts on the air any more. The paths they left on the ground stay.
+   */
+  stop(): void {
+    for (const s of this.vortices) {
+      if (!s.onGround) continue;
+      s.onGround = false;
+      this.mark(s, this.time, true);
+    }
+    this.vortices = [];
+    this.ripe = [];
+    this.spent = [];
+  }
+
   /** Winds are measured against the map, so they change when its speed does. */
   private enter(frame: MapFrame): void {
     const du = (frame.move?.u ?? 0) - (this.frame.move?.u ?? 0);
@@ -550,12 +565,8 @@ export class TornadoSystem {
     this.extentY = extent?.y ?? grid.yExtent;
     const dt = Math.min(120, Math.max(1, time - this.lastSeen));
     this.lastSeen = time;
+    if (!getToggles().enableTornadoes) return;
     const clouds = lowClouds(grid, fields);
-    if (!getToggles().enableTornadoes) {
-      this.vortices = this.vortices.filter((s) => s.forced > 0);
-      this.hang(clouds, frame, dt);
-      return;
-    }
     const swirls = findSwirls(grid, fields, helicity, clouds).map((s) => ({
       ...s,
       x: s.x + frame.east,
@@ -704,6 +715,7 @@ export class TornadoSystem {
     /** Only look this close to a chosen place (metres on this grid). */
     near?: { x: number; y: number; reach: number },
   ): boolean {
+    if (!getToggles().enableTornadoes) return false;
     const { nx, ny, nz, dx, dy, lv } = grid;
     const clouds = lowClouds(grid, f);
     const k3 = Math.min(nz - 1, Math.round(lv.faceOf(3000)));
@@ -776,6 +788,7 @@ export class TornadoSystem {
   advance(time: number): void {
     // The clock only runs backwards when the storm was started again.
     if (time < this.time - 1) this.clear(time);
+    if (!getToggles().enableTornadoes) this.stop();
     let left = Math.min(600, time - this.time);
     this.time = time;
     while (left > 1e-6) {

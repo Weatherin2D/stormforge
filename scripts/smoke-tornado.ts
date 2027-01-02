@@ -14,7 +14,7 @@
  */
 import { Grid3D } from "../src/sim/Grid3D";
 import { createFields, type SimFields } from "../src/sim/InitFromSounding";
-import { setAdvanced } from "../src/sim/AdvancedSettings";
+import { setAdvanced, setToggles } from "../src/sim/AdvancedSettings";
 import { largestHail } from "../src/sim/hailSize";
 import { MAX_ROOF, cloudRoof } from "../src/sim/cloudRoof";
 import { TornadoSystem, efClass, lowClouds, updraftHelicity, vortexWind } from "../src/sim/tornado";
@@ -155,6 +155,25 @@ for (const [text, s] of [
   const tor = new TornadoSystem();
   for (let t = 0; t <= 1500; t += 20) tor.observe(grid, storm(s), t);
   check(tor.report().tracks.length === 0, `no tornado ${text}`);
+}
+
+{
+  const off = new TornadoSystem();
+  let t = 0;
+  for (; t <= 2400 && !off.report().active.some((s) => s.onGround); t += 20) off.observe(grid, storm(classic), t);
+  check(off.force(grid, storm(classic), 82) && off.report().tracks[0].onGround, "a tornado and a test tornado are there before the switch");
+  setToggles({ enableTornadoes: false });
+  t += 5;
+  off.advance(t);
+  const r = off.report();
+  check(r.active.length === 0, "switched off, both are gone at once");
+  check(r.tracks.length > 0 && r.tracks.every((k) => !k.onGround), "and their paths are closed");
+  check(!off.force(grid, storm(classic), 82), "no test tornado while it is off");
+  for (const end = t + 1800; t <= end; t += 20) off.observe(grid, storm(classic), t);
+  check(off.report().active.length === 0 && off.report().tracks.length === r.tracks.length, "a rotating storm makes none while it is off");
+  setToggles({ enableTornadoes: true });
+  for (const end = t + 1800; t <= end; t += 20) off.observe(grid, storm(classic), t);
+  check(off.report().tracks.length > r.tracks.length, "and can again once it is on");
 }
 
 {

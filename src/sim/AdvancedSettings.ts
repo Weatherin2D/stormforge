@@ -544,7 +544,7 @@ export const TOGGLE_DEFS: ToggleDef[] = [
   { id: "enableColdPool", category: "storm", label: "Cold-pool loading", default: true },
   { id: "enableFollowStormGain", category: "storm", label: "Follow-storm gain", default: true },
   { id: "enableBubbleScale", category: "storm", label: "Bubble strength scale", default: true },
-  { id: "enableTornadoes", category: "storm", label: "Tornadoes", default: true, hint: "Rotating storms make tornadoes where they also spin near the ground." },
+  { id: "enableTornadoes", category: "storm", label: "Tornadoes", default: true, hint: "Rotating storms make tornadoes where they also spin near the ground. Off ends them at once, and they no longer act on wind, rain or cloud." },
   { id: "enableNestFollow", category: "storm", label: "Follow storm (nest)", default: true },
   { id: "enableNestAutoSpawn", category: "storm", label: "Auto-spawn nest", default: false },
 ];

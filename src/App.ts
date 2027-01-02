@@ -58,6 +58,7 @@ import {
   replaceAdvanced,
   replaceToggles,
   setAdvanced,
+  setToggles,
   type AdvancedToggles,
   type AdvancedValues,
 } from "./sim/AdvancedSettings";
@@ -76,6 +77,9 @@ import { SynopticPanel } from "./synoptic/SynopticPanel";
 import type { LargeScaleFrame } from "./sim/largeScale";
 
 type SessionMode = "live" | "batching" | "playback";
+
+/** Said when a test tornado is asked for while the switch is off. */
+const TORNADOES_OFF = "Tornadoes are switched off";
 
 /** What the browser tab says outside a run. */
 const HOME_TITLE = document.title;
@@ -174,7 +178,6 @@ export class App {
   /** Synoptic front lines in the 3D view. */
   private showFronts3d = true;
   /** Mesocyclone vortex rings. */
-  private showTornadoes = true;
   /** Storms harm trees and ground. */
   private showDamage = false;
   /** The user has used the switch; until then it goes on by itself for a run with a city. */
@@ -188,7 +191,7 @@ export class App {
   private singleCell = false;
   /** Part of the painted map that the 3D view shows; null for all of it. */
   private landPart: NestRect | null = null;
-  /** Until when to say that a tornado had no cloud to hang from, ms. */
+  /** Until when to say why no tornado was made, ms. */
   private tornadoRefusedUntil = 0;
   /** 3D scalar field overlay mode. */
   private fieldMode: OverlayField = "off";
@@ -340,7 +343,7 @@ export class App {
               <h3>Sky</h3>
               <button type="button" id="btn-clouds" class="sf-chip active" title="3D cloud volume">Clouds</button>
               <button type="button" id="btn-droplets" class="sf-chip active" title="Rain and snow particles">Rain and snow</button>
-              <button type="button" id="btn-tornadoes" class="sf-chip active" title="Funnels and debris under rotating storms">Tornadoes</button>
+              <button type="button" id="btn-tornadoes" class="sf-chip active" title="Rotating storms can make tornadoes. Off ends them at once, and they no longer act on the storm">Tornadoes</button>
               <h3>Ground</h3>
               <button type="button" id="btn-damage" class="sf-chip" aria-pressed="false" title="Storms harm the land: wind strips, breaks and uproots trees, hail shreds their leaves, and tornadoes tear off bark and scour the ground. In cities, buildings break and suburbs lose power. Turn off to make everything whole again.">Damage</button>
               <label class="sim-layers__field hidden" id="repairs-field" title="Storm time a city needs until the power is back and the worst broken buildings stand again">
@@ -975,7 +978,7 @@ export class App {
     chip("#btn-droplets", this.showDroplets);
     chip("#btn-swath", this.showSwath);
     chip("#btn-coldpool", this.showColdPool);
-    chip("#btn-tornadoes", this.showTornadoes);
+    chip("#btn-tornadoes", getToggles().enableTornadoes);
     chip("#btn-follow-storm", this.followStorm);
     chip("#btn-single-cell", this.singleCell);
     chip("#btn-walk", this.walkPace);
@@ -1013,7 +1016,7 @@ export class App {
     r.setDropletsVisible(this.showDroplets && view3d);
     r.setShowSwath(this.showSwath && view3d && live);
     r.setShowColdPool(this.showColdPool && view3d && live);
-    r.setShowTornadoes(this.showTornadoes);
+    r.setShowTornadoes(getToggles().enableTornadoes);
     r.setShowFronts(this.showFronts3d && view3d);
     r.setFieldMode(view3d && live ? this.fieldMode : "off");
   }
@@ -1457,8 +1460,9 @@ export class App {
       this.syncLayers();
     });
     q("#btn-tornadoes").addEventListener("click", () => {
-      this.showTornadoes = !this.showTornadoes;
-      this.syncLayers();
+      setToggles({ enableTornadoes: !getToggles().enableTornadoes });
+      this.advancedSync?.syncFromStore();
+      this.applyAdvancedSettings();
     });
     q("#btn-damage").addEventListener("click", () => {
       this.showDamage = !this.showDamage;
@@ -1858,7 +1862,8 @@ export class App {
       const g = this.solver.grid;
       this.live.bubble(use.strength, at, use.radiusM / Math.min(g.xExtent, g.yExtent, g.zTop));
     } else if (tool === "tornado") {
-      this.live.onTornadoRefused = () => this.tools.answered("tornado", false);
+      this.live.onTornadoRefused = () =>
+        getToggles().enableTornadoes ? this.tools.answered("tornado", false) : this.tools.say(TORNADOES_OFF);
       this.live.tornado(Number((this.simScreen.querySelector("#tornado-strength") as HTMLSelectElement).value), use.spin, at);
     } else if (tool === "lightning") {
       const p = this.landPart ?? { x0: 0, y0: 0, x1: 1, y1: 1 };
@@ -2001,7 +2006,9 @@ export class App {
       torEl.hidden = !tor;
       if (!tor && performance.now() < this.tornadoRefusedUntil) {
         torEl.hidden = false;
-        torEl.textContent = "No tornado yet: there is no low cloud for it to hang from";
+        torEl.textContent = getToggles().enableTornadoes
+          ? "No tornado yet: there is no low cloud for it to hang from"
+          : TORNADOES_OFF;
       }
       if (tor) {
         const s = tor.state;
@@ -2658,6 +2665,8 @@ export class App {
     const t = getToggles();
     this.renderer?.applyAdvanced(s, t);
     this.live?.stormSettings();
+    if (!t.enableTornadoes) this.renderer?.setTornadoes([]);
+    this.syncLayers();
     if (this.solver) this.solver.vorticityStrength = s.vorticityBoost;
   }
 
@@ -2728,7 +2737,7 @@ export class App {
         repairs: this.repairs,
         showSwath: this.showSwath,
         showColdPool: this.showColdPool,
-        showTornadoes: this.showTornadoes,
+        showTornadoes: getToggles().enableTornadoes,
         fieldMode: this.fieldMode,
         mapProduct: this.mapProduct,
         simSpeed,
@@ -2796,7 +2805,6 @@ export class App {
     this.repairs = asPace(v.repairs);
     this.showSwath = v.showSwath === true;
     this.showColdPool = v.showColdPool === true;
-    this.showTornadoes = v.showTornadoes !== false;
     this.fieldMode = v.fieldMode && v.fieldMode in FIELD_INFO ? v.fieldMode : "off";
     this.mapProduct = v.mapProduct;
     this.syncLayers();
@@ -2850,7 +2858,9 @@ export class App {
     // -- Advanced settings -----------------------------------------------------
     if (v.advanced) replaceAdvanced(v.advanced as AdvancedValues);
     if (v.advancedToggles) replaceToggles(v.advancedToggles as AdvancedToggles);
-    if (v.advanced || v.advancedToggles) {
+    // In older saves this only hid them. Off now means there are none.
+    if (v.showTornadoes === false) setToggles({ enableTornadoes: false });
+    if (v.advanced || v.advancedToggles || v.showTornadoes === false) {
       this.advancedSync?.syncFromStore();
       this.applyAdvancedSettings();
     }
@@ -3393,6 +3403,10 @@ export class App {
 
   private showTornadoReport(report: TornadoReport, st: LiveState): void {
     if (!this.solver || !this.renderer) return;
+    // A report can still be on its way when they are switched off.
+    if (!getToggles().enableTornadoes) {
+      report = { active: [], tracks: report.tracks.map((k) => ({ ...k, onGround: false })) };
+    }
     const { xExtent, yExtent } = this.solver.grid;
     const n = st.nest;
     this.renderer.setTornadoes(

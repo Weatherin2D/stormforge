@@ -619,6 +619,11 @@ async function handleMessage(msg: unknown): Promise<void> {
   if (data.type === "stormSettings") {
     setAdvanced({ tornadoStrength: data.tornadoStrength, hailLimitCm: data.hailLimitCm });
     setToggles({ enableTornadoes: data.enableTornadoes });
+    if (!data.enableTornadoes) {
+      // At once, so that not even a step under way goes on with them.
+      tornadoes.stop();
+      solver?.setVortices?.([]);
+    }
     setSingleCell(data.singleCell);
     return;
   }
