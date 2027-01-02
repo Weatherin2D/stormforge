@@ -17,8 +17,6 @@ const ANSWERED = 0.16;
 /** How long a storm that is not seen is remembered, s, and over how long its flash rate is averaged. */
 const FORGOTTEN_S = 40;
 const TREND_S = 25;
-/** Storms flashing faster than this, per minute, also throw bursts of flashes all over. */
-export const BURST_FROM = 20;
 /** Storms flashing faster than this send some of their crawlers on across the sky in chains. */
 export const CHAIN_FROM = 8;
 /** Share of their crawlers that do: the others stay single, ordinary crawlers. */
@@ -27,16 +25,6 @@ export const CHAIN_SHARE = 0.3;
 /** A size with no upper end: mostly near 1, now and then many times that. */
 export function heavy(random: () => number): number {
   return 0.7 * Math.pow(Math.max(1e-12, 1 - random()), -0.45);
-}
-
-/** Bursts per minute from a storm flashing `rate` times a minute: now and then, more often the fiercer. No upper limit. */
-export function burstsPerMinute(rate: number): number {
-  return rate > BURST_FROM ? 0.55 * Math.pow(rate / BURST_FROM - 1, 0.45) : 0;
-}
-
-/** Flashes in one burst of such a storm. No upper limit. */
-export function burstSize(rate: number, random: () => number = Math.random): number {
-  return Math.round((6 + 0.9 * Math.pow(rate, 0.65)) * heavy(random));
 }
 
 /** Stretches in one crawler of such a storm: 1, an ordinary crawler, for most; the rest chain on, with no upper limit. */
@@ -84,9 +72,6 @@ interface Storm {
  * active columns, but a place that has just flashed needs a moment to charge up
  * again, so a busy storm flickers all over instead of on one spot.
  *
- * On top of that rate a strong storm throws bursts: many flashes all over it in one
- * short flurry. How often, how many and how powerful grow with the storm.
- *
  * How strong a storm is also decides how strong its flashes are. And no two storms flash alike: each keeps a
  * character of its own, with lulls and surges, see stormCharacter.ts.
  */
@@ -94,7 +79,7 @@ export class FlashSpawner {
   private storms: Storm[] = [];
   private recent: { i: number; j: number; at: number }[] = [];
   private clock = 0;
-  /** Flashes of bursts under way, each with the time it is due. */
+  /** Flashes that answer another one, each with the time it is due. */
   private queue: { due: number; hit: LightningStrike }[] = [];
 
   private known: StormCharacter[] = [];
@@ -172,7 +157,7 @@ export class FlashSpawner {
   }
 
   /** The flashes of the next `wallSec` seconds. `dx` and `dy` are the cell sizes in m. */
-  spawn(wallSec: number, dx: number, dy: number, inCloud = true, crawlers = true): LightningStrike[] {
+  spawn(wallSec: number, dx: number, dy: number, inCloud = true): LightningStrike[] {
     if (wallSec <= 0) return [];
     this.clock += wallSec;
     const out: LightningStrike[] = [];
@@ -184,9 +169,6 @@ export class FlashSpawner {
         if (this.lively && this.random() < ANSWERED) {
           for (const hit of this.flash(storm, dx, dy, inCloud)) this.queue.push({ due: this.clock + 0.06 + 0.45 * this.random(), hit });
         }
-      }
-      for (let n = poisson((burstsPerMinute(storm.rate) / 60) * wallSec, this.random); n > 0; n--) {
-        this.burst(storm, storm.rate, dx, dy, inCloud, crawlers);
       }
     }
     if (this.queue.length) {
@@ -220,46 +202,6 @@ export class FlashSpawner {
       return [hit, { i, j, k, kind: "sprite", polarity: 1, endI: i, endJ: j, endK, power }];
     }
     return [hit];
-  }
-
-  /** Sets off a burst in the storm that flashes fastest, however weak it is. False when there is none. */
-  burstNow(dx: number, dy: number, inCloud = true, crawlers = true): boolean {
-    let best: Storm | null = null;
-    for (const storm of this.storms) if (!best || storm.rate > best.rate) best = storm;
-    if (!best) return false;
-    this.burst(best, Math.max(60, best.rate), dx, dy, inCloud, crawlers);
-    return true;
-  }
-
-  /** Queues one burst: it starts somewhere in the storm and sweeps out over all of it. */
-  private burst(storm: Storm, rate: number, dx: number, dy: number, inCloud: boolean, crawlers: boolean): void {
-    const cells = storm.cells;
-    const any = () => cells[Math.floor(this.random() * cells.length)];
-    const size = burstSize(rate, this.random);
-    const seconds = 0.25 + 0.1 * Math.log2(1 + size / 8);
-    const origin = any();
-    const from = (c: LightningCandidate) => Math.hypot((c.i - origin.i) * dx, (c.j - origin.j) * dy);
-    let reach = 1;
-    for (const c of cells) reach = Math.max(reach, from(c));
-    const fierce = Math.sqrt(heavy(this.random)) * Math.max(1, Math.pow(rate / 100, 0.2));
-    for (let n = 0; n < size; n++) {
-      const cell = any();
-      const due = this.clock + seconds * ((0.65 * from(cell)) / reach + 0.35 * this.random());
-      const r = this.random();
-      let hit: LightningStrike;
-      if (crawlers && r < 0.35) {
-        const to = any();
-        // No chain: it would carry the burst on for seconds. Chains come from the crawlers in between.
-        hit = { i: cell.i, j: cell.j, k: cell.k, kind: "spider", polarity: 1, endI: to.i, endJ: to.j, endK: cell.k };
-      } else if (inCloud && r < 0.65) {
-        hit = { ...this.inside(storm, cell, dx, dy), inside: false };
-      } else {
-        const { i, j, k, kind, polarity, endI, endJ, endK } = cell;
-        hit = { i, j, k, kind, polarity, endI, endJ, endK };
-      }
-      const power = 1.45 * fierce * drawStrength(storm.power, hit.kind, this.random);
-      this.queue.push({ due, hit: { ...hit, burst: true, power, strokes: 0.8 } });
-    }
   }
 
   private pick(storm: Storm, dx: number, dy: number): LightningCandidate {

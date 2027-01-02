@@ -162,9 +162,9 @@ check(Math.abs(edgeAir("west", 0.5, 10).theta - quiet) < 0.1, "switching on in t
   cpu.rebuild(grid, damp, { bubbleStrength: 0, largeScale: make(0, 0, 0) });
   const was = cpu.fields.theta.slice();
   addLargeScaleFrame(make(300, 0, 3));
-  cpu.step(300);
-  cpu.followLargeScale();
+  for (let t = 0; t < 1500; t += 30) cpu.step(30);
   const rose = (i: number) => cpu.fields.theta[grid.idx(i, 12, 12)] - was[grid.idx(i, 12, 12)];
+  check(Math.abs(rose(16)) < 0.6, `the middle and the far side wait for it: ${rose(16).toFixed(1)} K`);
   check(rose(2) > rose(21) + 1.5, `a front warms the west first: ${rose(2).toFixed(1)} and ${rose(21).toFixed(1)} K`);
 }
 
