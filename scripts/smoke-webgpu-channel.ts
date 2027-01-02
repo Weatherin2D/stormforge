@@ -24,7 +24,8 @@ first.runTo(3 * 86400);
 const start = first.snapshot();
 const cpu = new ChannelModel(o);
 const gpu = new ChannelModel(o);
-const engine = await GpuChannel.create(card, gpu);
+// Tiles far smaller than the grid, as large grids are cut into them.
+const engine = await GpuChannel.create(card, gpu, 300);
 const bad: string[] = [];
 
 /** Difference, as a share of how much the field varies over the map. */
@@ -73,6 +74,63 @@ for (const m of [cpu, gpu]) {
 await both(36);
 compare("sliders and storms", 0.01);
 if (!gpu.healthy()) fail("the model broke");
+// The map made on the card is that of the processor.
+{
+  await engine.run(gpu, 12);
+  const onCard = await engine.maps(gpu, 1);
+  await engine.fetch();
+  const inMemory = gpu.maps();
+  for (const [key, a] of Object.entries(inMemory) as [keyof typeof inMemory, Float32Array][]) {
+    let off = 0;
+    let size = 0;
+    a.forEach((x, i) => {
+      off += Math.abs(x - onCard[key][i]);
+      size += Math.abs(x);
+    });
+    if (off > 0.002 * size + 1e-3 * a.length) fail(`the map of the card has another ${key}: ${(off / a.length).toFixed(4)} off on average`);
+  }
+  console.log("ok   the map made on the card");
+}
+// A window with finer cells takes the same air from around it, and stays the same model.
+{
+  cpu.restore(start);
+  gpu.restore(start);
+  const nest = (root: ChannelModel) => ({ root, in: root, i0: 60, j0: 4, ratio: 4 });
+  const fine = { ...o, nx: 96, ny: 40 };
+  const a = new ChannelModel({ ...fine, nest: nest(cpu) });
+  const b = new ChannelModel({ ...fine, nest: nest(gpu) });
+  a.takeFrom(cpu);
+  b.takeFrom(gpu);
+  const on = await GpuChannel.create(card, b);
+  a.takeRing(0);
+  await on.takeRing(b, engine, 0);
+  for (let n = 0; n < 12; n++) cpu.step();
+  await engine.run(gpu, 12);
+  await engine.fetch();
+  a.takeRing(1);
+  await on.takeRing(b, engine, 1);
+  const steps = Math.floor((cpu.time - a.time) / a.dt);
+  for (let n = 0; n < steps; n++) a.step();
+  await on.run(b, steps);
+  await on.fetch();
+  const x = a.maps();
+  const y = b.maps();
+  for (const key of ["mslp", "t850", "u250", "v10", "cloud"] as const) {
+    let mean = 0;
+    for (const v of x[key]) mean += v / x[key].length;
+    let off = 0;
+    let all = 0;
+    x[key].forEach((v, i) => {
+      off += (v - y[key][i]) ** 2;
+      all += (v - mean) ** 2;
+    });
+    const share = Math.sqrt(off / all);
+    const most = key === "cloud" ? 0.08 : 0.02;
+    console.log(`${share <= most ? "ok  " : "BAD "} window after ${steps} steps, ${key}: off by ${(100 * share).toFixed(3)} % of its spread (limit ${100 * most})`);
+    if (share > most) bad.push(`window ${key}`);
+  }
+  on.dispose();
+}
 // A few rows are enough for the air over an area.
 await engine.run(gpu, 12);
 const rows = gpu.rowsFor(38, 42);

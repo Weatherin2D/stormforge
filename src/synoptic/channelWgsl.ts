@@ -2,13 +2,14 @@
  * The step of ChannelModel for the graphics card: the same equations in the same order.
  * Change both together and run smoke-webgpu-channel.
  *
- * All numbers live in one buffer `s`; `layout` says where each field begins.
+ * All numbers live in one buffer `s`; `layout` says where each field begins. On large grids a pass is done in
+ * tiles, some layers or rows at a time (`part`), so that the picture on the screen never waits long for the card.
  */
 import { CP, G, LV, RD } from "../sim/thermo";
-import { ANVIL, DRIZZLE_FROM, EDGES, MOST_WIND, NZ, PT, RAIN_FROM, RAIN_OUT, SHADE, SHADE_FROM, wallRows } from "./ChannelModel";
+import { ANVIL, DRIZZLE_FROM, EDGES, MOST_WIND, NZ, PT, RAIN_FROM, RAIN_OUT, RING, ringSize, SHADE, SHADE_FROM, wallRows } from "./ChannelModel";
 
 /** Where each field begins in the buffer, in numbers of four bytes. */
-export function layout(nx: number, ny: number) {
+export function layout(nx: number, ny: number, nested = false) {
   const n = nx * ny;
   const cells = n * NZ;
   const faces = nx * (ny + 1) * NZ;
@@ -32,6 +33,8 @@ export function layout(nx: number, ny: number) {
     dMu: at(n), drag: at(n), mfx: at(cells), mfy: at(faces), sd: at(n * (NZ + 1)),
     th1: (shared.th1 = at(cells)), q1: (shared.q1 = at(cells)), cloud1: at(cells), phi: shared.th1, pi: shared.q1,
     gU: at(3 * cells), gV: at(3 * faces),
+    // Air of the model around a window along its edges, at two moments.
+    ring: at(nested ? 2 * (1 + 5 * NZ) * ringSize(nx, ny) : 0),
     size: end,
   };
 }
@@ -40,7 +43,7 @@ export function layout(nx: number, ny: number) {
 export const STEP_FLOATS = 16;
 
 /** Passes of one step, in order, with the cells each goes over. `physics` ones run every third step. */
-export const PASSES: { name: string; over: "cells" | "columns"; physics?: boolean }[] = [
+export const PASSES: { name: string; over: "cells" | "columns"; physics?: boolean; nested?: boolean }[] = [
   { name: "massFlow", over: "cells" },
   { name: "massColumn", over: "columns" },
   { name: "windChange", over: "cells" },
@@ -53,13 +56,18 @@ export const PASSES: { name: string; over: "cells" | "columns"; physics?: boolea
   { name: "calm", over: "cells" },
   { name: "physics", over: "columns", physics: true },
   { name: "friction", over: "columns", physics: true },
+  { name: "border", over: "cells", nested: true },
 ];
+
+/** Passes that make the fields of the map, in the room of `cloud1`. */
+export const MAP_PASSES = ["pressure", "mapFields"];
+export const MAP_KEYS = ["mslp", "t2", "t850", "z500", "rain", "cloud", "u10", "v10", "u250", "v250", "cape"] as const;
 
 const f = (x: number) => (Number.isInteger(x) ? `${x}.0` : String(x));
 const list = (a: number[]) => `array<f32, ${a.length}>(${a.map((x) => f(Math.fround(x))).join(", ")})`;
 
-export function channelWgsl(nx: number, ny: number, dy: number): string {
-  const o = layout(nx, ny);
+export function channelWgsl(nx: number, ny: number, dy: number, dLon: number, nested: boolean): string {
+  const o = layout(nx, ny, nested);
   const names = Object.entries(o).map(([k, v]) => `const O_${k}: i32 = ${v};`).join("\n");
   const sig = Array.from({ length: NZ }, (_, k) => (EDGES[k] + EDGES[k + 1]) / 2);
   const dSig = Array.from({ length: NZ }, (_, k) => EDGES[k] - EDGES[k + 1]);
@@ -68,10 +76,12 @@ struct Step {
   dt: f32, meanMu: f32, a: f32, b: f32,
   c: f32, g0: f32, g1: f32, g2: f32,
   bounded: f32, dtPhys: f32, damp: f32, rough: f32,
-  convection: f32, storms: f32, turn: f32, pad: f32,
+  convection: f32, storms: f32, turn: f32, extra: f32,
 }
+struct Part { j: i32, k: i32, pad0: i32, pad1: i32 }
 @group(0) @binding(0) var<storage, read_write> s: array<f32>;
 @group(0) @binding(1) var<uniform> par: Step;
+@group(0) @binding(2) var<uniform> part: Part;
 
 const NX: i32 = ${nx};
 const NY: i32 = ${ny};
@@ -104,7 +114,7 @@ fn qSat(t: f32, p: f32) -> f32 {
 /** Air through the west and the south side of each cell. */
 @compute @workgroup_size(16, 8, 1)
 fn massFlow(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
   if (i >= NX || j >= NY || k >= NZ) { return; }
   let c = i + j * NX;
   let m = s[O_mu + c];
@@ -116,7 +126,7 @@ fn massFlow(@builtin(global_invocation_id) id: vec3<u32>) {
 /** What that leaves to pass up and down. The row of faces at the far wall stays 0. */
 @compute @workgroup_size(16, 8, 1)
 fn massColumn(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y);
+  let i = i32(id.x); let j = i32(id.y) + part.j;
   if (i >= NX || j >= NY) { return; }
   let c = i + j * NX;
   let e = east(i) + j * NX;
@@ -142,7 +152,7 @@ fn upwind(w: f32, a0: f32, a1: f32, a2: f32, a3: f32, a4: f32) -> f32 {
 /** Carrying of the wind by itself, and the turning of the Earth. */
 @compute @workgroup_size(16, 8, 1)
 fn windChange(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
   if (i >= NX || j >= NY || k >= NZ) { return; }
   let c = i + j * NX;
   let w = west(i); let w2 = west(w); let e = east(i); let e2 = east(e);
@@ -228,7 +238,7 @@ fn moved(a: i32, i: i32, j: i32, k: i32, lean: bool) -> f32 {
 
 @compute @workgroup_size(16, 8, 1)
 fn carry(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
   if (i >= NX || j >= NY || k >= NZ) { return; }
   let c = i + j * NX + k * N;
   s[O_th1 + c] = moved(O_th, i, j, k, false);
@@ -240,7 +250,7 @@ fn carry(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(16, 8, 1)
 fn carried(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
   if (i >= NX || j >= NY || k >= NZ) { return; }
   let c = i + j * NX + k * N;
   s[O_th + c] = s[O_th1 + c];
@@ -250,7 +260,7 @@ fn carried(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(16, 8, 1)
 fn massStep(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y);
+  let i = i32(id.x); let j = i32(id.y) + part.j;
   if (i >= NX || j >= NY) { return; }
   let c = i + j * NX;
   s[O_mu + c] = s[O_mu + c] + par.dt * s[O_dMu + c];
@@ -259,7 +269,7 @@ fn massStep(@builtin(global_invocation_id) id: vec3<u32>) {
 /** Exner function and height of every layer. */
 @compute @workgroup_size(16, 8, 1)
 fn pressure(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y);
+  let i = i32(id.x); let j = i32(id.y) + part.j;
   if (i >= NX || j >= NY) { return; }
   let c = i + j * NX;
   let m = s[O_mu + c];
@@ -287,7 +297,7 @@ fn bound(x: f32) -> f32 { return select(x, clamp(x, -${f(MOST_WIND)}, ${f(MOST_W
 /** The wind answers to the pressure, and to what windChange found in this step and the two before. */
 @compute @workgroup_size(16, 8, 1)
 fn push(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
   if (i >= NX || j >= NY || k >= NZ) { return; }
   let c = i + j * NX + k * N;
   let g = vec3<i32>(i32(par.g0), i32(par.g1), i32(par.g2));
@@ -304,7 +314,7 @@ fn push(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(16, 8, 1)
 fn divergence(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
   if (i >= NX || j >= NY || k >= NZ) { return; }
   let r = O_u + j * NX + k * N;
   let v = O_v + i + j * NX + k * NV;
@@ -315,7 +325,7 @@ fn divergence(@builtin(global_invocation_id) id: vec3<u32>) {
 /** Damps gravity waves, more so near the top. */
 @compute @workgroup_size(16, 8, 1)
 fn calm(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
   if (i >= NX || j >= NY || k >= NZ) { return; }
   let c = i + j * NX + k * N;
   let dx = s[O_dx + j];
@@ -335,9 +345,8 @@ var<private> M: array<f32, ${NZ}>;
 var<private> R: array<f32, ${NZ}>;
 var<private> liftTop: i32;
 
-/** Showers and thunderstorms; see ChannelModel.convect. Returns the rain, mm. */
-fn convect(part: f32) -> f32 {
-  let start = select(0, 1, T[1] * (1.0 + 0.61 * Q[1]) > T[0] * (1.0 + 0.61 * Q[0]) + 1.0);
+/** Lift air from layer start; see ChannelModel.lift. Leaves its temperature on the way up in R. */
+fn lift(start: i32) -> vec2<f32> {
   var t = T[start] * E[start];
   var qp = Q[start];
   var j = 0.0; var cin = 0.0; var best = 0.0; var dip = 0.0;
@@ -361,7 +370,16 @@ fn convect(part: f32) -> f32 {
     if (gain < 0.0 && best > 0.0 && j - dip < best * 0.6) { break; }
   }
   liftTop = top;
-  let share = part * (1.0 - exp(-par.dtPhys * par.convection / 10800.0));
+  return vec2<f32>(best, cin);
+}
+
+/** Showers and thunderstorms; see ChannelModel.convect. Returns the rain, mm. */
+fn convect(part_: f32) -> f32 {
+  let start = select(0, 1, T[1] * (1.0 + 0.61 * Q[1]) > T[0] * (1.0 + 0.61 * Q[0]) + 1.0);
+  let up = lift(start);
+  let best = up.x; let cin = up.y;
+  let top = liftTop;
+  let share = part_ * (1.0 - exp(-par.dtPhys * par.convection / 10800.0));
   var dq = 0.0; var dh = 0.0; var mass = 0.0;
   var aim: array<f32, ${NZ}>;
   for (var k = start; k <= top; k = k + 1) {
@@ -396,7 +414,7 @@ fn stormHeat(mm: f32) -> f32 {
 /** Ground, mixing, rain, thunderstorms and radiation, column by column. */
 @compute @workgroup_size(16, 8, 1)
 fn physics(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y);
+  let i = i32(id.x); let j = i32(id.y) + part.j;
   if (i >= NX || j >= NY) { return; }
   let c = i + j * NX;
   let dt = par.dtPhys;
@@ -414,7 +432,7 @@ fn physics(@builtin(global_invocation_id) id: vec3<u32>) {
   let land = s[O_land + c];
   let speed = length(vec2<f32>(0.5 * (s[O_u + c] + s[O_u + east(i) + j * NX]), 0.5 * (s[O_v + c] + s[O_v + c + NX])));
   let ps = PT + m;
-  let h = par.turn + 6.2831853 * (f32(i) + 0.5) / f32(NX);
+  let h = par.turn + ${f((dLon * Math.PI) / 180)} * (f32(i) + 0.5);
   let swing = s[O_day1c + j] * cos(h) + s[O_day1s + j] * sin(h) + s[O_day2c + j] * cos(2.0 * h) + s[O_day2s + j] * sin(2.0 * h);
   let ts = s[O_ts + c] + land * swing * (1.0 - ${SHADE} * (1.0 - exp(-sheets / ${SHADE_FROM})));
   let thG = ts / exner(ps);
@@ -482,12 +500,12 @@ fn physics(@builtin(global_invocation_id) id: vec3<u32>) {
 /** Friction of the ground, shared with the layers it stirs, and the walls. */
 @compute @workgroup_size(16, 8, 1)
 fn friction(@builtin(global_invocation_id) id: vec3<u32>) {
-  let i = i32(id.x); let j = i32(id.y);
+  let i = i32(id.x); let j = i32(id.y) + part.j;
   if (i >= NX || j >= NY) { return; }
   let c = i + j * NX;
   let dt = par.dtPhys;
   let edge = min(j, NY - 1 - j);
-  let wall = select(0.0, dt / 21600.0 * (1.0 - f32(edge) / ${f(wallRows(ny))}), edge < ${wallRows(ny)});
+  let wall = select(0.0, dt / 21600.0 * (1.0 - f32(edge) / ${f(wallRows(ny))}), edge < ${nested ? 0 : wallRows(ny)});
   let on = select(0.0, 1.0, j > 0);
   let low = c - select(0, NX, j > 0);
   let u0 = O_u + c;
@@ -512,6 +530,138 @@ fn friction(@builtin(global_invocation_id) id: vec3<u32>) {
     s[v0 + k * NV] = s[v0 + k * NV] * (1.0 - w);
     s[O_th + c + k * N] = s[O_th + c + k * N] + wall * (s[O_thClim + j + k * NY] - s[O_th + c + k * N]);
   }
+}
+
+/** A window takes the air of the model around it along its edges; see ChannelModel.border. */
+@compute @workgroup_size(16, 8, 1)
+fn border(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x); let j = i32(id.y) + part.j; let k = i32(id.z) + part.k;
+  if (i >= NX || j >= NY || k >= NZ) { return; }
+  let d = min(min(i, NX - 1 - i), min(j, NY - 1 - j));
+  if (d >= ${RING}) { return; }
+  let w = select(0.5 * exp(-0.5 * f32(d - 3)), 1.0, d < 3);
+  let side = ${2 * RING} * NX + select(${RING} * NY + i - NX + ${RING}, i, i < ${RING}) + j * ${RING};
+  let r = O_ring + select(select(side, (j - NY + ${2 * RING}) * NX + i, j >= NY - ${RING}), j * NX + i, j < ${RING});
+  let c = i + j * NX;
+  let at = c + k * N;
+  // The mass has one layer only; the others write into room that is free now.
+  let m = select(O_cloud1 + at, O_mu + c, k == 0);
+  s[m] = ringed(s[m], r, w);
+  let q = r + (1 + k) * ${ringSize(nx, ny)};
+  s[O_th + at] = ringed(s[O_th + at], q, w);
+  s[O_q + at] = ringed(s[O_q + at], q + RINGS, w);
+  s[O_cloud + at] = ringed(s[O_cloud + at], q + 2 * RINGS, w);
+  s[O_u + at] = ringed(s[O_u + at], q + 3 * RINGS, w);
+  s[O_v + c + k * NV] = ringed(s[O_v + c + k * NV], q + 4 * RINGS, w);
+}
+const RINGS: i32 = ${NZ * ringSize(nx, ny)};
+fn ringed(x: f32, at: i32, w: f32) -> f32 {
+  let was = s[at];
+  return x + w * (was + par.extra * (s[at + 5 * RINGS + ${ringSize(nx, ny)}] - was) - x);
+}
+
+fn layerAt(p: f32) -> vec2<f32> {
+  var k = 0;
+  while (k < NZ - 2 && P[k + 1] > p) { k = k + 1; }
+  return vec2<f32>(f32(k), clamp(log(P[k] / p) / log(P[k] / P[k + 1]), -0.5, 1.5));
+}
+fn uAt(c: i32, e: i32, k: i32) -> f32 { return 0.5 * (s[O_u + c + k * N] + s[O_u + e + k * N]); }
+fn vAt(c: i32, k: i32) -> f32 { return 0.5 * (s[O_v + c + k * NV] + s[O_v + c + NX + k * NV]); }
+
+/** Fields for the map, from one of every so many cells each way; see ChannelModel.maps. */
+@compute @workgroup_size(16, 8, 1)
+fn mapFields(@builtin(global_invocation_id) id: vec3<u32>) {
+  let every = i32(par.extra);
+  let mx = NX / every; let my = NY / every;
+  let a = i32(id.x); let b = i32(id.y);
+  if (a >= mx || b >= my) { return; }
+  let i = a * every; let j = b * every;
+  let c = i + j * NX;
+  let e = east(i) + j * NX;
+  let m = s[O_mu + c];
+  let out = O_cloud1 + a + b * mx;
+  let n = mx * my;
+  var clear = 1.0;
+  for (var k = 0; k < NZ; k = k + 1) {
+    P[k] = PT + SIG[k] * m;
+    E[k] = s[O_pi + c + k * N];
+    T[k] = s[O_th + c + k * N];
+    Q[k] = s[O_q + c + k * N];
+    let rh = Q[k] / qSat(T[k] * E[k], P[k]);
+    let sheet = 1.0 - exp(-s[O_cloud + c + k * N] * DSIG[k] * m / (G * 0.03));
+    let part_ = clamp((rh - 0.76) / 0.2, 0.0, 1.0);
+    let broken = select(0.0, 0.45 * part_ * part_, k > 0 && k < NZ - 2);
+    clear = clear * (1.0 - max(sheet, broken));
+  }
+  s[out] = (PT + m) / 100.0;
+  s[out + n] = T[0] * exner(PT + m) - 273.15;
+  let low = layerAt(85000.0); let kl = i32(low.x);
+  s[out + 2 * n] = T[kl] * E[kl] * (1.0 - low.y) + T[kl + 1] * E[kl + 1] * low.y - 273.15;
+  let mid = layerAt(50000.0); let km = i32(mid.x);
+  s[out + 3 * n] = (s[O_phi + c + km * N] * (1.0 - mid.y) + s[O_phi + c + (km + 1) * N] * mid.y) / G;
+  s[out + 4 * n] = s[O_rainRate + c];
+  s[out + 5 * n] = 1.0 - clear;
+  s[out + 6 * n] = 0.8 * uAt(c, e, 0);
+  s[out + 7 * n] = 0.8 * vAt(c, 0);
+  let high = layerAt(25000.0); let kh = i32(high.x);
+  s[out + 8 * n] = uAt(c, e, kh) * (1.0 - high.y) + uAt(c, e, kh + 1) * high.y;
+  s[out + 9 * n] = vAt(c, kh) * (1.0 - high.y) + vAt(c, kh + 1) * high.y;
+  s[out + 10 * n] = lift(0).x;
+}
+`;
+}
+
+/** Reads the air along the edges of a window from the model around it, whose layout is `o`. */
+export function ringWgsl(nx: number, ny: number, outerNx: number, outerNy: number, outerNested: boolean, ratio: number): string {
+  const to = layout(nx, ny, true);
+  const o = layout(outerNx, outerNy, outerNested);
+  const size = ringSize(nx, ny);
+  return /* wgsl */ `
+struct Place { i0: i32, j0: i32, slot: i32, pad: i32 }
+@group(0) @binding(0) var<storage, read_write> s: array<f32>;
+@group(0) @binding(1) var<storage, read> o: array<f32>;
+@group(0) @binding(2) var<uniform> at: Place;
+const NX: i32 = ${nx};
+const NY: i32 = ${ny};
+const ONX: i32 = ${outerNx};
+const ONY: i32 = ${outerNy};
+const SIZE: i32 = ${size};
+const RINGS: i32 = ${NZ * size};
+
+fn pick(base: i32, rows: i32, x: f32, y: f32) -> f32 {
+  let yy = clamp(y, 0.0, f32(rows - 1));
+  let j = min(rows - 2, i32(floor(yy)));
+  let fy = yy - f32(j);
+  let left = floor(x);
+  let fx = x - left;
+  var a = i32(left);
+  a = select(a, a + ONX, a < 0);
+  a = select(a, a - ONX, a >= ONX);
+  let b = select(a + 1, 0, a + 1 >= ONX);
+  let r = base + j * ONX;
+  return mix(mix(o[r + a], o[r + b], fx), mix(o[r + ONX + a], o[r + ONX + b], fx), fy);
+}
+
+@compute @workgroup_size(16, 8, 1)
+fn takeRing(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = i32(id.x); let j = i32(id.y); let k = i32(id.z);
+  if (i >= NX || j >= NY || k >= ${NZ}) { return; }
+  let d = min(min(i, NX - 1 - i), min(j, NY - 1 - j));
+  if (d >= ${RING}) { return; }
+  let side = ${2 * RING} * NX + select(${RING} * NY + i - NX + ${RING}, i, i < ${RING}) + j * ${RING};
+  let r = ${to.ring} + at.slot * (SIZE + 5 * RINGS) + select(select(side, (j - NY + ${2 * RING}) * NX + i, j >= NY - ${RING}), j * NX + i, j < ${RING});
+  let x = f32(at.i0) + f32(i) / ${f(ratio)};
+  let y = f32(at.j0) + f32(j) / ${f(ratio)};
+  let xc = x + ${f(0.5 / ratio - 0.5)};
+  let yc = y + ${f(0.5 / ratio - 0.5)};
+  let q = r + (1 + k) * SIZE;
+  let b = k * ONX * ONY;
+  if (k == 0) { s[r] = pick(${o.mu}, ONY, xc, yc); }
+  s[q] = pick(${o.th} + b, ONY, xc, yc);
+  s[q + RINGS] = pick(${o.q} + b, ONY, xc, yc);
+  s[q + 2 * RINGS] = pick(${o.cloud} + b, ONY, xc, yc);
+  s[q + 3 * RINGS] = pick(${o.u} + b, ONY, x, yc);
+  s[q + 4 * RINGS] = pick(${o.v} + k * ONX * (ONY + 1), ONY + 1, xc, y);
 }
 `;
 }

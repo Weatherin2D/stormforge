@@ -6,8 +6,10 @@ export interface Grid {
 
 /** Cells from coarse to fine, km, with the columns all the way round. */
 const SIZES: [km: number, nx: number][] = [[200, 144], [150, 192], [100, 288], [75, 384], [50, 576], [37.5, 768], [25, 1152], [18.75, 1536], [12.5, 2304]];
+/** Finer cells than a whole hemisphere can have: they lie in windows around the storm simulation (domains.ts). */
+const FINE = [8, 4, 2, 1];
 
-export const MODEL_KM = SIZES.map((x) => x[0]);
+export const MODEL_KM = [...SIZES.map((x) => x[0]), ...FINE];
 export const DEFAULT_KM = 75;
 /** Graphics memory that a column of air takes, about; smoke-webgpu-channel checks it. */
 export const BYTES_PER_COLUMN = 920;
@@ -23,7 +25,7 @@ export function kmIndex(km: number | undefined): number {
 }
 
 export function gridFor(km: number): Grid {
-  const nx = SIZES[kmIndex(km)][1];
+  const nx = SIZES[Math.min(SIZES.length - 1, kmIndex(km))][1];
   return { nx, ny: Math.round((nx * 88) / 384) };
 }
 

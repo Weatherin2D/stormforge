@@ -106,9 +106,19 @@ export function toPlace(v: WorldView, w: number, h: number, x: number, y: number
   return { lon: ((((lon + 180) % 360) + 360) % 360) - 180, lat: v.lat - (y - h / 2) / v.zoom };
 }
 
-/** Field value at a place, straight between cells. */
+/** Whether a grid goes all the way round. */
+const round = (s: MapState) => s.nx * s.dLon > 359;
+/** Degrees east of the western edge of a grid, the short way for a window. */
+function eastOf(s: MapState, lon: number): number {
+  const east = (((lon - s.lon0) % 360) + 360) % 360;
+  return !round(s) && east > 180 + (s.nx * s.dLon) / 2 ? east - 360 : east;
+}
+
+/** Field value of one grid at a place, straight between cells. */
 export function valueAt(s: MapState, f: Float32Array, lon: number, lat: number): number {
-  const x = ((((lon + 180) % 360) + 360) % 360) / (360 / s.nx) - 0.5;
+  const whole = round(s);
+  let x = eastOf(s, lon) / s.dLon - 0.5;
+  if (!whole) x = Math.min(s.nx - 1.001, Math.max(0, x));
   const y = Math.min(s.ny - 1, Math.max(0, (lat - s.lat0) / s.dLat - 0.5));
   const i = Math.floor(x);
   const j = Math.min(s.ny - 2, Math.floor(y));
@@ -118,6 +128,29 @@ export function valueAt(s: MapState, f: Float32Array, lon: number, lat: number):
   const b = (a + 1) % s.nx;
   const r = j * s.nx;
   return (f[r + a] * (1 - fx) + f[r + b] * fx) * (1 - fy) + (f[r + s.nx + a] * (1 - fx) + f[r + s.nx + b] * fx) * fy;
+}
+
+/** Cells from the edge of a window over which its map passes into that of the grid around it. */
+const FEATHER = [2, 10] as const;
+
+/** A field of the map at a place, from the finest grid there is. */
+export function sample(s: MapState, key: keyof MapState["maps"], lon: number, lat: number): number {
+  let sum = 0;
+  let left = 1;
+  const nests = s.nests;
+  if (nests) {
+    for (let n = nests.length - 1; n >= 0 && left > 0; n--) {
+      const g = nests[n];
+      const x = eastOf(g, lon) / g.dLon;
+      const y = (lat - g.lat0) / g.dLat;
+      const inside = Math.min(x, g.nx - x, y, g.ny - y) - FEATHER[0];
+      if (!(inside > 0)) continue;
+      const share = left * Math.min(1, inside / (FEATHER[1] - FEATHER[0]));
+      sum += share * valueAt(g, g.maps[key], lon, lat);
+      left -= share;
+    }
+  }
+  return left > 0 ? sum + left * valueAt(s, s.maps[key], lon, lat) : sum;
 }
 
 /** Part of the storm's area, along each edge, in which its rain passes over into that of the model. */
@@ -152,10 +185,23 @@ interface Centre {
   low: boolean;
 }
 
-/** Highs and lows: the deepest and highest points within about 800 km. */
+const found = new WeakMap<Float32Array, Centre[]>();
+
+/** Highs and lows: the deepest and highest points within about 800 km. Looked for once for each map. */
 function centres(s: MapState): Centre[] {
-  const { nx, ny, lat0, dLat } = s;
-  const p = s.maps.mslp;
+  let known = found.get(s.maps.mslp);
+  if (known) return known;
+  // Fine maps are thinned first: highs and lows are far wider than their cells.
+  const every = Math.max(1, Math.ceil(s.nx / 288));
+  const nx = Math.floor(s.nx / every);
+  const ny = Math.floor(s.ny / every);
+  const { lat0 } = s;
+  const dLat = s.dLat * every;
+  let p = s.maps.mslp;
+  if (every > 1) {
+    p = new Float32Array(nx * ny);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) p[i + j * nx] = s.maps.mslp[i * every + j * every * s.nx];
+  }
   const out: Centre[] = [];
   for (let j = 2; j < ny - 2; j++) {
     const lat = lat0 + (j + 0.5) * dLat;
@@ -182,6 +228,7 @@ function centres(s: MapState): Centre[] {
       }
     }
   }
+  found.set(s.maps.mslp, out);
   return out;
 }
 
@@ -221,8 +268,9 @@ export class WorldPainter {
     ctx.drawImage(this.image, 0, 0, w, h);
     this.lines(ctx, w, h, v);
     if (s) {
-      if (layer.id === "upper") this.contours(ctx, w, h, v, s, s.maps.z500, 60, false);
-      else if (layer.id !== "jet") this.contours(ctx, w, h, v, s, s.maps.mslp, 4, layer.id !== "rain");
+      if (layer.id === "upper") this.contours(ctx, w, h, v, s, "z500", 60, false);
+      else if (layer.id !== "jet") this.contours(ctx, w, h, v, s, "mslp", 4, layer.id !== "rain");
+      this.windows(ctx, w, h, v, s);
       if (arrows || layer.id === "jet") this.arrows(ctx, w, h, v, s, layer.id === "jet" || layer.id === "upper");
       if (layer.id !== "upper" && layer.id !== "jet") this.marks(ctx, w, h, v, s);
     }
@@ -263,26 +311,26 @@ export class WorldPainter {
           let value: number;
           let cover: number;
           if (layer.id === "rain") {
-            const c = Math.max(0, valueAt(s, m.cloud, lon, lat) - 0.3) * 0.55;
+            const c = Math.max(0, sample(s, "cloud", lon, lat) - 0.3) * 0.55;
             r0 += (176 - r0) * c;
             g0 += (184 - g0) * c;
             b0 += (192 - b0) * c;
-            value = stormOver(storm, lon, lat, valueAt(s, m.rain, lon, lat));
+            value = stormOver(storm, lon, lat, sample(s, "rain", lon, lat));
             cover = Math.min(1, Math.max(0, (value - 0.04) / 0.2)) * 0.9;
           } else if (layer.id === "cloud") {
-            value = 100 * valueAt(s, m.cloud, lon, lat);
+            value = 100 * sample(s, "cloud", lon, lat);
             cover = Math.min(0.95, value / 85);
           } else if (layer.id === "temp") {
-            value = valueAt(s, m.t850, lon, lat);
+            value = sample(s, "t850", lon, lat);
             cover = 0.86 - 0.12 * g;
           } else if (layer.id === "upper") {
-            value = valueAt(s, m.z500, lon, lat);
+            value = sample(s, "z500", lon, lat);
             cover = 0.82 - 0.12 * g;
           } else if (layer.id === "jet") {
-            value = Math.hypot(valueAt(s, m.u250, lon, lat), valueAt(s, m.v250, lon, lat));
+            value = Math.hypot(sample(s, "u250", lon, lat), sample(s, "v250", lon, lat));
             cover = Math.min(0.88, Math.max(0, (value - 10) / 12));
           } else {
-            value = valueAt(s, m.cape, lon, lat);
+            value = sample(s, "cape", lon, lat);
             cover = Math.min(0.86, Math.max(0, (value - 60) / 300));
           }
           const t = 3 * Math.round(511 * Math.min(1, Math.max(0, (value - lo) / span)));
@@ -338,49 +386,110 @@ export class WorldPainter {
     ctx.restore();
   }
 
-  private contours(
-    ctx: CanvasRenderingContext2D, w: number, h: number, v: WorldView, s: MapState, f: Float32Array, step: number, faint: boolean,
-  ): void {
+  /** Lines of one field of one grid, in degrees. A map is traced once, however often it is drawn. */
+  private traced = new WeakMap<Float32Array, number[][]>();
+
+  private trace(s: MapState, f: Float32Array, step: number): number[][] {
+    let out = this.traced.get(f);
+    if (out) return out;
     // One column more on each side joins the lines across the date line.
-    const nx = s.nx + 2;
-    const wide = new Float32Array(nx * s.ny);
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (let j = 0; j < s.ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        const x = f[((i - 1 + s.nx) % s.nx) + j * s.nx];
-        wide[i + j * nx] = x;
-        if (x < lo) lo = x;
-        if (x > hi) hi = x;
+    const edge = round(s) ? 1 : 0;
+    const nx = s.nx + 2 * edge;
+    let wide = f;
+    if (edge) {
+      wide = new Float32Array(nx * s.ny);
+      for (let j = 0; j < s.ny; j++) {
+        for (let i = 0; i < nx; i++) wide[i + j * nx] = f[((i - 1 + s.nx) % s.nx) + j * s.nx];
       }
     }
-    const dLon = 360 / s.nx;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const x of wide) {
+      if (x < lo) lo = x;
+      if (x > hi) hi = x;
+    }
+    out = [];
+    for (let level = Math.ceil(lo / step) * step; level < hi; level += step) {
+      for (const line of traceContour(wide, nx, s.ny, level)) {
+        for (let i = 0; i < line.length; i += 2) {
+          line[i] = s.lon0 + (line[i] * nx - edge) * s.dLon;
+          line[i + 1] = s.lat0 + line[i + 1] * s.ny * s.dLat;
+        }
+        out.push(line);
+      }
+    }
+    this.traced.set(f, out);
+    return out;
+  }
+
+  /** The outline of a window on the screen, for each copy of the world in view. */
+  private outline(path: Path2D, w: number, h: number, v: WorldView, s: MapState): void {
+    const mid = s.lon0 + (s.nx * s.dLon) / 2;
+    const wide = s.nx * s.dLon * v.zoom * SQUEEZE;
+    const high = s.ny * s.dLat * v.zoom;
+    const y = h / 2 - (s.lat0 + s.ny * s.dLat - v.lat) * v.zoom;
+    this.worlds(w, v, (shift) => {
+      const d = ((((mid - v.lon + 180) % 360) + 360) % 360) - 180 + v.lon + Math.round((shift + 0) / 360) * 360;
+      path.rect(w / 2 + (d - v.lon) * v.zoom * SQUEEZE - wide / 2, y, wide, high);
+    });
+  }
+
+  private contours(
+    ctx: CanvasRenderingContext2D, w: number, h: number, v: WorldView, s: MapState, key: "mslp" | "z500", step: number, faint: boolean,
+  ): void {
+    const grids = [s, ...(s.nests ?? [])];
     ctx.save();
     ctx.lineJoin = "round";
     ctx.strokeStyle = faint ? "rgba(243, 245, 246, 0.5)" : "rgba(243, 245, 246, 0.82)";
     ctx.lineWidth = faint ? 0.9 : 1.2;
-    ctx.beginPath();
-    for (let level = Math.ceil(lo / step) * step; level < hi; level += step) {
-      for (const line of traceContour(wide, nx, s.ny, level)) {
+    for (const [n, g] of grids.entries()) {
+      ctx.save();
+      // Each grid draws where no finer one lies.
+      if (n) {
+        const own = new Path2D();
+        this.outline(own, w, h, v, g);
+        ctx.clip(own);
+      }
+      const finer = grids[n + 1];
+      if (finer) {
+        const rest = new Path2D();
+        rest.rect(0, 0, w, h);
+        this.outline(rest, w, h, v, finer);
+        ctx.clip(rest, "evenodd");
+      }
+      const path = new Path2D();
+      for (const line of this.trace(g, g.maps[key], step)) {
         this.worlds(w, v, (shift) => {
           for (let i = 0; i < line.length; i += 2) {
-            const lon = -180 + (line[i] * nx - 1) * dLon + shift;
-            const lat = s.lat0 + line[i + 1] * s.ny * s.dLat;
-            const x = w / 2 + (lon - v.lon) * v.zoom * SQUEEZE;
-            const y = h / 2 - (lat - v.lat) * v.zoom;
-            if (i) ctx.lineTo(x, y);
-            else ctx.moveTo(x, y);
+            const x = w / 2 + (line[i] + shift - v.lon) * v.zoom * SQUEEZE;
+            const y = h / 2 - (line[i + 1] - v.lat) * v.zoom;
+            if (i) path.lineTo(x, y);
+            else path.moveTo(x, y);
           }
         });
       }
+      ctx.stroke(path);
+      ctx.restore();
     }
-    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** Where the grids with finer cells lie. */
+  private windows(ctx: CanvasRenderingContext2D, w: number, h: number, v: WorldView, s: MapState): void {
+    if (!s.nests?.length) return;
+    const path = new Path2D();
+    for (const g of s.nests) this.outline(path, w, h, v, g);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "rgba(243, 245, 246, 0.45)";
+    ctx.lineWidth = 1;
+    ctx.stroke(path);
     ctx.restore();
   }
 
   private arrows(ctx: CanvasRenderingContext2D, w: number, h: number, v: WorldView, s: MapState, high: boolean): void {
-    const u = high ? s.maps.u250 : s.maps.u10;
-    const vv = high ? s.maps.v250 : s.maps.v10;
+    const u = high ? "u250" : "u10";
+    const vv = high ? "v250" : "v10";
     const full = high ? 45 : 14;
     const gap = 34;
     // Arrows stay on the ground while the map is dragged.
@@ -392,8 +501,8 @@ export class WorldPainter {
     for (let lat = Math.ceil(from.lat / step) * step; lat < from.lat + h / v.zoom; lat += step) {
       if (lat < s.lat0 + s.dLat || lat > s.lat0 + (s.ny - 1) * s.dLat) continue;
       for (let lon = first; lon < v.lon + across / 2; lon += step * 1.5) {
-        const a = valueAt(s, u, lon, lat);
-        const b = valueAt(s, vv, lon, lat);
+        const a = sample(s, u, lon, lat);
+        const b = sample(s, vv, lon, lat);
         const spd = Math.hypot(a, b);
         if (spd < full * 0.08) continue;
         const len = Math.min(26, 5 + (20 * spd) / full);

@@ -25,8 +25,8 @@ function unrolled(r: Float32Array): Float32Array {
   return Math.abs(out[r.length - 2] - out[0]) > 180 ? r : out;
 }
 
-/** Share of land in each cell of a grid from 180° W eastward, 0–1. South row first. */
-export function landShare(nx: number, ny: number, lat0: number, dLat: number): Float32Array {
+/** Share of land in each cell of a grid, 0–1, from `lon0` eastward. South row first. */
+export function landShare(nx: number, ny: number, lat0: number, dLat: number, lon0 = -180, dLon = 360 / nx): Float32Array {
   const SUB = 4;
   const rings = coastRings().map(unrolled);
   const share = new Float32Array(nx * ny);
@@ -53,7 +53,7 @@ export function landShare(nx: number, ny: number, lat0: number, dLat: number): F
       crossings.sort((a, b) => a - b);
       let c = 0;
       for (let s = 0; s < nx * SUB; s++) {
-        const lon = -180 + ((s + 0.5) / (nx * SUB)) * 360;
+        const lon = lon0 + ((s + 0.5) / SUB) * dLon;
         while (c < crossings.length && crossings[c] < lon) c++;
         if (c & 1) share[Math.floor(s / SUB) + j * nx] += 1 / (SUB * SUB);
       }

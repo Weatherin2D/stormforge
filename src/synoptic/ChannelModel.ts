@@ -17,6 +17,9 @@
  * Kept simple on purpose: flat ground, and radiation in the free air as a slow
  * pull toward the climate of the season.
  *
+ * A model can also cover a window of a coarser one with finer cells (`Nest`). Along its edges it then
+ * takes the air of that one, and inside it goes its own way. Nothing goes back to the coarser one.
+ *
  * Layers count upward from the ground, rows from south to north.
  */
 import { CP, G, LV, RD, exnerFromP, esatFast } from "../sim/thermo";
@@ -74,6 +77,31 @@ export interface ChannelOptions {
   seed: number;
   /** Start without highs and lows, for weather that is made by hand. */
   calm?: boolean;
+  nest?: Nest;
+}
+
+/** Where a model with finer cells lies inside a coarser one. */
+export interface Nest {
+  /** The model that goes all the way round, and the one right around this window. */
+  root: ChannelModel;
+  in: ChannelModel;
+  /** Cells of the one around it that lie west and south of the window. */
+  i0: number;
+  j0: number;
+  /** Cells along each side of one of its cells. */
+  ratio: number;
+}
+
+/** Cells along the edges of a window in which the air of the model around it takes over. */
+export const RING = 10;
+/** How much of it a step brings in, `d` cells from the edge. */
+export const ringShare = (d: number) => (d < 3 ? 1 : 0.5 * Math.exp(-0.5 * (d - 3)));
+/** Cells of the ring: the south side, the north side, then the west and the east one. */
+export const ringSize = (nx: number, ny: number) => 2 * RING * (nx + ny);
+function ringCell(nx: number, ny: number, i: number, j: number): number {
+  if (j < RING) return j * nx + i;
+  if (j >= ny - RING) return (j - ny + 2 * RING) * nx + i;
+  return 2 * RING * nx + (i < RING ? 0 : RING * ny) + j * RING + (i < RING ? i : i - nx + RING);
 }
 
 /** A hand-made piece that the model still builds up or keeps going. */
@@ -210,6 +238,22 @@ function levels(f: Part["heat"]): number[] {
 }
 
 const NONE = new Float32Array(0);
+
+/** Value between four cells of a field with nx columns that begins at `base`. */
+function between(a: Float32Array, nx: number, base: number, rows: number, x: number, y: number): number {
+  const yy = Math.min(rows - 1, Math.max(0, y));
+  const j = Math.min(rows - 2, Math.floor(yy));
+  const fy = yy - j;
+  const left = Math.floor(x);
+  const fx = x - left;
+  const i0 = ((left % nx) + nx) % nx;
+  const i1 = (i0 + 1) % nx;
+  const at = base + j * nx;
+  return (a[at + i0] * (1 - fx) + a[at + i1] * fx) * (1 - fy) + (a[at + nx + i0] * (1 - fx) + a[at + nx + i1] * fx) * fy;
+}
+
+/** Fields of the air as a coarser model hands them on. */
+type Air = Pick<ModelSnapshot, "mu" | "th" | "q" | "cloud" | "u" | "v">;
 /** Rows along each wall in which the weather fades into the climate: as wide on fine grids as on that of 75 km. */
 export const wallRows = (ny: number) => Math.max(4, Math.round(ny / 22));
 
@@ -221,6 +265,9 @@ export class ChannelModel {
   readonly seed: number;
   /** Latitude of the southern wall, degrees. */
   readonly lat0: number;
+  /** Longitude of the western edge, degrees. */
+  readonly lon0: number;
+  readonly nest: Nest | null;
   readonly dLat: number;
   readonly dLon: number;
   /** Step of the flow, s. */
@@ -289,6 +336,13 @@ export class ChannelModel {
   private tsBase: Float32Array;
   /** How far each cell follows the land and not the sea. */
   private inland: Float32Array;
+  /** The same for land wherever it lies, which finer windows read. */
+  private milder: Float32Array;
+  /** What the sliders add to the ground of each row. */
+  private rowAdd: Float64Array;
+  /** Air of the model around a window along its edges, at the two moments in `ringTime`. */
+  private rings: Float32Array[] = [];
+  ringTime: [number, number] = [0, 1];
   /** Swing of the ground through the day, by latitude: two waves, each as cosine and sine of the hour. */
   private day1c: Float64Array;
   private day1s: Float64Array;
@@ -313,9 +367,11 @@ export class ChannelModel {
     this.south = o.south;
     this.month = o.month;
     this.seed = o.seed;
-    this.dLat = (CHANNEL_LAT[1] - CHANNEL_LAT[0]) / ny;
-    this.dLon = 360 / nx;
-    this.lat0 = o.south ? -CHANNEL_LAT[1] : CHANNEL_LAT[0];
+    const nest = (this.nest = o.nest ?? null);
+    this.dLat = nest ? nest.in.dLat / nest.ratio : (CHANNEL_LAT[1] - CHANNEL_LAT[0]) / ny;
+    this.dLon = nest ? nest.in.dLon / nest.ratio : 360 / nx;
+    this.lat0 = nest ? nest.in.lat0 + nest.j0 * nest.in.dLat : o.south ? -CHANNEL_LAT[1] : CHANNEL_LAT[0];
+    this.lon0 = nest ? nest.in.lon0 + nest.i0 * nest.in.dLon : -180;
     const n = nx * ny;
     const nv = nx * (ny + 1);
     const f = (len: number) => new Float32Array(len);
@@ -330,7 +386,8 @@ export class ChannelModel {
     this.phi = f(n * NZ); this.pi = f(n * NZ);
     this.mfx = this.mfy = this.sd = this.fluxX = this.fluxY = NONE;
     this.rainSum = f(n); this.rainRate = f(n);
-    this.ts = f(n); this.wet = f(n);
+    this.ts = f(n); this.wet = f(n); this.milder = f(n);
+    this.rowAdd = new Float64Array(ny);
     this.thClim = new Float64Array(ny * NZ);
     this.uClim = new Float64Array(ny * NZ);
 
@@ -357,13 +414,18 @@ export class ChannelModel {
     let dxMin = Infinity;
     for (let j = 0; j < ny; j++) dxMin = Math.min(dxMin, this.dx[j]);
     const limit = 2 / (2 * 330 * Math.hypot(1 / dxMin, 1 / this.dy));
-    this.dt = Math.floor((limit * 0.88) / 5) * 5;
+    if (nest) {
+      // Whole rounds of steps between two that the model around it takes.
+      const round = nest.in.dt * PHYS_EVERY;
+      this.dt = round / (PHYS_EVERY * Math.ceil(round / (PHYS_EVERY * limit * 0.88)));
+    } else this.dt = Math.floor((limit * 0.88) / 5) * 5;
 
-    this.land = landShare(nx, ny, this.lat0, this.dLat);
+    this.land = landShare(nx, ny, this.lat0, this.dLat, this.lon0, this.dLon);
     this.inland = this.farFromSea();
     for (let c = 0; c < n; c++) this.wet[c] = 1 - 0.62 * this.land[c];
     this.tsBase = f(n);
     this.thBase = new Float64Array(ny * NZ);
+    if (nest) return;
     this.setSeason();
     this.setAir(o.calm === true);
   }
@@ -383,7 +445,12 @@ export class ChannelModel {
 
   /** Land close to the sea is milder than land far inland. */
   private farFromSea(): Float32Array {
-    const { nx, ny, land } = this;
+    const { nx, ny, land, nest } = this;
+    if (nest) {
+      const { root } = nest;
+      const { ox, oy, sx, sy } = this.within(root);
+      return land.map((share, c) => share * between(root.milder, root.nx, 0, root.ny, ox + ((c % nx) + 0.5) * sx - 0.5, oy + (Math.floor(c / nx) + 0.5) * sy - 0.5));
+    }
     const reach = Math.max(1, Math.round(9 / this.dLon));
     const high = Math.max(1, Math.round(6.5 / this.dLat));
     const along = new Float32Array(nx * ny);
@@ -403,7 +470,8 @@ export class ChannelModel {
       for (let b = -high; b <= high; b++) sum += along[i + inside(b)];
       for (let j = 0; j < ny; j++) {
         const c = i + j * nx;
-        out[c] = land[c] * (0.35 + (0.65 * sum) / (2 * high + 1));
+        this.milder[c] = 0.35 + (0.65 * sum) / (2 * high + 1);
+        out[c] = land[c] * this.milder[c];
         sum += along[i + inside(j + high + 1)] - along[i + inside(j - high)];
       }
     }
@@ -412,7 +480,7 @@ export class ChannelModel {
 
   /** Sea, land, air and sun of this day of the year. */
   private setSeason(): void {
-    const { nx, ny } = this;
+    const { nx, ny, nest } = this;
     this.seasonDay = Math.floor(this.time / 86400);
     const month = this.monthFrom + this.seasonDay / MONTH_DAYS;
     const MU = 101300 - PT;
@@ -427,6 +495,7 @@ export class ChannelModel {
       }
       [this.day1c[j], this.day1s[j], this.day2c[j], this.day2s[j]] = daySwing(lat, month);
     }
+    if (nest) return this.climateOf(nest.root);
     // Coastlines make the means jump from row to row on a fine grid, which would give the climate narrow jets.
     const wide = Math.floor(1.1 / this.dLat);
     for (let j = 0; j < ny; j++) {
@@ -444,6 +513,175 @@ export class ChannelModel {
       }
     }
     this.setClimate(this.tuning);
+  }
+
+  /** Climate of a window: that of the whole map, over its own land and sea. */
+  private climateOf(o: ChannelModel): void {
+    const { nx, ny, tuning: t } = this;
+    const { oy, sy } = this.within(o);
+    this.groundEdits++;
+    const row = (a: Float64Array, k: number, j: number) => {
+      const y = Math.min(o.ny - 1, Math.max(0, oy + (j + 0.5) * sy - 0.5));
+      const b = k * o.ny + Math.min(o.ny - 2, Math.floor(y));
+      return a[b] + (a[b + 1] - a[b]) * (y + k * o.ny - b);
+    };
+    for (let j = 0; j < ny; j++) {
+      this.rowAdd[j] = row(o.rowAdd, 0, j);
+      for (let k = 0; k < NZ; k++) {
+        this.thClim[j + k * ny] = row(o.thClim, k, j);
+        this.uClim[j + k * ny] = row(o.uClim, k, j);
+      }
+    }
+    for (let c = 0; c < nx * ny; c++) {
+      this.ts[c] = this.tsBase[c] + this.rowAdd[(c / nx) | 0] + t.land * this.land[c] + t.sea * (1 - this.land[c]);
+    }
+  }
+
+  /** Take the clock, the season and the sliders of the whole map. */
+  followRoot(): void {
+    const o = this.nest!.root;
+    this.sun = { ...o.sun };
+    this.monthFrom = o.monthFrom;
+    this.tuning = { ...o.tuning };
+    this.aim = { ...o.tuning };
+    this.setSeason();
+  }
+
+  /** Where the cells of this model lie among those of a coarser one. */
+  private within(o: ChannelModel): { ox: number; oy: number; sx: number; sy: number } {
+    if (!this.nest) return { ox: 0, oy: 0, sx: o.nx / this.nx, sy: o.ny / this.ny };
+    return { ox: (this.lon0 - o.lon0) / o.dLon, oy: (this.lat0 - o.lat0) / o.dLat, sx: this.dLon / o.dLon, sy: this.dLat / o.dLat };
+  }
+
+  /** Keep the air along the edges that the model around this window has now, as the first or the second moment. */
+  takeRing(slot: 0 | 1): void {
+    const { nx, ny } = this;
+    const o = this.nest!.in;
+    const { ox, oy, sx, sy } = this.within(o);
+    const size = ringSize(nx, ny);
+    if (!this.rings.length) this.rings = [new Float32Array(size * (1 + 5 * NZ)), new Float32Array(size * (1 + 5 * NZ))];
+    const to = this.rings[slot];
+    const no = o.nx * o.ny;
+    this.ringTime[slot] = o.time;
+    this.alongEdges((i, j) => {
+      const r = ringCell(nx, ny, i, j);
+      const xc = ox + (i + 0.5) * sx - 0.5;
+      const yc = oy + (j + 0.5) * sy - 0.5;
+      to[r] = between(o.mu, o.nx, 0, o.ny, xc, yc);
+      for (let k = 0; k < NZ; k++) {
+        const at = r + size * (1 + k);
+        to[at] = between(o.th, o.nx, k * no, o.ny, xc, yc);
+        to[at + NZ * size] = between(o.q, o.nx, k * no, o.ny, xc, yc);
+        to[at + 2 * NZ * size] = between(o.cloud, o.nx, k * no, o.ny, xc, yc);
+        to[at + 3 * NZ * size] = between(o.u, o.nx, k * no, o.ny, ox + i * sx, yc);
+        to[at + 4 * NZ * size] = between(o.v, o.nx, k * (no + o.nx), o.ny + 1, xc, oy + j * sy);
+      }
+    });
+  }
+
+  private alongEdges(visit: (i: number, j: number, d: number) => void): void {
+    const { nx, ny } = this;
+    for (let j = 0; j < ny; j++) {
+      const dj = Math.min(j, ny - 1 - j);
+      for (let i = 0; i < nx; i++) {
+        if (dj >= RING && i === RING) i = nx - RING;
+        visit(i, j, Math.min(dj, i, nx - 1 - i));
+      }
+    }
+  }
+
+  /** How far `time` is from the first moment of the ring to the second, 0–1. */
+  ringPart(time: number): number {
+    const [a, b] = this.ringTime;
+    return b > a ? Math.min(1, Math.max(0, (time - a) / (b - a))) : 1;
+  }
+
+  /** The air around the window comes in along its edges. */
+  private border(): void {
+    const { nx, ny, mu } = this;
+    const [a, b] = this.rings;
+    const f = this.ringPart(this.time);
+    const size = ringSize(nx, ny);
+    const n = nx * ny;
+    const fields = [this.th, this.q, this.cloud, this.u, this.v];
+    this.alongEdges((i, j, d) => {
+      const r = ringCell(nx, ny, i, j);
+      const c = i + j * nx;
+      const w = ringShare(d);
+      mu[c] += w * (a[r] + (b[r] - a[r]) * f - mu[c]);
+      for (let m = 0; m < 5; m++) {
+        const x = fields[m];
+        for (let k = 0; k < NZ; k++) {
+          const at = r + size * (1 + k + m * NZ);
+          const id = c + k * (m === 4 ? n + nx : n);
+          x[id] += w * (a[at] + (b[at] - a[at]) * f - x[id]);
+        }
+      }
+    });
+  }
+
+  /** What has been changed by hand on the whole map since `was` is changed here too. */
+  addChange(was: Air): void {
+    const { nx, ny } = this;
+    const o = this.nest!.root;
+    const { ox, oy, sx, sy } = this.within(o);
+    for (const key of ["mu", "th", "q", "cloud", "u", "v"] as const) {
+      const now = o[key];
+      const old = was[key];
+      let any = false;
+      const change = now.map((x, i) => {
+        const d = x - old[i];
+        any ||= d !== 0;
+        return d;
+      });
+      if (!any) continue;
+      this.edits++;
+      const to = this[key];
+      const rows = key === "v" ? ny + 1 : ny;
+      const from = key === "v" ? o.ny + 1 : o.ny;
+      const dx = key === "u" ? 0 : 0.5;
+      const dy = key === "v" ? 0 : 0.5;
+      for (let c = 0; c < to.length; c++) {
+        const k = Math.floor(c / (nx * rows));
+        const j = Math.floor(c / nx) - k * rows;
+        to[c] += between(change, o.nx, k * o.nx * from, from, ox + ((c % nx) + dx) * sx - dx, oy + (j + dy) * sy - dy);
+      }
+      if (key === "q" || key === "cloud") for (let c = 0; c < to.length; c++) if (to[c] < 0) to[c] = 0;
+    }
+    this.known = 0;
+  }
+
+  /** Keep what another window of the same cells has where both lie, but for its edges. */
+  keepFrom(o: ChannelModel): void {
+    const { nx, ny } = this;
+    const east = Math.round(((((this.lon0 - o.lon0 + 180) % 360) + 360) % 360 - 180) / this.dLon);
+    const north = Math.round((this.lat0 - o.lat0) / this.dLat);
+    const from = Math.max(0, RING - east);
+    const to = Math.min(nx, o.nx - RING - east);
+    if (to <= from) return;
+    for (const key of ["mu", "th", "q", "cloud", "fall", "u", "v", "rainRate", "rainSum"] as const) {
+      const extra = key === "v" ? 1 : 0;
+      const layers = this[key].length / (nx * (ny + extra));
+      for (let k = 0; k < layers; k++) {
+        for (let j = Math.max(0, RING - north); j < Math.min(ny, o.ny - RING - north); j++) {
+          const at = o.nx * (k * (o.ny + extra) + j + north) + east;
+          this[key].set(o[key].subarray(at + from, at + to), nx * (k * (ny + extra) + j) + from);
+        }
+      }
+    }
+    this.steps = o.steps;
+    this.edits++;
+  }
+
+  /** Whether an area lies inside, with this many cells to spare on every side. */
+  holds(lon: number, lat: number, xExtent: number, yExtent: number, spare: number): boolean {
+    if (!this.nest) return true;
+    const perDeg = 111_195;
+    const halfY = yExtent / 2 / perDeg;
+    const halfX = xExtent / 2 / perDeg / Math.cos((lat * Math.PI) / 180);
+    const x = ((((lon - this.lon0 - (this.nx * this.dLon) / 2 + 180) % 360) + 360) % 360) - 180 + (this.nx * this.dLon) / 2;
+    const y = lat - this.lat0;
+    return x - halfX >= spare * this.dLon && x + halfX <= (this.nx - spare) * this.dLon && y - halfY >= spare * this.dLat && y + halfY <= (this.ny - spare) * this.dLat;
   }
 
   /** Air at rest with its climate, wind in balance, and a first set of weak highs and lows. */
@@ -816,7 +1054,7 @@ export class ChannelModel {
     this.push(u, dU, this.gU, a, b, c);
     this.push(v, dV, this.gV, a, b, c);
     // Weather made by hand can ask for more wind than the step allows. Weather of its own never does.
-    if (this.used.size) for (const w of [u, v]) for (let i = 0; i < w.length; i++) if (w[i] > MOST_WIND || w[i] < -MOST_WIND) w[i] = limit(w[i]);
+    if (this.used.size || this.nest) for (const w of [u, v]) for (let i = 0; i < w.length; i++) if (w[i] > MOST_WIND || w[i] < -MOST_WIND) w[i] = limit(w[i]);
     this.calmDivergence();
     this.time += dt;
     if (++this.steps % PHYS_EVERY === 0) {
@@ -824,6 +1062,7 @@ export class ChannelModel {
       this.seasonIfDue();
       this.shapeIfDue();
     }
+    if (this.nest) this.border();
   }
 
   private push(w: Float32Array, force: Float32Array, g: Float32Array[], a: number, b: number, c: number): void {
@@ -882,7 +1121,8 @@ export class ChannelModel {
     const rough = tuning.friction / 100;
     /** Pull of the humidity toward a drier or moister climate. */
     const wetter = (Math.abs(damp - 1) * dt) / (2 * 86400);
-    const turn = 2 * Math.PI * (this.utc() / 24);
+    const turn = this.sunTurn();
+    const across = (this.dLon * Math.PI) / 180;
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const c = i + j * nx;
@@ -898,7 +1138,7 @@ export class ChannelModel {
           sheets += C[k] * dm[k];
         }
         const open = 1 - SHADE * (1 - Math.exp(-sheets / SHADE_FROM));
-        const ground = ts[c] + land[c] * open * this.swing(j, turn + (2 * Math.PI * (i + 0.5)) / nx);
+        const ground = ts[c] + land[c] * open * this.swing(j, turn + (i + 0.5) * across);
         // Heat and vapour from the ground.
         const uu = 0.5 * (u[c] + u[xp1[i] + j * nx]);
         const vv = 0.5 * (v[c] + v[c + nx]);
@@ -988,7 +1228,7 @@ export class ChannelModel {
     // Friction of the ground, shared with the layers it stirs.
     for (let j = 0; j < ny; j++) {
       const edge = Math.min(j, ny - 1 - j);
-      const wall = edge < walls ? (dt / 21600) * (1 - edge / walls) : 0;
+      const wall = edge < walls && !this.nest ? (dt / 21600) * (1 - edge / walls) : 0;
       for (let i = 0; i < nx; i++) {
         const c = i + j * nx;
         const dU = 0.5 * (drag[c] + drag[xm1[i] + j * nx]);
@@ -1047,6 +1287,7 @@ export class ChannelModel {
     if (!r) return;
     const { nx, ny, dx, dy } = this;
     const perDeg = 111_195;
+    if (dy < r.yExtent / r.n) return this.stormOver(r);
     const piece = (r.xExtent * r.yExtent) / (r.n * r.n);
     for (let b = 0; b < r.n; b++) {
       const lat = r.lat + (((b + 0.5) / r.n - 0.5) * r.yExtent) / perDeg;
@@ -1075,6 +1316,24 @@ export class ChannelModel {
     }
   }
 
+  /** The same where the report has larger pieces than the cells. */
+  private stormOver(r: StormReport): void {
+    const { nx, ny } = this;
+    const perDeg = 111_195;
+    for (let j = 0; j < ny; j++) {
+      const y = ((this.lat0 + (j + 0.5) * this.dLat - r.lat) * perDeg) / r.yExtent + 0.5;
+      if (y <= 0 || y >= 1) continue;
+      const py = Math.min(r.n - 1, Math.max(0, y * r.n - 0.5));
+      for (let i = 0; i < nx; i++) {
+        const east = ((((this.lon0 + (i + 0.5) * this.dLon - r.lon + 180) % 360) + 360) % 360) - 180;
+        const x = (east * perDeg * Math.cos((r.lat * Math.PI) / 180)) / r.xExtent + 0.5;
+        if (x <= 0 || x >= 1) continue;
+        this.stormShare[i + j * nx] = 1;
+        this.stormRain[i + j * nx] = between(r.rain, r.n, 0, r.n, Math.min(r.n - 1.001, Math.max(0, x * r.n - 0.5)), py);
+      }
+    }
+  }
+
   /** Goes up when something other than a step has changed the air, the climate or the ground. */
   edits = 0;
   /** The same for the ground and the climate alone. */
@@ -1090,7 +1349,7 @@ export class ChannelModel {
       air: { mu, th, q, cloud, fall, u, v, rainSum, rainRate },
       ground: { ts, wet, land }, storms: { stormShare, stormRain }, climate: { thClim, uClim },
       rows: { dx, cosC, cosF, tanC, tanF, fC, fF }, days: { day1c, day1s, day2c, day2s }, dy, tuning, steps: this.steps,
-      bounded: this.used.size > 0, stormsUntil: this.stormUntil,
+      bounded: this.used.size > 0 || !!this.nest, stormsUntil: this.stormUntil,
     };
   }
 
@@ -1125,6 +1384,11 @@ export class ChannelModel {
     return ((((utc + (rate * (time - at)) / 3600) % 24) + 24) % 24);
   }
 
+  /** Angle of the sun from noon at the western edge. */
+  sunTurn(time = this.time): number {
+    return 2 * Math.PI * (this.utc(time) / 24) + ((this.lon0 + 180) * Math.PI) / 180;
+  }
+
   /** How much warmer than its mean for the day bare land is, K. `h` is the angle of the sun from noon. */
   private swing(j: number, h: number): number {
     return this.day1c[j] * Math.cos(h) + this.day1s[j] * Math.sin(h) + this.day2c[j] * Math.cos(2 * h) + this.day2s[j] * Math.sin(2 * h);
@@ -1146,7 +1410,7 @@ export class ChannelModel {
       for (let i = 0; i < nx; i++) {
         const c = i + j * nx;
         if (!this.land[c]) continue;
-        const lon = (2 * Math.PI * (i + 0.5)) / nx;
+        const lon = ((this.lon0 + 180 + (i + 0.5) * this.dLon) * Math.PI) / 180;
         const warmer = this.land[c] * (this.swing(j, now + lon) - this.swing(j, was + lon));
         for (let k = 0; k < AIR_SWING.length; k++) this.th[c + k * nx * ny] += AIR_SWING[k] * warmer;
       }
@@ -1162,6 +1426,8 @@ export class ChannelModel {
 
   /** Whether hand-made weather or a slider on its way needs a look every now and then. */
   needsShaping(): boolean {
+    // Only the whole map works on what is made by hand.
+    if (this.nest) return false;
     return this.held.length > 0 || this.tuning.storminess !== 100 || TUNING.some((t) => this.tuning[t.key] !== this.aim[t.key]);
   }
 
@@ -1412,7 +1678,7 @@ export class ChannelModel {
       const north = ((this.lat0 + (j + 0.5) * this.dLat - p.lat) * this.dy) / this.dLat;
       if (Math.abs(north) > far) continue;
       for (let i = 0; i < nx; i++) {
-        const deg = ((((-180 + (i + 0.5) * this.dLon - p.lon + 180) % 360) + 360) % 360) - 180;
+        const deg = ((((this.lon0 + (i + 0.5) * this.dLon - p.lon + 180) % 360) + 360) % 360) - 180;
         const east = (deg / this.dLon) * dx[j];
         if (Math.abs(east) > far) continue;
         visit(i + j * nx, east * cos + north * sin, north * cos - east * sin, radius);
@@ -1578,9 +1844,10 @@ export class ChannelModel {
       const aloft = step01((62000 - p) / 12000);
       for (let j = 0; j < ny; j++) this.thClim[j + k * ny] = tuned(this.thBase, k, j) + (t.temp + t.upper * aloft) / exner(p);
     }
+    for (let j = 0; j < ny; j++) this.rowAdd[j] = tuned(means, 0, j) - means[j] + t.temp;
     for (let c = 0; c < nx * ny; c++) {
       const j = (c / nx) | 0;
-      this.ts[c] = this.tsBase[c] + tuned(means, 0, j) - means[j] + t.temp + t.land * this.land[c] + t.sea * (1 - this.land[c]);
+      this.ts[c] = this.tsBase[c] + this.rowAdd[j] + t.land * this.land[c] + t.sea * (1 - this.land[c]);
     }
   }
 
@@ -1650,28 +1917,14 @@ export class ChannelModel {
     const { nx, ny } = this;
     const n = nx * ny;
     const no = o.nx * o.ny;
-    const read = (a: Float32Array, base: number, rows: number, x: number, y: number) => {
-      const yy = Math.min(rows - 1, Math.max(0, y));
-      const j0 = Math.min(rows - 2, Math.floor(yy));
-      const fy = yy - j0;
-      const xx = ((x % o.nx) + o.nx) % o.nx;
-      const i0 = Math.floor(xx) % o.nx;
-      const i1 = (i0 + 1) % o.nx;
-      const fx = xx - Math.floor(xx);
-      const at = base + j0 * o.nx;
-      return (
-        (a[at + i0] * (1 - fx) + a[at + i1] * fx) * (1 - fy) +
-        (a[at + o.nx + i0] * (1 - fx) + a[at + o.nx + i1] * fx) * fy
-      );
-    };
-    const sx = o.nx / nx;
-    const sy = o.ny / ny;
+    const read = (a: Float32Array, base: number, rows: number, x: number, y: number) => between(a, o.nx, base, rows, x, y);
+    const { ox, oy, sx, sy } = this.within(o);
     for (let j = 0; j <= ny; j++) {
-      const yc = (j + 0.5) * sy - 0.5;
-      const yf = j * sy;
+      const yc = oy + (j + 0.5) * sy - 0.5;
+      const yf = oy + j * sy;
       for (let i = 0; i < nx; i++) {
-        const xc = (i + 0.5) * sx - 0.5;
-        const xf = i * sx;
+        const xc = ox + (i + 0.5) * sx - 0.5;
+        const xf = ox + i * sx;
         const c = i + j * nx;
         if (j < ny) {
           this.mu[c] = read(o.mu, 0, o.ny, xc, yc);
@@ -1685,7 +1938,7 @@ export class ChannelModel {
             this.u[c + k * n] = read(o.u, k * no, o.ny, xf, yc);
           }
           this.v[c + k * nx * (ny + 1)] =
-            j === 0 || j === ny ? 0 : read(o.v, k * o.nx * (o.ny + 1), o.ny + 1, xc, yf);
+            !this.nest && (j === 0 || j === ny) ? 0 : read(o.v, k * o.nx * (o.ny + 1), o.ny + 1, xc, yf);
         }
       }
     }
@@ -1697,13 +1950,25 @@ export class ChannelModel {
     this.shapedAt = o.shapedAt;
     this.sun = { ...o.sun };
     this.monthFrom = o.monthFrom;
-    this.setSeason();
+    if (this.nest) {
+      // Only the whole map works on what is made by hand.
+      this.held = [];
+      this.followRoot();
+    } else this.setSeason();
     this.edits++;
     this.known = 0;
   }
 
   /** Grid position of a place. */
   private locate(lon: number, lat: number): { x: number; y: number } {
+    if (this.nest) {
+      const half = (this.nx * this.dLon) / 2;
+      const x = ((((lon - this.lon0 - half + 180) % 360) + 360) % 360) - 180 + half;
+      return {
+        x: Math.min(this.nx - 1.01, Math.max(1.01, x / this.dLon)),
+        y: Math.min(this.ny - 1.01, Math.max(1.01, (lat - this.lat0) / this.dLat)),
+      };
+    }
     return {
       x: ((((lon + 180) % 360) + 360) % 360) / this.dLon,
       y: Math.min(this.ny - 1.01, Math.max(1.01, (lat - this.lat0) / this.dLat)),
