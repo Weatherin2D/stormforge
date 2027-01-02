@@ -1278,12 +1278,16 @@ export class ChannelModel {
     return wet;
   }
 
-  /** The storm simulation inside tells what it has done. Without a report the model goes on alone. */
-  stormInside(r: StormReport | null): void {
+  /**
+   * The storm simulation inside tells what it has done. Without a report the model goes on alone.
+   * `pace`: hours of weather that pass in one hour of the storm, which spreads its rain over that many.
+   */
+  stormInside(r: StormReport | null, pace = 1): void {
+    if (r && pace !== 1) r = { ...r, rain: r.rain.map((x) => x / pace) };
     this.stormEdits++;
     this.stormShare.fill(0);
     this.stormRain.fill(0);
-    this.stormUntil = r ? this.time + STORM_KEEPS : -1;
+    this.stormUntil = r ? this.time + STORM_KEEPS * pace : -1;
     if (!r) return;
     const { nx, ny, dx, dy } = this;
     const perDeg = 111_195;

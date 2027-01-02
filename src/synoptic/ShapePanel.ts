@@ -370,7 +370,7 @@ export class ShapePanel {
           : this.tab === "patterns"
             ? "Adds a ready-made pattern around your area. Each piece can be changed afterwards."
             : live
-              ? "New pieces build up over an hour of storm time or more."
+              ? "New pieces build up over an hour or more of the storm's clock."
               : "Pick something, then draw it on the map. Drag a piece to move it, and its white handle to turn or resize it.";
     const undo = this.root.querySelector('[data-s="undo"]') as HTMLButtonElement | null;
     if (undo) undo.disabled = !model.canUndo();

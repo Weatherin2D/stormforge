@@ -845,7 +845,8 @@ export class App {
 
   /** Weather time to have in hand, so that the storm never waits for the model, s. */
   private worldLead(): number {
-    return Math.max(1800, 2 * this.simSpeed);
+    // Storm time. At a short day this is several hours of weather, so no more is taken than is needed.
+    return Math.max(600, 5 * this.simSpeed);
   }
 
   /** Switch the synoptic model on or off while the run goes on. */
