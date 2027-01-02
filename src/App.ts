@@ -749,7 +749,7 @@ export class App {
     }
     if (applied?.length) {
       this.soundingFeed?.setStatus(
-        `${edgeListLabel(applied)} now change over to this sounding. The new air comes in gradually, at some places sooner than at others, and the storms already there carry on.`,
+        `The air coming in at ${edgeListLabel(applied)} now changes over to this sounding. It comes in gradually, at some places sooner than at others, and the storms already there carry on.`,
       );
       return;
     }
