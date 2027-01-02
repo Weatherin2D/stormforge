@@ -53,7 +53,7 @@ import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget } from "./shaf
 import { drawStrength } from "../sim/stormCharacter";
 import { airLoss, strikeColour, throughAir, type Rgb } from "./shaft/boltColour";
 import { BOLT_SLOTS, genBoltTree, type BoltTree, type P3 } from "./shaft/boltTree";
-import { BoltMesh, detailBolt, quickBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
+import { BoltMesh, CLOUD_VEIL, detailBolt, quickBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
 import { sceneFar } from "./shaft/sceneFar";
 
 const FLASH_SLOTS = BOLT_SLOTS;
@@ -154,13 +154,15 @@ interface LiveBolt {
   brightness: number;
   course: LightningCourse;
   isCg: boolean;
-  /** Deep inside the cloud: it lights the cloud up, and its channel is never seen. */
+  /** Deep inside the cloud: it lights the cloud up, and its channel shows only as far as the cloud lets it through. */
   inside?: boolean;
   /** A crawler in the anvil of a storm. */
   high?: boolean;
   tree: BoltTree;
   /** The finely crooked channels drawn on screen, made when the bolt first shows. */
   detail?: BoltDetail;
+  /** Inside the cloud, and set off while too many others were being drawn: seen by its glow alone. */
+  glowOnly?: boolean;
   /** Its channel drawn simply, once it has been shown without a flash slot of its own. */
   lite?: BoltDetail;
   /** 1 for an ordinary flash, more for one above full strength: no upper limit. */
@@ -226,7 +228,7 @@ function cloudGlow(b: LiveBolt): number {
 /** Power of the storm that a strike set off by hand seems to come from, when there is no storm to ask. */
 const ORDINARY_STORM = 0.8;
 /** Steps in which the leader comes down below the cloud. */
-const LEADER_STEPS = 16;
+const LEADER_STEPS = 22;
 
 /**
  * Fullscreen cloud & rain-shaft view (ported from the Cloud & Rain Shaft Renderer demo).
@@ -2772,11 +2774,12 @@ export class CloudRainRenderer {
         ground: isCg ? 1 : 0,
       },
       rng,
-      extent,
+      extent / 1000,
       hit.strokes,
     );
-    const quick = hit.flicker ? FLICKER_QUICK : hit.burst ? BURST_QUICK : 1;
-    if (quick < 1) {
+    // The Bolt duration setting stretches the whole course, or it would only cut the end off.
+    const quick = (hit.flicker ? FLICKER_QUICK : hit.burst ? BURST_QUICK : 1) * this.boltLifeScale;
+    if (quick !== 1) {
       c.leader *= quick;
       c.end *= quick;
       for (const s of c.strokes) {
@@ -2797,7 +2800,7 @@ export class CloudRainRenderer {
     const power = Math.max(1, force);
     if (kind === "bead") c.end += 180 + rng() * 160;
     if (kind === "sprite") c.end += 220 + rng() * 280;
-    const life = Math.max(0.25, (c.end / 1000) * this.boltLifeScale);
+    const life = Math.max(0.12, c.end / 1000);
     const bright = (0.75 + 0.8 * Math.min(1, force)) * this.boltBrightScale * power * (kind === "sprite" ? 0.5 : 1);
 
     const high = seat.high === true && kind === "spider";
@@ -3684,9 +3687,10 @@ export class CloudRainRenderer {
     const t = b.age * 1000;
     const br = brightness(b.course, b.isCg, t, false, this.boltOpen);
     if (b.isCg && br.reveal < 1) {
-      // Little of its time goes into the part inside the cloud, which cannot be seen. Below it, it comes down step by step.
+      // Little of its time goes into the part inside the cloud, which can hardly be seen. Below it, it comes down step by step.
       const out = b.tree.exit;
-      const way = (br.reveal - 0.2) / 0.8;
+      // It speeds up as it nears the ground.
+      const way = Math.sign(br.reveal - 0.2) * Math.abs((br.reveal - 0.2) / 0.8) ** 1.3;
       if (way < 0) br.reveal = (out * br.reveal) / 0.2;
       else {
         const step = Math.floor(way * LEADER_STEPS);
@@ -3733,9 +3737,11 @@ export class CloudRainRenderer {
         for (let i = 0; i < FLASH_SLOTS; i++) if (slots[i]!.pulse < 0.35 && (at < 0 || slots[i]!.pulse < slots[at]!.pulse)) at = i;
         if (at < 0 || x.pulse < 2 * slots[at]!.pulse) continue;
       }
-      if (!x.b.inside && !x.b.detail) {
-        if (this.fineLeft <= 0) continue;
-        this.fineLeft--;
+      if (!x.b.detail && !x.b.glowOnly) {
+        // One inside the cloud can do without its channel, and then stays so.
+        if (this.fineLeft > 0) this.fineLeft--;
+        else if (x.b.inside) x.b.glowOnly = true;
+        else continue;
       }
       slots[at] = x;
     }
@@ -3787,7 +3793,7 @@ export class CloudRainRenderer {
         );
       }
 
-      if (b.inside) {
+      if (b.glowOnly) {
         this.boltShows[i] = null;
         continue;
       }
@@ -3799,7 +3805,7 @@ export class CloudRainRenderer {
         sunk: this.sunkFor(b),
         blown: b.kind === "ribbon" ? [Math.cos(b.seed) * 13, Math.sin(b.seed) * 13] : undefined,
       });
-      const show = (this.boltShows[i] ??= { detail: b.detail, fi: 0, reveal: 1, lit: [1, 1, 1, 1], hue: new THREE.Vector3(), cool: 0, bead: 0, width: 1, reach: 1, front: [2, 1], dart: [0, 0, 0] });
+      const show = (this.boltShows[i] ??= { detail: b.detail, fi: 0, reveal: 1, lit: [1, 1, 1, 1], hue: new THREE.Vector3(), cool: 0, veil: 1, bead: 0, width: 1, reach: 1, front: [2, 1], dart: [0, 0, 0] });
       show.detail = b.detail;
       show.fi = this.flashFI[i];
       show.reveal = br.reveal;
@@ -3807,8 +3813,10 @@ export class CloudRainRenderer {
       show.lit = [1, share(br.old), share(br.fork), Math.max(b.isCg ? 0.02 : 0.5, sideK)];
       show.hue.set(...this.boltColour(b));
       show.reach = b.tree.reach;
+      show.veil = b.isCg ? 1 : CLOUD_VEIL;
       show.bead = b.kind === "bead" && br.reveal >= 1 ? 1 - smooth(0.2, 0.5, br.main) : 0;
-      show.width = this.flashBW[i];
+      // A stroke burns in wide and the channel thins as it dies, on film as in the eye.
+      show.width = this.flashBW[i] * (0.62 + 0.6 * Math.min(1, br.main));
       show.cool = br.reveal < 1 ? 0 : (1 - smooth(0.12, 0.55, br.main)) * (br.dart >= 0 ? 0.4 : 1);
       // Most of the time it takes to run up goes into the part below the cloud; the branches light up after it.
       const open = 1 - b.tree.exit;
@@ -3857,7 +3865,8 @@ export class CloudRainRenderer {
       const o = ((l * nUp + j) * nx + i) * 4;
       tau += Math.min(1, Math.max(vol[o], 0.4 * vol[o + 1]) * gain) * 4.5 * u.uDens.value * step * 0.5;
     }
-    return Math.exp(-tau);
+    // As in the shader: a channel shows through more cloud than anything else does.
+    return Math.exp(-tau * 0.34);
   }
 
   /**
@@ -3915,13 +3924,13 @@ export class CloudRainRenderer {
       const sideK = br.main > 1e-3 ? Math.min(1, br.branch / br.main) : 1;
       crowd.show(
         b,
-        () => (b.lite ??= quickBolt(b.tree, b.seed, this.sunkFor(b))),
+        () => (b.lite ??= quickBolt(b.tree, b.seed, b.isCg, this.sunkFor(b))),
         {
           fi: FI,
           reveal: br.reveal,
           side: Math.max(b.isCg ? 0.03 : 0.5, sideK),
           width: Math.min(1.3, Math.max(0.8, Math.sqrt(24 / Math.max(distKm, 0.4)))) * (0.9 + 0.2 * b.tree.strength) * Math.sqrt(b.power),
-          through: (b.through ??= this.seeThrough(x, y, z)),
+          through: (b.through ??= this.seeThrough(x, y, z) ** (b.isCg ? 1 : CLOUD_VEIL)),
           hue: colour,
           cool: br.reveal < 1 ? 0 : 1 - smooth(0.12, 0.55, br.main),
         },
