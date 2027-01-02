@@ -72,26 +72,49 @@ export class GpuPace {
 
 /** Largest stretch of a buffer that is fetched at once from a large grid, bytes: about 3 ms of copying for the browser. */
 const FETCH = 12 * 1024 * 1024;
+/** Stretches on their way at a time. */
+const LANES = 3;
 
 /**
- * Hands the first `bytes` of a readback buffer to `take`, along with where they start. The browser copies what
- * is fetched in one go on the same thread that draws, so with `paced` it goes in stretches with room for a frame between.
+ * Fetches the buffers of a large grid. The browser copies what is fetched in one go on the same thread that draws, so
+ * it goes in stretches with room for a frame between. All of them share a few small buffers: one of its own for each
+ * field would take over a gigabyte at 512 x 512, on a card and in a computer that are close to full by then.
+ * What is fetched must not change before the promise resolves.
  */
-export async function fetchBuffer(buf: GPUBuffer, bytes: number, paced: boolean, take: (part: ArrayBuffer, at: number) => void): Promise<void> {
-  const most = paced ? FETCH : bytes;
-  for (let at = 0; at < bytes; at += most) {
-    const size = Math.min(most, bytes - at);
-    await buf.mapAsync(GPUMapMode.READ, at, size);
-    take(buf.getMappedRange(at, size), at);
-    buf.unmap();
-  }
-}
+export class GpuFetch {
+  private readonly all: GPUBuffer[] = [];
+  private readonly free: GPUBuffer[] = [];
+  private readonly queue: ((buf: GPUBuffer) => void)[] = [];
 
-/** Runs the jobs all at once, or with `paced` two at a time. */
-export async function fetchAll(jobs: (() => Promise<void>)[], paced: boolean): Promise<void> {
-  const line = jobs.slice();
-  const lane = async () => {
-    for (let job = line.shift(); job; job = line.shift()) await job();
-  };
-  await Promise.all(Array.from({ length: paced ? 2 : jobs.length }, lane));
+  constructor(private readonly device: GPUDevice, make: (bytes: number) => GPUBuffer) {
+    for (let k = 0; k < LANES; k++) this.all.push(make(FETCH));
+    this.free.push(...this.all);
+  }
+
+  /** Hands the first `bytes` of `src` to `take` piece by piece, along with where each starts. */
+  async get(src: GPUBuffer, bytes: number, take: (part: ArrayBuffer, at: number) => void): Promise<void> {
+    const parts: Promise<void>[] = [];
+    for (let at = 0; at < bytes; at += FETCH) parts.push(this.part(src, at, Math.min(FETCH, bytes - at), take));
+    await Promise.all(parts);
+  }
+
+  private async part(src: GPUBuffer, at: number, size: number, take: (part: ArrayBuffer, at: number) => void): Promise<void> {
+    const buf = this.free.pop() ?? (await new Promise<GPUBuffer>((got) => this.queue.push(got)));
+    try {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(src, at, buf, 0, size);
+      this.device.queue.submit([enc.finish()]);
+      await buf.mapAsync(GPUMapMode.READ, 0, size);
+      take(buf.getMappedRange(0, size), at);
+      buf.unmap();
+    } finally {
+      const next = this.queue.shift();
+      if (next) next(buf);
+      else this.free.push(buf);
+    }
+  }
+
+  destroy(): void {
+    for (const buf of this.all) buf.destroy();
+  }
 }
