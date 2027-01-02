@@ -481,10 +481,10 @@ export class FluidSolver implements SimBackend {
     this.largeScale.begin(this.grid, this.fields);
   }
 
-  /** Let the synoptic model move the surrounding air on. `inside`: and the air on the map with it. */
-  followLargeScale(inside = true): void {
+  /** Let the synoptic model move the surrounding air on. */
+  followLargeScale(): void {
     updateLargeScale(this.time);
-    if (this.largeScale.follow(this.grid, this.fields) && inside) this.largeScale.warmInside(this.grid, this.fields);
+    this.largeScale.follow(this.grid, this.fields);
   }
 
   setFollowStorm(on: boolean): void {

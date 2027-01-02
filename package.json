@@ -74,6 +74,7 @@
     "smoke-sea-breeze": "tsx scripts/smoke-sea-breeze.ts",
     "smoke-highs-lows": "tsx scripts/smoke-highs-lows.ts",
     "smoke-webgpu-surface": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-surface",
+    "smoke-webgpu-channel": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-channel",
     "smoke-webgpu-synoptic": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-synoptic",
     "smoke-webgpu-land": "electron scripts/electron-gpu-smoke.cjs smoke-webgpu-land",
     "smoke-hills": "tsx scripts/smoke-hills.ts",

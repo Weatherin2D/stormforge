@@ -38,6 +38,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   shared neighbour helpers, and a storage write inside nested `if`s (write it always, unchanged when nothing applies).
 - What the synoptic model (`src/synoptic`) adds goes through `src/sim/largeScale.ts` in both. Run
   `smoke-synoptic-model`, `smoke-synoptic-shaping` and, on a graphics card, `smoke-webgpu-synoptic`.
+- The synoptic model itself also exists twice: `ChannelModel.ts` (processor) and `channelWgsl.ts` (graphics card). Change both
+  together and run `smoke-webgpu-channel`, which compares them.
 - Layers may differ in thickness: never use `g.dz` for a height or a slope, but `g.lv` (`levels.ts`) or `lev` and
   `line` in WGSL. Run `smoke-layers`, `smoke-clear-air`, `smoke-webgpu-layers` and `smoke-webgpu-clear-air`.
 - On the graphics card a field and its `Next` buffer trade places (`trade()`) instead of being copied, and the packed and
