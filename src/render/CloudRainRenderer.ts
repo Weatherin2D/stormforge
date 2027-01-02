@@ -2,7 +2,7 @@ import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
-import { ClearAir, CloudColumns, StormMarks2D, TopLayers, type PackSize } from "./packShapes";
+import { ClearAir, CloudColumns, StormMarks2D, markSteepness, TopLayers, type PackSize } from "./packShapes";
 import { VolumeUpload } from "./volumeUpload";
 import { SKY_STOPS_ROUND, SKY_STOPS_UP, darkSky, skyColours, skyLight } from "./skyColours";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
@@ -266,6 +266,10 @@ function cloudGlow(b: LiveBolt): number {
   return b.isCg || b.kind === "sprite" ? 1 : 2.4;
 }
 
+/** Height of the sun (sine) below which the moon lights the clouds, and how bright the full moon is. */
+const MOON_TAKES_OVER = -0.085;
+const MOON_LIGHT = 0.9;
+
 /** Power of the storm that a strike set off by hand seems to come from, when there is no storm to ask. */
 const ORDINARY_STORM = 0.8;
 /** Steps in which the leader comes down below the cloud. */
@@ -447,6 +451,8 @@ export class CloudRainRenderer {
   private lightStale = true;
   private lightPrevStale = true;
   private readonly lightSun = new THREE.Vector3();
+  private readonly litFrom = new THREE.Vector3();
+  private readonly markedEdges = new WeakSet<Uint8Array>();
   private lightSunMs = -Infinity;
   private readonly lightSpan = new THREE.Vector3();
   /** Main cloud base of the latest pack, storm units, and its eased display value. */
@@ -699,6 +705,8 @@ export class CloudRainRenderer {
         uCam: { value: new THREE.Vector3() },
         uSun: { value: this.sunDir.clone() },
         uMoon: { value: this.sunDir.clone().multiplyScalar(-1) },
+        uLit: { value: new THREE.Vector4() },
+        uFace: { value: new THREE.Vector3() },
         uB: { value: this.basis },
         uBoxMin: { value: this.boxMin },
         uBoxMax: { value: this.boxMax },
@@ -1830,7 +1838,13 @@ export class CloudRainRenderer {
       const clear = (s.clear = new ClearAir(size, [span.x / nx, span.y / nUp, span.z / nz], CLEAR_FAR));
       pieces(nz, texels / 400_000, (a, b) => clear.measure(bytes, a, b));
       add(texels / 1_500_000, () => clear.spread());
-      if (fits) pieces(nz, texels / 250_000, (a, b) => marks.markTurning(air.edge, a, b));
+      if (fits) {
+        // Only once for each: the steepness takes the place of what the turning is read from.
+        if (!this.markedEdges.has(air.edge)) pieces(nz, texels / 250_000, (a, b) => marks.markTurning(air.edge, a, b));
+        add(0, () => this.markedEdges.add(air.edge));
+        const cell = [span.x / nx, span.y / nUp, span.z / nz];
+        pieces(nz, texels / 150_000, (a, b) => markSteepness(air.edge, size, cell, a, b));
+      }
       // Lightning looks these up. Worked out here if it did so for the pack on screen, or else when it first asks.
       if (this.columns) {
         const columns = this.newColumns();
@@ -2140,18 +2154,28 @@ export class CloudRainRenderer {
     };
   }
 
+  /**
+   * How bright the moon lights the clouds, 0 while the sun still does. It stands opposite the sun. The change comes when the
+   * sun has left even the highest tops and before the moon counts for anything.
+   */
+  private moonlight(): number {
+    const y = this.sunDir.y;
+    if (y > MOON_TAKES_OVER) return 0;
+    return Math.max(1e-4, MOON_LIGHT * (this.presentMat.uniforms.uMoonK.value as number) * smooth(-MOON_TAKES_OVER, 0.2, -y));
+  }
+
   /** Re-bakes the light volumes whose pack, sun or look settings changed. */
   private updateLight(): void {
-    // Below the horizon only the overhead cloud matters, and that ignores the sun.
+    // At night the moon takes the sun's place.
     // Fast sims move the sun every frame, so those re-bakes are spaced out.
     const now = performance.now();
+    const lit = this.litFrom.copy(this.sunDir).multiplyScalar(this.moonlight() > 0 ? -1 : 1);
     if (
-      this.sunDir.y > -0.1 &&
       now - this.lightSunMs > 150 &&
-      this.lightSun.distanceToSquared(this.sunDir) > 4e-6
+      this.lightSun.distanceToSquared(lit) > 4e-6
     ) {
       this.lightSunMs = now;
-      this.lightSun.copy(this.sunDir);
+      this.lightSun.copy(lit);
       this.lightStale = this.lightPrevStale = true;
     }
     const bake = (target: THREE.WebGL3DRenderTarget, volume: THREE.Data3DTexture | null) => {
@@ -2232,6 +2256,10 @@ export class CloudRainRenderer {
     hailAt.w = THREE.MathUtils.euclideanModulo(this.camera.position.z, HAIL_TILE);
     (u.uSun.value as THREE.Vector3).copy(this.sunDir);
     (u.uMoon.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(-1);
+    const moon = this.moonlight();
+    const lit = moon > 0 ? -1 : 1;
+    (u.uLit.value as THREE.Vector4).set(this.sunDir.x * lit, this.sunDir.y * lit, this.sunDir.z * lit, moon);
+    (u.uFace.value as THREE.Vector3).copy(this.sunDir).multiplyScalar(lit * Math.min(1, Math.abs(this.sunDir.y - MOON_TAKES_OVER) / 0.05));
     // The sky's colours change fastest with the sun near the horizon.
     const y = this.sunDir.y;
     if (!(Math.abs(y - this.skyFor) < (Math.abs(y) < 0.2 ? 0.0012 : 0.008))) {

@@ -153,6 +153,36 @@ export class StormMarks2D {
   }
 }
 
+/** What B = 255 in the edge pack stands for: this much change of moisture per storm unit. */
+const STEEPEST = 4;
+
+/**
+ * How steep the edge of the cloud is in every place, put in the third slot of the edge pack, which the turning of the air
+ * held until now. The shader makes puffs the same size with it on all sides of a storm. cell: size of a texel in storm units.
+ */
+export function markSteepness(edge: Uint8Array, size: PackSize, cell: readonly number[], l0: number, l1: number): void {
+  const { nx, nUp, nz } = size;
+  const row = nx * 4;
+  const slice = nUp * row;
+  // R runs from 0 to 255 for a moisture of -1 to 1, and each difference spans two texels.
+  const [kx, ky, kz] = cell.map((c) => 1 / (255 * c));
+  for (let l = l0; l < l1; l++) {
+    const north = l > 0 ? -slice : 0;
+    const south = l < nz - 1 ? slice : 0;
+    for (let j = 0; j < nUp; j++) {
+      const under = j > 0 ? -row : 0;
+      const over = j < nUp - 1 ? row : 0;
+      let o = l * slice + j * row;
+      for (let i = 0; i < nx; i++, o += 4) {
+        const x = (edge[i < nx - 1 ? o + 4 : o] - edge[i > 0 ? o - 4 : o]) * kx;
+        const y = (edge[o + over] - edge[o + under]) * ky;
+        const z = (edge[o + south] - edge[o + north]) * kz;
+        edge[o + 2] = Math.min(255, 255 * Math.sqrt(Math.sqrt(x * x + y * y + z * z) / STEEPEST) + 0.5);
+      }
+    }
+  }
+}
+
 /** Lowest and highest thick cloud of every column, metres over the ground (base -1: none). */
 export class CloudColumns {
   readonly base: Float32Array;
