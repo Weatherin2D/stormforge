@@ -826,16 +826,8 @@ void dens(vec3 p, out float c, out float r) {
       const vec4 OCT = vec4(0.0, 0.5, 0.3, 0.2);
       // Tatters below the base and the rims of calm sheets are shredded into fibres. Puffs are round to their very edge.
       float shred = (1.0 - smoothstep(0.12, 0.55, cloud)) * min(uWisp, 1.0) * (aired ? max(rag * bz, 0.6 * gSmooth) : 1.0);
-      // Far off the small puffs are finer than a pixel: they fade to what they carve away on average, and then are
-      // not looked up at all. A loop and not a branch, which some graphics cards would work out either way.
-      float small = SMALL;
-      float fineK = 1.0 - smoothstep(2.4, 3.4, gLod);
-      int fine = fineK > 0.0 ? 1 : 0;
-      for (int k = 0; k < fine; k++) {
-        float knobs = billow(det(q, st, TURN, 1.35, 0.0, gLod));
-        gB = clamp(billow(det(q + uSun * 0.06, st, TURN, 1.35, 0.0, gLod)) - knobs, -0.3, 0.3) * 2.0 * gKnob * fineK;
-        small = mix(SMALL, knobs, fineK);
-      }
+      float small = billow(det(q, st, TURN, 1.35, 0.0, gLod));
+      gB = clamp(billow(det(q + uSun * 0.06, st, TURN, 1.35, 0.0, gLod)) - small, -0.3, 0.3) * 2.0 * gKnob;
       if (shred > 0.05) {
         vec4 fib = det(vec3(q.x + 0.35 * q.y, q.y * 2.2, q.z * 1.4), vec3(sx, 2.2, 1.4), STAY, 1.35, 0.0, gLod);
         small = mix(small, min((1.0 - dot(fib, OCT)) * 1.25 + 0.06, 1.0), shred);

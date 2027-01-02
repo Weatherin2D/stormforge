@@ -62,9 +62,9 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
   restarts the graphics process. Never send part of a large 3D texture with
   `texSubImage3D` from an array, only from a buffer (`volumeUpload.ts`, `scripts/upload-race.cjs`). `scripts/big-grid-probe.cjs` counts late frames, `scripts/cloud-race.cjs` times the
   clouds of two versions in turns.
-- Level of detail in the march: small puffs fade out with `gLod`, `ClearAir` tells rays how far they may jump, and when a
-  large grid still takes too long `chooseGrid` traces one ray of every 3x3 block. What only shows close up should fade
-  to its mean with distance.
+- Level of detail in the march: `ClearAir` tells rays how far they may jump, and when a large grid still takes too long
+  `chooseGrid` traces one ray of every 3x3 block. That last one brings nearly all of the gain. Leaving out fine puffs far
+  away was tried and gained nothing on an Intel card: time such ideas with `GRIDS=2` before keeping them.
 - In the processor solver, work a face or a level out once and use it for all its cells, and allocate
   nothing per cell.
 - On Windows the browser builds a 3D shader in the background for one output only. With two outputs it builds it a second
