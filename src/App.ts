@@ -1,7 +1,7 @@
 import { HomeScreen } from "./home/HomeScreen";
 import type { Levels } from "./sim/levels";
 import { SetupScreen, SetupValues, runGrid } from "./setup/SetupScreen";
-import { SynopticSetup, defaultSynoptic, cloneSynoptic } from "./sim/synoptic";
+import { SynopticSetup, startSynoptic, cloneSynoptic } from "./sim/synoptic";
 import type { DrawnFront, MapPoint } from "./sim/synoptic";
 import {
   copyFullVolumeToDisplay,
@@ -260,7 +260,7 @@ export class App {
   /** The recording stopped with an error and waits to be closed. */
   private batchFailed = false;
   private pendingSetup: SetupValues | null = null;
-  private synoptic: SynopticSetup = defaultSynoptic();
+  private synoptic: SynopticSetup = startSynoptic();
   /** Where the fronts are in the running simulation (they move with the air). */
   private simFronts: DrawnFront[] = [];
   /** The pattern the front editor last handed over, before merging. */
@@ -749,12 +749,12 @@ export class App {
     }
     if (applied?.length) {
       this.soundingFeed?.setStatus(
-        `${edgeListLabel(applied)} now feed this sounding. The storm already in the domain is unchanged.`,
+        `The air coming in at ${edgeListLabel(applied)} now changes over to this sounding. It comes in gradually, at some places sooner than at others, and the storms already there carry on.`,
       );
       return;
     }
     this.soundingFeed?.setStatus(
-      `Apply updates ${edgeListLabel(state.edges)} only. The run keeps going.`,
+      `Apply changes the air coming in at ${edgeListLabel(state.edges)}, gradually. The run keeps going.`,
     );
   }
 

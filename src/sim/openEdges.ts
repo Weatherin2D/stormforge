@@ -6,15 +6,31 @@ import { landWgsl } from "./terrain";
 /**
  * Lateral edges for the wind normal to each side.
  *
- * Where the large-scale wind blows in, the face takes the upstream wind. Where
- * it blows out, disturbances leave at a gravity-wave speed (Klemp and Wilhelmson
- * 1978). Holding those faces at the starting wind made air pile up and rise
- * there. The outflow is then adjusted so the map gains and loses equal mass,
- * which the pressure solver needs.
+ * On every side disturbances leave at a gravity-wave speed (Klemp and Wilhelmson
+ * 1978), also against the wind, and the face is pulled back to the large-scale wind
+ * slowly. So storms draw in as much of the moist air outside as they need, and waves and
+ * cold outflow pass through. When the faces on the upwind side were held at the large-scale
+ * wind, storms could only use up the air of the map itself, and outflow piled up
+ * in a straight line along the edge. A pull within minutes still makes the wind change along the
+ * whole edge once storms have changed it inside, which sets off waves in straight bands.
+ *
+ * When the large-scale wind itself changes, the faces change with it at once. The pressure passes
+ * that on to the whole map, as a change of the pressure pattern does in nature.
+ *
+ * The flow is then adjusted so the map gains and loses equal mass, which the
+ * pressure solver needs. Last, the wind along the edge is brought in with the air.
  */
 export const EDGE_WAVE_SPEED = 30;
-/** Slow pull of an open face toward the large-scale wind (s). */
-export const EDGE_RELAX = 1200;
+/** Slow pull of a face toward the large-scale wind (s). */
+export const EDGE_RELAX = 7200;
+
+/** The large-scale wind at every face in the last step of a run. */
+const lastAims = new WeakMap<SimFields, Float32Array>();
+
+/** Call it when the wind of a run is set anew or measured from a moving map. */
+export function forgetEdgeAims(f: SimFields): void {
+  lastAims.delete(f);
+}
 
 export function openEdges(
   grid: Grid3D,
@@ -26,7 +42,7 @@ export function openEdges(
   ensureBalancedWind(f);
   const pull = dt / (dt + EDGE_RELAX);
   let net = 0;
-  let out = 0;
+  let all = 0;
   const each = (fn: (a: Float32Array, face: number, inner: number, sign: number, k: number, aim: number, cr: number, area: number) => void) => {
     for (let k = 0; k < nz; k++) {
       for (let j = 0; j < ny; j++) {
@@ -50,23 +66,50 @@ export function openEdges(
       }
     }
   };
+  const known = lastAims.get(f);
+  const aims = known ?? new Float32Array(2 * nz * (nx + ny));
+  lastAims.set(f, aims);
+  let n = 0;
   each((a, face, inner, sign, k, aim, cr, area) => {
-    if (aim * sign > 0) {
-      const c = EDGE_WAVE_SPEED * cr;
-      const x = (a[face] + c * a[inner]) / (1 + c);
-      a[face] = x + (aim - x) * pull;
-    } else {
-      a[face] = aim;
-    }
+    const c = EDGE_WAVE_SPEED * cr;
+    const x = (a[face] + c * a[inner]) / (1 + c) + (known ? aim - aims[n] : 0);
+    aims[n++] = aim;
+    a[face] = x + (aim - x) * pull;
     const m = f.rho0[k] * area;
     net += m * sign * a[face];
-    if (aim * sign > 0) out += m;
+    all += m;
   });
-  if (out <= 0) return;
-  const fix = net / out;
-  each((a, face, _inner, sign, _k, aim) => {
-    if (aim * sign > 0) a[face] -= sign * fix;
+  if (all <= 0) return;
+  const fix = net / all;
+  each((a, face, _inner, sign) => {
+    a[face] -= sign * fix;
   });
+  bringWindIn(grid, f, dt, openK);
+}
+
+/** Air that comes in brings its own wind along the edge, not that of the air already there. */
+function bringWindIn(grid: Grid3D, f: SimFields, dt: number, openK?: Uint16Array | null): void {
+  const { nx, ny, nz, dx, dy } = grid;
+  for (let k = 0; k < nz; k++) {
+    for (const [edge, i, face, sign] of [["west", 0, 0, 1], ["east", nx - 1, nx, -1]] as const) {
+      for (let j = 1; j < ny; j++) {
+        if (openK && k < openK[i + j * nx]) continue;
+        const part = Math.min(1, (sign * f.u[grid.uIdx(face, j, k)] * dt) / dx);
+        if (part <= 0) continue;
+        const at = grid.vIdx(i, j, k);
+        f.v[at] += (edgeFaceWind(edge, j / Math.max(1, ny - 1), k).v - f.v[at]) * part;
+      }
+    }
+    for (const [edge, j, face, sign] of [["south", 0, 0, 1], ["north", ny - 1, ny, -1]] as const) {
+      for (let i = 1; i < nx; i++) {
+        if (openK && k < openK[i + j * nx]) continue;
+        const part = Math.min(1, (sign * f.v[grid.vIdx(i, face, k)] * dt) / dy);
+        if (part <= 0) continue;
+        const at = grid.uIdx(i, j, k);
+        f.u[at] += (edgeFaceWind(edge, i / Math.max(1, nx - 1), k).u - f.u[at]) * part;
+      }
+    }
+  }
 }
 
 /** Thermals come in with the air below this height (m). */
@@ -125,7 +168,7 @@ const edgeDecl = /* wgsl */ `
 @group(1) @binding(3) var<storage, read> rho0: array<f32>;
 @group(1) @binding(4) var<storage, read_write> flux: array<vec2<f32>>;
 ${landWgsl(5)}
-struct Face { at: i32, inner: i32, onU: bool, side: f32, aim: f32, cr: f32, area: f32 }
+struct Face { at: i32, inner: i32, onU: bool, side: f32, aim: f32, cr: f32, area: f32, index: i32 }
 
 /** Lowest open layer of the edge cell that face column c belongs to. */
 fn floorOf(c: i32) -> i32 {
@@ -152,7 +195,8 @@ fn face(c: i32, k: i32) -> Face {
     r.inner = row + select(1, nx - 1, east);
     r.onU = true;
     r.side = select(-1.0, 1.0, east);
-    r.aim = edgeUV[select(0, ny * nz, east) + j + ny * k];
+    r.index = select(0, ny * nz, east) + j + ny * k;
+    r.aim = edgeUV[r.index];
     r.cr = par.dt * par.invDx;
     r.area = par.dy * par.lev[k].x;
   } else {
@@ -164,7 +208,8 @@ fn face(c: i32, k: i32) -> Face {
     r.inner = base + select(nx, nx * (ny - 1), north);
     r.onU = false;
     r.side = select(-1.0, 1.0, north);
-    r.aim = edgeUV[2 * ny * nz + select(0, nx * nz, north) + i + nx * k];
+    r.index = 2 * ny * nz + select(0, nx * nz, north) + i + nx * k;
+    r.aim = edgeUV[r.index];
     r.cr = par.dt * par.invDy;
     r.area = par.dx * par.lev[k].x;
   }
@@ -180,20 +225,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let c = i32(id.x);
   if (c >= 2 * (i32(par.nx) + i32(par.ny))) { return; }
   let pull = par.dt / (par.dt + ${EDGE_RELAX}.0);
+  let n = 2 * (i32(par.nx) + i32(par.ny));
   var sum = vec2<f32>(0.0);
   for (var k: i32 = floorOf(c); k < i32(par.nz); k = k + 1) {
     let r = face(c, k);
-    var x = r.aim;
-    let open = r.aim * r.side > 0.0;
-    if (open) {
-      let cw = ${EDGE_WAVE_SPEED}.0 * r.cr;
-      if (r.onU) { x = (u[r.at] + cw * u[r.inner]) / (1.0 + cw); }
-      else { x = (v[r.at] + cw * v[r.inner]) / (1.0 + cw); }
-      x = x + (r.aim - x) * pull;
-    }
+    let cw = ${EDGE_WAVE_SPEED}.0 * r.cr;
+    var x = 0.0;
+    if (r.onU) { x = (u[r.at] + cw * u[r.inner]) / (1.0 + cw); }
+    else { x = (v[r.at] + cw * v[r.inner]) / (1.0 + cw); }
+    // After the sums, flux holds the large-scale wind of the last step, and 1 once it is known.
+    let last = flux[n + r.index];
+    x = x + select(0.0, r.aim - last.x, last.y > 0.5);
+    flux[n + r.index] = vec2<f32>(r.aim, 1.0);
+    x = x + (r.aim - x) * pull;
     if (r.onU) { u[r.at] = x; } else { v[r.at] = x; }
     let m = rho0[k] * r.area * 1e-6;
-    sum = sum + vec2<f32>(m * r.side * x, select(0.0, m, open));
+    sum = sum + vec2<f32>(m * r.side * x, m);
   }
   flux[c] = sum;
 }
@@ -211,10 +258,31 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   for (var a: i32 = 0; a < n; a = a + 1) { sum = sum + flux[a]; }
   if (sum.y <= 0.0) { return; }
   let fix = sum.x / sum.y;
-  for (var k: i32 = floorOf(c); k < i32(par.nz); k = k + 1) {
+  let nx = i32(par.nx);
+  let ny = i32(par.ny);
+  let nz = i32(par.nz);
+  let faces = nz * n;
+  for (var k: i32 = floorOf(c); k < nz; k = k + 1) {
     let r = face(c, k);
-    if (r.aim * r.side <= 0.0) { continue; }
-    if (r.onU) { u[r.at] = u[r.at] - r.side * fix; } else { v[r.at] = v[r.at] - r.side * fix; }
+    // The wind along the edge, which comes in with the air. At the corners that face belongs to the other edge.
+    if (r.onU) {
+      let x = u[r.at] - r.side * fix;
+      u[r.at] = x;
+      let east = c >= ny;
+      let j = select(c, c - ny, east);
+      let side = select(0, nx - 1, east) + nx * (j + i32(par.nyPlus1) * k);
+      let part = select(0.0, clamp(-r.side * x * r.cr, 0.0, 1.0), j > 0);
+      v[side] = v[side] + (edgeUV[7 * faces + select(0, ny * nz, east) + j + ny * k] - v[side]) * part;
+    } else {
+      let x = v[r.at] - r.side * fix;
+      v[r.at] = x;
+      let q = c - 2 * ny;
+      let north = q >= nx;
+      let i = select(q, q - nx, north);
+      let side = i + i32(par.nxPlus1) * (select(0, ny - 1, north) + ny * k);
+      let part = select(0.0, clamp(-r.side * x * r.cr, 0.0, 1.0), i > 0);
+      u[side] = u[side] + (edgeUV[7 * faces + 2 * ny * nz + select(0, nx * nz, north) + i + nx * k] - u[side]) * part;
+    }
   }
 }
 `;
@@ -223,7 +291,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  * Cells where air enters take the upstream air of that edge, as
  * sampleBoundaryInflow() does on the CPU. edgeUV holds the edge winds, then
  * potential temperature, vapour, cloud water, rain, cloud ice and snow, each in
- * the same order.
+ * the same order, and last the winds along the edges.
  */
 export const inflowAirWgsl = (params: string) => /* wgsl */ `
 ${params}

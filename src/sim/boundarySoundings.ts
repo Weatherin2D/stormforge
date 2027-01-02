@@ -7,6 +7,12 @@
  * edge builds its sounding from that background plus the live pattern
  * (fronts, pressure centers, marine layer, jetstream). An edge nobody has
  * edited does the same, so the air entering matches the air already inside.
+ *
+ * New weather does not arrive as a wall. When the soundings of a running
+ * simulation change, the air at the edges goes over to them little by little
+ * (`changeTime`), at some places sooner than at others, and the surroundings
+ * that the whole map is measured against follow (`followEdges`).
+ * The moist and dry patches of unevenAir.ts come in with the air.
  */
 
 import {
@@ -29,6 +35,9 @@ import {
 } from "./synoptic";
 import { cloudFits, hasLargeScale, iceShare, largeScaleAir, largeScaleVersion, snowShare } from "./largeScale";
 import { Levels } from "./levels";
+import type { Grid3D } from "./Grid3D";
+import { ensureBalancedWind, type SimFields } from "./InitFromSounding";
+import { moveUnevenAir, unevenAt, unevenShare, unevenStrength, unevenVapour, type Uneven } from "./unevenAir";
 
 export const DOMAIN_EDGES = ["west", "east", "south", "north"] as const;
 export type DomainEdge = (typeof DOMAIN_EDGES)[number];
@@ -152,8 +161,29 @@ const TABLE = 256;
 /** Values in the table for each point: those of BoundaryState, in its order. */
 const PER = 8;
 
+/** Storm time between two looks at how the incoming air has changed, s. */
+const EVERY = 60;
+/** The last places change this much later than the first, as a share of the time the change takes. */
+const LATE = 0.6;
+
+/** The air at the edges before the last change of their soundings. */
+interface EarlierAir {
+  /** As `table`: what came in at every point of the edge when the change began. */
+  table: Partial<Record<DomainEdge, Float32Array>>;
+  /** Storm time since then, and until the change is complete, s. */
+  since: number;
+  time: number;
+}
+
 class ActiveBoundaries {
   synopticModel = false;
+  /** Sides of the map, m. */
+  width = 0;
+  height = 0;
+  earlier: EarlierAir | null = null;
+  clock = 0;
+  /** Change of the surroundings since the start: θ, vapour, u, v for each level. */
+  surroundings: Float64Array | null = null;
   /** Sounding the run started with. */
   initial: SoundingLevel[] = [];
   /** Edges that still carry that sounding. */
@@ -203,6 +233,12 @@ export function setActiveBoundarySoundings(
   next.frameU = active.frameU;
   next.frameV = active.frameV;
   next.initial = upstream ? active.initial : cloneLevels(fallback);
+  if (upstream) {
+    next.width = active.width;
+    next.height = active.height;
+    next.clock = active.clock;
+    next.surroundings = active.surroundings;
+  }
   const old = active;
   const started = JSON.stringify(next.initial);
   const changed: DomainEdge[] = [];
@@ -218,13 +254,145 @@ export function setActiveBoundarySoundings(
     next.levels[edge] = cloneLevels(levels);
     next.profiles[edge] = profileFromSounding(levels, lv);
   }
+  if (upstream && (changed.length || next.synopticModel !== old.synopticModel)) {
+    const table: EarlierAir["table"] = {};
+    for (const edge of DOMAIN_EDGES) {
+      const t = (table[edge] = new Float32Array(PER * (TABLE + 1) * nz));
+      for (let n = 0; n <= TABLE; n++) fillEdgeColumn(t, edge, n, false);
+    }
+    next.earlier = { table, since: 0, time: changeTime(next.width, next.height) };
+    next.surroundings ??= new Float64Array(4 * nz);
+  }
+  // One new sounding for the whole map is the air that the drawn pattern lies in from now on.
+  const first = JSON.stringify(next.levels.west);
+  if (DOMAIN_EDGES.every((edge) => JSON.stringify(next.levels[edge]) === first)) {
+    for (const edge of DOMAIN_EDGES) next.untouched[edge] = true;
+  }
   next.humidity = new Float64Array(nz);
   for (const edge of DOMAIN_EDGES) {
     const { theta, qv, p } = next.profiles[edge];
     for (let k = 0; k < nz; k++) next.humidity[k] = Math.max(next.humidity[k], humidityLimit(theta[k], qv[k], p[k]));
   }
+  if (next.earlier) for (let k = 0; k < nz; k++) next.humidity[k] = Math.max(next.humidity[k], old.humidity[k]);
   active = next;
   if (upstream) for (const edge of changed) upstream.restart(edge);
+}
+
+/** Tell the edges how large the map is. Call it when a run starts. */
+export function setBoundaryMap(grid: Grid3D): void {
+  active.width = grid.xExtent;
+  active.height = grid.yExtent;
+}
+
+/**
+ * Time in which the air at one place on an edge goes over to a new sounding, s: about half an hour on the
+ * smallest maps. With wind of 10 m/s the change is then spread over some 20 km or more, as
+ * between air masses without a front, and it is no steeper on larger maps.
+ */
+export function changeTime(width: number, height: number): number {
+  return Math.min(4 * 3600, Math.max(1800, Math.min(width, height) / 25));
+}
+
+/** How far the change to a new sounding has come at a place on the edge, 0..1. */
+function changed(xn: number, yn: number): number {
+  const e = active.earlier;
+  if (!e) return 1;
+  // Waves of different length along the rim, so one place is ahead and the next one behind.
+  const a = Math.sin(5.1 * xn + 2.3 * yn + 0.7) + Math.sin(11.7 * yn - 7.9 * xn + 2.1) + 0.7 * Math.sin(19.3 * (xn + yn) + 4.4);
+  const late = LATE * e.time * (0.5 + a / 5.4);
+  const t = Math.min(1, Math.max(0, (e.since - late) / e.time));
+  return t * t * (3 - 2 * t);
+}
+
+/** Mean wind over the map of the air near the ground that is coming in, m/s. */
+function lowWind(): { u: number; v: number } {
+  const { nz, lv } = active;
+  let u = 0;
+  let v = 0;
+  let n = 0;
+  for (const edge of DOMAIN_EDGES) {
+    for (const along of [0.25, 0.75]) {
+      for (let k = 0; k < nz && (k === 0 || lv.zc[k] < 1500); k++) {
+        const s = readEdge(edge, along, k);
+        u += s.u;
+        v += s.v;
+        n++;
+      }
+    }
+  }
+  return { u: u / n, v: v / n };
+}
+
+/**
+ * Let the air outside move on by dt seconds: the patches in it travel, and a change of soundings
+ * goes on. True when the air at the edges is different now.
+ */
+export function advanceBoundaries(dt: number): boolean {
+  const a = active;
+  if (!a.nz || (!a.earlier && unevenStrength() <= 0)) return false;
+  a.clock += dt;
+  if (a.clock < EVERY - 1e-3) return false;
+  const wind = lowWind();
+  moveUnevenAir(wind.u, wind.v, a.clock);
+  if (a.earlier) {
+    a.earlier.since += a.clock;
+    if (a.earlier.since > (1 + LATE) * a.earlier.time) a.earlier = null;
+  }
+  a.clock = 0;
+  a.table = {};
+  return true;
+}
+
+/**
+ * The surroundings of the whole map follow the soundings at its edges: the air that buoyancy is
+ * measured against, that the top of the map is held at, and the wind that is in balance. Otherwise
+ * all of these would pull a run back to a sounding that has long been replaced. They follow at the
+ * pace at which the new air spreads over the map. `dt`: storm time since the last call.
+ * True when the fields of the surroundings have changed.
+ */
+export function followEdges(f: SimFields, dt: number): boolean {
+  const { surroundings: now, nz } = active;
+  if (!now || dt <= 0) return false;
+  const start = profileFromSounding(active.initial, active.lv);
+  const part = 1 - Math.exp(-dt / changeTime(active.width, active.height));
+  const inward = { west: [1, 0], east: [-1, 0], south: [0, 1], north: [0, -1] } as const;
+  const step = new Float64Array(4 * nz);
+  let most = 0;
+  for (let k = 0; k < nz; k++) {
+    // Most of the new air comes from the sides that the wind blows from.
+    let weight = 0;
+    const aim = [0, 0, 0, 0];
+    for (const edge of DOMAIN_EDGES) {
+      const p = active.profiles[edge];
+      const [x, y] = inward[edge];
+      const w = 0.5 + Math.max(0, x * (p.u[k] + active.frameU) + y * (p.v[k] + active.frameV));
+      weight += w;
+      aim[0] += w * (p.theta[k] - start.theta[k]);
+      aim[1] += w * (p.qv[k] - start.qv[k]);
+      aim[2] += w * (p.u[k] - start.u[k]);
+      aim[3] += w * (p.v[k] - start.v[k]);
+    }
+    for (let s = 0; s < 4; s++) {
+      const d = (aim[s] / weight - now[4 * k + s]) * part;
+      step[4 * k + s] = d;
+      most = Math.max(most, Math.abs(d) * (s === 1 ? 1000 : 1));
+    }
+  }
+  if (most < 1e-3) return false;
+  ensureBalancedWind(f);
+  const perU = f.uBal!.length / nz;
+  const perV = f.vBal!.length / nz;
+  for (let k = 0; k < nz; k++) {
+    const [theta, qv, u, v] = step.subarray(4 * k, 4 * k + 4);
+    f.theta0[k] += theta;
+    f.qv0[k] = Math.max(1e-7, f.qv0[k] + qv);
+    f.u0[k] += u;
+    f.v0[k] += v;
+    for (let c = k * perU; c < (k + 1) * perU; c++) f.uBal![c] += u;
+    for (let c = k * perV; c < (k + 1) * perV; c++) f.vBal![c] += v;
+  }
+  for (let i = 0; i < now.length; i++) now[i] += step[i];
+  return true;
 }
 
 export function edgeProfile(edge: DomainEdge): EdgeProfile {
@@ -275,8 +443,10 @@ const patternScratch: { nz: number; column: PatternColumn } = { nz: 0, column: p
 /** Cloud water, rain, ice and snow of the point being filled. */
 const water = new Float32Array(4);
 
-/** Sounding, pattern, and evolution over one table point, for every level. */
-function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
+const patch: Uneven = { moist: 0, warm: 0, u: 0, v: 0 };
+
+/** Sounding, pattern, and evolution over one table point, for every level. `uneven`: and the patches in the air. */
+function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number, uneven = true): void {
   const along = n / TABLE;
   const p = active.profiles[edge];
   const e = active.evolution[edge];
@@ -295,6 +465,10 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
   const x = along * (EDGE_COLUMNS - 1);
   const i = Math.min(EDGE_COLUMNS - 2, Math.floor(x));
   const w = x - i;
+  const before = active.earlier?.table[edge];
+  const part = before ? changed(place.xn, place.yn) : 1;
+  const patches = uneven && active.width > 0 && unevenStrength() > 0;
+  if (patches) unevenAt(place.xn * active.width, place.yn * active.height, patch);
   for (let k = 0; k < nz; k++) {
     const pressure = p.p[k] > 0 ? p.p[k] : 100000;
     const most = humidityLimit(p.theta[k], p.qv[k], pressure);
@@ -338,6 +512,20 @@ function fillEdgeColumn(t: Float32Array, edge: DomainEdge, n: number): void {
       v += m.v;
     }
     const at = PER * (n + (TABLE + 1) * k);
+    if (before && part < 1) {
+      theta = before[at] + (theta - before[at]) * part;
+      qv = before[at + 1] + (qv - before[at + 1]) * part;
+      u = before[at + 2] + (u - before[at + 2]) * part;
+      v = before[at + 3] + (v - before[at + 3]) * part;
+      for (let s = 0; s < 4; s++) water[s] = before[at + 4 + s] + (water[s] - before[at + 4 + s]) * part;
+    }
+    const share = patches ? unevenShare(lv.zc[k]) : 0;
+    if (share > 0) {
+      theta += patch.warm * share;
+      qv = unevenVapour(qv, patch.moist * share, theta, pressure);
+      u += patch.u * share;
+      v += patch.v * share;
+    }
     t[at] = theta;
     t[at + 1] = qv;
     t[at + 2] = u;

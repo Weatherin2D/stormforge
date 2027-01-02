@@ -2,6 +2,7 @@
  * Numbers on the 2D maps against values worked out by hand or published, and
  * the painted colours read back the way the map panel does it.
  */
+import "./even-air";
 import { Palette } from "../src/render/map2d/palette";
 import { brightnessTemperature, cloudDepth } from "../src/sim/cloudOptics";
 import { FluidSolver } from "../src/sim/FluidSolver";

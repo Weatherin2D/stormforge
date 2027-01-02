@@ -4,6 +4,7 @@
  * degrees warmer than the air must moisten it into a cloud deck below the
  * inversion. The same air over a colder sea must stay clearer.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { SURFACE_N } from "../src/sim/surface";

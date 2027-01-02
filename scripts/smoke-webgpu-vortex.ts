@@ -4,6 +4,7 @@
  * The same swirl and tornado on the card and on the processor give the same
  * turning wind and pressure drop, inside the map and across a wrapped edge.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

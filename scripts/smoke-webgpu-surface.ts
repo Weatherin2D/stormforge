@@ -4,6 +4,7 @@
  * day and by night. Runs in Electron (npm run
  * smoke-webgpu-surface).
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import type { SimFields } from "../src/sim/types";
 import { FluidSolver } from "../src/sim/FluidSolver";

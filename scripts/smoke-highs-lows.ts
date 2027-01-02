@@ -5,6 +5,7 @@
  * then turn the surface wind in toward a low and out of a high. Air over a
  * painted sea must start near that sea's temperature.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { SURFACE_N } from "../src/sim/surface";

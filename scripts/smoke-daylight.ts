@@ -3,6 +3,7 @@
  * warm the air as much as a true one, noon must cross a wide map from east to west, and no map may
  * make heat of its own: coarse maps once carried hot air from under the lid down to the ground.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

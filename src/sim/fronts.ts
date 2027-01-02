@@ -1,3 +1,4 @@
+import { getAdvanced } from "./AdvancedSettings";
 import type { Grid3D } from "./Grid3D";
 import type { Levels } from "./levels";
 
@@ -290,8 +291,43 @@ export function readyFront(front: DrawnFront): void {
   const drawnByHand = front.points.length > 6;
   front.points = smoothLine(front.points);
   // A stroke of the hand shakes, and every kink would grow as the front moves.
-  for (let i = 0; drawnByHand && i < 4; i++) easeLine(front.points, 0.5);
+  if (drawnByHand) for (let i = 0; i < 4; i++) easeLine(front.points, 0.5);
+  else bendLine(front.points);
   front.strength = 1;
+}
+
+/** How far a front set down with a few points bends to either side, as a share of its length. */
+const BENDS = 0.022;
+
+/**
+ * Real fronts bulge and lag over tens of kilometres, and storms form first where they bulge. A line through a
+ * few points is ruler straight instead, and lifts one straight line of cloud. The bends
+ * depend on where the line lies, so the same front always looks the same.
+ */
+function bendLine(points: MapPoint[]): void {
+  const size = BENDS * Math.min(1.5, getAdvanced().unevenAir);
+  const n = points.length - 1;
+  if (size <= 0 || n < 4 || isClosed(points)) return;
+  const old = points.map((p) => ({ x: p.x, y: p.y }));
+  const dx = old[n].x - old[0].x;
+  const dy = old[n].y - old[0].y;
+  const length = Math.hypot(dx, dy);
+  if (length < 0.05) return;
+  const seed = 17 * old[0].x + 41 * old[0].y + 29 * old[n].x + 53 * old[n].y;
+  for (let i = 1; i < n; i++) {
+    const at = i / n;
+    const bend =
+      Math.sin(2 * Math.PI * 1.6 * at + seed) +
+      0.7 * Math.sin(2 * Math.PI * 2.9 * at + 2.3 * seed) +
+      0.45 * Math.sin(2 * Math.PI * 4.7 * at + 3.7 * seed);
+    // The ends stay where they were put.
+    const d = size * length * bend * Math.min(1, 6 * at, 6 * (1 - at));
+    const a = old[i - 1];
+    const b = old[i + 1];
+    const step = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    points[i].x += (-d * (b.y - a.y)) / step;
+    points[i].y += (d * (b.x - a.x)) / step;
+  }
 }
 
 /** Cold air lies left of the line, except at a warm front. A ring of outflow holds it inside. */

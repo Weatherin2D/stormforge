@@ -3,6 +3,7 @@
  * same ground over water, wet soil and forest, rain that lands on the slopes, and no walls at the steps of the hills.
  * Needs a graphics card (npm run smoke-webgpu-land). Name cases on the command line to test only those.
  */
+import "./even-air";
 import { Grid3D, type GridConfig } from "../src/sim/Grid3D";
 import { setAdvanced } from "../src/sim/AdvancedSettings";
 import { FluidSolver } from "../src/sim/FluidSolver";

@@ -1,3 +1,4 @@
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding, TFromTheta, esatFast, mixingRatio } from "../src/sim/thermo";

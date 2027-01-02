@@ -2,6 +2,7 @@
  * Multi resolution on the graphics card: with thin layers at the ground and thick ones aloft a storm must grow
  * as it does on the processor, with the same rain, heat and picture. Runs in Electron.
  */
+import "./even-air";
 import { setToggles } from "../src/sim/AdvancedSettings";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { Grid3D, volumeDisplaySize } from "../src/sim/Grid3D";

@@ -8,6 +8,7 @@
  *  - A wrapped map does it the same across the seam. Without a tornado, or on a
  *    grid too coarse to hold any of it, nothing changes.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { createFields, type SimFields } from "../src/sim/InitFromSounding";

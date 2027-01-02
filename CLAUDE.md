@@ -36,6 +36,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
 - New kernels must honour the wrap flag (`grid.wrap`, `par.wrap`).
 - Some Intel drivers mishandle an early `return` in a WGSL helper (use `select()`), integer `%` in
   shared neighbour helpers, and a storage write inside nested `if`s (write it always, unchanged when nothing applies).
+- Runs start with uneven air drawn at random (`unevenAir.ts`). A test that compares runs or small differences imports `./even-air` first.
+  After a change to how outside air comes in, run `smoke-inflow`, `smoke-edge-storms`, `smoke-storm-placement` and `smoke-wrap-edges` on both.
 - What the synoptic model (`src/synoptic`) adds goes through `src/sim/largeScale.ts` in both. Run
   `smoke-synoptic-model`, `smoke-synoptic-shaping` and, on a graphics card, `smoke-webgpu-synoptic`.
 - The synoptic model itself also exists twice: `ChannelModel.ts` (processor) and `channelWgsl.ts` (graphics card). Change both

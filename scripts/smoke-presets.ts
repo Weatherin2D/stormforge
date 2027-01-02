@@ -3,6 +3,7 @@
  * and has what its name promises (instability, shear, helicity, rain or snow).
  * The setups with the strongest wind shear also get a storm going with their own bubble.
  */
+import "./even-air";
 import { calcDiagnostics } from "../src/skewt/creator/creatorPhysics";
 import { loadPreset, NAT_HEMI, presetBubbleWidth, PRESET_GROUPS, PRESETS } from "../src/skewt/creator/creatorPresets";
 import { toSoundingLevels } from "../src/skewt/creator/soundingBridge";

@@ -2,6 +2,7 @@
  * Wind carried by the flow keeps its shape: a gust moved 16 cells must keep
  * most of its strength, land in the right place, and create no new extremes.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

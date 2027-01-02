@@ -173,6 +173,14 @@ work together with the follow-storm frame.
 - Air entering the map now has the same heating, moisture, and thermals as the
   air inside. Before, fresh unheated air held storms back everywhere but the
   downwind edge.
+- All sides of the map let waves and cold outflow pass and let storms draw in outside air (`openEdges.ts`). A change of
+  the large-scale wind moves the faces at once; otherwise they return to it over two hours.
+- Air is a little uneven, inside and in what blows in (`unevenAir.ts`, setting **Uneven air**), so storms start in
+  irregular places, also at the upwind side, and not in lines along the grid.
+- A new sounding for a running storm comes in gradually, sooner at some places than at others, and the surroundings that the map
+  is measured against follow it (`boundarySoundings.ts`). Test: `smoke-inflow`.
+- Fronts set down with a few points bend, and the south-east coast is curved (`coast.ts`). A new map starts with the
+  drawn fronts switched off, because a front brings its own, drier air.
 - The storm-motion setting moves drawn fronts only. It no longer adds wind.
 - Storms leave the map freely; a storm near the edge matches the same storm on
   a map twice as wide (`smoke-storm-exit`).

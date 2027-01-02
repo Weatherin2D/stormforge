@@ -2,6 +2,7 @@
  * Density current: a cold bubble drives outflow; lid w stays zero; the
  * gust-front column of cold air moves outward (or a strong outflow forms).
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

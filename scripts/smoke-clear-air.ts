@@ -2,6 +2,7 @@
  * Clear air at a lower resolution: which blocks keep full detail, and a storm that must grow as it does with
  * full detail everywhere, with the same heat and water.
  */
+import "./even-air";
 import { setToggles } from "../src/sim/AdvancedSettings";
 import { ClearAirMask, clampClearAir, DEFAULT_CLEAR_AIR, type ClearAirPlan } from "../src/sim/clearAir";
 import { FluidSolver } from "../src/sim/FluidSolver";

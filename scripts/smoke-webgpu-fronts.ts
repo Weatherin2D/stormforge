@@ -2,6 +2,7 @@
  * Drawn fronts must do the same on both solvers: move alike, carry their cold air along, and be found in
  * the air near the ground. Runs in a window with a graphics card (npm run smoke-all -- --gpu fronts).
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

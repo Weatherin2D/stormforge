@@ -1,3 +1,4 @@
+import { cornerSea } from "./coast";
 import { getAdvanced } from "./AdvancedSettings";
 
 export interface RadiationOptions {
@@ -275,9 +276,7 @@ export function buildLandMask(
         continue;
       }
       const xn = i / xDen;
-      const sea =
-        Math.min(1, Math.max(0, (xn - 0.7) / 0.1)) *
-        Math.min(1, Math.max(0, (0.3 - yn) / 0.1));
+      const sea = cornerSea(xn, yn);
       mask[row + i] = land * (1 - sea) + 0.08 * sea;
     }
   }

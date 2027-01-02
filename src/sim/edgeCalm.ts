@@ -3,18 +3,18 @@ import type { Grid3D } from "./Grid3D";
 /**
  * Calm strip along the open edges.
  *
- * Where the wind blows in, the edge holds the upstream wind, so waves and cold
- * outflow from a storm cannot leave there. They pile up and lift the air beside
- * the edge. In very unstable air that was enough to start a line of new storms
- * along the edge, and the fresh air blowing in kept it going.
+ * The edges let waves and cold outflow pass (openEdges.ts), but not perfectly: what is left
+ * lifts the air beside the edge a little, and in very unstable air that can start
+ * a line of new storms along it. The strip is narrow, because storms do form
+ * beside the edge where the wind brings in fresh, moist air, and must be free to.
  *
  * Drafts that are growing into a storm are slowed in this strip. A storm that
  * comes in from the middle has a far stronger draft and leaves the map as
  * before, and the weak drafts of ordinary cloud are left alone. Rising and
  * sinking air are slowed alike: slowing only one pumps air round the whole map.
  */
-/** Width of the strip, m. It is at least 3 cells and at most an eighth of the map. */
-const WIDTH = 6000;
+/** Width of the strip, m. It is at least 2 cells and at most an eighth of the map. */
+const WIDTH = 2000;
 /** Time in which a draft is slowed right at the edge, s. */
 const TIME = 20;
 /** Speeds of a growing draft, m/s: slowing sets in over the first pair and ends over the second. */
@@ -27,7 +27,7 @@ const MAX_DX = 4000;
 export function calmCells(grid: Grid3D, hydrostatic: boolean): number {
   const cell = Math.min(grid.dx, grid.dy);
   if (grid.wrap || hydrostatic || cell > MAX_DX) return 0;
-  return Math.max(3, Math.min(Math.round(WIDTH / cell), Math.floor(Math.min(grid.nx, grid.ny) / 8)));
+  return Math.max(2, Math.min(Math.round(WIDTH / cell), Math.floor(Math.min(grid.nx, grid.ny) / 8)));
 }
 
 function smooth([a, b]: readonly [number, number], x: number): number {

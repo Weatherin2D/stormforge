@@ -1,6 +1,7 @@
 /**
  * Mid-length run: domain-mean mid-level qv must not collapse vs the sounding.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

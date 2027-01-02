@@ -2,6 +2,7 @@
  * Drawn low on a ~20 km grid: initial surface wind is near-cyclonic,
  * and the hydrostatic + cumulus path produces cloud/rain near the centre.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

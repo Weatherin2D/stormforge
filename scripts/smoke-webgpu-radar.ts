@@ -3,6 +3,7 @@
  * graphics card. The maps use the first while they are closed and the second while they are open, and
  * both end up in one replay.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";
 import { weismanKlemp } from "./weisman-klemp";

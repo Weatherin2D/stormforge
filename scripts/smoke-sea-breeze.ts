@@ -4,6 +4,7 @@
  * blow from sea to land at a few m/s with a return flow above, and the land must
  * be warmer. The same map without sun must stay nearly calm.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { SURFACE_N } from "../src/sim/surface";

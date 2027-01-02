@@ -6,6 +6,7 @@
  *  - The cloud edge sits where the simulation has cloud water.
  *  - A grid of over a million cells runs.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";
 import { setToggles } from "../src/sim/AdvancedSettings";

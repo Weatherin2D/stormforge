@@ -2,6 +2,7 @@
  * The hands-on tools: each one changes the air where it was used and nowhere else, on flat, wrapped,
  * painted and nested maps, and the solver goes on running afterwards.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { applyStir, type StirAction } from "../src/sim/stir";

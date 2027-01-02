@@ -2,6 +2,7 @@
  * Updating an edge sounding must not reset the run.
  * Cold air then has to enter through the west edge only.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";
@@ -56,7 +57,13 @@ if (Math.abs(s.fields.theta[west] - beforeWest) > 1e-4) {
   process.exit(2);
 }
 
-for (let i = 0; i < 12; i++) s.step(20);
+// The new air comes in gradually, not as a wall.
+for (let i = 0; i < 3; i++) s.step(20);
+if (s.fields.theta[west] < beforeWest - 1) {
+  console.error("FAIL: the new air came in all at once", s.fields.theta[west], beforeWest);
+  process.exit(2);
+}
+for (let i = 0; i < 97; i++) s.step(20);
 
 const afterWest = s.fields.theta[west];
 const afterMid = s.fields.theta[mid];
@@ -64,8 +71,8 @@ if (!(afterWest < beforeWest - 2)) {
   console.error("FAIL: west inflow did not cool", afterWest, beforeWest);
   process.exit(2);
 }
-if (Math.abs(afterMid - beforeMid) > 1.5) {
-  console.error("FAIL: interior changed before inflow could cross", afterMid, beforeMid);
+if (Math.abs(afterMid - beforeMid) > 0.5 * (beforeWest - afterWest)) {
+  console.error("FAIL: the cold air did not come in from the west", afterMid, beforeMid);
   process.exit(2);
 }
 

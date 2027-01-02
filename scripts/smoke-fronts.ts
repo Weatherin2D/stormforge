@@ -3,6 +3,7 @@
  * per-step relaxation, cold air moves with the front when move is on,
  * and mid-run setSynoptic still takes effect once.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

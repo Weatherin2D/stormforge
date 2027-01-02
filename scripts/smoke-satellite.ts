@@ -6,6 +6,7 @@
  *  - The sun and the travel of the map arrive as they were given.
  *  - Fine cloud texture drifts with the wind, and a new run starts it over.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { packMapProduct } from "../src/sim/mapProducts";

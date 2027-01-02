@@ -3,6 +3,7 @@
  * may be there at a time. Runs on the CPU, or on the GPU in Electron.
  * Parts: free (without the mode), one, two (a second warm bubble), moving (the map follows the storm).
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

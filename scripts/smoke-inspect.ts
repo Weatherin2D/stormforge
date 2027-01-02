@@ -1,6 +1,7 @@
 /**
  * Column probe and cross-section samples, plus the severe-index threshold.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { columnIndices } from "../src/sim/mapDerived";

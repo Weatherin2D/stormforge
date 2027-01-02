@@ -3,6 +3,7 @@
  * start after two storm hours, however the steps are cut, warm the ground by day
  * and cool it by night without wild temperatures, and hold still with the clock paused.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";
