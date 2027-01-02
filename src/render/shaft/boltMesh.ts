@@ -26,12 +26,22 @@ export interface BoltDetail {
 }
 
 /**
- * How much of a channel still shows from this many metres inside the cloud. Only its glow comes through from further in,
- * so it fades in as it comes out of the base instead of starting at a hard end.
+ * How much of a channel still shows from this many metres inside the cloud. It thins out upward over some hundred metres,
+ * always as a sharp thread: how much the cloud in front takes away is seen to in the picture itself. A flash that never
+ * leaves the cloud keeps a share of its light everywhere, or there would be nothing to see of it.
  */
-function shownThrough(sunk: number): number {
-  return sunk > 480 ? 0 : Math.exp(-Math.max(0, sunk - 20) / 75);
+function shownThrough(sunk: number, keep: number): number {
+  return keep + (1 - keep) * Math.exp(-Math.max(0, sunk - 40) / 380);
 }
+/** What a channel inside the cloud keeps of its light: none of it when it runs to the ground. */
+const KEEP_INSIDE = 0.45;
+/**
+ * A flash that stays in the cloud has all of it in front, and would be a glow and no more. So only this share of the cloud
+ * counts for it: its channels stand in the lit cloud as fine, sharp veins, brighter where the cloud is thinner.
+ */
+export const CLOUD_VEIL = 0.3;
+/** Side channels further in than this are not worth drawing, m. */
+const HAIR_SUNK = 900;
 
 /** Path and root of a piece in one number, as the shader reads them: the root in the part behind the point. */
 const lane = (path: number, root: number): number => path + 0.499 * Math.max(0, Math.min(1, root));
@@ -60,8 +70,9 @@ export function detailBolt(
   const out = new Float32Array(CAP * STRIDE);
   let n = 0;
   const sunk = o.sunk ?? (() => 0);
+  const keep = o.cg ? 0 : KEEP_INSIDE;
   const put = (a: P3, b: P3, born: number, path: number, bright: number, w: number): void => {
-    const br = bright * shownThrough(sunk(b[0], b[1], b[2]));
+    const br = bright * shownThrough(sunk(b[0], b[1], b[2]), keep);
     if (n >= CAP || br < 0.01) return;
     out.set([a[0] - O.x, a[1] - O.y, a[2] - O.z, born, b[0] - O.x, b[1] - O.y, b[2] - O.z, path, br, w], n * STRIDE);
     n++;
@@ -69,16 +80,16 @@ export function detailBolt(
 
   let total = 0;
   for (const q of segs) total += Math.hypot(q.bx - q.ax, q.by - q.ay, q.bz - q.az);
-  /** Length of the finest kinks, m. */
-  const fine = Math.max(7, total / 4200);
+  /** Length of the finest kinks, m. A fan inside the cloud has far more channel than a strike, and is seen from further off. */
+  const fine = Math.max(7, total / (o.cg ? 4200 : 2600));
   const mood = R();
   const bushy = mood < 0.25 ? 1.7 : mood < 0.45 ? 0.4 : 1;
-  const apart = Math.max(40, tree.reach * 0.011) / bushy;
+  const apart = (Math.max(40, tree.reach * 0.011) * (o.cg ? 1 : 2.4)) / bushy;
   const long = Math.max(500, Math.min(3500, tree.reach * 0.3));
 
   /** A hair: a side channel too weak to have reached anything, which may split again. */
   const hair = (p: P3, along: P3, length: number, born: number, path: number, bright: number, w: number, depth: number): void => {
-    if (sunk(p[0], p[1], p[2]) > 480) return;
+    if (o.cg && sunk(p[0], p[1], p[2]) > HAIR_SUNK) return;
     const d = turned(R, along, 0.35 + 0.8 * R());
     if (o.flat) d[1] *= 0.15;
     const land = o.cg ? o.ground(p[0], p[2]) : -Infinity;
@@ -136,7 +147,7 @@ export function detailBolt(
 }
 
 /** A bolt's tree as it is, each piece kinked once: next to no work, so any number can be made in one frame. */
-export function quickBolt(tree: BoltTree, seed: number, sunk: (x: number, y: number, z: number) => number): BoltDetail {
+export function quickBolt(tree: BoltTree, seed: number, cg: boolean, sunk: (x: number, y: number, z: number) => number): BoltDetail {
   const R = rng32(Math.floor(seed * 7919) + 29);
   const segs = tree.segs;
   const first = segs[0];
@@ -152,7 +163,7 @@ export function quickBolt(tree: BoltTree, seed: number, sunk: (x: number, y: num
     for (let h = 0; h < 2; h++) {
       const ax = h ? mx : q.ax, ay = h ? my : q.ay, az = h ? mz : q.az;
       const bx = h ? q.bx : mx, by = h ? q.by : my, bz = h ? q.bz : mz;
-      const bright = q.bright * shownThrough(sunk(bx, by, bz));
+      const bright = q.bright * shownThrough(sunk(bx, by, bz), cg ? 0 : KEEP_INSIDE);
       if (bright < 0.012) continue;
       out.set([ax - O.x, ay - O.y, az - O.z, h ? (q.born + q.grown) / 2 : q.born, bx - O.x, by - O.y, bz - O.z, lane(q.path, q.root), bright, q.width], n * STRIDE);
       n++;
@@ -250,7 +261,7 @@ void main() {
   vec2 pa = a.xy / a.z * k;
   vec2 pb = b.xy / b.z * k;
   // The burnt-in channel is a few metres across on film. Thinner than a pixel means dimmer, not wider.
-  float phys = 3.0 * aC.y * uW / (0.5 * (a.z + b.z)) * k;
+  float phys = 2.5 * aC.y * uW / (0.5 * (a.z + b.z)) * k;
   float w = max(phys, 0.72);
   float cov = pow(min(phys / w, 1.0), 0.45);
   float halo = uH * HALO;
@@ -286,6 +297,8 @@ uniform sampler2D uBoltT;
 uniform vec2 uTexel;
 uniform vec3 uHue;
 uniform float uCool;
+/** How much of the cloud in front counts, as a power: 1 all of it. */
+uniform float uVeil;
 uniform int uSlot;
 #endif
 uniform float uH;
@@ -302,7 +315,11 @@ void main() {
   vec3 tint = vHue.rgb;
   float cooled = vHue.a;
 #else
-  float T = clamp(texture(uBoltT, gl_FragCoord.xy * uTexel)[uSlot], 0.0, 1.0);
+  // Each ray of the cloud picture has its own grain, which would chop the channel up: take the mean of those around.
+  vec2 at = gl_FragCoord.xy * uTexel;
+  vec2 r = 1.25 / vec2(textureSize(uBoltT, 0));
+  float T = pow(clamp(0.2 * (texture(uBoltT, at)[uSlot] + texture(uBoltT, at + r)[uSlot] + texture(uBoltT, at - r)[uSlot]
+    + texture(uBoltT, at + vec2(r.x, -r.y))[uSlot] + texture(uBoltT, at + vec2(-r.x, r.y))[uSlot]), 0.0, 1.0), uVeil);
   vec3 tint = uHue;
   float cooled = uCool;
 #endif
@@ -314,6 +331,8 @@ void main() {
   float w = vI.y;
   float halo = uH * HALO;
   float core = exp(-d * d / (w * w));
+  // The heart of a strong stroke outshines even rain that is lit up all round it.
+  float heart = exp(-d * d / (w * w * 0.3)) * vI.x;
   float x = d / (w * 1.5);
   float sheath = 1.0 / pow(1.0 + x * x, 1.6);
   float air = exp(-d / halo);
@@ -329,10 +348,11 @@ void main() {
   hue /= pow(max(max(hue.r, max(hue.g, hue.b)), 1e-3), 0.6);
   // The air round it glows in a purer colour than the channel itself.
   vec3 wide = hue * pow(hue / max(max(hue.r, max(hue.g, hue.b)), 1e-3), vec3(0.45));
-  // Cloud or rain in front swallows the sharp channel first; its scattered glow gets through longer.
-  float sharp = T * T;
-  float soft = sqrt(T) * (1.0 + 1.2 * (1.0 - T));
-  vec3 c = mix(hue, vec3(max(hue.r, max(hue.g, hue.b))), 0.22 * min(vI.x, 1.0)) * core * 4.0 * sharp + wide * (sheath * 0.9 * sharp + air * 0.3 * soft);
+  // Cloud and rain in front dim the channel and take the glow round it first. They never smear it: what is left is a
+  // thinner, still sharp thread. The light they scatter is in the cloud picture already.
+  float sharp = pow(T, 0.6);
+  float soft = sharp * T;
+  vec3 c = mix(hue, vec3(max(hue.r, max(hue.g, hue.b))), 0.22 * min(vI.x, 1.0)) * (core * 4.6 + heart * 7.0) * sharp + wide * (sheath * 0.55 * soft + air * 0.24 * soft);
   o = vec4(c * vI.x * edge * clear, 1.0);
 }
 `;
@@ -348,6 +368,8 @@ export interface BoltShow {
   hue: THREE.Vector3;
   /** 0 fresh and white-hot, 1 cooled to a dull ember. */
   cool: number;
+  /** How much of the cloud in front counts, as a power: see CLOUD_VEIL. */
+  veil: number;
   /** 0..1: how far the channel has broken up into beads. */
   bead: number;
   width: number;
@@ -574,6 +596,7 @@ export class BoltMesh {
           uBoltT: { value: occlusion },
           uSlot: { value: i },
           uCool: { value: 0 },
+          uVeil: { value: 1 },
         },
         side: THREE.DoubleSide,
         transparent: true,
@@ -641,6 +664,7 @@ export class BoltMesh {
       (u.uLoss.value as THREE.Vector3).set(...c.loss);
       u.uFI.value = b.fi;
       u.uCool.value = b.cool;
+      u.uVeil.value = b.veil;
       const mx = Math.max(b.hue.x, b.hue.y, b.hue.z, 1e-3);
       (u.uHue.value as THREE.Vector3).copy(b.hue).multiplyScalar(1 / mx);
       (u.uTexel.value as THREE.Vector2).set(1 / c.w, 1 / c.h);

@@ -1394,6 +1394,9 @@ uniform sampler2D uTorDist;
 vec4 o;
 /** Light that gets through to each lightning slot. */
 vec4 oB;
+/** How much cloud and rain dim a lightning channel, next to what they do to the view. */
+#define BOLT_CLOUD 0.34
+#define BOLT_RAIN 0.07
 
 ${packedMain(`void main() {
   float U = max(uUnit, 1.0);
@@ -1418,6 +1421,8 @@ ${packedMain(`void main() {
   bool land = tg < 2.9e4;
   tg = land ? tg * U : 1e9;
 
+  // Lightning is far brighter than anything behind rain or cloud, so it shows through much more of them than they do.
+  float TB = 1.0;
   float boltT[4];
   float boltDepth[4];
   for (int i = 0; i < 4; i++) {
@@ -1531,7 +1536,7 @@ ${packedMain(`void main() {
       due *= due;
       due *= due * (te - t) / float(maxI - i);
       for (int k = 0; k < 4; k++) {
-        if (t < boltDepth[k]) boltT[k] = T;
+        if (t < boltDepth[k]) boltT[k] = TB;
       }
       vec3 uvp = (p - uBoxMin) / span;
       // Air light fades with distance so wide domains do not wash out.
@@ -1689,6 +1694,8 @@ ${packedMain(`void main() {
         vec3 Ls = (sc * gHard * (Lcl + fl) + sr * mix(0.9, 0.95, snw) * (Lrn + fl * 0.6)) / (sc * gHard + sr);
         float a2 = 1.0 - exp(-(sc * gHard + sr) * dtU);
         col += T * Ls * a2;
+        float veilB = sc * gHard * BOLT_CLOUD + sr * BOLT_RAIN;
+        TB *= exp(-veilB * dtU);
         float wg = T * a2;
         hw += wg;
         ht += wg * t;
@@ -1702,7 +1709,8 @@ ${packedMain(`void main() {
           hy += max(T - 0.02, 0.0) * hU;
           T = min(T, 0.02);
           for (int k = 0; k < 4; k++) {
-            if (t < boltDepth[k]) boltT[k] = T;
+            // The view ends here, the way to the channel may not: as much again of what there is here.
+            if (t < boltDepth[k]) boltT[k] = TB * exp(-veilB * min((boltDepth[k] - t) / U, 1.5));
           }
           break;
         }
@@ -1723,7 +1731,7 @@ ${packedMain(`void main() {
   }
 
   for (int k = 0; k < 4; k++) {
-    if (te < boltDepth[k]) boltT[k] = min(boltT[k], T);
+    if (te < boltDepth[k]) boltT[k] = min(boltT[k], TB);
   }
 
   float tAv = hw > 1e-4 ? ht / hw : 0.0;
