@@ -56,14 +56,17 @@ function hash(x: number, y: number, z: number, q: number): number {
 
 type Noise = (x: number, y: number, z: number) => number;
 
-/** How rare small puffs are: the higher, the fewer. */
-const SIZES = 1.6;
+/** How much larger the largest bulges are than the smallest, how wide their creases are rounded, and how crooked they are. */
+const SIZES = 0.35;
+const ROUND = 0.25;
+const CROOKED = 0.25;
 
 /**
- * Tileable Worley billows, f cells per tile, 1 at the feature points. No two are the same size: small ones sit between
- * and on top of large ones, as the heads of a real cloud do. Of one size they look like gravel.
+ * Tileable bulges, f cells per tile, high on top of each. They grow into one another as the heads of a real cloud do:
+ * every place belongs to some bulge, and the creases are soft valleys. With a radius for each there would be empty gaps
+ * between them, and the cloud would look like a heap of boulders.
  */
-function worley(f: number, q: number): Noise {
+function bulges(f: number, q: number): Noise {
   const pts = new Float32Array(f * f * f * 4);
   let n = 0;
   for (let z = 0; z < f; z++) {
@@ -72,35 +75,58 @@ function worley(f: number, q: number): Noise {
         pts[n++] = hash(x, y, z, q);
         pts[n++] = hash(y, z, x, q + 1);
         pts[n++] = hash(z, x, y, q + 2);
-        // One over the radius, in cells. None reaches further than the cells next door, where it is looked for.
-        const small = hash(x + 5, y + 3, z + 1, q + 7);
-        pts[n++] = 1 / (1 - 0.62 * small ** SIZES);
+        pts[n++] = SIZES * hash(x + 5, y + 3, z + 1, q + 7) ** 1.3;
       }
     }
   }
+  const bendX = valueNoise(f, q + 11);
+  const bendY = valueNoise(f, q + 12);
+  const bendZ = valueNoise(f, q + 13);
   return (px, py, pz) => {
-    const x = px * f;
-    const y = py * f;
-    const z = pz * f;
+    const x = px * f + (bendX(px, py, pz) - 0.5) * CROOKED;
+    const y = py * f + (bendY(px, py, pz) - 0.5) * CROOKED;
+    const z = pz * f + (bendZ(px, py, pz) - 0.5) * CROOKED;
     const ix = Math.floor(x);
     const iy = Math.floor(y);
     const iz = Math.floor(z);
-    let m = 1;
+    let first = 9;
+    let second = 9;
     for (let k = -1; k <= 1; k++) {
       for (let j = -1; j <= 1; j++) {
         for (let i = -1; i <= 1; i++) {
-          const o = (((iz + k + f) % f) * f + ((iy + j + f) % f)) * f + ((ix + i + f) % f);
-          const dx = ix + i + pts[o * 4] - x;
-          const dy = iy + j + pts[o * 4 + 1] - y;
-          const dz = iz + k + pts[o * 4 + 2] - z;
-          const r = pts[o * 4 + 3];
-          m = Math.min(m, (dx * dx + dy * dy + dz * dz) * r * r);
+          const o = ((((iz + k + f) % f) * f + ((iy + j + f) % f)) * f + ((ix + i + f) % f)) * 4;
+          const dx = ix + i + pts[o] - x;
+          const dy = iy + j + pts[o + 1] - y;
+          const dz = iz + k + pts[o + 2] - z;
+          const m = dx * dx + dy * dy + dz * dz - pts[o + 3];
+          if (m < first) {
+            second = first;
+            first = m;
+          } else if (m < second) second = m;
         }
       }
     }
-    // With small puffs among them there are more creases: this keeps as much cloud as with puffs of one size.
-    return (1 - Math.sqrt(m)) ** 0.8;
+    const near = Math.max(ROUND - (second - first), 0) / ROUND;
+    return near * near * ROUND * 0.25 - first;
   };
+}
+
+/**
+ * The values of a channel from lowest to highest, as shares of all: what the shaders' thresholds for rain, ice and
+ * sheets are tuned to. Any pattern is brought to the same spread.
+ */
+const SPREAD = [0.03, 0.15, 0.24, 0.33, 0.41, 0.49, 0.56, 0.65, 0.76, 0.99];
+
+/** Brings a field to that spread without changing what is higher than what. */
+function levelled(field: Float32Array): Float32Array {
+  const order = Float32Array.from(field).sort();
+  const last = SPREAD.length - 1;
+  const at = [0, 0.1, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 0.95, 1].map((p) => order[Math.min(order.length - 1, Math.floor(p * order.length))]);
+  return field.map((v) => {
+    let k = 0;
+    while (k < last - 1 && v > at[k + 1]) k++;
+    return SPREAD[k] + (SPREAD[k + 1] - SPREAD[k]) * Math.min(1, (v - at[k]) / Math.max(1e-6, at[k + 1] - at[k]));
+  });
 }
 
 /** Tileable value noise, f cells per tile. */
@@ -133,7 +159,7 @@ function valueNoise(f: number, q: number): Noise {
 
 /**
  * Tileable detail noise the shaft shader's constants are tuned to:
- * R Perlin-Worley, G/B/A Worley at 3, 6 and 12 cells per tile. Mipmapped.
+ * R broad lumps, G/B/A bulges at 3, 6 and 12 cells per tile. Mipmapped.
  */
 export function createShaftDetail(n = 48): {
   texture: THREE.Data3DTexture;
@@ -159,24 +185,25 @@ export function shaftDetailData(n: number): { data: Uint8Array<ArrayBuffer>; ero
   const v3 = valueNoise(3, 1);
   const v6 = valueNoise(6, 2);
   const v12 = valueNoise(12, 3);
-  const w3 = worley(3, 20);
-  const w6 = worley(6, 30);
-  const w12 = worley(12, 40);
   const data = new Uint8Array(new ArrayBuffer(n * n * n * 4));
+  const sets = [bulges(3, 20), bulges(6, 30), bulges(12, 40)].map((noise) => {
+    const field = new Float32Array(n * n * n);
+    let o = 0;
+    for (let k = 0; k < n; k++) for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) field[o++] = noise(i / n, j / n, k / n);
+    return levelled(field);
+  });
   let o = 0;
   for (let k = 0; k < n; k++) {
     for (let j = 0; j < n; j++) {
       for (let i = 0; i < n; i++) {
+        const at = o / 4;
         const x = i / n;
         const y = j / n;
         const z = k / n;
         const pn = 0.55 * v3(x, y, z) + 0.3 * v6(x, y, z) + 0.15 * v12(x, y, z);
-        const w1 = w3(x, y, z);
-        const cut = (1 - w1) * 0.55;
+        const cut = (1 - sets[0][at]) * 0.55;
         data[o++] = 255 * Math.min(1, Math.max(0, (pn - cut) / (1 - cut)));
-        data[o++] = 255 * w1;
-        data[o++] = 255 * w6(x, y, z);
-        data[o++] = 255 * w12(x, y, z);
+        for (const set of sets) data[o++] = 255 * set[at];
       }
     }
   }

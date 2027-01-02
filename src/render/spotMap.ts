@@ -62,15 +62,32 @@ export function drawMapBase(
   ctx.fillText("W", 16, h / 2);
 }
 
-/** Where the viewer stands. */
-export function drawViewer(ctx: CanvasRenderingContext2D, x: number, y: number): void {
-  ctx.fillStyle = "#ffd36a";
-  ctx.beginPath();
-  ctx.arc(x, y, 5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.lineWidth = 1.5;
-  ctx.strokeStyle = "#1a1408";
-  ctx.stroke();
+/** Where the viewer stands: a blue dot, with a beam to the side they face (compass degrees) when that is given. */
+export function drawViewer(ctx: CanvasRenderingContext2D, x: number, y: number, facingDeg?: number): void {
+  ctx.save();
+  ctx.translate(x, y);
+  if (facingDeg !== undefined) {
+    const reach = 34;
+    const half = (32 * Math.PI) / 180;
+    ctx.rotate((facingDeg * Math.PI) / 180);
+    const beam = ctx.createRadialGradient(0, 0, 6, 0, 0, reach);
+    beam.addColorStop(0, "rgba(47, 129, 247, 0.85)");
+    beam.addColorStop(1, "rgba(47, 129, 247, 0)");
+    ctx.fillStyle = beam;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, reach, -Math.PI / 2 - half, -Math.PI / 2 + half);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Dark, white, blue: one of them stands out from any map colour.
+  for (const [r, color] of [[9, "rgba(8, 10, 12, 0.6)"], [7.75, "#ffffff"], [5.25, "#2f81f7"]] as const) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 /** Outline of a warm bubble at its real size, but never too small to see. */

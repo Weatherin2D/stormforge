@@ -82,6 +82,7 @@ Then run `release/win-unpacked/Stormforge.exe` (or the macOS/Linux equivalent).
    - The card in the bottom right corner has the temperature, dewpoint, humidity, wind and pressure where you stand (`src/sim/pointAir.ts`). Click its units to change them, or press **C** to hide it.
    - **Single cell** (in setup under the map options, or **Layers**, Storms) allows one storm at a time. The first updraft above 5 m/s has the map to itself: inside a circle round it, at least 4 km wide to each side, nothing is changed, and outside it growing drafts are slowed and mixed with the air around them, so clouds there stay small. When the storm splits, one half lives on; when it has died or left, the next may grow. It needs cells of 4 km or less and no hydrostatic balance (`src/sim/singleCell.ts`). Test: `npm run smoke-single-cell`.
    - Radar, wind arrows, rain swath, cold pool and the 3D field under **Layers** are drawn over the picture, clouds included (`src/render/Overlays3D.ts`).
+   - On the 2D maps (**M**) a blue dot marks where you stand in the 3D view, with a beam to the side you face. The pin button above the maps hides it.
 4. **Skew-T** — drag to edit **T** (orange) or **Td** (green). Choose **West / East / South / North**, then **Apply to edges**. That updates only the air feeding in through those edges; the running storm stays. **Reset** still rebuilds the whole domain. Turn on **Feed edges from the drawn fronts** and each edge follows the live fronts, pressure centers, marine layer, and jet.
 5. **Import / Export** — CSV text (`alt_m,p_hPa,t_C,td_C,u,v`). Extra-style columns are accepted when possible.
 
@@ -158,7 +159,7 @@ Two switches under **Resolution** in setup, each with settings of its own and re
 - `src/home/` — landing screen
 - `src/sim/` — grid, fluid, microphysics, sounding init, synoptic, cumulus
 - `src/synoptic/` — synoptic model, its worker, and the weather map
-- `src/skewt/` — Skew-T editor
+- `src/skewt/` — Skew-T editor and its preset soundings (`creator/creatorPresets.ts`). The real storm days in `creator/observedSoundings.ts` are US National Weather Service balloon data from the SARS database of [SHARPpy](https://github.com/sharppy/SHARPpy). Presets with strong shear near the ground set a wider first bubble, because a narrow one is torn apart
 - `src/render/` — Three.js volume renderer
 - `src/setup/` — setup screen
 - `src/town/` — cities and roads
