@@ -53,6 +53,7 @@ import { UpstreamAir } from "./upstreamAir";
 import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale } from "./largeScale";
 import { freshAirTable, freshAirWgsl } from "./freshAir";
 import { overGround } from "./groundWinds";
+import { clearingRate, clearingWgsl } from "./clearing";
 import { SingleStorm, type StormRoom } from "./singleCell";
 import { StormFollower, startingFrame } from "./stormFollow";
 import { CS, NU_CAP_FRAC } from "./turbulence";
@@ -813,6 +814,10 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 3, readonly: true }, { binding: 4, readonly: false }, { binding: 5, readonly: false },
     { binding: 6, readonly: true },
   ]},
+  clearing: { wgsl: clearingWgsl(packedParams, landWgsl(4)), entry: "main", storage: [
+    { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
+    { binding: 3, readonly: true }, { binding: 4, readonly: true },
+  ]},
   advectCold: { wgsl: advectColdWgsl(packedParams), entry: "main", storage: [
     { binding: 0, readonly: true }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: true }, { binding: 4, readonly: false }, { binding: 5, readonly: true },
@@ -1499,6 +1504,7 @@ export class WebGPUBackend implements SimBackend {
     u.set(clearAirParams(g, dt), 51);
     u.set(terrainParams(dt), 60);
     if (this.stormRoom) u.set([this.stormRoom.x, this.stormRoom.y, this.stormRoom.room], 68);
+    u[71] = clearingRate();
     this.dev().queue.writeBuffer(this.b!.uniforms, 0, u.buffer, u.byteOffset, u.byteLength);
     this.dev().queue.writeBuffer(this.b!.microUniforms, 0, u.buffer, u.byteOffset, u.byteLength);
   }
@@ -2056,6 +2062,7 @@ export class WebGPUBackend implements SimBackend {
     const h = Math.min(hMax, dt / sub);
 
     const MICRO_MAX = 8;
+    const clears = clearingRate() > 0;
     const useMg = g.nx >= 8 && g.ny >= 8;
     const rounds = pressureRounds(g.lv.plan);
     const preIters = useMg ? rounds : 3 * rounds;
@@ -2298,6 +2305,7 @@ export class WebGPUBackend implements SimBackend {
           b.warmPack, b.coldPack, b.w, b.colThermo,
         ]);
       }
+      if (clears) dispatch("clearing", g.nx, g.ny, g.nz, [b.warmPack, b.coldPack, b.w, b.colThermo, b.land]);
       overSlopes();
       if (full) await breathe();
       if (!isHydrostatic) {
