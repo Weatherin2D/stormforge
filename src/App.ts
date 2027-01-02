@@ -385,8 +385,8 @@ export class App {
               <button type="button" id="btn-picture" class="sf-chip" title="Save what you see as a picture, without the panels (P)">Save picture</button>
               <button type="button" id="btn-keys" class="sf-chip" title="List of keyboard shortcuts (?)">Keys</button>
               <h3>Sound</h3>
-              <button type="button" id="btn-sound" class="sf-chip" title="Rain, wind, hail and thunder, made live from the storm (N)">Sound</button>
-              <button type="button" id="btn-speaker-safe" class="sf-chip active" title="Cuts deep bass small speakers cannot play and limits peaks, so they do not crackle. Turn off for headphones or a subwoofer.">Speaker-safe bass</button>
+              <button type="button" id="btn-sound" class="sf-chip" title="Rain, wind, hail, thunder, tornadoes and the sounds of the country and town, made live from the weather (N)">Sound</button>
+              <button type="button" id="btn-speaker-safe" class="sf-chip active" title="Keeps deep bass and sharp peaks away from small speakers and gusts gentler, so they do not crackle or cut out. Turn off for headphones or a subwoofer.">Speaker-safe bass</button>
               <label class="sim-layers__field" title="Sound volume">
                 <span>Volume</span>
                 <input type="range" id="rng-volume" min="0" max="100" value="75" />

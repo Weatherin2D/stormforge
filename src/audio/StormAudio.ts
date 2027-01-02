@@ -1,17 +1,14 @@
 /**
- * Stormforge procedural sound: rain, wind, hail, footsteps and thunder, all
- * synthesised with Web Audio (nothing is downloaded).
+ * Stormforge sound: rain, wind, hail, tornado, thunder, footsteps and the quiet of the country and town,
+ * all made by the program (nothing is downloaded). `beds.ts` makes the lasting sounds, `mix.ts` decides
+ * how loud each is, this file plays them.
  *
- * Ported from the Cloud & Rain Shaft Renderer demo.
- *
- * Output chain (speaker-safe):
- *   voices -> master -> 4th-order high-pass (95 Hz)  \
- *                    -> "psychoacoustic bass" branch  -> leveller -> soft clip -> limiter
- * Laptop and phone speakers cannot reproduce deep rumble; sending it anyway
- * makes them distort and cut in and out. The high-pass removes it and the
- * harmonic branch re-creates the *impression* of low bass with overtones a small
- * speaker can play. Peaks are kept under a limiter. Turn "speaker-safe" off for
- * headphones or a subwoofer.
+ * Output chain:
+ *   voices -> master -> volume -> high-pass (95 Hz when speaker-safe) + overtones of the lost bass
+ *          -> soft ceiling -> speakers
+ * Nothing on the way turns itself down. Compressors and limiters did, and every loud clap or stone took
+ * the rain and wind with it. Instead the beds share a fixed loudness budget (`update`), thunder is
+ * rounded off when it is made, and only the rare peak that is still too high is bent over.
  *
  * Thunder: every segment of the real bolt channel emits when it fires, travels
  * to the listener at the local speed of sound (slower in cold air aloft), is
@@ -19,6 +16,11 @@
  * between it and the listener (sampled from the live volume), and arrives from
  * its own direction. All distances are in KILOMETRES, heights above the ground.
  */
+import { BEDS, HITS, makeBed, makeHits, STONE_CM, type Bed, type Hits } from "./beds";
+import { mixFor, type AudioWeather } from "./mix";
+import type { SoundMade } from "./sound.worker";
+
+export type { AudioWeather };
 
 const clamp = (x: number, a: number, b: number): number => Math.min(b, Math.max(a, x));
 const ss = (a: number, b: number, x: number): number => {
@@ -70,36 +72,6 @@ export interface ThunderInfo {
   peak: number;
   rms: number;
   strokes: number;
-}
-
-export interface AudioWeather {
-  /** Rain rate at the listener, mm/h. */
-  rate: number;
-  /** Share of hail 0..1 (0 = none). */
-  hs: number;
-  hailCm: number;
-  /** Faint hail roar of a nearby hail core, 0..1. */
-  hr: number;
-  hailMax: number;
-  /** Wind speed, m/s. */
-  wind: number;
-  /** Stereo pan of the wind, -1 (left) .. 1 (right). */
-  pan: number;
-  /** 1 on the ground, falls to 0 with height. */
-  air: number;
-  /** Roar of rain falling nearby but not here, 0..1, and the side it is on, -1 .. 1. */
-  far: number;
-  farPan: number;
-  /** How violent it is here, 0 = ordinary rain, 1 = the core of a severe storm or a blizzard. */
-  force: number;
-  /** Falling snow here, 0..1. */
-  snow: number;
-  /** Roar of a tornado on the ground nearby, 0..1, and the side it is on. */
-  tor: number;
-  torPan: number;
-  /** Master volume 0..1. */
-  vol: number;
-  walk: boolean;
 }
 
 export interface AudioHost {
@@ -182,11 +154,33 @@ function thName(
   return pre ? pre + n.charAt(0).toLowerCase() + n.slice(1) : n;
 }
 
+/** Loudness of the lasting sounds together, before the volume (root mean square). */
+const BUDGET = { safe: 0.15, open: 0.17 };
+const BED_RMS = 0.1;
+/** The made sounds reach 16 kHz and no higher, which saves memory and time. */
+const MADE_RATE = 32000;
+/** Which group a bed sits in: each group has its own side, gusts and filter. */
+type Group = "plain" | "wind" | "shaft" | "tornado" | "hail" | "water" | "snow";
+const GROUP: Partial<Record<Bed, Group>> = {
+  air: "wind", gale: "wind", howl: "wind", trees: "wind", grass: "wind",
+  snow: "snow", shaft: "shaft", tornado: "tornado", torrent: "tornado", debris: "tornado",
+  hailRoar: "hail", surf: "water",
+};
+
+/** One lasting sound. It only runs while it can be heard, which keeps the sound thread light. */
+interface Layer {
+  buf: Buf | null;
+  g: GainNode;
+  src: AudioBufferSourceNode[];
+  /** When it was last asked for, s. */
+  used: number;
+}
+
 export class StormAudio {
   on = false;
   ctx: AudioContext | null = null;
   /** Smoothing time constant for the ambient layers. */
-  tc = 0.12;
+  tc = 0.35;
   safe = true;
   stats: Record<string, number | string> = {};
   lastThunder: ThunderInfo | null = null;
@@ -194,53 +188,43 @@ export class StormAudio {
   // Test / tuning hooks.
   noMedium = false;
   thGain = 1;
+  /** Make and render everything at once instead of off the page's thread. */
   sync = false;
   noDelay = false;
   clock: (() => number) | null = null;
   /** Thunder voices that may sound at once (each holds a long stereo buffer). */
-  maxThunder = 6;
+  maxThunder = 5;
 
   M!: GainNode;
   V!: GainNode;
-  comp!: DynamicsCompressorNode;
-  lim!: DynamicsCompressorNode;
-  og!: GainNode;
   private hp1!: BiquadFilterNode;
   private hp2!: BiquadFilterNode;
   private pbG!: GainNode;
+  private out!: GainNode;
   private TN4: Float32Array[] | null = null;
   private NB!: { white: Buf; pink: Buf; brown: Buf };
-  private rainG: GainNode[] = [];
-  private rainOut!: GainNode;
-  /** Everything but thunder and single impacts, so a close strike can push it down for a moment. */
-  private bed!: GainNode;
-  private pourG!: GainNode;
-  private farPan!: StereoPannerNode | GainNode;
-  private wBus!: GainNode;
-  private howlG: GainNode[] = [];
+  private layers = new Map<Bed, Layer>();
+  private hits = new Map<Hits, Buf[]>();
+  private worker: Worker | null = null;
+  private pans: Partial<Record<Group, StereoPannerNode | GainNode>> = {};
+  private shaftLP!: BiquadFilterNode;
+  private torLP!: BiquadFilterNode;
+  private hailLP!: BiquadFilterNode;
   private howlF: BiquadFilterNode[] = [];
-  private grassG!: GainNode;
-  private snowG!: GainNode;
-  private torG!: GainNode;
-  private torPan!: StereoPannerNode | GainNode;
-  /** How deep gusts (slow) and buffeting (fast) cut into the rain, the wind and the snow. */
-  private depth: Record<"rain" | "windGust" | "windBuffet" | "snow", GainNode> = {} as never;
-  private hissG!: GainNode;
-  private farG!: GainNode;
-  private farLP!: BiquadFilterNode;
-  private wG: GainNode[] = [];
-  private wPan!: StereoPannerNode | GainNode;
-  private hailG!: GainNode;
-  private hailBP!: BiquadFilterNode;
-  private hailS!: GainNode;
-  private hailL!: GainNode;
-  private windBP!: BiquadFilterNode;
-  private windWh!: BiquadFilterNode;
+  private gustG: GainNode[] = [];
+  private buffetG: GainNode[] = [];
   private lastHail = 0;
   private hailBudget = 0;
+  private lastHit = 0;
   private bodyAcc = 0;
   private lastUpd = 0;
   private thunderVoices = 0;
+  /** How wet things still are from earlier rain, 0..1. */
+  private wet = 0;
+  private town = 0;
+  private birdAt = 0;
+  private sirenOn = 0;
+  private offTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly host: AudioHost) {}
 
@@ -290,95 +274,8 @@ export class StormAudio {
   }
 
   /**
-   * Granular rain: droplets on grass, earth and puddles. density = drops per
-   * second, bright = click brightness, plink = share of watery 'plop' blobs.
-   */
-  private mkRain(sec: number, density: number, bright: number, plink: number, rms: number): Buf {
-    const ctx = this.ctx!;
-    const sr = ctx.sampleRate;
-    const n = Math.floor(sec * sr);
-    const b = ctx.createBuffer(2, n, sr);
-    const att = Math.max(2, Math.floor(0.0006 * sr));
-    for (let c = 0; c < 2; c++) {
-      const d = b.getChannelData(c);
-      const cnt = Math.floor(density * sec);
-      for (let g = 0; g < cnt; g++) {
-        const t0 = Math.floor(RND() * n);
-        const a = Math.pow(RND(), 2.4) * (0.2 + 0.8 * RND());
-        const tau = ((0.0007 + 0.0024 * RND()) * sr) / bright;
-        const len = Math.min(n, Math.floor(tau * 6));
-        const k = 0.25 + 0.75 * Math.pow(RND(), 0.7);
-        let y = 0;
-        // Every drop is a filtered noise burst (soft pat .. sharp tick), never a tone.
-        for (let i = 0; i < len; i++) {
-          y += k * (Math.random() * 2 - 1 - y);
-          d[(t0 + i) % n] += a * y * Math.exp(-i / tau) * Math.min(1, (i + 1) / att);
-        }
-        if (RND() < plink) {
-          // Soft water 'plop': a low-passed noise blob, no tone at all.
-          const tp = (0.01 + 0.022 * RND()) * sr;
-          const lp = Math.min(n, Math.floor(tp * 4));
-          const k2 = 0.05 + 0.07 * RND();
-          const ap = a * 0.9;
-          let y1 = 0;
-          let y2 = 0;
-          for (let i = 0; i < lp; i++) {
-            y1 += k2 * (Math.random() * 2 - 1 - y1);
-            y2 += k2 * (y1 - y2);
-            d[(t0 + i) % n] += ap * 3 * y2 * Math.exp(-i / tp) * Math.min(1, (i + 1) / att);
-          }
-        }
-      }
-    }
-    normalise(b, rms);
-    return b;
-  }
-
-  /**
-   * Hail on the ground: crisp ticks of small stones, low knocks of big ones;
-   * amplitudes are heavy-tailed so the odd stone stands out.
-   */
-  private mkHail(sec: number, density: number, heavy: number, rms: number): Buf {
-    const ctx = this.ctx!;
-    const sr = ctx.sampleRate;
-    const n = Math.floor(sec * sr);
-    const b = ctx.createBuffer(2, n, sr);
-    for (let c = 0; c < 2; c++) {
-      const d = b.getChannelData(c);
-      const cnt = Math.floor(density * sec);
-      for (let g = 0; g < cnt; g++) {
-        const t0 = Math.floor(RND() * n);
-        const a = Math.pow(RND(), 3) * (0.15 + 0.85 * RND()) + 0.02;
-        if (RND() < heavy) {
-          const tau = (0.006 + 0.012 * RND()) * sr;
-          const len = Math.min(n, Math.floor(tau * 5));
-          const k = 0.05 + 0.12 * RND();
-          let y = 0;
-          let y2 = 0;
-          for (let i = 0; i < len; i++) {
-            y += k * (Math.random() * 2 - 1 - y);
-            y2 += k * (y - y2);
-            d[(t0 + i) % n] += a * 3 * y2 * Math.exp(-i / tau) * Math.min(1, (i + 1) / 20);
-          }
-        } else {
-          const tau = (0.0005 + 0.0011 * RND()) * sr;
-          const len = Math.min(n, Math.floor(tau * 6));
-          const k = 0.35 + 0.6 * RND();
-          let y = 0;
-          for (let i = 0; i < len; i++) {
-            y += k * (Math.random() * 2 - 1 - y);
-            d[(t0 + i) % n] += a * y * Math.exp(-i / tau);
-          }
-        }
-      }
-    }
-    normalise(b, rms);
-    return b;
-  }
-
-  /**
-   * A slow random signal (about -0.9..0.9) wandering at roughly `hz`: brown noise played very
-   * slowly. Drives gains and pitches so nothing in the storm holds still.
+   * A slow random signal between -1 and 1 wandering at roughly `hz`: brown noise played very slowly.
+   * It can never pass those ends, so a gain it moves never falls to nothing.
    */
   private wander(hz: number): AudioNode {
     const s = this.ctx!.createBufferSource();
@@ -386,19 +283,14 @@ export class StormAudio {
     s.loop = true;
     s.playbackRate.value = hz / 150;
     const lp = this.biq("lowpass", Math.max(1, hz * 4), 0.5);
+    const bound = this.ctx!.createWaveShaper();
+    const curve = new Float32Array(257);
+    for (let i = 0; i < 257; i++) curve[i] = Math.tanh(2 * (i / 128 - 1));
+    bound.curve = curve;
     s.connect(lp);
+    lp.connect(bound);
     s.start(0, RND() * 20);
-    return lp;
-  }
-
-  private loopSrc(buf: Buf, node: AudioNode, rate = 1): AudioBufferSourceNode {
-    const s = this.ctx!.createBufferSource();
-    s.buffer = buf;
-    s.loop = true;
-    s.playbackRate.value = rate;
-    s.connect(node);
-    s.start(0, RND() * buf.duration);
-    return s;
+    return bound;
   }
 
   private biq(type: BiquadFilterType, f: number, q?: number): BiquadFilterNode {
@@ -469,20 +361,20 @@ export class StormAudio {
   init(existing?: AudioContext): AudioContext {
     const Ctor: typeof AudioContext =
       window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = existing ?? new Ctor();
+    // A longer buffer than for a game: the storm keeps the computer busy, and a short one stutters.
+    const ctx = existing ?? new Ctor({ latencyHint: "playback" });
     this.ctx = ctx;
-    this.rainG = [];
-    this.wG = [];
-    this.lastHail = 0;
-    this.hailBudget = 0;
-    this.bodyAcc = 0;
-    this.lastUpd = 0;
-    this.thunderVoices = 0;
+    this.layers = new Map();
+    this.hits = new Map();
+    this.gustG = [];
+    this.buffetG = [];
+    this.howlF = [];
+    this.lastHail = this.hailBudget = this.lastHit = this.bodyAcc = this.lastUpd = 0;
+    this.thunderVoices = this.wet = this.birdAt = this.sirenOn = 0;
     const gain = (v: number) => this.gain(v);
     const biq = (t: BiquadFilterType, f: number, q?: number) => this.biq(t, f, q);
 
-    // Output stage: bass management for small speakers -> gentle leveller
-    // (slow, so it never pumps) -> soft clip -> limiter.
+    // Output stage.
     const M = gain(0);
     const V = gain(0.5);
     M.connect(V);
@@ -494,246 +386,194 @@ export class StormAudio {
     hp1.connect(hp2); // 4th-order high-pass (Butterworth)
     this.hp1 = hp1;
     this.hp2 = hp2;
+    // The deep rumble re-created as harmonics a small speaker CAN play.
     const bl = biq("lowpass", 115, 0.7);
-    const pre = gain(3);
+    const pre = gain(2);
     const bsh = ctx.createWaveShaper();
     const bh = biq("highpass", 125, 0.7);
     const bl2 = biq("lowpass", 400, 0.7);
-    const pbG = gain(this.safe ? 0.5 : 0);
+    const pbG = gain(this.safe ? 0.45 : 0);
     this.pbG = pbG;
-    {
-      const n = 2049;
-      const cv = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        const x = (i / (n - 1)) * 2 - 1;
-        cv[i] = Math.tanh(3.2 * x) / Math.tanh(3.2);
-      }
-      bsh.curve = cv;
-    }
-    // The deep rumble re-created as harmonics a small speaker CAN play.
+    const cv = new Float32Array(2049);
+    for (let i = 0; i < 2049; i++) cv[i] = Math.tanh(2.4 * (i / 1024 - 1)) / Math.tanh(2.4);
+    bsh.curve = cv;
     V.connect(bl);
     bl.connect(pre);
     pre.connect(bsh);
     bsh.connect(bh);
     bh.connect(bl2);
     bl2.connect(pbG);
-    const mix = gain(1);
+    const mix = gain(0.5); // the ceiling's curve covers -2 .. 2
     hp2.connect(mix);
     pbG.connect(mix);
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -24;
-    comp.knee.value = 30;
-    comp.ratio.value = 2.5;
-    comp.attack.value = 0.012;
-    comp.release.value = 0.4;
-    const sc = ctx.createWaveShaper();
+    const ceiling = ctx.createWaveShaper();
     const cc = new Float32Array(4097);
     for (let i = 0; i < 4097; i++) {
-      const x = Math.abs(i / 2048 - 1);
-      const y = x < 0.6 ? x : 0.6 + 0.4 * Math.tanh((x - 0.6) / 0.4);
-      cc[i] = (i < 2048 ? -1 : 1) * y;
+      const x = (i / 2048 - 1) * 2;
+      const a = Math.abs(x);
+      cc[i] = Math.sign(x) * (a < 0.6 ? a : 0.6 + 0.3 * Math.tanh((a - 0.6) / 0.3));
     }
-    sc.curve = cc;
-    sc.oversample = "2x";
-    const lim = ctx.createDynamicsCompressor();
-    lim.threshold.value = -9;
-    lim.knee.value = 4;
-    lim.ratio.value = 20;
-    lim.attack.value = 0.001;
-    lim.release.value = 0.12;
-    const og = gain(0.7);
-    mix.connect(comp);
-    comp.connect(sc);
-    sc.connect(lim);
-    lim.connect(og);
-    og.connect(ctx.destination);
-    this.comp = comp;
-    this.lim = lim;
-    this.og = og;
+    ceiling.curve = cc;
+    const out = gain(this.safe ? 0.86 : 0.96);
+    this.out = out;
+    mix.connect(ceiling);
+    ceiling.connect(out);
+    out.connect(ctx.destination);
 
     this.NB = { white: this.noise("white", 2.5, 0.3), pink: this.noise("pink", 6, 0.3), brown: this.noise("brown", 22, 0.3) };
     this.TN4 = this.mkThunderNoise();
 
-    this.bed = gain(1);
-    this.bed.connect(M);
-    const bed = this.bed;
-    const gust = this.wander(0.35);
-    const buffet = this.wander(4);
-    const drive = (mod: AudioNode, to: AudioParam): GainNode => {
-      const g = gain(0);
+    // Groups: side, distance filter, and the gusts that move them.
+    const gust = this.wander(0.28);
+    const buffet = this.wander(3.5);
+    const moved = (mod: AudioNode, list: GainNode[] | null, depth: number, to: GainNode) => {
+      const g = gain(depth);
       mod.connect(g);
-      g.connect(to);
-      return g;
+      g.connect(to.gain);
+      list?.push(g);
     };
+    const into = {} as Record<Group, AudioNode>;
+    const group = (name: Group, before?: AudioNode) => {
+      const bus = gain(1);
+      const pan = this.panner(0);
+      if (before) {
+        bus.connect(before);
+        before.connect(pan);
+      } else bus.connect(pan);
+      pan.connect(M);
+      into[name] = bus;
+      this.pans[name] = pan;
+      return bus;
+    };
+    group("plain");
+    const wind = group("wind");
+    moved(gust, this.gustG, 0.25, wind);
+    moved(buffet, this.buffetG, 0, wind);
+    moved(gust, this.gustG, 0.25, group("snow"));
+    this.shaftLP = biq("lowpass", 900, 0.5);
+    group("shaft", this.shaftLP);
+    this.torLP = biq("lowpass", 400, 0.6);
+    const tor = group("tornado", this.torLP);
+    // It throbs like a goods train going by.
+    moved(buffet, null, 0.3, tor);
+    moved(this.wander(0.6), null, 0.2, tor);
+    this.hailLP = biq("lowpass", 2600, 0.5);
+    group("hail", this.hailLP);
+    group("water");
 
-    // Rain: three granular loops (drizzle / steady / downpour) cross-faded by
-    // rain rate, plus a hiss for the downpour.
-    this.rainOut = gain(1);
-    const hp = biq("highpass", 200, 0.5);
-    const lp = biq("lowpass", 10500, 0.5);
-    this.rainOut.connect(hp);
-    hp.connect(lp);
-    lp.connect(bed);
-    // Sheets of rain swell and thin out with the gusts.
-    this.depth.rain = drive(gust, this.rainOut.gain);
-    const loops: [number, number, number, number, number][] = [
-      [5, 60, 0.8, 0.14, 0.16],
-      [5, 380, 1, 0.08, 0.2],
-      [4, 1500, 1.15, 0.03, 0.24],
-    ];
-    for (const a of loops) {
-      const g = gain(0);
-      g.connect(this.rainOut);
-      this.rainG.push(g);
-      // Played twice at speeds that never line up, so the ear finds no loop.
-      const buf = this.mkRain(...a);
-      const half = gain(0.72);
-      half.connect(g);
-      this.loopSrc(buf, half);
-      this.loopSrc(buf, half, 0.871);
-    }
-    // The body of a downpour: thousands of drops too dense to tell apart, felt more than heard.
-    this.pourG = gain(0);
-    const pourB = biq("bandpass", 430, 0.35);
-    this.pourG.connect(this.rainOut);
-    pourB.connect(this.pourG);
-    this.loopSrc(this.NB.pink, pourB, 0.93);
-    // A rain shaft heard from outside: a low, breathing roar with no single drops in it.
-    this.farG = gain(0);
-    this.farLP = biq("lowpass", 700, 0.5);
-    const fhp = biq("highpass", 130, 0.5);
-    const fs = ctx.createBufferSource();
-    fs.buffer = this.NB.pink;
-    fs.loop = true;
-    fs.connect(fhp);
-    fhp.connect(this.farLP);
-    this.farLP.connect(this.farG);
-    this.farPan = this.panner(0);
-    this.farG.connect(this.farPan);
-    this.farPan.connect(bed);
-    fs.start(0, 3.1);
-    this.hissG = gain(0);
-    const hb = biq("bandpass", 5800, 0.4);
-    hb.connect(this.hissG);
-    this.hissG.connect(this.rainOut);
-    const hs = ctx.createBufferSource();
-    hs.buffer = this.NB.white;
-    hs.loop = true;
-    hs.connect(hb);
-    hs.start();
-
-    // Wind: body (band-passed pink), rumble (low-passed) and a narrow whistle,
-    // panned toward the upwind side.
-    this.wPan = this.panner(0);
-    this.wPan.connect(bed);
-    this.wBus = gain(1);
-    this.wBus.connect(this.wPan);
-    this.depth.windGust = drive(gust, this.wBus.gain);
-    this.depth.windBuffet = drive(buffet, this.wBus.gain);
-    const ws = ctx.createBufferSource();
-    ws.buffer = this.NB.pink;
-    ws.loop = true;
-    this.windBP = biq("bandpass", 380, 0.6);
-    const lw = biq("lowpass", 140, 0.7);
-    this.windWh = biq("bandpass", 900, 9);
-    this.wG = [gain(0), gain(0), gain(0)];
-    ws.connect(this.windBP);
-    this.windBP.connect(this.wG[0]);
-    ws.connect(lw);
-    lw.connect(this.wG[1]);
-    ws.connect(this.windWh);
-    this.windWh.connect(this.wG[2]);
-    for (const g of this.wG) g.connect(this.wBus);
-    ws.start();
-    // A gale howls: two soft resonances that slide up and down with the gusts, and the whistle too.
-    const slide = gain(700);
+    // The howl of a gale: two narrow voices and a whistle that slide with the gusts.
+    const voice = gain(1);
+    const slide = gain(600);
     gust.connect(slide);
-    slide.connect(this.windWh.detune);
-    this.howlG = [];
-    this.howlF = [];
-    for (const f of [340, 510]) {
-      const b = biq("bandpass", f, 7);
+    for (const [f, q, k] of [[370, 9, 2.6], [560, 12, 1.9], [1150, 22, 1.4]]) {
+      const b = biq("bandpass", f, q);
       slide.connect(b.detune);
-      const g = gain(0);
-      ws.connect(b);
+      const g = gain(k);
+      voice.connect(b);
       b.connect(g);
-      g.connect(this.wBus);
+      g.connect(into.wind);
       this.howlF.push(b);
-      this.howlG.push(g);
     }
-    // Grass and leaves: the light hiss that makes a breeze audible.
-    this.grassG = gain(0);
-    const gh = biq("highpass", 1700, 0.5);
-    const gl = biq("lowpass", 5200, 0.5);
-    ws.connect(gh);
-    gh.connect(gl);
-    gl.connect(this.grassG);
-    this.grassG.connect(this.wBus);
 
-    // Snow driven along by the wind: a dry, thin hiss that comes in waves.
-    this.snowG = gain(0);
-    const sb = biq("bandpass", 4300, 0.55);
-    const sw = gain(1);
-    this.loopSrc(this.NB.white, sb, 0.9);
-    sb.connect(this.snowG);
-    this.snowG.connect(sw);
-    sw.connect(this.wPan);
-    this.depth.snow = drive(gust, sw.gain);
-
-    // Tornado: a deep, throbbing roar with a hollow edge, from its own direction.
-    this.torG = gain(0);
-    this.torPan = this.panner(0);
-    const tp = gain(1);
-    const throb = drive(buffet, tp.gain);
-    throb.gain.value = 0.75;
-    const tl = biq("lowpass", 230, 0.8);
-    const tb = biq("bandpass", 420, 1.1);
-    const tbG = gain(0.7);
-    slide.connect(tb.detune);
-    this.loopSrc(this.NB.brown, tl, 1.07);
-    this.loopSrc(this.NB.pink, tb, 0.81);
-    tl.connect(tp);
-    tb.connect(tbG);
-    tbG.connect(tp);
-    tp.connect(this.torG);
-    this.torG.connect(this.torPan);
-    this.torPan.connect(bed);
-
-    // Hail bed: crisp patter of small stones + heavy knocks of big ones, under
-    // a low roar of the whole mass.
-    this.hailS = gain(0);
-    this.hailS.connect(bed);
-    const small = this.mkHail(5, 95, 0.06, 0.2);
-    const smallMix = gain(0.72);
-    smallMix.connect(this.hailS);
-    this.loopSrc(small, smallMix);
-    this.loopSrc(small, smallMix, 0.83);
-    this.hailL = gain(0);
-    this.hailL.connect(bed);
-    const large = this.mkHail(6, 26, 0.6, 0.22);
-    const largeMix = gain(0.72);
-    largeMix.connect(this.hailL);
-    this.loopSrc(large, largeMix);
-    this.loopSrc(large, largeMix, 0.79);
-    this.hailG = gain(0);
-    this.hailBP = biq("bandpass", 1500, 0.45);
-    const hs2 = ctx.createBufferSource();
-    hs2.buffer = this.NB.pink;
-    hs2.loop = true;
-    hs2.connect(this.hailBP);
-    this.hailBP.connect(this.hailG);
-    this.hailG.connect(bed);
-    hs2.start();
+    for (const name of BEDS) {
+      const g = gain(0);
+      if (name === "howl") g.connect(voice);
+      else g.connect(into[GROUP[name] ?? "plain"]);
+      this.layers.set(name, { buf: null, g, src: [], used: 0 });
+    }
+    // Neighbouring roofs and trees gust on their own.
+    for (const [name, hz] of [["trees", 0.5], ["downpour", 0.22], ["core", 0.4]] as const) {
+      const layer = this.layers.get(name)!;
+      const swell = gain(1);
+      layer.g.disconnect();
+      layer.g.connect(swell);
+      swell.connect(into[GROUP[name] ?? "plain"]);
+      moved(this.wander(hz), null, 0.24, swell);
+    }
+    this.load(ctx);
     return ctx;
+  }
+
+  private took(ctx: AudioContext, m: SoundMade): void {
+    if (this.ctx !== ctx) return;
+    const rate = MADE_RATE;
+    if ("bed" in m) {
+      const layer = this.layers.get(m.bed);
+      if (!layer) return;
+      const b = ctx.createBuffer(2, m.data[0].length, rate);
+      b.getChannelData(0).set(m.data[0]);
+      b.getChannelData(1).set(m.data[1]);
+      layer.buf = b;
+    } else {
+      this.hits.set(
+        m.hits,
+        m.data.map((d) => {
+          const b = ctx.createBuffer(1, d.length, rate);
+          b.getChannelData(0).set(d);
+          return b;
+        }),
+      );
+    }
+  }
+
+  /** Gets the sounds made, in a worker where there is one. */
+  private load(ctx: AudioContext): void {
+    const rate = MADE_RATE;
+    if (!this.sync && typeof Worker !== "undefined") {
+      const w = new Worker(new URL("./sound.worker.ts", import.meta.url), { type: "module" });
+      this.worker = w;
+      let left = BEDS.length + HITS.length;
+      w.onmessage = (e: MessageEvent<SoundMade>) => {
+        this.took(ctx, e.data);
+        if (--left === 0) {
+          w.terminate();
+          if (this.worker === w) this.worker = null;
+        }
+      };
+      w.postMessage({ rate });
+    } else {
+      BEDS.forEach((bed, i) => this.took(ctx, { bed, data: makeBed(bed, rate, 101 + i * 7919) }));
+      HITS.forEach((hits, i) => this.took(ctx, { hits, data: makeHits(hits, rate, 501 + i * 7919) }));
+    }
+  }
+
+  /** Sets one bed's loudness, starting or stopping it as needed. */
+  private play(name: Bed, level: number, t: number, tc: number): void {
+    const layer = this.layers.get(name)!;
+    if (level > 0.001 && layer.buf) {
+      layer.used = t;
+      if (!layer.src.length) {
+        // Twice, at speeds that never line up, so the ear finds no loop. A siren and the sea keep their own time.
+        const once = name === "siren" || name === "surf" || name === "city" || name === "howl";
+        const mix = this.gain(once ? 1 : 0.72);
+        mix.connect(layer.g);
+        for (const speed of once ? [1] : [1, 0.887]) {
+          const s = this.ctx!.createBufferSource();
+          s.buffer = layer.buf;
+          s.loop = true;
+          s.playbackRate.value = speed;
+          s.connect(mix);
+          s.start(0, RND() * layer.buf.duration);
+          layer.src.push(s);
+        }
+        layer.src[0].onended = () => mix.disconnect();
+      }
+    }
+    layer.g.gain.setTargetAtTime(level, t, tc);
+    if (layer.src.length && t - layer.used > 6) {
+      for (const s of layer.src) s.stop();
+      layer.src = [];
+    }
   }
 
   setSafe(on: boolean): void {
     this.safe = !!on;
     if (!this.ctx) return;
     const t = this.t0();
-    this.hp1.frequency.setTargetAtTime(on ? 95 : 20, t, 0.05);
-    this.hp2.frequency.setTargetAtTime(on ? 95 : 20, t, 0.05);
-    this.pbG.gain.setTargetAtTime(on ? 0.5 : 0, t, 0.05);
+    this.hp1.frequency.setTargetAtTime(on ? 95 : 20, t, 0.15);
+    this.hp2.frequency.setTargetAtTime(on ? 95 : 20, t, 0.15);
+    this.pbG.gain.setTargetAtTime(on ? 0.45 : 0, t, 0.15);
+    this.out.gain.setTargetAtTime(on ? 0.86 : 0.96, t, 0.15);
   }
 
   /** Must be called from a user gesture the first time (browser autoplay rule). */
@@ -748,17 +588,27 @@ export class StormAudio {
       }
     }
     this.on = on;
-    if (this.ctx) {
-      if (on && this.ctx.resume) this.ctx.resume().catch(() => undefined);
+    const ctx = this.ctx;
+    if (ctx) {
+      if (this.offTimer) clearTimeout(this.offTimer);
+      this.offTimer = null;
+      if (on && ctx.resume) ctx.resume().catch(() => undefined);
       this.M.gain.setTargetAtTime(on ? 1 : 0, this.t0(), 0.2);
+      // Once faded out, the sound thread can rest.
+      if (!on && ctx.suspend && !this.clock) this.offTimer = setTimeout(() => void ctx.suspend().catch(() => undefined), 1500);
     }
     return on;
   }
 
   dispose(): void {
     this.on = false;
+    if (this.offTimer) clearTimeout(this.offTimer);
+    this.worker?.terminate();
+    this.worker = null;
     const c = this.ctx;
     this.ctx = null;
+    this.layers = new Map();
+    this.hits = new Map();
     if (c && c.state !== "closed") void c.close().catch(() => undefined);
   }
 
@@ -767,68 +617,64 @@ export class StormAudio {
     const ctx = this.ctx;
     if (!ctx || !this.on) return;
     const t = this.t0();
-    const k = this.tc;
-    const set = (p: AudioParam, v: number) => p.setTargetAtTime(v, t, k);
-    this.V.gain.value = 0.5 * s.vol * s.vol * 1.4;
-    this.stats.gr =
-      Math.round((this.comp.reduction || 0) * 10) / 10 + " / " + Math.round((this.lim.reduction || 0) * 10) / 10;
-    const lv = clamp(Math.log10(1 + s.rate) / 2.3, 0, 1);
-    const amp = Math.pow(lv, 0.95);
-    set(this.rainG[0].gain, (1 - ss(0.12, 0.42, lv)) * amp * (lv > 0.002 ? 1 : 0));
-    set(this.rainG[1].gain, ss(0.05, 0.3, lv) * (1 - ss(0.5, 0.85, lv)) * amp);
-    set(this.rainG[2].gain, ss(0.4, 0.85, lv) * amp * 1.05);
-    set(this.hissG.gain, ss(0.45, 1, lv) * 0.16 * amp);
-    // In the core the rain stops being drops and becomes one roar, coming in waves.
-    const force = clamp(s.force || 0, 0, 1);
-    const raw = clamp(s.wind / 32, 0, 1);
-    set(this.pourG.gain, (0.16 * ss(0.45, 0.8, lv) + 0.62 * force * ss(0.2, 0.6, lv)) * s.air);
-    set(this.depth.rain.gain, ss(0.25, 0.6, lv) * Math.min(1.05, 0.25 + 0.6 * force + 0.35 * raw));
-    const pans = (n: AudioNode, v: number) => {
-      const p = (n as StereoPannerNode).pan;
-      if (p) set(p, clamp(v || 0, -0.85, 0.85));
-    };
-    // Closer rain is louder and brighter; it swells and sinks slowly with the gusts.
-    const far = clamp(s.far || 0, 0, 1);
-    set(this.farG.gain, far * far * 0.34 * (0.85 + 0.15 * Math.sin(t * 0.7) * Math.sin(t * 0.31 + 1)));
-    set(this.farLP.frequency, 420 + 1900 * far * far);
-    pans(this.farPan, s.farPan);
-    const w = clamp(s.wind / 32, 0, 1);
-    const w2 = w * w;
-    set(this.wG[0].gain, 0.06 + 0.75 * Math.pow(w, 1.4));
-    set(this.wG[1].gain, 0.04 + 0.9 * w2);
-    set(this.wG[2].gain, 1.1 * w2 * w);
-    set(this.windBP.frequency, 260 + 620 * w);
-    set(this.windWh.frequency, 520 + 900 * w);
-    pans(this.wPan, s.pan);
-    set(this.depth.windGust.gain, 0.25 + 0.35 * w);
-    set(this.depth.windBuffet.gain, 0.75 * ss(0.3, 0.85, w));
-    const howl = ss(0.38, 0.95, w);
-    set(this.howlG[0].gain, 1.5 * howl);
-    set(this.howlG[1].gain, 0.9 * howl * howl);
-    set(this.howlF[0].frequency, 250 + 260 * w);
-    set(this.howlF[1].frequency, 390 + 420 * w);
-    // Lying close to the ground, and drowned out by real rain.
-    set(this.grassG.gain, 0.34 * ss(0.05, 0.4, w) * (1 - 0.6 * howl) * s.air * (1 - 0.7 * lv));
-    const snow = clamp(s.snow || 0, 0, 1);
-    set(this.snowG.gain, 0.5 * Math.sqrt(snow) * ss(0.12, 0.7, w));
-    set(this.depth.snow.gain, 0.7);
-    const tor = clamp(s.tor || 0, 0, 1);
-    set(this.torG.gain, 1.15 * Math.pow(tor, 1.4));
-    pans(this.torPan, s.torPan);
-    const hs = s.hs > 0.01 ? s.hs : 0;
-    const hr = s.hr || 0;
-    const cmE = hs > 0 ? s.hailCm : s.hailMax || 3;
-    const sz = clamp(cmE / 5, 0, 1);
-    const pt = clamp(1 - sz * 1.4, 0, 1); // small-stone share
-    set(this.hailS.gain, hs * (0.4 + 0.55 * pt));
-    set(this.hailL.gain, hs * 1.0 * ss(0.12, 0.7, sz));
-    set(this.hailG.gain, hs * (0.2 + 0.3 * force) + hr * 0.16);
-    set(this.hailBP.frequency, clamp(2600 / (1 + 0.45 * cmE), 700, 2600));
-    const dtu = Math.min(0.1, Math.max(0, t - (this.lastUpd || t)));
+    // A headset plugged in or a sleeping computer can stop the sound; start it again.
+    if (!this.clock && ctx.state !== "running") ctx.resume().catch(() => undefined);
+    const k = this.safe ? this.tc * 1.4 : this.tc;
+    const set = (p: AudioParam, v: number, tc = k) => p.setTargetAtTime(v, t, tc);
+    const dt = clamp(t - (this.lastUpd || t), 0, 0.5);
     this.lastUpd = t;
+    const soaking = s.rate > 0.5 || s.hs > 0.1;
+    this.wet = soaking ? Math.min(1, this.wet + dt / 20) : Math.max(0, this.wet - dt / 150);
+    this.town = s.town;
+    const m = mixFor(s, this.wet);
+    set(this.V.gain, 1.5 * s.vol * s.vol, 0.1);
+
+    // Everything shares one budget, so a wild storm is full without ever running into the ceiling.
+    let power = 0;
+    for (const name of BEDS) power += (m.beds[name] ?? 0) ** 2;
+    const budget = this.safe ? BUDGET.safe : BUDGET.open;
+    const fit = Math.min(1, budget / (BED_RMS * Math.sqrt(power) + 1e-9));
+    for (const name of BEDS) {
+      let v = (m.beds[name] ?? 0) * fit;
+      if (name === "siren") {
+        // It takes a while to wind up, then its horn turns round: louder each time it faces this way.
+        this.sirenOn = clamp(this.sirenOn + (v > 0 ? dt / 7 : -dt / 10), 0, 1);
+        const turn = 0.62 + 0.38 * Math.sin((t * Math.PI * 2) / 5.8);
+        v = Math.max(v, this.sirenOn > 0 ? 0.35 * fit : 0) * this.sirenOn * turn;
+        const pitch = 0.45 + 0.55 * Math.sqrt(this.sirenOn);
+        for (const src of this.layers.get("siren")!.src) set(src.playbackRate, pitch * (1 + 0.008 * Math.sin((t * Math.PI * 2) / 5.8)), 0.2);
+      }
+      // Wildlife comes and goes slowly; the weather can change in a few tenths of a second.
+      const slow = name === "crickets" || name === "cicadas" || name === "frogs" || name === "city" ? 2 : k;
+      this.play(name, v, t, slow);
+    }
+
+    const pan = (g: Group, v: number) => {
+      const p = (this.pans[g] as StereoPannerNode | undefined)?.pan;
+      if (p) set(p, clamp(v || 0, -0.85, 0.85), 0.5);
+    };
+    pan("wind", s.pan);
+    pan("snow", s.pan);
+    pan("shaft", s.farPan);
+    pan("tornado", s.torPan);
+    pan("water", s.waterPan);
+    set(this.shaftLP.frequency, m.shaftHz);
+    set(this.torLP.frequency, m.tornadoHz);
+    set(this.hailLP.frequency, m.hailHz);
+    const steady = this.safe ? 0.65 : 1;
+    for (const g of this.gustG) set(g.gain, m.gust * steady, 1);
+    for (const g of this.buffetG) set(g.gain, m.buffet * steady, 1);
+    const w = clamp(s.wind / 32, 0, 1);
+    set(this.howlF[0].frequency, 270 + 270 * w, 0.8);
+    set(this.howlF[1].frequency, 410 + 420 * w, 0.8);
+    set(this.howlF[2].frequency, 850 + 800 * w, 0.8);
+
+    this.callBirds(m.birds, t);
+
     // Stones landing on you: a thump on hood or shoulder now and then.
+    const hs = s.hs > 0.01 ? s.hs : 0;
     if (s.walk && s.air > 0.9 && hs > 0.05) {
-      this.bodyAcc += dtu * hs * (0.5 + 0.4 * s.hailCm);
+      this.bodyAcc += dt * hs * (0.5 + 0.4 * s.hailCm);
       if (this.bodyAcc >= 1) {
         this.bodyAcc -= 1;
         this.thwack(s.hailCm);
@@ -836,69 +682,56 @@ export class StormAudio {
     } else this.bodyAcc = 0;
   }
 
-  /** One stone hitting the ground: a bright 'tik' plus a short body knock; bigger stones = lower, harder. */
+  /** A single sound from one side, done and gone. */
+  private once(buf: Buf, amp: number, pan: number, speed = 1): void {
+    const ctx = this.ctx!;
+    const s = ctx.createBufferSource();
+    s.buffer = buf;
+    s.playbackRate.value = speed;
+    const g = this.gain(amp);
+    const p = this.panner(pan);
+    s.connect(g);
+    g.connect(p);
+    p.connect(this.M);
+    s.onended = () => p.disconnect();
+    s.start(this.t0());
+  }
+
+  private callBirds(activity: number, t: number): void {
+    const takes = this.hits.get("birds");
+    if (!takes || activity < 0.03) {
+      this.birdAt = Math.max(this.birdAt, t + 2);
+      return;
+    }
+    if (t < this.birdAt) return;
+    const far = RND();
+    this.once(takes[Math.floor(RND() * takes.length)], (0.16 - 0.13 * far) * Math.min(1, 0.4 + activity), RND() * 1.6 - 0.8, 0.94 + 0.12 * RND());
+    this.birdAt = t + (0.6 + 5 * RND()) / activity;
+  }
+
+  /** One stone landing near by; the rest of them are the roar of the beds. */
   hail(Dcm: number, vin: number, dx: number, dz: number): void {
     const ctx = this.ctx;
     if (!ctx || !this.on) return;
-    // Stones land all around; the close ones are what one makes out, the rest is the roar.
+    // Stones land all around; the close ones are what one makes out.
     if (RND() * (dx * dx + dz * dz) > 16) return;
     const t = this.t0();
-    this.hailBudget = Math.min(45, this.hailBudget + (t - this.lastHail) * 140);
+    this.hailBudget = Math.min(6, this.hailBudget + (t - this.lastHail) * 22);
     this.lastHail = t;
-    if (this.hailBudget < 1) return;
-    this.hailBudget--;
+    if (this.hailBudget < 1 || t - this.lastHit < 0.012) return;
     const dist = Math.hypot(dx, dz);
-    const a = (clamp(vin / 22, 0.12, 1.4) * Math.pow(Dcm, 0.6) * 0.4) / (1 + dist * 0.12);
+    const a = (clamp(vin / 22, 0.12, 1.4) * Math.pow(Dcm, 0.5) * 0.12) / (1 + dist * 0.2);
     if (a < 0.004) return;
-    const pan = clamp((dx / (Math.abs(dx) + Math.abs(dz) + 1e-3)) * 0.9, -0.9, 0.9) * (dist > 1 ? 1 : dist);
-    const pn = this.panner(pan);
-    pn.connect(this.M);
-    const NB = this.NB;
-    const burst = (buf: Buf, type: BiquadFilterType, f: number, q: number, peak: number, dec: number, att?: number) => {
-      const n = ctx.createBufferSource();
-      n.buffer = buf;
-      const fl = this.biq(type, f, q);
-      const g = this.gain(0);
-      const at = att || 0.001;
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(peak, t + at);
-      g.gain.exponentialRampToValueAtTime(0.0004, t + at + dec);
-      n.connect(fl);
-      fl.connect(g);
-      g.connect(pn);
-      n.start(t, RND() * (buf.duration - 0.5));
-      n.stop(t + at + dec + 0.05);
-    };
-    const k = RND();
-    const sm = clamp(1 - Dcm / 3, 0, 1);
-    if (k < 0.58) {
-      // Thud on wet turf: a body knock (lower for bigger stones) and a soft tick.
-      burst(NB.brown, "lowpass", clamp((1500 / (1 + 0.5 * Dcm)) * (0.8 + 0.4 * RND()), 380, 1500), 0.7, a * (1.4 - 0.6 * sm), 0.022 + 0.012 * Dcm, 0.002);
-      burst(NB.white, "bandpass", 2400 + 2800 * RND(), 0.7, a * (0.35 + 0.7 * sm), 0.004 + 0.002 * RND());
-      if (Dcm > 2.2) {
-        // Chest-low thump of a big stone, well below any squeak.
-        const o = ctx.createOscillator();
-        const og = this.gain(0);
-        const f = 90 + 80 * RND();
-        o.frequency.setValueAtTime(f * 1.5, t);
-        o.frequency.exponentialRampToValueAtTime(f, t + 0.06);
-        og.gain.setValueAtTime(0.0001, t);
-        og.gain.linearRampToValueAtTime(a * 0.45 * clamp(Dcm / 5, 0, 1), t + 0.004);
-        og.gain.exponentialRampToValueAtTime(0.0004, t + 0.09);
-        o.connect(og);
-        og.connect(pn);
-        o.start(t);
-        o.stop(t + 0.12);
-      }
-    } else if (k < 0.83) {
-      // Ice on ice: a short dry 'tk' from noise through a wide band, never a pure tone.
-      burst(NB.white, "bandpass", (3000 + 3200 * RND()) / (1 + 0.1 * Dcm), 1.6, a * 0.8, 0.008 + 0.004 * Dcm);
-      burst(NB.white, "highpass", 5000, 0.5, a * 0.25, 0.002);
-    } else {
-      // Into a puddle: splash hiss and a short bloop of filtered noise.
-      burst(NB.white, "bandpass", 1400 + 1600 * RND(), 0.8, a * 0.6, 0.05 + 0.03 * RND(), 0.004);
-      burst(NB.brown, "lowpass", 520 + 240 * RND(), 0.7, a * 1.1, 0.07 + 0.02 * RND(), 0.004);
-    }
+    let size = 0;
+    while (size < STONE_CM.length - 1 && Dcm > (STONE_CM[size] + STONE_CM[size + 1]) / 2) size++;
+    const roll = RND();
+    const on = roll < this.town * 0.45 ? "panel" : roll < 0.4 + this.town * 0.5 ? "hard" : "turf";
+    const takes = this.hits.get(`${on}${size}` as Hits);
+    if (!takes) return;
+    this.hailBudget--;
+    this.lastHit = t;
+    const pan = clamp((dx / (Math.abs(dx) + Math.abs(dz) + 1e-3)) * 0.9, -0.9, 0.9) * Math.min(1, dist);
+    this.once(takes[Math.floor(RND() * takes.length)], Math.min(this.safe ? 0.2 : 0.32, a), pan, 0.9 + 0.2 * RND());
     this.stats.hail = ((this.stats.hail as number) || 0) + 1;
   }
 
@@ -1151,7 +984,22 @@ export class StormAudio {
         }
       }
     }
-    const rs = 1 + Math.min(1, 0.05 * rbar);
+    // Thunder rolls in separate claps: the crooked channel throws the sound together in some places and
+    // spreads it in others. Both ears and all pitches get the same lumps, the low ones less sharply.
+    const lumps = new Float32Array(NE);
+    {
+      let at = 0;
+      let from = 1;
+      while (at < NE) {
+        const len = Math.max(2, Math.floor((0.09 + 0.5 * RND() * RND()) * ER));
+        const to = Math.exp(0.85 * (RND() + RND() + RND() - 1.5));
+        for (let i = 0; i < len && at < NE; i++, at++) lumps[at] = from + (to - from) * ss(0, 1, i / len);
+        from = to;
+      }
+    }
+    // The first arrival stays as it is.
+    const first = Math.floor(0.25 * ER);
+    const rs = 1 + Math.min(1.3, 0.08 * rbar);
     for (let c = 0; c < 2; c++) {
       for (let b = 0; b < 4; b++) {
         const e = EN[c][b];
@@ -1164,7 +1012,7 @@ export class StormAudio {
         for (let i = 0; i < NE; i++) {
           y = y * dec + e[i] * kk;
           z = att * z + (1 - att) * y;
-          e[i] = Math.sqrt(z);
+          e[i] = Math.sqrt(z) * (1 + (lumps[i] - 1) * ss(first, first * 3, i) * (0.55 + 0.15 * b));
         }
       }
     }
@@ -1214,6 +1062,60 @@ export class StormAudio {
           outs[1][i] += v * wr;
         }
       }
+      // A close strike tears the air open: a rip of sharp clicks, thicker and louder, into the bang.
+      if (ground && rmin < 2.5) {
+        const near = 1 - rmin / 2.5;
+        let peak = 1e-9;
+        const head = Math.min(len, Math.floor(0.6 * TSR));
+        for (let i = 0; i < head; i++) peak = Math.max(peak, Math.abs(outs[0][i]), Math.abs(outs[1][i]));
+        const rip = Math.floor((0.05 + 0.22 * near) * TSR);
+        let at = 0;
+        while (at < rip + 0.05 * TSR) {
+          const u = Math.min(1, at / rip);
+          const big = at >= rip && at < rip + 0.012 * TSR;
+          const amp = peak * near * (big ? 1.5 : 0.12 + 0.75 * u * u * RND());
+          // The front of a shock: a jump up, then down.
+          const n = big ? 60 + Math.floor(40 * RND()) : 5 + Math.floor(18 * RND());
+          const side = 0.35 + 0.65 * RND();
+          for (let k = 0; k < n && at + k < len; k++) {
+            const v = amp * (1 - (2 * k) / n) * (0.75 + 0.5 * RND());
+            outs[0][at + k] += v * side;
+            outs[1][at + k] += v * (1.35 - side);
+          }
+          at += big ? n : Math.floor((0.0015 + 0.014 * RND() * (1.2 - u)) * TSR);
+        }
+      }
+      // The boom in the chest, under the claps of a strike that is not too far away.
+      {
+        const deep = 0.9 * (1 - ss(2, 14, rbar)) * (diff ? 0.2 : 1);
+        if (deep > 0.02) {
+          for (let c = 0; c < 2; c++) {
+            const e = EN[c][0];
+            const nz = TN4[0];
+            const o = outs[c];
+            let low = 0;
+            const k = 1 - Math.exp((-TAU * 90) / TSR);
+            for (let i = 0; i < len; i++) {
+              low += k * (nz[(i * 1 + off[c][0] + 7777) % nz.length] - low);
+              o[i] += deep * e[Math.min(NE - 1, (i / ED) | 0)] * low * 2.2;
+            }
+          }
+        }
+      }
+      // Ground, hills and cloud send it back again and again, duller every time.
+      {
+        const back = [0.23, 0.41, 0.67, 1.03].map((d) => Math.floor(d * (0.8 + 0.4 * RND()) * TSR));
+        for (let c = 0; c < 2; c++) {
+          const o = outs[c];
+          let low = 0;
+          for (let i = back[0]; i < len; i++) {
+            let v = 0;
+            for (let q = 0; q < back.length; q++) if (i >= back[q]) v += o[i - back[q]] * (q & 1 ? -1 : 1);
+            low += 0.13 * (v - low);
+            o[i] += low * (0.13 + 0.1 * ss(1, 8, rbar));
+          }
+        }
+      }
       if (echo) {
         for (let e = 0; e < 2; e++) {
           const D = eD[e];
@@ -1243,6 +1145,27 @@ export class StormAudio {
     const delay = this.noDelay ? 0 : tmin;
     const tStart = this.t0() + delay;
     const name = thName(ev, rmin, rbar, altb, ctb, rtb) + (echo ? ", echoing off the ridges" : "");
+    // The roll after the first clap is held up: ears turn themselves down for the clap, speakers do not.
+    jobs.push(() => {
+      const B = Math.floor(0.12 * TSR);
+      const e: number[] = [];
+      let top = 1e-12;
+      for (let i = 0; i < len; i += B) {
+        let s2 = 0;
+        for (let j = i; j < Math.min(len, i + B); j++) s2 += outs[0][j] ** 2 + outs[1][j] ** 2;
+        e.push(Math.sqrt(s2 / (2 * B)));
+        top = Math.max(top, e[e.length - 1]);
+      }
+      const lift = e.map((v) => Math.pow(Math.max(v / top, 0.02), -0.4));
+      for (const o of outs) {
+        for (let i = 0; i < len; i++) {
+          const x = Math.max(0, i / B - 0.5);
+          const k = Math.min(lift.length - 1, Math.floor(x));
+          const next = Math.min(lift.length - 1, k + 1);
+          o[i] *= lift[k] + (lift[next] - lift[k]) * Math.min(1, x - k);
+        }
+      }
+    });
     jobs.push(() => {
       const B = Math.floor(0.3 * TSR);
       let pk = 1e-9;
@@ -1255,16 +1178,23 @@ export class StormAudio {
         }
         pk = Math.max(pk, Math.sqrt(s2 / (2 * B)));
       }
+      // Thunder is rounded off here, so that nothing further on has to turn the whole storm down for it.
       const sc = RT / pk;
+      const top = this.safe ? 0.62 : 0.9;
+      const knee = 0.55 * top;
+      const inAt = Math.floor((this.safe ? 0.004 : 0.001) * TSR);
+      const outAt = Math.min(len, Math.floor(1.2 * TSR));
       let peak = 0;
       for (let c = 0; c < 2; c++) {
         const o = outs[c];
         for (let i = 0; i < len; i++) {
           let x = o[i] * sc;
           const ax = Math.abs(x);
-          if (ax > 0.8) x = (x < 0 ? -1 : 1) * (0.8 + 0.2 * Math.tanh((ax - 0.8) / 0.2));
+          if (ax > knee) x = (x < 0 ? -1 : 1) * (knee + (top - knee) * Math.tanh((ax - knee) / (top - knee)));
+          if (i < inAt) x *= i / inAt;
+          if (i > len - outAt) x *= ss(0, 1, (len - i) / outAt);
           o[i] = x;
-          if (ax > peak) peak = ax;
+          if (Math.abs(x) > peak) peak = Math.abs(x);
         }
       }
       if (!this.ctx || this.ctx !== ctx) {
@@ -1279,13 +1209,6 @@ export class StormAudio {
       };
       const at = Math.max(tStart, this.t0());
       sr.start(at);
-      // The ear gives way to a close strike: rain and wind sink for a moment, so the crack stands out.
-      const duck = 0.62 * ss(0.15, 0.5, RT);
-      if (duck > 0.02) {
-        const g = this.bed.gain;
-        g.setTargetAtTime(1 - duck, Math.max(this.t0(), at - 0.02), 0.02);
-        g.setTargetAtTime(1, at + 0.8, 0.6);
-      }
       this.lastThunder = {
         name,
         delay,
@@ -1319,6 +1242,7 @@ export class StormAudio {
       zh.connect(zg);
       zg.connect(this.M);
       zs.start(this.t0());
+      zs.onended = () => zg.disconnect();
     }
     this.stats.thunder = ((this.stats.thunder as number) || 0) + 1;
     this.stats.lastDelay = delay;
