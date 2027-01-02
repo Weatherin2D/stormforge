@@ -7,6 +7,7 @@ import type { SoundingLevel } from "../sim/thermo";
 import { clampLat, wrapLon, type Area } from "./area";
 import { isNeutral, neutral, readEvents, type Piece, type ShapeEvent, type Tuning } from "./shaping";
 import { DEFAULT_KM, kmIndex, MODEL_KM } from "./grids";
+import { domainOf } from "./domains";
 import type { FromModel, MapState, StormSun, ToModel, WorldSetup } from "./synoptic.worker";
 
 export type { MapState, StormSun, WorldSetup };
@@ -27,6 +28,8 @@ export interface SavedWorld {
   script?: ShapeEvent[];
   /** Width of a cell, km. */
   km?: number;
+  /** The continent or region that is run with finer cells. */
+  domain?: string;
   /** Changes of the clock: hours of weather, and the hour at 0° of longitude from then on. */
   suns?: [number, number][];
   /** Hours of weather at which these cells took over from larger ones. */
@@ -50,6 +53,7 @@ export function readWorld(x: unknown): SavedWorld | null {
     calm: w.calm === true,
     script: readEvents(w.script),
     km: MODEL_KM[kmIndex(num(w.km, 1, 1000, DEFAULT_KM))],
+    domain: domainOf(typeof w.domain === "string" ? w.domain : "")?.id ?? "",
     suns: (Array.isArray(w.suns) ? w.suns.slice(-200) : [])
       .filter((s): s is [number, number] => Array.isArray(s) && s.length === 2 && s.every((v) => typeof v === "number" && Number.isFinite(v)))
       .map(([at, utc]): [number, number] => [at, utc])
@@ -125,9 +129,9 @@ export class SynopticModel {
   }
 
   /** Whether this weather, at whatever hour, is the one that is there. */
-  has(setup: Pick<WorldSetup, "seed" | "south" | "month" | "calm" | "km">): boolean {
+  has(setup: Pick<WorldSetup, "seed" | "south" | "month" | "calm" | "km" | "domain">): boolean {
     const s = this.setup;
-    return !!s && !this.failed && s.seed === setup.seed && s.south === setup.south && s.month === setup.month && s.calm === setup.calm && s.km === setup.km;
+    return !!s && !this.failed && s.seed === setup.seed && s.south === setup.south && s.month === setup.month && s.calm === setup.calm && s.km === setup.km && s.domain === setup.domain;
   }
 
   /** Make this weather, unless it is the one that is there. */
@@ -155,6 +159,14 @@ export class SynopticModel {
     this.send({ type: "play", on: false });
     this.send({ type: "watch", on: this.watchers.size > 0 });
     this.tell();
+  }
+
+  /** The storm simulation is to lie elsewhere; the finest cells go there too. */
+  place(area: Area): void {
+    const s = this.setup;
+    if (!s || this.following || JSON.stringify(s.at) === JSON.stringify(area)) return;
+    s.at = area;
+    this.send({ type: "place", area });
   }
 
   /** Seconds until the weather is there, as far as can be told, or 0. */

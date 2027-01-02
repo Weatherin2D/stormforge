@@ -1,10 +1,11 @@
 /** The synoptic model on screen: its switch, the weather map, and the place of the storm simulation. */
 import { clampLat, worldObstacle, wrapLon } from "./area";
 import { MONTHS } from "./earth";
-import { BYTES_PER_COLUMN, DEFAULT_KM, gridFor, kmIndex, MODEL_KM } from "./grids";
+import { DEFAULT_KM, kmIndex, MODEL_KM } from "./grids";
+import { domainOf, DOMAINS, planBytes, planGrids, type Domain } from "./domains";
 import { ShapePanel } from "./ShapePanel";
 import { newSeed, type SavedWorld, type SynopticModel } from "./SynopticModel";
-import { legendCss, toPixel, toPlace, valueAt, WORLD_LAYERS, WorldPainter, type WorldLayer, type WorldView } from "./worldMap";
+import { legendCss, sample, toPixel, toPlace, valueAt, WORLD_LAYERS, WorldPainter, type WorldLayer, type WorldView } from "./worldMap";
 
 export interface Place {
   lon: number;
@@ -43,6 +44,8 @@ export class SynopticPanel {
   private calm = false;
   private month = 11;
   private km = DEFAULT_KM;
+  /** The continent or region with finer cells, or "". */
+  private domain = "";
   /** Hour of the day at the place when the run starts. */
   private hour = 15;
   private wrapped = false;
@@ -86,6 +89,16 @@ export class SynopticPanel {
         </div>
         ${opts.live ? "" : `
         <div class="world__grid">
+          <label class="world__domain">
+            <span class="slide__name">Domain</span>
+            <select data-w="domain">
+              <option value="">Whole hemisphere</option>
+              ${(["continent", "region"] as const).map((kind) => `
+              <optgroup label="${kind === "continent" ? "Continents" : "Regions"}">
+                ${DOMAINS.filter((d) => d.kind === kind).map((d) => `<option value="${d.id}">${d.label}</option>`).join("")}
+              </optgroup>`).join("")}
+            </select>
+          </label>
           <label class="slide">
             <span class="slide__name">Resolution</span>
             <span class="slide__val" data-w="km-val"></span>
@@ -155,6 +168,8 @@ export class SynopticPanel {
       this.startSoon();
       this.refresh();
     });
+    const domain = this.root.querySelector<HTMLSelectElement>('[data-w="domain"]');
+    domain?.addEventListener("change", () => this.setDomain(domain.value));
     this.bindMap();
     this.unlisten = this.model.listen(() => this.refresh());
     this.ro = new ResizeObserver(() => this.ask());
@@ -254,7 +269,7 @@ export class SynopticPanel {
     return {
       on: this.on, seed: this.seed, hours: Math.floor(hours * 1e4) / 1e4, ...this.place,
       calm: this.calm, script: this.mine() ? this.model.savedScript() : [],
-      km: this.km, suns: this.mine() ? this.model.suns : [],
+      km: this.km, domain: this.domain, suns: this.mine() ? this.model.suns : [],
       from: this.mine() ? this.model.setup?.from : 0,
     };
   }
@@ -265,10 +280,11 @@ export class SynopticPanel {
     this.hours = w.hours;
     this.calm = w.calm === true;
     this.km = w.km ?? DEFAULT_KM;
+    this.domain = w.domain ?? "";
     this.month = month;
     this.place = { lon: w.lon, lat: w.lat };
     this.centre();
-    if (w.on && !this.live) this.model.begin({ seed: w.seed, south: w.lat < 0, month, hours: w.hours, calm: this.calm, script: w.script ?? [], km: this.km, suns: w.suns ?? [], from: w.from ?? 0 });
+    if (w.on && !this.live) this.model.begin({ seed: w.seed, south: w.lat < 0, month, hours: w.hours, calm: this.calm, script: w.script ?? [], km: this.km, domain: this.domain, at: this.area(), suns: w.suns ?? [], from: w.from ?? 0 });
     this.setOn(w.on);
   }
 
@@ -295,18 +311,47 @@ export class SynopticPanel {
   }
 
   private mine(): boolean {
-    return this.model.has({ seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm, km: this.km });
+    return this.model.has({ seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm, km: this.km, domain: this.domain });
   }
 
   private start(): void {
     if (this.mine()) return;
     const { model } = this;
     const was = model.setup;
-    const setup = { seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm, km: this.km };
+    const setup = { seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm, km: this.km, domain: this.domain };
     // Only the cells are of another size: everything that was done to this weather is done again.
-    const same = !!was && model.ready && model.has({ ...setup, km: was.km });
+    const same = !!was && model.ready && model.has({ ...setup, km: was.km, domain: was.domain });
     if (same) this.hours = Math.floor(model.hours * 1e4) / 1e4;
-    model.begin({ ...setup, hours: this.hours, script: same && model.script.length ? model.savedScript() : [], suns: same ? model.suns : [], from: same ? this.hours : 0 });
+    model.begin({ ...setup, at: this.area(), hours: this.hours, script: same && model.script.length ? model.savedScript() : [], suns: same ? model.suns : [], from: same ? this.hours : 0 });
+  }
+
+  private area() {
+    return { ...this.place, xExtent: this.size.x * 1000, yExtent: this.size.y * 1000 };
+  }
+
+  /** Another continent or region: the place moves into it, and the weather is grown for its grids. */
+  private setDomain(id: string): void {
+    const d = domainOf(id);
+    this.domain = d?.id ?? "";
+    if (d) {
+      if (d.south !== this.place.lat < 0) this.hours = 0;
+      this.place = this.within(d, this.place.lon, this.place.lat);
+      this.view.zoom = 0;
+      this.centre();
+      this.opts.onPlace?.(this.place);
+    }
+    this.start();
+    this.refresh();
+  }
+
+  /** The place, or the closest one inside a domain where the storm simulation can lie. */
+  private within(d: Domain, lon: number, lat: number): Place {
+    const half = (d.east - d.west) / 2;
+    const off = ((((lon - d.west - half + 180) % 360) + 360) % 360) - 180;
+    const inLat = d.south === lat < 0 && Math.abs(lat) > d.near && Math.abs(lat) < d.far;
+    if (Math.abs(off) < half - 2 && inLat) return { lon, lat };
+    const mid = (d.near + d.far) / 2;
+    return { lon: wrapLon(d.west + half), lat: clampLat(d.south ? -mid : mid, d.south) };
   }
 
   private renew(calm: boolean): void {
@@ -318,6 +363,7 @@ export class SynopticPanel {
 
   private setHalf(south: boolean, tell = true): void {
     if (south === this.place.lat < 0) return;
+    if (domainOf(this.domain) && domainOf(this.domain)!.south !== south) this.domain = "";
     this.place = { ...(south ? FIRST_PLACE.south : FIRST_PLACE.north) };
     this.hours = 0;
     this.centre();
@@ -343,6 +389,8 @@ export class SynopticPanel {
         if (score > best) {
           best = score;
           this.place = { lon, lat: clampLat(y, y < 0) };
+          const d = domainOf(this.domain);
+          if (d) this.place = this.within(d, this.place.lon, this.place.lat);
         }
       }
     }
@@ -425,6 +473,8 @@ export class SynopticPanel {
 
   private choose(lon: number, lat: number): void {
     this.place = { lon: wrapLon(lon), lat: clampLat(lat, this.place.lat < 0) };
+    const d = domainOf(this.domain);
+    if (d) this.place = this.within(d, this.place.lon, this.place.lat);
     this.opts.onPlace?.(this.place);
     this.refresh();
   }
@@ -467,7 +517,10 @@ export class SynopticPanel {
           : "Click the map to place your area. The run starts with the air and the clouds there, and the weather keeps moving around it. Drawn fronts, highs and lows are left out."
         : "Surrounds your area with a whole hemisphere of moving weather: highs, lows, fronts and a jet stream that form on their own and bring their air, clouds and rain into it.";
     this.showState();
-    if (!this.live) this.describeGrid();
+    if (!this.live) {
+      this.describeGrid();
+      if (this.on && this.mine()) model.place(this.area());
+    }
     const wait = this.get("wait");
     wait.hidden = model.ready || model.failed;
     (this.get("wait-bar") as HTMLElement).style.width = `${(model.progress * 100).toFixed(1)}%`;
@@ -538,15 +591,28 @@ export class SynopticPanel {
 
   /** What the chosen size of the cells means. */
   private describeGrid(): void {
-    const { nx, ny } = gridFor(this.km);
     (this.get("km") as HTMLInputElement).value = String(kmIndex(this.km));
+    (this.get("domain") as HTMLSelectElement).value = this.domain;
+    (this.get("domain") as HTMLSelectElement).disabled = this.locked;
     this.get("km-val").textContent = `${this.km} km cells`;
-    const mb = (nx * ny * BYTES_PER_COLUMN) / 1e6;
+    const d = domainOf(this.domain);
+    const p = planGrids({
+      km: this.km, domain: d, south: this.place.lat < 0, card: true,
+      lon: this.place.lon, lat: this.place.lat, areaKm: Math.max(this.size.x, this.size.y),
+    });
+    const mb = planBytes(p) / 1e6;
     const size = mb < 950 ? `${mb < 20 ? Math.ceil(mb) : Math.round(mb / 10) * 10} MB` : `${(mb / 1000).toFixed(1)} GB`;
+    // Width of the cells of each grid, from the hemisphere inward.
+    const widths = [28_300 / p.root.nx, ...p.windows.map((w) => w.km)].map((km) => (km < 10 ? Math.round(km) : Math.round(km / 5) * 5));
+    const inner = p.windows.filter((w) => w.around).at(-1);
+    const over = p.windows.filter((w) => !w.around).at(-1);
+    const parts = [`Hemisphere at ${widths[0]} km`];
+    if (d && over) parts.push(`${d.label} at ${Math.round(over.km)} km`);
+    if (inner) parts.push(`the ${Math.round((inner.nx * inner.km) / 10) * 10} km around your area at ${this.km} km`);
     const { model } = this;
-    this.get("km-hint").textContent = this.on && model.ready && this.mine() && model.km > this.km
-      ? `This computer runs it with ${model.km} km cells: ${model.km === 150 ? "finer ones need WebGPU on a graphics card" : "there is no room for finer ones on the graphics card"}.`
-      : `${nx.toLocaleString("en")} × ${ny} columns of air, ${size} on the graphics card. ${this.km < 40 ? "The weather takes minutes to grow and runs slowly. Close other programs that use the graphics card." : "Smaller cells show sharper fronts and take longer."}`;
+    this.get("km-hint").textContent = this.on && model.ready && this.mine() && model.km > this.km * 1.35
+      ? `This computer runs it with ${model.km} km cells: finer ones need WebGPU on a graphics card with enough memory.`
+      : `${parts.join(", then ")}. About ${size} on the graphics card. ${mb > 250 || this.km < 40 ? "The weather takes longer to grow and runs slower." : "Smaller cells show sharper fronts and take longer."}`;
   }
 
   /** The weather over the area, in numbers. */
@@ -555,19 +621,19 @@ export class SynopticPanel {
     const { lon, lat } = this.place;
     const rows: [string, string][] = [["Your area", `${Math.abs(lat).toFixed(1)}° ${lat < 0 ? "S" : "N"}, ${Math.abs(lon).toFixed(1)}° ${lon < 0 ? "W" : "E"}`]];
     if (s) {
-      const at = (f: Float32Array) => valueAt(s, f, lon, lat);
-      const wind = (a: Float32Array, b: Float32Array) => {
+      const at = (key: keyof typeof s.maps) => sample(s, key, lon, lat);
+      const wind = (a: keyof typeof s.maps, b: keyof typeof s.maps) => {
         const u = at(a);
         const v = at(b);
         const from = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(((Math.atan2(-u, -v) * 180) / Math.PI + 360) / 45) % 8];
         return `${from} ${Math.hypot(u, v).toFixed(0)} m/s`;
       };
       rows.push(
-        ["Pressure", `${at(s.maps.mslp).toFixed(0)} hPa`],
-        ["Temperature", `${at(s.maps.t2).toFixed(0)} °C`],
-        ["Wind", wind(s.maps.u10, s.maps.v10)],
-        ["Wind at 10 km", wind(s.maps.u250, s.maps.v250)],
-        ["Storm energy", `${Math.round(at(s.maps.cape) / 10) * 10} J/kg`],
+        ["Pressure", `${at("mslp").toFixed(0)} hPa`],
+        ["Temperature", `${at("t2").toFixed(0)} °C`],
+        ["Wind", wind("u10", "v10")],
+        ["Wind at 10 km", wind("u250", "v250")],
+        ["Storm energy", `${Math.round(at("cape") / 10) * 10} J/kg`],
       );
     }
     this.get("here").innerHTML = rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");

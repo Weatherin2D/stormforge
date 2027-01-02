@@ -336,6 +336,12 @@
   gap: 4px 20px;
 }
 
+.world__domain {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .world__grid .slide {
   flex: 0 1 300px;
 }
