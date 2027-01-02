@@ -3,7 +3,7 @@
  *
  * Hydrostatic primitive equations on a sphere, all the way round between two
  * latitudes, on an Arakawa C-grid with twelve layers that follow the surface
- * pressure up to 40 hPa. Highs, lows, fronts and the jet stream are not drawn:
+ * pressure up to 100 hPa, about 16 km. Highs, lows, fronts and the jet stream are not drawn:
  * they grow out of the temperature contrast between low and high latitudes
  * (baroclinic instability), and the sea, the land and condensation feed them.
  *
@@ -22,15 +22,15 @@ import { neutral, partsOf, TUNING, type Part, type Piece, type Shape, type Tunin
 
 const R_EARTH = 6.371e6;
 const OMEGA = 7.2921e-5;
-/** Pressure at the top of the model, Pa. */
-const PT = 4000;
+/** Pressure at the top of the model, Pa: about 16 km up. */
+export const PT = 10000;
 /** Layer edges, as share of the way from the top to the ground. */
-const EDGES = [1, 0.975, 0.93, 0.87, 0.79, 0.69, 0.58, 0.47, 0.36, 0.26, 0.17, 0.09, 0];
+export const EDGES = [1, 0.975, 0.93, 0.87, 0.79, 0.69, 0.58, 0.47, 0.36, 0.26, 0.17, 0.09, 0];
 export const NZ = EDGES.length - 1;
 /** Where the winds of the lowest latitudes would no longer balance. */
 const F_FLOOR = 4.5e-5;
 /** Steps of the flow between two updates of heating, rain and mixing. */
-const PHYS_EVERY = 3;
+export const PHYS_EVERY = 3;
 /** Weather time between two rounds of what is made by hand, and in which a piece comes close to its strength, s. */
 const SHAPE_EVERY = 900;
 const SHAPE_PULL = 3600;
@@ -40,15 +40,15 @@ const TUNE_TIME = 8 * 3600;
 const TURN_LAT = 42;
 /** Cloud rains out at most this fast (1/s), and little of it while it is thinner than this (kg/kg).
  *  The thin sheets on top of the lowest air drizzle sooner. */
-const RAIN_OUT = 6e-4;
-const RAIN_FROM = 2.5e-4;
-const DRIZZLE_FROM = 1e-4;
+export const RAIN_OUT = 6e-4;
+export const RAIN_FROM = 2.5e-4;
+export const DRIZZLE_FROM = 1e-4;
 /** Share of the rain of thunderstorms that stays up as their anvils. */
-const ANVIL = 0.08;
+export const ANVIL = 0.08;
 /** What a storm simulation reported last counts for this long, s. */
 const STORM_KEEPS = 3600;
 /** Strongest wind that shaping may leave, m/s. */
-const MOST_WIND = 105;
+export const MOST_WIND = 105;
 
 /** Lowest and highest latitude of the channel, degrees from the equator. */
 export const CHANNEL_LAT = [12, 72] as const;
@@ -85,8 +85,6 @@ export interface ModelColumn {
   /** Cloud water and ice, and falling rain and snow, kg/kg. */
   cloud: Float64Array;
   fall: Float64Array;
-  /** Cloud made here since the start, less what evaporated again, kg/kg. */
-  made: Float64Array;
   /** Wind that balances the pressure pattern. */
   ug: Float64Array;
   vg: Float64Array;
@@ -129,7 +127,6 @@ export interface ModelSnapshot {
   mu: Float32Array;
   cloud: Float32Array;
   fall: Float32Array;
-  made: Float32Array;
   th: Float32Array;
   q: Float32Array;
   u: Float32Array;
@@ -213,10 +210,9 @@ export class ChannelModel {
   private q: Float32Array;
   private u: Float32Array;
   private v: Float32Array;
-  /** Cloud water and ice; falling rain and snow; cloud made here so far. All kg/kg. */
+  /** Cloud water and ice; falling rain and snow, kg/kg. */
   private cloud: Float32Array;
   private fall: Float32Array;
-  private made: Float32Array;
   /** Share of each cell that lies inside the storm simulation, and its rain there spread over the cell, mm/h. */
   private stormShare: Float32Array;
   private stormRain: Float32Array;
@@ -289,7 +285,7 @@ export class ChannelModel {
     const f = (len: number) => new Float32Array(len);
     this.mu = f(n); this.dMu = f(n);
     this.th = f(n * NZ); this.q = f(n * NZ); this.dA = f(n * NZ);
-    this.cloud = f(n * NZ); this.fall = f(n * NZ); this.made = f(n * NZ);
+    this.cloud = f(n * NZ); this.fall = f(n * NZ);
     this.stormShare = f(n); this.stormRain = f(n);
     this.u = f(n * NZ); this.dU = f(n * NZ);
     this.v = f(nv * NZ); this.dV = f(nv * NZ);
@@ -743,7 +739,7 @@ export class ChannelModel {
     this.time += dt;
     if (++this.steps % PHYS_EVERY === 0) {
       this.physics(dt * PHYS_EVERY);
-      if (this.time - this.shapedAt >= SHAPE_EVERY) this.keepShape();
+      this.shapeIfDue();
     }
   }
 
@@ -793,7 +789,7 @@ export class ChannelModel {
     const P = new Float64Array(NZ);
     const E = new Float64Array(NZ);
     const dm = new Float64Array(NZ);
-    const { cloud, fall, made } = this;
+    const { cloud, fall } = this;
     const storms = this.time < this.stormUntil;
     /** Drag at each column, used for the wind afterwards. */
     const drag = this.phi;
@@ -863,7 +859,6 @@ export class ChannelModel {
           // Above the limit vapour turns to cloud, below it cloud turns to vapour.
           const out = Math.max(over, -C[k]);
           C[k] += out;
-          made[c + k * n] += out;
           let heat = out;
           if (C[k] > 0) {
             const thick = C[k] / (k < 4 ? DRIZZLE_FROM : RAIN_FROM);
@@ -956,6 +951,7 @@ export class ChannelModel {
 
   /** The storm simulation inside tells what it has done. Without a report the model goes on alone. */
   stormInside(r: StormReport | null): void {
+    this.stormEdits++;
     this.stormShare.fill(0);
     this.stormRain.fill(0);
     this.stormUntil = r ? this.time + STORM_KEEPS : -1;
@@ -988,6 +984,49 @@ export class ChannelModel {
       this.stormRain[c] /= s;
       this.stormShare[c] = 1;
     }
+  }
+
+  /** Goes up when something other than a step has changed the air, the climate or the ground. */
+  edits = 0;
+  /** The same for what the storms inside report. */
+  stormEdits = 0;
+
+  /** Everything a step works on, for the twin of `step` on the graphics card (gpuChannel.ts). */
+  parts() {
+    const { mu, th, q, cloud, fall, u, v, rainSum, rainRate, ts, wet, land, stormShare, stormRain, thClim, uClim } = this;
+    const { dx, dy, cosC, cosF, tanC, tanF, fC, fF, meanMu, tuning } = this;
+    const mean = mu.reduce((a, x) => a + x, 0) / mu.length || meanMu;
+    return {
+      air: { mu, th, q, cloud, fall, u, v, rainSum, rainRate },
+      ground: { ts, wet, land }, storms: { stormShare, stormRain }, climate: { thClim, uClim },
+      rows: { dx, cosC, cosF, tanC, tanF, fC, fF }, dy, meanMu: mean, tuning, steps: this.steps,
+      bounded: this.used.size > 0, stormsUntil: this.stormUntil,
+    };
+  }
+
+  /** The twin has taken this many steps, and its air is in the fields again. */
+  stepped(count: number): void {
+    this.steps += count;
+    this.time += count * this.dt;
+    this.known = 0;
+  }
+
+  /** Whether hand-made weather or a slider on its way needs a look every now and then. */
+  needsShaping(): boolean {
+    return this.held.length > 0 || this.tuning.storminess !== 100 || TUNING.some((t) => this.tuning[t.key] !== this.aim[t.key]);
+  }
+
+  /** Steps until that look is due; the twin stops there. */
+  stepsToShape(): number {
+    const left = Math.max(1, Math.ceil((this.shapedAt + SHAPE_EVERY - this.time) / this.dt));
+    const at = this.steps + left;
+    return left + ((PHYS_EVERY - (at % PHYS_EVERY)) % PHYS_EVERY);
+  }
+
+  /** What `step` does once in a while, for the twin. */
+  shapeIfDue(): void {
+    if (this.time - this.shapedAt < SHAPE_EVERY) return;
+    if (this.needsShaping()) this.keepShape();
   }
 
   private tRef = new Float64Array(NZ);
@@ -1085,16 +1124,16 @@ export class ChannelModel {
 
   /** A copy to come back to with `restore`. */
   snapshot(): ModelSnapshot {
-    const { mu, th, q, u, v, cloud, fall, made, rainRate, time, uClim, steps, shapedAt } = this;
+    const { mu, th, q, u, v, cloud, fall, rainRate, time, uClim, steps, shapedAt } = this;
     return {
-      cloud: cloud.slice(), fall: fall.slice(), made: made.slice(),
+      cloud: cloud.slice(), fall: fall.slice(),
       mu: mu.slice(), th: th.slice(), q: q.slice(), u: u.slice(), v: v.slice(), rainRate: rainRate.slice(), time,
       uClim: uClim.slice(), tuning: { ...this.tuning }, aim: { ...this.aim }, held: copyHeld(this.held), used: [...this.used], steps, shapedAt,
     };
   }
 
   restore(s: ModelSnapshot): void {
-    for (const key of ["mu", "th", "q", "u", "v", "cloud", "fall", "made", "rainRate"] as const) this[key].set(s[key]);
+    for (const key of ["mu", "th", "q", "u", "v", "cloud", "fall", "rainRate"] as const) this[key].set(s[key]);
     this.uClim.set(s.uClim);
     this.time = s.time;
     this.steps = s.steps;
@@ -1129,6 +1168,8 @@ export class ChannelModel {
    */
   shape(to: Shape, gently: boolean): void {
     this.aim = { ...to.tuning };
+    // Rounds are counted from here, so that a replay has them at the same moments.
+    this.shapedAt = this.time;
     if (!gently) this.tuneTo(this.aim);
     const known = new Map(this.held.map((h) => [h.piece.id, h]));
     this.held = [];
@@ -1263,6 +1304,7 @@ export class ChannelModel {
     const { nx, ny } = this;
     const n = nx * ny;
     const nxv = nx * (ny + 1);
+    this.edits++;
     this.prepareColumns();
     const wasU = this.dU.slice();
     const wasV = this.dV.slice();
@@ -1357,6 +1399,7 @@ export class ChannelModel {
   /** Climate of the ground and of the air for these sliders. */
   private setClimate(t: Tuning): void {
     const { nx, ny } = this;
+    this.edits++;
     this.tuning = { ...t };
     const pole = this.south ? -1 : 1;
     const row = (a: Float64Array, k: number, y: number) => {
@@ -1420,6 +1463,7 @@ export class ChannelModel {
   /** Everything that differs from the mean of its circle of latitude, times `s`. */
   private scaleWaves(s: number): void {
     const { nx, ny } = this;
+    this.edits++;
     for (const a of [this.mu, this.th, this.q, this.u, this.v]) {
       for (let r = 0; r < a.length; r += nx) {
         let mean = 0;
@@ -1485,6 +1529,7 @@ export class ChannelModel {
       }
     }
     this.time = o.time;
+    this.edits++;
     this.known = 0;
   }
 
@@ -1525,7 +1570,7 @@ export class ChannelModel {
     const out: ModelColumn = {
       ps: PT + read(this.mu, 0, x - 0.5, y - 0.5),
       z: make(), p: make(), theta: make(), q: make(), u: make(), v: make(), ug: make(), vg: make(),
-      cloud: make(), fall: make(), made: make(),
+      cloud: make(), fall: make(),
     };
     for (let k = 0; k < NZ; k++) {
       const b = k * n;
@@ -1535,7 +1580,6 @@ export class ChannelModel {
       out.q[k] = read(this.q, b, x - 0.5, y - 0.5);
       out.cloud[k] = read(this.cloud, b, x - 0.5, y - 0.5);
       out.fall[k] = read(this.fall, b, x - 0.5, y - 0.5);
-      out.made[k] = read(this.made, b, x - 0.5, y - 0.5);
       out.u[k] = read(this.u, b, x, y - 0.5);
       out.v[k] = read(this.v, k * nxv, x - 0.5, y);
       out.ug[k] = read(this.dV, k * nxv, x - 0.5, y) / f;

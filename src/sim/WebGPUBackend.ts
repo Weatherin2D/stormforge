@@ -49,7 +49,7 @@ import { calmCells } from "./edgeCalm";
 import { anchorWgsl, anchorsAlong, betweenAnchorsWgsl, blocksAlong, clearAirParams, seekDetailWgsl, spreadDetailWgsl } from "./clearAir";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
 import { UpstreamAir } from "./upstreamAir";
-import { clearLargeScale, LATTICE, LargeScaleFollower, startLargeScale, updateLargeScale, warmInsideWgsl } from "./largeScale";
+import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale } from "./largeScale";
 import { freshAirTable, freshAirWgsl } from "./freshAir";
 import { overGround } from "./groundWinds";
 import { SingleStorm, type StormRoom } from "./singleCell";
@@ -731,10 +731,6 @@ const KERNELS: Record<string, KernelSpec> = {
     { binding: 0, readonly: false }, { binding: 1, readonly: false },
     { binding: 2, readonly: false }, { binding: 3, readonly: false },
   ]},
-  warmInside: { wgsl: warmInsideWgsl(packedParams), entry: "main", storage: [
-    { binding: 0, readonly: false }, { binding: 1, readonly: false }, { binding: 2, readonly: true },
-    { binding: 3, readonly: false }, { binding: 4, readonly: false },
-  ]},
   freshAir: { wgsl: freshAirWgsl, entry: "main", storage: [
     { binding: 0, readonly: false }, { binding: 1, readonly: true }, { binding: 2, readonly: true },
     { binding: 3, readonly: false }, { binding: 4, readonly: false }, { binding: 5, readonly: true },
@@ -909,7 +905,6 @@ interface Buffers {
   colThermo: GPUBuffer; colWind: GPUBuffer;
   edgeUV: GPUBuffer;
   /** Heat and vapour the synoptic model adds to each level. */
-  rise: GPUBuffer;
   vortices: GPUBuffer; freshAir: GPUBuffer; edgeFlux: GPUBuffer; land: GPUBuffer;
   rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
   mapBuf: GPUBuffer; radarAux: GPUBuffer; mapReadback: GPUBuffer; groundReadback: GPUBuffer;
@@ -1177,7 +1172,6 @@ export class WebGPUBackend implements SimBackend {
       groundAir: mk(colCount * 2, "groundAir")!,
       groundAirReadback,
       edgeUV: mk(7 * edgeCount, "edgeUV")!,
-      rise: mk(4 * g.nz * LATTICE * LATTICE, "rise")!,
       vortices: mk(driveLength(g.nz), "vortices")!,
       freshAir: mk(8 * g.nz, "freshAir")!,
       edgeFlux: mk(4 * (g.nx + g.ny), "edgeFlux")!,
@@ -2431,19 +2425,6 @@ export class WebGPUBackend implements SimBackend {
     this.writeBuffer(b.vBal, f.vBal!);
     this.uploadColThermo(f, g, b);
     this.uploadEdgeWinds(b);
-    this.writeBuffer(b.rise, this.largeScale.inside);
-    const d = this.dev();
-    this.setUniforms(g, 1);
-    const enc = d.device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    this.passedOn(pass, "singles");
-    this.packsOld = true;
-    pass.setPipeline(this.pipe.get("warmInside")!);
-    pass.setBindGroup(0, this.unifBG!);
-    pass.setBindGroup(1, this.cachedBG("warmInside", [b.theta, b.qv, b.rise, b.qc, b.qi]));
-    pass.dispatchWorkgroups(Math.ceil(g.nx / TILE_X), Math.ceil(g.ny / TILE_Y), g.nz);
-    pass.end();
-    d.queue.submit([enc.finish()]);
   }
 
   /** Start with the synoptic model, or without it. */

@@ -4,6 +4,8 @@ import type { LargeScaleFrame } from "../sim/largeScale";
 import type { SoundingLevel } from "../sim/thermo";
 import { areaFrame, soundingAt, type Area } from "./area";
 import { type Piece, type Shape, type ShapeEvent, type Tuning } from "./shaping";
+import { openCard, GpuChannel } from "./gpuChannel";
+import type { WebGPUDevice } from "../sim/WebGPUDevice";
 import { ChannelModel, type ModelMaps, type ModelSnapshot, type StormReport } from "./ChannelModel";
 
 export interface WorldSetup {
@@ -58,10 +60,16 @@ export type FromModel =
 const SPIN_UP = 9 * 86400;
 /** A calm sky only has to settle over sea and land, s. */
 const CALM_UP = 43200;
-const COARSE = { nx: 108, ny: 28 };
-const FINE = { nx: 192, ny: 54 };
+/**
+ * Grids to grow the weather on and to go on with, and the last part of the growing that is done on the
+ * fine one so that fronts sharpen, s. On the graphics card the cells are 75 km wide at 45° latitude.
+ */
+const ON_CARD = { coarse: { nx: 192, ny: 44 }, fine: { nx: 384, ny: 88 }, sharpen: 1.5 * 86400 };
+const ON_PROCESSOR = { coarse: { nx: 108, ny: 28 }, fine: { nx: 192, ny: 54 }, sharpen: 0 };
+/** Most steps on the graphics card between two looks at the mail. */
+const ROUND = 96;
 /** Weather time between two frames for the storm simulation, s. */
-const FRAME_EVERY = 900;
+const FRAME_EVERY = 300;
 /** Work between two looks at the mail, ms. */
 const SLICE = 40;
 /** Fastest showing: weather time per real second, s. */
@@ -81,7 +89,11 @@ let watching = false;
 let mapAt = 0;
 let mapTime = -1;
 let statusAt = 0;
-let scheduled = false;
+/** The graphics card, if it can do the work, and the model on it for each grid. */
+const opening: Promise<WebGPUDevice | null> = openCard();
+let card: WebGPUDevice | null = null;
+let engine: GpuChannel | null = null;
+const engines: GpuChannel[] = [];
 /** Wall time and weather time at which the present showing began. */
 let playFrom = { wall: 0, time: 0 };
 let waiting: ToModel[] = [];
@@ -194,82 +206,166 @@ function begin(setup: WorldSetup, next: number): void {
   draft = safe = null;
   script = setup.script;
   replay = rev = 0;
-  model = new ChannelModel({ ...(setup.calm ? FINE : COARSE), calm: setup.calm, south: setup.south, month: setup.month, seed: setup.seed });
+  const grids = card ? ON_CARD : ON_PROCESSOR;
+  engine = null;
+  model = new ChannelModel({ ...(setup.calm ? grids.fine : grids.coarse), calm: setup.calm, south: setup.south, month: setup.month, seed: setup.seed });
   if (setup.calm) model.time = SPIN_UP - CALM_UP;
   sendStatus(true);
 }
 
-function work(): void {
-  scheduled = false;
-  if (!model || !world || failed) return;
+/** Weather time left until `to`, in steps. */
+const stepsTo = (to: number) => Math.max(1, Math.ceil((to - model!.time) / model!.dt - 1e-6));
+
+/** Take up to `most` steps: a round of them on the graphics card, or as many as fit in a slice of time. */
+async function advance(most: number): Promise<void> {
+  const m = model!;
+  if (engine) {
+    let count = Math.min(most, ROUND);
+    if (m.needsShaping()) count = Math.min(count, m.stepsToShape());
+    try {
+      await engine.run(m, count);
+      m.shapeIfDue();
+      return;
+    } catch (err) {
+      console.error("Stormforge: the synoptic model goes on without the graphics card.", err);
+      card = null;
+      engine = null;
+      for (const e of engines) e.dispose();
+      engines.length = 0;
+      // The fine grid is too much for the processor to grow weather on.
+      if (!ready) {
+        begin(world!, id);
+        return;
+      }
+    }
+  }
   const t0 = performance.now();
-  let busy = false;
-  while (performance.now() - t0 < SLICE) {
-    if (!ready) {
-      if (model.nx === COARSE.nx && model.time >= SPIN_UP) {
-        const fine = new ChannelModel({ ...FINE, south: world.south, month: world.month, seed: world.seed });
-        fine.takeFrom(model);
-        // Time counts from here, whatever the steps of the coarse grid came to.
-        fine.time = SPIN_UP;
-        model = fine;
-      }
-      while (model.nx === FINE.nx && replay < script.length && hourNow() >= script[replay].hour - 1e-3) {
-        const e = script[replay++];
-        model.shape(e, e.gently);
-      }
-      if (model.nx === FINE.nx && model.time >= goal()) {
-        ready = true;
-        safe = null;
-        sendShape();
-        playFrom = { wall: performance.now(), time: model.time };
-        sendStatus(true);
-        const mail = waiting;
-        waiting = [];
-        for (const m of mail) handle(m);
-        continue;
-      }
-      model.step();
-      busy = true;
-    } else if (follow) {
-      if (model.time - follow.zero >= follow.target) break;
-      model.step();
-      const at = model.time - follow.zero;
-      if (at >= follow.next) {
-        const frame = areaFrame(model, follow.area, follow.lv, at);
-        follow.next = at + FRAME_EVERY;
-        post({ type: "frame", frame }, [frame.data.buffer]);
-      }
-      busy = true;
-    } else if (playing) {
-      if (model.time > playFrom.time + ((performance.now() - playFrom.wall) / 1000) * PLAY_RATE) {
-        busy = true;
-        break;
-      }
-      model.step();
-      busy = true;
-    } else break;
-  }
-  if (busy && !model.healthy() && !(ready && takeBack())) {
-    failed = true;
-    sendStatus(true);
-    return;
-  }
-  if (busy && ready && script.length && (!safe || model.time - safe.time > SAFE_EVERY)) safe = model.snapshot();
-  if (busy) {
-    sendStatus();
-    sendMap();
-    schedule();
-  } else {
-    sendStatus(true);
-    sendMap(true);
-    if (follow) post({ type: "reached", time: model.time - follow.zero });
+  for (let n = 0; n < most && performance.now() - t0 < SLICE; n++) m.step();
+}
+
+/** Put a model on its grid to work, on the graphics card when there is one. */
+async function use(next: ChannelModel): Promise<void> {
+  model = next;
+  engine = null;
+  if (!card) return;
+  try {
+    let found = engines.find((e) => e.nx === next.nx && e.ny === next.ny);
+    if (!found) engines.push((found = await GpuChannel.create(card, next)));
+    engine = found;
+  } catch (err) {
+    console.error("Stormforge: no synoptic model on the graphics card.", err);
+    card = null;
+    begin(world!, id);
   }
 }
 
-function schedule(): void {
-  if (scheduled) return;
-  scheduled = true;
-  setTimeout(work, 0);
+/** One piece of work. False when there is nothing to do until the next message. */
+async function some(): Promise<boolean> {
+  if (!model || !world || failed) return false;
+  if (!ready) {
+    const { fine, sharpen } = card ? ON_CARD : ON_PROCESSOR;
+    if (!engine && card) {
+      const first = model;
+      await use(model);
+      if (model !== first) return true;
+    }
+    if (model.nx !== fine.nx) {
+      const until = SPIN_UP - sharpen;
+      if (model.time < until) {
+        await advance(stepsTo(until));
+        return true;
+      }
+      const next = new ChannelModel({ ...fine, south: world.south, month: world.month, seed: world.seed });
+      next.takeFrom(model);
+      // Time counts from here, whatever the steps of the coarse grid came to.
+      next.time = until;
+      model = next;
+      await use(next);
+      return true;
+    }
+    while (replay < script.length && hourNow() >= script[replay].hour - 1e-3) {
+      const e = script[replay++];
+      model.shape(e, e.gently);
+    }
+    if (model.time < goal()) {
+      const event = replay < script.length ? SPIN_UP + script[replay].hour * 3600 : Infinity;
+      await advance(stepsTo(Math.min(goal(), event)));
+      return true;
+    }
+    ready = true;
+    safe = null;
+    sendShape();
+    playFrom = { wall: performance.now(), time: model.time };
+    sendStatus(true);
+    const held = waiting;
+    waiting = [];
+    for (const m of held) handle(m);
+    return true;
+  }
+  if (follow) {
+    const end = follow.zero + follow.target;
+    if (model.time >= end) return false;
+    await advance(stepsTo(Math.min(end, follow.zero + follow.next)));
+    const at = model.time - follow.zero;
+    if (at >= follow.next - 1e-6) {
+      const frame = areaFrame(model, follow.area, follow.lv, at);
+      follow.next = at + FRAME_EVERY;
+      post({ type: "frame", frame }, [frame.data.buffer]);
+    }
+    return true;
+  }
+  if (!playing) return false;
+  const now = playFrom.time + ((performance.now() - playFrom.wall) / 1000) * PLAY_RATE;
+  if (model.time > now) await new Promise((done) => setTimeout(done, 15));
+  else {
+    await advance(stepsTo(now));
+    // Slower than the clock: what was missed is not made up for later.
+    if (now - model.time > PLAY_RATE) playFrom = { wall: performance.now(), time: model.time };
+  }
+  return true;
+}
+
+async function work(): Promise<void> {
+  card = await opening;
+  for (;;) {
+    for (const m of mail.splice(0)) handle(m);
+    const was = model;
+    const busy = await some();
+    if (busy && model && model === was && !failed && !model.healthy() && !(ready && takeBack())) {
+      failed = true;
+      sendStatus(true);
+    }
+    if (busy && model && ready && script.length && !failed && (!safe || model.time - safe.time > SAFE_EVERY)) safe = model.snapshot();
+    sendStatus(!busy);
+    sendMap(!busy);
+    if (busy) {
+      // Let messages in.
+      if (!engine) await new Promise((done) => setTimeout(done, 0));
+      continue;
+    }
+    if (mail.length) continue;
+    if (follow && model && ready) post({ type: "reached", time: model.time - follow.zero });
+    break;
+  }
+}
+
+/** Messages wait here while steps are being taken: nothing may change the air under them. */
+const mail: ToModel[] = [];
+let working = false;
+
+async function wake(): Promise<void> {
+  if (working) return;
+  working = true;
+  try {
+    do await work();
+    while (mail.length);
+  } catch (err) {
+    console.error("Stormforge synoptic model:", err);
+    failed = true;
+    sendStatus(true);
+  } finally {
+    working = false;
+  }
 }
 
 function handle(m: ToModel): void {
@@ -320,6 +416,6 @@ function handle(m: ToModel): void {
 }
 
 self.onmessage = (ev: MessageEvent) => {
-  handle(ev.data as ToModel);
-  schedule();
+  mail.push(ev.data as ToModel);
+  void wake();
 };
