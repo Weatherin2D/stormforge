@@ -4,6 +4,7 @@
  * way south of the equator. Switched on, it has to change the air at the edges
  * of the storm simulation smoothly; switched off, that change has to fade.
  */
+import "./even-air";
 import { ChannelModel } from "../src/synoptic/ChannelModel";
 import { areaFrame, soundingAt } from "../src/synoptic/area";
 import { FluidSolver } from "../src/sim/FluidSolver";

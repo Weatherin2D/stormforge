@@ -2,6 +2,7 @@
  * A warm bubble goes where it was placed: at the start and later on, across a wrapped edge,
  * on top of painted mountains, inside a nest, and on maps with very coarse cells.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { BUBBLE_RADIUS_FRAC, type InitOptions, type MapSpot } from "../src/sim/InitFromSounding";

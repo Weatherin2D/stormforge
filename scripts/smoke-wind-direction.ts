@@ -10,6 +10,7 @@
  * the other forces in the full solver cannot hide it. It also checks that a
  * real perturbation still undergoes inertial rotation.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

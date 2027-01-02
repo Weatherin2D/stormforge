@@ -2,6 +2,7 @@
  * Moist warm-bubble conservation: total water and a moist static energy
  * proxy must not drift by more than ~1% over the rise.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { CP, G, LV, defaultSounding } from "../src/sim/thermo";

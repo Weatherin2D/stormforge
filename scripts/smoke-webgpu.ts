@@ -3,6 +3,7 @@
  * When STORMFORGE_REQUIRE_WEBGPU=1 (Electron / browser host), a missing device
  * is a failure rather than a skip.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

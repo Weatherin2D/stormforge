@@ -3,6 +3,7 @@
  * storm must grow a strong but not absurd updraft, rain out, and spread a cold
  * pool. Run through electron-gpu-smoke it checks the GPU solver instead.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

@@ -1,3 +1,4 @@
+import { cornerSea } from "./coast";
 import { Grid3D } from "./Grid3D";
 import { SimFields } from "./InitFromSounding";
 import type { Levels } from "./levels";
@@ -112,6 +113,14 @@ export function defaultSynoptic(): SynopticSetup {
     ],
     centers: [],
   };
+}
+
+/**
+ * The pattern on a new map before anybody has touched it. The fronts are drawn but not in use: a front
+ * brings in its own, drier air, so a run would soon no longer show the chosen sounding.
+ */
+export function startSynoptic(): SynopticSetup {
+  return { ...defaultSynoptic(), enabled: false };
 }
 
 export function cloneSynoptic(setup: SynopticSetup): SynopticSetup {
@@ -513,7 +522,7 @@ export function backgroundWeights(
     painted !== null
       ? painted
       : setup.marine
-        ? smoothstep((xn - 0.7) / 0.1) * smoothstep((0.3 - yn) / 0.1)
+        ? cornerSea(xn, yn)
         : 0;
   if (coast > 0) {
     const sea = painted !== null ? seaTempAt(xn, yn) : null;

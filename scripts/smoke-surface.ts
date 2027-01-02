@@ -1,6 +1,7 @@
 /**
  * Ridge lift, a cooler moister sea, and a one-way nest boundary.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding, qsat, TFromTheta } from "../src/sim/thermo";

@@ -4,6 +4,7 @@
  * the picture handed to the 3D view must have no holes inside the hills.
  * Name landscapes on the command line to test only those.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

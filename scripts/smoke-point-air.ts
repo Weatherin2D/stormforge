@@ -1,4 +1,5 @@
 /** The conditions readout: air at one point agrees with the solver's own columns and with the maps. */
+import "./even-air";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { Grid3D } from "../src/sim/Grid3D";
 import { feelsLike, sampleAir } from "../src/sim/pointAir";

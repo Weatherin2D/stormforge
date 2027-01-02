@@ -7,6 +7,7 @@
  * Strong storms also send crawlers on in chains: how many and how long grow
  * with the storm, with no upper limit.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import type { LightningCandidate } from "../src/sim/FluidSolver";

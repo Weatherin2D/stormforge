@@ -4,6 +4,7 @@
  * clouds around the lower slopes, with the top in the clear. The temperature map must not show the steps the
  * mountain is built of as rings either.
  */
+import "./even-air";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { Grid3D } from "../src/sim/Grid3D";
 import { SURFACE_N } from "../src/sim/surface";

@@ -2,6 +2,7 @@
  * Hills are steps of whole layers, but neither the wind nor the maps may show the steps: no wall for the wind,
  * no air that piles up in one cell, no storms set off along the contours, no jumps in the near-surface readings.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { drawLandscape, type LandFields } from "../src/sim/landShapes";

@@ -2,6 +2,7 @@
  * Drawn fronts have to behave like fronts: cold air in a wedge that gets deeper behind the line, warm
  * air climbing over it, a speed of their own for each kind, and a line that follows the simulated air.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

@@ -4,6 +4,7 @@
  * after it has left the smaller one, so anything the edge throws back shows up
  * as a difference between the two. Runs on the CPU, or on the GPU in Electron.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

@@ -2,6 +2,7 @@
  * A sounding with dewpoints above its temperature must give the same cloud and
  * heat on the graphics card as on the processor. Runs in Electron.
  */
+import "./even-air";
 import { setToggles } from "../src/sim/AdvancedSettings";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";

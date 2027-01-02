@@ -2,6 +2,7 @@
  * Rain against published numbers: fall speed, evaporation rate
  * (Klemp–Wilhelmson 1978, as in WRF's Kessler scheme), and conserved water.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { stepMicrophysics, rainFallSpeed } from "../src/sim/Microphysics";

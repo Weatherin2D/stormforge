@@ -2,6 +2,7 @@
  * The 2D maps read values back from painted colours, so every map must be
  * painted from the same colour stops its legend shows.
  */
+import "./even-air";
 import { parseStops } from "../src/render/map2d/palette";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { Grid3D } from "../src/sim/Grid3D";

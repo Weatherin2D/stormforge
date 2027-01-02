@@ -9,6 +9,7 @@ import {
   SynopticSetup,
   cloneSynoptic,
   defaultSynoptic,
+  startSynoptic,
   generateSynopticSystems,
   PatternSampler,
 } from "../sim/synoptic";
@@ -57,7 +58,7 @@ export class SynopticEditor {
   private moveRow: HTMLElement;
   private moveSpeed: HTMLInputElement;
   private moveSpeedVal: HTMLElement;
-  private setup: SynopticSetup = defaultSynoptic();
+  private setup: SynopticSetup = startSynoptic();
   private tool: Tool = "cold";
   private selectedId: string | null = null;
   private draft: MapPoint[] | null = null;
@@ -231,7 +232,7 @@ export class SynopticEditor {
 
     this.deleteBtn.addEventListener("click", () => this.deleteSelected());
     this.root.querySelector("#sf-front-reset")!.addEventListener("click", () => {
-      this.setup = defaultSynoptic();
+      this.setup = { ...defaultSynoptic(), enabled: this.setup.enabled };
       this.selectedId = null;
       this.draft = null;
       this.marineInput.checked = true;

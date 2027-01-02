@@ -2,6 +2,7 @@
  * Clear air at a lower resolution on the graphics card: the same blocks keep full detail as on the processor,
  * and a storm grows as it does with full detail everywhere, on equal and on unequal layers. Runs in Electron.
  */
+import "./even-air";
 import { setToggles } from "../src/sim/AdvancedSettings";
 import { ClearAirMask, DEFAULT_CLEAR_AIR } from "../src/sim/clearAir";
 import { Grid3D } from "../src/sim/Grid3D";

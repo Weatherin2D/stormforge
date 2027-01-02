@@ -48,6 +48,7 @@ import { coldMicroWgsl } from "./coldMicroWgsl";
 import { calmCells } from "./edgeCalm";
 import { anchorWgsl, anchorsAlong, betweenAnchorsWgsl, blocksAlong, clearAirParams, seekDetailWgsl, spreadDetailWgsl } from "./clearAir";
 import { balanceEdgesWgsl, inflowAirWgsl, openEdgesWgsl } from "./openEdges";
+import { addUnevenAir, drawUnevenAir } from "./unevenAir";
 import { UpstreamAir } from "./upstreamAir";
 import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale } from "./largeScale";
 import { freshAirTable, freshAirWgsl } from "./freshAir";
@@ -64,7 +65,10 @@ import type { TornadoState } from "./tornado";
 import { driveLength, prepareVortices, vortexForceWgsl } from "./vortexForce";
 import {
   defaultBoundarySoundings,
+  advanceBoundaries,
+  followEdges,
   inflowHumidity,
+  setBoundaryMap,
   setActiveBoundarySoundings,
   vapourCeiling,
   edgeAir,
@@ -1171,10 +1175,10 @@ export class WebGPUBackend implements SimBackend {
       colWind: mk(colCount * 4, "colWind")!,
       groundAir: mk(colCount * 2, "groundAir")!,
       groundAirReadback,
-      edgeUV: mk(7 * edgeCount, "edgeUV")!,
+      edgeUV: mk(8 * edgeCount, "edgeUV")!,
       vortices: mk(driveLength(g.nz), "vortices")!,
       freshAir: mk(8 * g.nz, "freshAir")!,
-      edgeFlux: mk(4 * (g.nx + g.ny), "edgeFlux")!,
+      edgeFlux: mk(4 * (g.nx + g.ny) * (1 + g.nz), "edgeFlux")!,
       land: mk(LAND_FLOATS * colCount, "land")!,
       rainAccum: mk(colCount, "rainAccum")!,
       precipRate: mk(colCount, "precipRate")!,
@@ -1318,12 +1322,16 @@ export class WebGPUBackend implements SimBackend {
   private upstream: UpstreamAir | null = null;
   private readonly largeScale = new LargeScaleFollower();
   private thermalTick = 0;
+  /** Storm time since the surroundings last followed the edges (s). */
+  private edgeClock = 0;
   private edgeLand: Float32Array = new Float32Array(0);
 
-  private uploadEdgeWinds(b: Buffers): void {
+  /** `anew`: the winds of the map were set as well, so the edges must not take this for a change of the weather. */
+  private uploadEdgeWinds(b: Buffers, anew = false): void {
     const g = this.grid;
+    if (anew) this.writeBuffer(b.edgeFlux, new Float32Array(4 * (g.nx + g.ny) * (1 + g.nz)));
     const faces = 2 * g.nz * (g.nx + g.ny);
-    const data = new Float32Array(7 * faces);
+    const data = new Float32Array(8 * faces);
     const put = (at: number, edge: DomainEdge, along: number, k: number) => {
       const s = edgeAir(edge, along, k);
       data[at] = edge === "west" || edge === "east" ? s.u : s.v;
@@ -1334,6 +1342,7 @@ export class WebGPUBackend implements SimBackend {
       data[4 * faces + at] = s.qr;
       data[5 * faces + at] = s.qi;
       data[6 * faces + at] = s.qs;
+      data[7 * faces + at] = edge === "west" || edge === "east" ? s.v : s.u;
     };
     for (let k = 0; k < g.nz; k++) {
       for (let j = 0; j < g.ny; j++) {
@@ -1408,7 +1417,7 @@ export class WebGPUBackend implements SimBackend {
     this.uploadTables(g, fields, b);
     this.maskAge = 0;
     this.uploadColThermo(fields, g, b);
-    this.uploadEdgeWinds(b);
+    this.uploadEdgeWinds(b, true);
     const mask = buildLandMask(g.nx, g.ny, getActiveSynoptic().marine, this.land?.water);
     this.writeBuffer(b.land, landTable(g, mask, this.land));
     this.writeBuffer(b.rainAccum, fields.rainAccum);
@@ -1757,7 +1766,12 @@ export class WebGPUBackend implements SimBackend {
 
   private startUpstream(): void {
     setBoundaryFrameShift(0, 0);
+    setBoundaryMap(this.grid);
     this.upstream = new UpstreamAir(this.grid, this.fields);
+    this.edgeClock = 0;
+    drawUnevenAir(this.grid);
+    addUnevenAir(this.grid, this.fields, this.land?.openK);
+    this.fillHills();
     this.thermalTick = 0;
     this.edgeLand = buildLandMask(this.grid.nx, this.grid.ny, getActiveSynoptic().marine, this.land?.water);
   }
@@ -1849,7 +1863,7 @@ export class WebGPUBackend implements SimBackend {
     this.writeBuffer(b.u0, this.fields.u0);
     this.writeBuffer(b.v0, this.fields.v0);
     this.uploadColThermo(this.fields, g, b);
-    this.uploadEdgeWinds(b);
+    this.uploadEdgeWinds(b, true);
     this.peakWindFresh = false;
   }
 
@@ -2406,6 +2420,7 @@ export class WebGPUBackend implements SimBackend {
       if (patternStep() !== at) this.uploadEdgeWinds(b);
     }
     this.followLargeScale();
+    this.advanceEdges(advanced);
     if (paced) ahead?.();
     if (this.fullReadback) await this.readbackFields();
   }
@@ -2417,6 +2432,23 @@ export class WebGPUBackend implements SimBackend {
     const g = this.grid;
     const b = this.b;
     if (!this.largeScale.follow(g, f) || !b) return;
+    this.uploadSurroundings(b);
+  }
+
+  /** Let the air outside move on: its patches travel, and new soundings take over (as FluidSolver does). */
+  private advanceEdges(dt: number): void {
+    const b = this.b;
+    if (this.grid.wrap || !b) return;
+    this.edgeClock += dt;
+    if (!advanceBoundaries(dt)) return;
+    if (followEdges(this.fields, this.edgeClock)) this.uploadSurroundings(b);
+    else this.uploadEdgeWinds(b);
+    this.edgeClock = 0;
+  }
+
+  private uploadSurroundings(b: Buffers): void {
+    const f = this.fields;
+    const g = this.grid;
     this.writeBuffer(b.theta0, f.theta0);
     this.writeBuffer(b.qv0, f.qv0);
     this.writeBuffer(b.u0, f.u0);

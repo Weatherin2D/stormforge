@@ -7,6 +7,7 @@
  * the middle. Runs on the CPU, or on the GPU in Electron. Name a part (same, cross,
  * ground, tornado, track, fronts, air, follow) to run only that one.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

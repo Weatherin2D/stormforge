@@ -3,10 +3,12 @@
  * long as nobody has edited that edge or the synoptic-model feed is on. An
  * edited edge with the feed off keeps its own sounding.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";
 import {
+  advanceBoundaries,
   defaultBoundarySoundings,
   edgeFaceWind,
   sampleBoundaryInflow,
@@ -62,6 +64,8 @@ const untouched = sampleBoundaryInflow(0, 8, g.nx, g.ny, 1, 8, 0);
 const edited = defaultBoundarySoundings(sounding);
 edited.west = edited.west.map((l) => ({ ...l, T: l.T + 0.01 }));
 s.setBoundarySoundings(edited);
+// The edge goes over to its own sounding gradually.
+for (let i = 0; i < 60; i++) advanceBoundaries(60);
 
 const plain = sampleBoundaryInflow(0, 8, g.nx, g.ny, 1, 8, 0);
 if (!plain) {

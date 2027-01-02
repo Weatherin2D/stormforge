@@ -3,6 +3,7 @@
  * Heights are metres above the flat model bottom. Cover is land, lake, or ocean,
  * with a water temperature, soil moisture, and vegetation on the same editor grid.
  */
+import { cornerSea } from "./coast";
 import { Grid3D, gridFromExtentAndResolution, nearIdx } from "./Grid3D";
 import type { SimFields } from "./InitFromSounding";
 import type { Levels } from "./levels";
@@ -546,7 +547,7 @@ export function fillSoutheastSea(water: Float32Array): void {
     const yn = j / den;
     for (let i = 0; i < n; i++) {
       const xn = i / den;
-      const coast = smooth(xn - 0.7, 0.1) * smooth(0.3 - yn, 0.1);
+      const coast = cornerSea(xn, yn);
       water[i + n * j] = coast;
     }
   }

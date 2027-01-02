@@ -15,7 +15,10 @@ import { stepMicrophysics } from "./Microphysics";
 import { SoundingLevel, G, TFromTheta, belowSaturation, exnerFromP, interpolateProfile, qsat } from "./thermo";
 import { domainMotionFromProfile } from "./sounding";
 import {
+  advanceBoundaries,
   defaultBoundarySoundings,
+  followEdges,
+  setBoundaryMap,
   setActiveBoundarySoundings,
   vapourCeiling,
   setBoundaryFrameShift,
@@ -87,8 +90,9 @@ import { applyCoriolis, applySmagorinsky } from "./turbulence";
 import { stepSlowColumnPhysics } from "./boundaryLayer";
 import { ClearAirMask } from "./clearAir";
 import { calmCells, calmEdges } from "./edgeCalm";
-import { inflowThermals, openEdges } from "./openEdges";
+import { forgetEdgeAims, inflowThermals, openEdges } from "./openEdges";
 import { restoreProfile } from "./profileRestore";
+import { addUnevenAir, drawUnevenAir } from "./unevenAir";
 import { UpstreamAir } from "./upstreamAir";
 import { clearLargeScale, LargeScaleFollower, startLargeScale, updateLargeScale } from "./largeScale";
 import { exchangeAir, freshAirTable } from "./freshAir";
@@ -295,6 +299,8 @@ export class FluidSolver implements SimBackend {
   private upstream: UpstreamAir | null = null;
   private readonly largeScale = new LargeScaleFollower();
   private thermalTick = 0;
+  /** Storm time since the surroundings last followed the edges (s). */
+  private edgeClock = 0;
   private slowClock = 0;
   /** Slow physics cadence (surface / PBL / longwave / cumulus), seconds. */
   private static readonly SLOW_DT = 120;
@@ -435,6 +441,7 @@ export class FluidSolver implements SimBackend {
     this.meetLargeScale(opts);
     this.installBoundarySoundings(sounding, opts);
     this.finishSurface(opts.surface, sounding, opts);
+    this.startUnevenAir();
     this.refreshLandMask();
     this.refreshExner();
     if (this.followStorm) this.enterFrame();
@@ -460,6 +467,7 @@ export class FluidSolver implements SimBackend {
     this.meetLargeScale(opts);
     this.installBoundarySoundings(sounding, this.lastBubbleOpts);
     this.finishSurface(this.lastBubbleOpts.surface, sounding, this.lastBubbleOpts);
+    this.startUnevenAir();
     this.refreshLandMask();
     this.plumeCooldown.fill(0);
     this.flash.fill(0);
@@ -477,6 +485,14 @@ export class FluidSolver implements SimBackend {
     if (opts.largeScale && !this.grid.wrap) startLargeScale(opts.largeScale, true);
     else clearLargeScale();
     this.largeScale.begin(this.grid, this.fields);
+  }
+
+  /** The patches in the air of a new run. They go on in the air that blows in. */
+  private startUnevenAir(): void {
+    if (this.nestChild) return;
+    drawUnevenAir(this.grid);
+    addUnevenAir(this.grid, this.fields, this.openK);
+    this.fillHills();
   }
 
   /** Let the synoptic model move the surrounding air on. */
@@ -602,6 +618,7 @@ export class FluidSolver implements SimBackend {
 
   private shiftWinds(du: number, dv: number): void {
     const f = this.fields;
+    forgetEdgeAims(f);
     const nz = this.grid.nz;
     for (let k = 0; k < nz; k++) {
       f.u0[k] += du;
@@ -635,6 +652,8 @@ export class FluidSolver implements SimBackend {
     } else {
       setBoundaryFrameShift(0, 0);
     }
+    forgetEdgeAims(this.fields);
+    setBoundaryMap(this.grid);
     this.upstream = new UpstreamAir(this.grid, this.fields);
   }
 
@@ -941,6 +960,13 @@ export class FluidSolver implements SimBackend {
           h,
           this.radiation.diurnalSpeed,
         );
+      }
+      if (!this.nestChild && !this.grid.wrap) {
+        this.edgeClock += h;
+        if (advanceBoundaries(h)) {
+          followEdges(this.fields, this.edgeClock);
+          this.edgeClock = 0;
+        }
       }
       this.time += h;
       this.stepCount++;

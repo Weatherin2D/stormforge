@@ -4,6 +4,7 @@
  * 2π / [N k / sqrt(k² + m² + 1/4H²)]. Run through electron-gpu-smoke it also
  * checks the GPU solver.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { WebGPUBackend } from "../src/sim/WebGPUBackend";

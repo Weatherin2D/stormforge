@@ -5,6 +5,7 @@
  * many times that, and then more drops must fall and less must be seen, with no ceiling. Up to a full byte
  * nothing may differ from what the volume says, and it must rain where the simulation says it does.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultSounding } from "../src/sim/thermo";

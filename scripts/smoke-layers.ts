@@ -2,6 +2,7 @@
  * Multi resolution: the layers of every ready-made choice, heights and back, the picture on slices of equal
  * height, and a storm on thin surface layers beside one on equal layers.
  */
+import "./even-air";
 import { setToggles } from "../src/sim/AdvancedSettings";
 import { DEFAULT_CLEAR_AIR } from "../src/sim/clearAir";
 import { FluidSolver } from "../src/sim/FluidSolver";

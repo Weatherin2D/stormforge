@@ -2,6 +2,7 @@
  * A sounding whose dewpoint lies above its temperature must reach the simulation
  * as drawn, and the surplus must become cloud and heat without losing water.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { defaultBoundarySoundings, edgeAir } from "../src/sim/boundarySoundings";

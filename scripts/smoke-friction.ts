@@ -5,6 +5,7 @@
  * low pressure (left), more at night than by day. At night the air above the
  * calm surface layer must speed up past the pressure-driven wind.
  */
+import "./even-air";
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import { applyCoriolis } from "../src/sim/turbulence";
