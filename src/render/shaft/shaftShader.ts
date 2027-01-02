@@ -722,7 +722,7 @@ void dens(vec3 p, out float c, out float r) {
   // It fades out at the ground, where the drops around the viewer read the pack directly.
   vec3 cellU = span3() / vec3(textureSize(uTex, 0));
   vec4 wide = textureLod(uDet, pl * 0.083 + 0.17, 1.0);
-  vec4 near = textureLod(uDet, pl * 0.21 + 0.4, 0.4);
+  vec4 near = textureLod(uDet, pl * 0.21 + 0.4, 1.0);
   vec3 wa = wide.gba + 0.45 * near.bag - 0.62;
   gWarp = 0.6 * sin(pl.zxy * vec3(0.41, 0.53, 0.47) + vec3(0.3, 2.1, 4.0)) + 0.16 * sin(pl.yzx * vec3(1.13, 0.97, 1.31) + vec3(1.7, 5.2, 0.4));
   gKnob = mix(0.55, 0.8, smoothstep(0.25, 0.6, wide.b));
@@ -853,7 +853,7 @@ void dens(vec3 p, out float c, out float r) {
     gE = aired ? mix(crease, clamp(0.62 - 1.1 * sheetM, 0.0, 1.0), gSmooth) : crease;
     float soft = max(gSmooth, max(hiIce, ice));
     c = carve(cloud, dn, e, crispness(soft));
-    gHard = mix(mix(1.4, 1.7, gStorm), 1.0, max(soft, silk * bz));
+    gHard = mix(mix(1.7, 2.1, gStorm), 1.0, max(soft, silk * bz));
     // Plates and sheets have no puffs, so nothing to cast these small shadows.
     gB *= 1.0 - gSmooth;
     gC *= 1.0 - gSmooth;
