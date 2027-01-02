@@ -48,6 +48,8 @@ export class SynopticPanel {
   private domain = "";
   /** Hour of the day at the place when the run starts. */
   private hour = 15;
+  /** Hours of weather at the storm's clock, which moves the date while a run goes on. */
+  private liveHours: number | null = null;
   private wrapped = false;
   private readonly model: SynopticModel;
   private readonly live: boolean;
@@ -290,8 +292,9 @@ export class SynopticPanel {
 
   /** The area travels with its storm. */
   moveTo(lon: number, lat: number, hour: number): void {
-    // The storm has its own clock, which may run faster, and the weather is a little ahead of it.
+    // The storm has its own clock, which may run faster, and the weather keeps to it, a little ahead.
     if (Math.abs(hoursApart(hour, this.hour)) > 1 / 60) {
+      if (this.model.following) this.liveHours = (this.liveHours ?? this.model.startHours) + hoursApart(hour, this.hour);
       this.hour = hour;
       this.showState();
     }
@@ -566,7 +569,7 @@ export class SynopticPanel {
       : model.failed
         ? "Stopped. Switch it off and on to start again."
         : model.ready
-          ? this.clock(this.live && model.following ? model.startHours : model.hours)
+          ? this.clock(this.live && model.following ? this.liveHours ?? model.startHours : model.hours)
           : `Growing highs and lows, ${Math.floor(model.progress * 100)}%${this.timeLeft()}`;
   }
 
