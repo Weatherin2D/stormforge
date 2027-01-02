@@ -913,7 +913,7 @@ export class App {
     values: SetupValues, world: SavedWorld, loaded: boolean,
   ): Promise<{ frame: LargeScaleFrame; sounding: SoundingLevel[] | null } | null | "stop"> {
     const { model } = this;
-    if (loaded) model.begin({ seed: world.seed, south: world.lat < 0, month: values.month, hours: world.hours, calm: world.calm === true, script: world.script ?? [], km: world.km ?? DEFAULT_KM, suns: world.suns ?? [], from: world.from ?? 0 });
+    if (loaded) model.begin({ seed: world.seed, south: world.lat < 0, month: values.month, hours: world.hours, calm: world.calm === true, script: world.script ?? [], km: world.km ?? DEFAULT_KM, domain: world.domain ?? "", at: { lon: world.lon, lat: world.lat, xExtent: (values.extentXKm ?? 64) * 1000, yExtent: (values.extentYKm ?? 64) * 1000 }, suns: world.suns ?? [], from: world.from ?? 0 });
     const ask = this.worldAsk;
     let answer: "go" | "without" | "stop" = "go";
     if (!model.ready && !model.failed) {
@@ -2532,7 +2532,7 @@ export class App {
     this.worldPanel.restore(
       {
         seed: this.model.setup?.seed ?? readWorld(this.pendingSetup?.world)?.seed ?? 1,
-        hours: 0, ...this.worldPlace, on: this.worldOn, calm: this.model.setup?.calm, km: this.model.setup?.km,
+        hours: 0, ...this.worldPlace, on: this.worldOn, calm: this.model.setup?.calm, km: this.model.setup?.km, domain: this.model.setup?.domain,
       },
       this.solver!.radiation.month,
     );
@@ -2715,6 +2715,7 @@ export class App {
         calm: this.model.setup?.calm === true,
         script: this.model.startScript,
         km: this.model.setup?.km,
+        domain: this.model.setup?.domain,
         suns: this.model.startSuns,
         from: this.model.setup?.from,
       },

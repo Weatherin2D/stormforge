@@ -5,9 +5,10 @@ import type { SoundingLevel } from "../sim/thermo";
 import { areaFrame, areaRows, soundingAt, type Area } from "./area";
 import { type Piece, type Shape, type ShapeEvent, type Tuning } from "./shaping";
 import { openCard, GpuChannel, TooLarge } from "./gpuChannel";
-import { gridFor, kmOf, type Grid } from "./grids";
+import { kmOf, type Grid } from "./grids";
+import { domainOf, planGrids, type GridPlan, type Level } from "./domains";
 import type { WebGPUDevice } from "../sim/WebGPUDevice";
-import { ChannelModel, type ModelMaps, type ModelSnapshot, type StormReport } from "./ChannelModel";
+import { ChannelModel, RING, type ModelMaps, type ModelSnapshot, type StormReport } from "./ChannelModel";
 
 export interface WorldSetup {
   seed: number;
@@ -21,6 +22,10 @@ export interface WorldSetup {
   script: ShapeEvent[];
   /** Width of a cell, km. */
   km: number;
+  /** The continent or region that is run with finer cells, or "" for the whole hemisphere alone. */
+  domain: string;
+  /** Where the storm simulation lies, which the finest cells surround. */
+  at: Area;
   /** Changes of the clock on the way: hours of weather, and the hour at 0° of longitude from then on. */
   suns: [number, number][];
   /** Hours of weather at which this grid takes over from coarser ones. */
@@ -50,14 +55,20 @@ export type ToModel =
   | { type: "shape"; rev: number; shape: Shape }
   /** Rain of the storm simulation inside. */
   | { type: "storm"; report: StormReport }
-  | { type: "release" };
+  | { type: "release" }
+  /** The storm simulation is to lie elsewhere. */
+  | { type: "place"; area: Area };
 
 export interface MapState {
   nx: number;
   ny: number;
   lat0: number;
   dLat: number;
+  lon0: number;
+  dLon: number;
   maps: ModelMaps;
+  /** Windows with finer cells, each inside the one before. */
+  nests?: MapState[];
 }
 
 export type FromModel =
@@ -89,13 +100,25 @@ const FRAME_EVERY = 300;
 const SLICE = 40;
 /** Fastest showing: weather time per real second, s. */
 const PLAY_RATE = 6 * 3600;
-const MAP_EVERY = 120;
+const MAP_EVERY = 250;
 /** While a storm runs, its graphics card has better things to do. */
 const MAP_EVERY_LIVE = 1000;
 /** Weather time between two looks whether the numbers are still those of weather, s. */
 const CHECK_EVERY = 3 * 3600;
 /** Maps are no finer than this many columns. */
-const MAP_COLUMNS = 1200;
+const MAP_COLUMNS = 768;
+/** Weather time between two looks of a window at the air around it, s. */
+const CYCLE = 900;
+/** How long before the weather is ready each window joins in, so that it has its own detail by then, s. */
+const LEAD = [14400, 7200, 3600, 3600, 3600];
+
+interface Window {
+  level: Level;
+  model: ChannelModel;
+  engine: GpuChannel | null;
+}
+let grids: GridPlan | null = null;
+let wins: Window[] = [];
 
 const post = (m: FromModel, transfer: Transferable[] = []) =>
   (self as unknown as { postMessage(m: unknown, t: Transferable[]): void }).postMessage(m, transfer);
@@ -138,7 +161,7 @@ interface Follow {
 let follow: Follow | null = null;
 /** What the storm simulation last said about its clock. */
 let newSun: StormSun | null = null;
-let origin: { snap: ModelSnapshot; script: number } | null = null;
+let origin: { snap: ModelSnapshot; script: number; wins: Map<ChannelModel, ModelSnapshot> } | null = null;
 /** The weather before the changes that can still be taken back. */
 let draft: { snap: ModelSnapshot; shape: Shape } | null = null;
 let script: ShapeEvent[] = [];
@@ -167,6 +190,12 @@ function progress(): number {
     else if (n === stage && to > from) done += (work * Math.min(to - from, Math.max(0, t - from))) / (to - from);
     from = Math.max(from, to);
   }
+  // Windows, measured like a grid of the whole map with as many columns and as short a step.
+  for (const [n, w] of (grids?.windows ?? []).entries()) {
+    const work = LEAD[n] * ((w.nx * w.ny) / 0.229) * (28_300 / w.km);
+    all += work;
+    if (n < wins.length) done += work * Math.min(1, Math.max(0, (t - goal() + LEAD[n]) / LEAD[n]));
+  }
   return all > 0 ? done / all : 1;
 }
 
@@ -177,8 +206,110 @@ function sendStatus(force = false): void {
   const t = model?.time ?? 0;
   post({
     type: "status", id, ready, failed, progress: progress(), hours: Math.max(0, (t - SPIN_UP) / 3600),
-    utc: model?.utc() ?? 0, suns, km: kmOf(model?.nx ?? stages[stages.length - 1]?.nx ?? 384),
+    utc: model?.utc() ?? 0, suns, km: kmNow(),
   });
+}
+
+/** Width of the finest cells that the weather runs on now, km. */
+function kmNow(): number {
+  if (!grids) return world?.km ?? 75;
+  if (card && stage === stages.length - 1 && wins.length === grids.windows.length && grids.km <= world!.km * 1.35) return world!.km;
+  const finest = wins.at(-1)?.level.km ?? (card ? kmOf(model?.nx ?? 384) : kmOf(model?.nx ?? 192));
+  return Math.round(finest * 10) / 10;
+}
+
+const parentOf = (i: number): { model: ChannelModel; engine: GpuChannel | null } => (i ? wins[i - 1] : { model: model!, engine });
+
+function windowFor(level: Level, i: number): ChannelModel {
+  return new ChannelModel({
+    nx: level.nx, ny: level.ny, south: model!.south, month: model!.month, seed: model!.seed,
+    nest: { root: model!, in: parentOf(i).model, i0: level.i0, j0: level.j0, ratio: level.ratio },
+  });
+}
+
+/** The next window, with the air of the grid around it. */
+async function addWindow(): Promise<void> {
+  const i = wins.length;
+  const level = grids!.windows[i];
+  try {
+    const m = windowFor(level, i);
+    const on = card ? await engineFor(m) : null;
+    await home();
+    if (!model) return;
+    m.takeFrom(parentOf(i).model);
+    wins.push({ level, model: m, engine: on });
+  } catch (err) {
+    if (!(err instanceof TooLarge || err instanceof RangeError)) return dropCard(err);
+    console.warn(`Stormforge: no room for a synoptic grid of ${level.nx} x ${level.ny}.`);
+    grids!.windows.length = i;
+  }
+}
+
+/** Fill the windows anew from around them, after the weather was changed all at once. */
+function rederive(): void {
+  wins.forEach((w, i) => w.model.takeFrom(parentOf(i).model));
+}
+
+/** What `change` does to the whole map, it does in the windows too. */
+function changeBoth(change: () => void): void {
+  if (!wins.length) return change();
+  const was = model!.snapshot();
+  change();
+  for (const w of wins) {
+    w.model.followRoot();
+    w.model.addChange(was);
+  }
+}
+
+/** The finest grid that holds an area. Its air may still be on the card. */
+function over(lon: number, lat: number, xExtent: number, yExtent: number): { model: ChannelModel; engine: GpuChannel | null } {
+  for (let i = wins.length - 1; i >= 0; i--) if (wins[i].model.holds(lon, lat, xExtent, yExtent, RING)) return wins[i];
+  return { model: model!, engine };
+}
+
+const wishFor = (setup: WorldSetup) => ({
+  km: setup.km, domain: domainOf(setup.domain), south: setup.south, card: !!card,
+  lon: setup.at.lon, lat: setup.at.lat, areaKm: Math.max(setup.at.xExtent, setup.at.yExtent) / 1000,
+});
+
+/** The storm simulation lies elsewhere now: move the windows around it there if it has left their middle. */
+async function place(area: Area): Promise<void> {
+  if (!world || !grids) return;
+  world.at = area;
+  const fresh = planGrids(wishFor(world));
+  const first = grids.windows.findIndex((w) => w.around);
+  if (first < 0) return;
+  const last = grids.windows.length - 1;
+  const w = grids.windows[last];
+  // As much of the area as half the finest window holds.
+  const most = (w.nx * w.dLon * 111_195 * Math.cos((area.lat * Math.PI) / 180)) / 2;
+  const held = wins[last]
+    ? wins[last].model.holds(area.lon, area.lat, Math.min(most, area.xExtent), Math.min(most, area.yExtent), RING)
+    : false;
+  if (held) return;
+  await home();
+  if (!model) return;
+  grids = { root: grids.root, windows: [...grids.windows.slice(0, first), ...fresh.windows.slice(first)], km: fresh.km };
+  const old = wins.splice(first);
+  for (const was of old) {
+    const i = wins.length;
+    if (i >= grids.windows.length) break;
+    const level = grids.windows[i];
+    await addWindow();
+    const now = wins[i];
+    if (now && Math.abs(now.level.dLon - was.level.dLon) < 1e-9 && now.level.dLon === level.dLon) now.model.keepFrom(was.model);
+  }
+  dropEngines();
+  mapTime = -1;
+}
+
+/** Let go of the memory on the card of grids that are not used. */
+function dropEngines(): void {
+  const used = new Set([engine, ...wins.map((w) => w.engine)]);
+  for (let i = engines.length - 1; i >= 0; i--) {
+    const e = engines[i];
+    if (!used.has(e) && (e.nested || e.nx > 384)) engines.splice(i, 1)[0].dispose();
+  }
 }
 
 const hourNow = () => (model!.time - SPIN_UP) / 3600;
@@ -203,7 +334,7 @@ function shapeNow(shape: Shape): void {
   if (follow) {
     script.push({ hour: hourNow(), gently: true, ...shape });
     safe = model.snapshot();
-    model.shape(shape, true);
+    changeBoth(() => model!.shape(shape, true));
   } else {
     if (draft) {
       const utc = model.utc();
@@ -215,14 +346,14 @@ function shapeNow(shape: Shape): void {
     if (!model.healthy()) {
       model.restore(draft.snap);
       draft = null;
+      rederive();
       sendShape(true);
-      sendMap(true);
       return;
     }
+    rederive();
   }
   mapTime = -1;
   sendShape();
-  sendMap(true);
 }
 
 /** Another hour for the weather of now. */
@@ -236,9 +367,9 @@ function sunNow(utc: number): void {
   suns.push([hour, utc]);
   if (suns.length > 200) suns.shift();
   if (draft && shape) model.shape(shape, false);
+  rederive();
   mapTime = -1;
   sendStatus(true);
-  sendMap(true);
 }
 
 /** The storm simulation has its own clock, which may run faster, and be changed by hand. */
@@ -250,9 +381,14 @@ async function stormSun(sun: StormSun): Promise<void> {
   const off = ((((wanted - model.utc(at)) % 24) + 36) % 24) - 12;
   if (Math.abs(off) > 0.2 || model.sunRate !== rate) {
     await home();
-    model.setSun(wanted + (rate * (model.time - at)) / 3600, rate);
+    const utc = wanted + (rate * (model.time - at)) / 3600;
+    model.setSun(utc, rate);
+    for (const w of wins) w.model.setSun(utc, rate);
   }
-  if (sun.month !== follow.month) model.setMonth(sun.month);
+  if (sun.month !== follow.month) {
+    model.setMonth(sun.month);
+    for (const w of wins) w.model.followRoot();
+  }
   follow.month = sun.month;
 }
 
@@ -265,6 +401,7 @@ function takeBack(): boolean {
   const hour = hourNow();
   script = script.filter((e) => e.hour < hour - 1e-3);
   script.push({ hour, gently: true, tuning: model.aims(), pieces: [] });
+  rederive();
   playFrom = { wall: performance.now(), time: model.time };
   sendShape(true);
   return true;
@@ -273,15 +410,31 @@ function takeBack(): boolean {
 const mapDue = () =>
   watching && !!model && mapTime !== model.time && performance.now() - mapAt >= Math.max(follow ? MAP_EVERY_LIVE : MAP_EVERY, 3 * mapCost);
 
-/** Needs the air in memory. */
-function sendMap(force = false): void {
+/** Map of one grid, made on the card where its air is there. */
+async function mapOf(m: ChannelModel, on: GpuChannel | null): Promise<MapState> {
+  const every = on ? Math.max(1, Math.ceil(m.nx / MAP_COLUMNS)) : 1;
+  const maps = on ? await on.maps(m, every) : m.maps(every);
+  return {
+    nx: Math.floor(m.nx / every), ny: Math.floor(m.ny / every), lat0: m.lat0, dLat: m.dLat * every,
+    lon0: m.lon0, dLon: m.dLon * every, maps,
+  };
+}
+
+async function sendMap(force = false): Promise<void> {
   if (!model || !watching || mapTime === model.time || (!force && !mapDue())) return;
   const began = performance.now();
   mapTime = model.time;
-  const every = model.nx > MAP_COLUMNS ? 2 : 1;
-  const maps = model.maps(every);
-  const { nx, ny, lat0, dLat } = model;
-  post({ type: "map", id, state: { nx: nx / every, ny: ny / every, lat0, dLat: dLat * every, maps } }, Object.values(maps).map((a: Float32Array) => a.buffer));
+  let state: MapState;
+  try {
+    state = await mapOf(model, engine);
+    const nests: MapState[] = [];
+    for (const w of wins) nests.push(await mapOf(w.model, w.engine));
+    state.nests = nests;
+  } catch (err) {
+    return dropCard(err);
+  }
+  const buffers = [state, ...state.nests!].flatMap((s) => Object.values(s.maps).map((a: Float32Array) => a.buffer));
+  post({ type: "map", id, state }, buffers);
   mapAt = performance.now();
   mapCost = mapAt - began;
   if (!draft && model.busyShaping()) sendShape();
@@ -289,12 +442,13 @@ function sendMap(force = false): void {
 
 /** The grids for cells of this width. Without a graphics card only coarse ones are quick enough. */
 function plan(setup: WorldSetup): void {
-  const want = gridFor(setup.km);
+  grids = planGrids(wishFor(setup));
+  const want = grids.root;
   const from = SPIN_UP + setup.from * 3600;
   stages = [];
   if (!card) {
     if (!setup.calm) stages.push({ nx: 108, ny: 28, until: from });
-    stages.push(want.nx <= 144 ? { nx: 144, ny: 40, until: from } : { nx: 192, ny: 54, until: from });
+    stages.push({ ...want, until: from });
     return;
   }
   const time = (nx: number) => SHARPEN.find((x) => nx <= x[0])![1];
@@ -320,8 +474,9 @@ function begin(setup: WorldSetup, next: number): void {
   plan(setup);
   engine = null;
   // Large grids hold a lot of memory.
+  wins = [];
   for (const e of engines.splice(0)) {
-    if (e.nx <= 384) engines.push(e);
+    if (e.nx <= 384 && !e.nested) engines.push(e);
     else e.dispose();
   }
   model = new ChannelModel({ nx: stages[0].nx, ny: stages[0].ny, calm: setup.calm, south: setup.south, month: setup.month, seed: setup.seed });
@@ -336,6 +491,8 @@ const stepsTo = (to: number) => Math.max(1, Math.ceil((to - model!.time) / model
 function dropCard(err: unknown): void {
   console.error("Stormforge: the synoptic model goes on without the graphics card.", err);
   card = engine = null;
+  wins = [];
+  if (grids) grids.windows = [];
   for (const e of engines.splice(0)) e.dispose();
   if (!ready || !model) return begin(world!, id);
   // Fine grids are too much for the processor.
@@ -351,13 +508,43 @@ function dropCard(err: unknown): void {
 async function home(rows?: [number, number]): Promise<void> {
   try {
     await engine?.fetch(rows);
+    for (const w of wins) await w.engine?.fetch();
   } catch (err) {
     dropCard(err);
   }
 }
 
-/** Take up to `most` steps: a round of them on the graphics card, or as many as fit in a slice of time. */
-async function advance(most: number): Promise<void> {
+/** Take steps toward weather time `to`, as far as one look at the mail allows. */
+async function advance(to: number): Promise<void> {
+  if (!wins.length) return advanceRoot(stepsTo(to));
+  const m = model!;
+  const until = m.time + Math.max(1, Math.ceil((Math.min(to, m.time + CYCLE) - m.time) / m.dt - 1e-6)) * m.dt;
+  /** Each window takes the air around it at the beginning and at the end of the stretch. */
+  const look = async (w: Window, i: number, slot: 0 | 1) => {
+    const p = parentOf(i);
+    if (w.engine && p.engine) await w.engine.takeRing(w.model, p.engine, slot);
+    else w.model.takeRing(slot);
+  };
+  try {
+    for (const [i, w] of wins.entries()) await look(w, i, 0);
+    while (model === m && m.time < until - 1e-6) await advanceRoot(stepsTo(until));
+    for (const [i, w] of wins.entries()) {
+      const end = parentOf(i).model.time;
+      await look(w, i, 1);
+      const count = Math.max(0, Math.round((end - w.model.time) / w.model.dt));
+      if (w.engine) await w.engine.run(w.model, count);
+      else for (let n = 0; n < count; n++) w.model.step();
+      // Sums of small steps drift.
+      w.model.time = end;
+      w.model.seasonIfDue();
+    }
+  } catch (err) {
+    dropCard(err);
+  }
+}
+
+/** Take up to `most` steps of the whole map: a round of them on the graphics card, or as many as fit in a slice of time. */
+async function advanceRoot(most: number): Promise<void> {
   const m = model!;
   if (engine) {
     let count = Math.min(most, ROUND, Math.max(3, Math.round(ROUND_MS / engine.stepMs)), m.stepsToSeason());
@@ -366,8 +553,8 @@ async function advance(most: number): Promise<void> {
       await engine.run(m, count);
       m.seasonIfDue();
       if (m.shapeDue()) {
-        await engine.fetch();
-        m.shapeIfDue();
+        await home();
+        changeBoth(() => m.shapeIfDue());
       }
     } catch (err) {
       dropCard(err);
@@ -380,7 +567,7 @@ async function advance(most: number): Promise<void> {
 
 /** The model for a grid on the graphics card. */
 async function engineFor(m: ChannelModel): Promise<GpuChannel> {
-  let found = engines.find((e) => e.nx === m.nx && e.ny === m.ny);
+  let found = engines.find((e) => e.fits(m));
   if (!found) engines.push((found = await GpuChannel.create(card!, m)));
   return found;
 }
@@ -419,25 +606,33 @@ async function some(): Promise<boolean> {
       return true;
     }
     const last = stage === stages.length - 1;
-    const end = last ? goal() : stages[stage].until;
+    const more = last && wins.length < grids!.windows.length;
+    // A window joins in some hours before the end.
+    const end = last ? (more ? goal() - LEAD[wins.length] : goal()) : stages[stage].until;
     const due = (list: { length: number }, at: number, hour: () => number) => at < list.length && hourNow() >= hour() - 1e-3;
     if (due(suns, sunAt, () => suns[sunAt][0]) || due(script, replay, () => script[replay].hour)) await home();
     while (due(suns, sunAt, () => suns[sunAt][0])) model.setSun(suns[sunAt++][1]);
     while (replay < script.length && hourNow() >= script[replay].hour - 1e-3) {
       const e = script[replay++];
-      model.shape(e, e.gently);
+      changeBoth(() => model!.shape(e, e.gently));
     }
-    if (model.time < end) {
+    if (model.time < end - 1e-6) {
       const event = SPIN_UP + 3600 * Math.min(replay < script.length ? script[replay].hour : Infinity, sunAt < suns.length ? suns[sunAt][0] : Infinity);
-      await advance(stepsTo(Math.min(end, event)));
+      await advance(Math.min(end, event));
       return true;
     }
     if (!last) {
       await refine();
       return true;
     }
+    if (more) {
+      await addWindow();
+      return true;
+    }
     await home();
     if (!engine && card) return true;
+    // The area may have been moved while the weather grew.
+    await place(world.at);
     ready = true;
     safe = null;
     sendShape();
@@ -453,11 +648,18 @@ async function some(): Promise<boolean> {
     newSun = null;
     const end = follow.zero + follow.target;
     if (model.time >= end) return false;
-    await advance(stepsTo(Math.min(end, follow.zero + follow.next)));
+    await advance(Math.min(end, follow.zero + follow.next));
     const at = model.time - follow.zero;
     if (at >= follow.next - 1e-6) {
-      await home(areaRows(model, follow.area));
-      const frame = areaFrame(model, follow.area, follow.lv, at);
+      const { area } = follow;
+      const source = over(area.lon, area.lat, area.xExtent, area.yExtent);
+      try {
+        await source.engine?.fetch(areaRows(source.model, area));
+      } catch (err) {
+        dropCard(err);
+        return true;
+      }
+      const frame = areaFrame(source.model, area, follow.lv, at);
       follow.next = at + FRAME_EVERY;
       post({ type: "frame", frame }, [frame.data.buffer]);
     }
@@ -467,7 +669,7 @@ async function some(): Promise<boolean> {
   const now = playFrom.time + ((performance.now() - playFrom.wall) / 1000) * PLAY_RATE;
   if (model.time > now) await new Promise((done) => setTimeout(done, 15));
   else {
-    await advance(stepsTo(now));
+    await advance(now);
     // Slower than the clock: what was missed is not made up for later.
     if (now - model.time > PLAY_RATE) playFrom = { wall: performance.now(), time: model.time };
   }
@@ -478,23 +680,27 @@ async function work(): Promise<void> {
   card = await opening;
   for (;;) {
     for (const m of mail.splice(0)) {
-      if (m.type !== "reach" && m.type !== "storm" && m.type !== "world") await home();
+      if (m.type !== "reach" && m.type !== "storm" && m.type !== "world" && m.type !== "watch") await home();
       await handle(m);
     }
     const was = model;
     const busy = await some();
     const keep = busy && ready && script.length > 0 && (!safe || (model?.time ?? 0) - safe.time > SAFE_EVERY);
     const check = busy && !!model && Math.abs(model.time - checkedAt) > CHECK_EVERY;
-    if (!busy || keep || check || mapDue()) {
+    if (!busy || keep || check) {
       await home();
       if (model) checkedAt = model.time;
       if (busy && model && model === was && !failed && !model.healthy() && !(ready && takeBack())) {
         failed = true;
         sendStatus(true);
       }
+      if (busy && wins.some((w) => !w.model.healthy())) {
+        console.warn("Stormforge: a window of the synoptic model was filled anew.");
+        rederive();
+      }
       if (keep && model && !failed) safe = model.snapshot();
-      sendMap(!busy);
     }
+    await sendMap(!busy);
     sendStatus(!busy);
     if (busy) {
       // Let messages in.
@@ -541,27 +747,39 @@ async function handle(m: ToModel): Promise<void> {
   } else if (m.type === "watch") {
     watching = m.on;
     mapTime = -1;
-    sendMap(true);
+  } else if (m.type === "place") {
+    if (ready && !follow) await place(m.area);
+    else if (world) world.at = m.area;
   } else if (m.type === "sounding" && model) {
-    post({ type: "sounding", ask: m.ask, levels: soundingAt(model, m.lon, m.lat, m.zTop) });
+    post({ type: "sounding", ask: m.ask, levels: soundingAt(over(m.lon, m.lat, 0, 0).model, m.lon, m.lat, m.zTop) });
   } else if (m.type === "follow" && model) {
     playing = false;
     settle();
-    model.stormInside(null);
+    for (const x of [model, ...wins.map((w) => w.model)]) x.stormInside(null);
     if (m.again && origin) {
       model.restore(origin.snap);
       script.length = origin.script;
       safe = null;
       mapTime = -1;
+      const kept = origin.wins;
+      wins.forEach((w, i) => {
+        const snap = kept.get(w.model);
+        if (snap) w.model.restore(snap);
+        else w.model.takeFrom(parentOf(i).model);
+      });
       sendShape();
-    } else origin = { snap: model.snapshot(), script: script.length };
+    } else origin = { snap: model.snapshot(), script: script.length, wins: new Map(wins.map((w) => [w.model, w.model.snapshot()])) };
+    await place(m.area);
     follow = { area: m.area, lv: new Levels(m.nz, m.zTop, m.plan), zero: model.time - m.time, target: m.time, next: m.time + FRAME_EVERY, month: m.sun.month };
     await stormSun(m.sun);
-    const frame = areaFrame(model, m.area, follow.lv, m.time);
+    const source = over(m.area.lon, m.area.lat, m.area.xExtent, m.area.yExtent);
+    await home();
+    const frame = areaFrame(source.model, m.area, follow.lv, m.time);
     post({ type: "first", ask: m.ask, frame }, [frame.data.buffer]);
   } else if (m.type === "reach" && follow) {
     follow.target = Math.max(follow.target, m.time);
     follow.area = m.area;
+    await place(m.area);
     newSun = m.sun;
   } else if (m.type === "sun") {
     sunNow(m.utc);
@@ -569,9 +787,9 @@ async function handle(m: ToModel): Promise<void> {
     rev = m.rev;
     shapeNow(m.shape);
   } else if (m.type === "storm") {
-    if (follow) model?.stormInside(m.report);
+    if (follow) for (const x of [model, ...wins.map((w) => w.model)]) x?.stormInside(m.report);
   } else if (m.type === "release") {
-    model?.stormInside(null);
+    for (const x of [model, ...wins.map((w) => w.model)]) x?.stormInside(null);
     follow = null;
     playFrom = { wall: performance.now(), time: model?.time ?? 0 };
   }
