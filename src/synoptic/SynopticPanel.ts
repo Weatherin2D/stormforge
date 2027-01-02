@@ -1,6 +1,7 @@
 /** The synoptic model on screen: its switch, the weather map, and the place of the storm simulation. */
 import { clampLat, worldObstacle, wrapLon } from "./area";
 import { MONTHS } from "./earth";
+import { BYTES_PER_COLUMN, DEFAULT_KM, gridFor, kmIndex, MODEL_KM } from "./grids";
 import { ShapePanel } from "./ShapePanel";
 import { newSeed, type SavedWorld, type SynopticModel } from "./SynopticModel";
 import { legendCss, toPixel, toPlace, valueAt, WORLD_LAYERS, WorldPainter, type WorldLayer, type WorldView } from "./worldMap";
@@ -16,9 +17,17 @@ export interface SynopticPanelOptions {
   live: boolean;
   onToggle?: (on: boolean) => void;
   onPlace?: (place: Place) => void;
+  /** The weather ran on to another hour of the day at the place. */
+  onHour?: (hour: number) => void;
   /** The air at the place is another than before, and can be asked for. */
   onAir?: () => void;
 }
+
+/** Hours that the clock of the weather may be off from the start time of the run: its slider has steps of a quarter. */
+const CLOCK_SLACK = 0.13;
+/** Hours from b to a, the short way round the clock. */
+const hoursApart = (a: number, b: number) => ((((a - b) % 24) + 36) % 24) - 12;
+const MONTH_LENGTHS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 /** Where a first run lies in each hemisphere: the storm belts of North America and Australia. */
 const FIRST_PLACE = { north: { lon: -97, lat: 36 }, south: { lon: 150, lat: -34 } };
@@ -33,6 +42,9 @@ export class SynopticPanel {
   private hours = 0;
   private calm = false;
   private month = 11;
+  private km = DEFAULT_KM;
+  /** Hour of the day at the place when the run starts. */
+  private hour = 15;
   private wrapped = false;
   private readonly model: SynopticModel;
   private readonly live: boolean;
@@ -72,6 +84,15 @@ export class SynopticPanel {
           </div>
           <button type="button" data-w="arrows" aria-pressed="false" title="Wind near the ground, or high up on the Upper air layer">Wind</button>
         </div>
+        ${opts.live ? "" : `
+        <div class="world__grid">
+          <label class="slide">
+            <span class="slide__name">Resolution</span>
+            <span class="slide__val" data-w="km-val"></span>
+            <input type="range" data-w="km" min="0" max="${MODEL_KM.length - 1}" step="1" />
+          </label>
+          <p class="hint" data-w="km-hint"></p>
+        </div>`}
         <div class="world__work">
         <div class="world__map">
           <canvas data-w="map" tabindex="0" aria-label="Weather map of the world. Drag to move, scroll to zoom${opts.live ? "" : ", click to choose the place of the simulation"}."></canvas>
@@ -128,6 +149,12 @@ export class SynopticPanel {
       }
       this.refresh();
     });
+    const km = this.root.querySelector<HTMLInputElement>('[data-w="km"]');
+    km?.addEventListener("input", () => {
+      this.km = MODEL_KM[Number(km.value)];
+      this.startSoon();
+      this.refresh();
+    });
     this.bindMap();
     this.unlisten = this.model.listen(() => this.refresh());
     this.ro = new ResizeObserver(() => this.ask());
@@ -165,17 +192,36 @@ export class SynopticPanel {
   }
 
   /** Season, size and edges of the simulation as they are set now. */
-  setRun(run: { month: number; xKm: number; yKm: number; wrapped: boolean }): void {
+  setRun(run: { month: number; hour: number; xKm: number; yKm: number; wrapped: boolean }): void {
     this.size = { x: run.xKm, y: run.yKm };
     this.wrapped = run.wrapped;
     if (run.month !== this.month) {
       this.month = run.month;
       this.hours = 0;
-      // A slider passes many months on its way.
-      window.clearTimeout(this.startTimer);
-      if (this.on) this.startTimer = window.setTimeout(() => this.flush(), 400);
+      this.startSoon();
+    }
+    if (Math.abs(hoursApart(run.hour, this.hour)) > CLOCK_SLACK) {
+      this.hour = run.hour;
+      this.alignSun();
     }
     this.refresh();
+  }
+
+  /** A slider passes many values on its way. */
+  private startSoon(): void {
+    window.clearTimeout(this.startTimer);
+    if (this.on) this.startTimer = window.setTimeout(() => this.flush(), 400);
+  }
+
+  /** Hour of the day at the place, in the weather of now. */
+  private localHour(): number {
+    return (((this.model.utc + this.place.lon / 15) % 24) + 24) % 24;
+  }
+
+  /** Put the sun of the weather where the start time of the run has it. */
+  private alignSun(): void {
+    if (this.live || !this.on || !this.model.ready || !this.mine()) return;
+    if (Math.abs(hoursApart(this.hour, this.localHour())) > CLOCK_SLACK) this.model.setSun(this.hour - this.place.lon / 15);
   }
 
   /** Start the weather that was asked for, if that is still to be done. */
@@ -208,6 +254,8 @@ export class SynopticPanel {
     return {
       on: this.on, seed: this.seed, hours: Math.floor(hours * 1e4) / 1e4, ...this.place,
       calm: this.calm, script: this.mine() ? this.model.savedScript() : [],
+      km: this.km, suns: this.mine() ? this.model.suns : [],
+      from: this.mine() ? this.model.setup?.from : 0,
     };
   }
 
@@ -216,15 +264,21 @@ export class SynopticPanel {
     this.seed = w.seed;
     this.hours = w.hours;
     this.calm = w.calm === true;
+    this.km = w.km ?? DEFAULT_KM;
     this.month = month;
     this.place = { lon: w.lon, lat: w.lat };
     this.centre();
-    if (w.on && !this.live) this.model.begin({ seed: w.seed, south: w.lat < 0, month, hours: w.hours, calm: this.calm, script: w.script ?? [] });
+    if (w.on && !this.live) this.model.begin({ seed: w.seed, south: w.lat < 0, month, hours: w.hours, calm: this.calm, script: w.script ?? [], km: this.km, suns: w.suns ?? [], from: w.from ?? 0 });
     this.setOn(w.on);
   }
 
   /** The area travels with its storm. */
-  moveTo(lon: number, lat: number): void {
+  moveTo(lon: number, lat: number, hour: number): void {
+    // The storm has its own clock, which may run faster, and the weather is a little ahead of it.
+    if (Math.abs(hoursApart(hour, this.hour)) > 1 / 60) {
+      this.hour = hour;
+      this.showState();
+    }
     if (Math.abs(lon - this.place.lon) + Math.abs(lat - this.place.lat) < 0.01) return;
     this.place = { lon, lat };
     this.refresh();
@@ -241,11 +295,18 @@ export class SynopticPanel {
   }
 
   private mine(): boolean {
-    return this.model.has({ seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm });
+    return this.model.has({ seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm, km: this.km });
   }
 
   private start(): void {
-    if (!this.mine()) this.model.begin({ seed: this.seed, south: this.place.lat < 0, month: this.month, hours: this.hours, calm: this.calm, script: [] });
+    if (this.mine()) return;
+    const { model } = this;
+    const was = model.setup;
+    const setup = { seed: this.seed, south: this.place.lat < 0, month: this.month, calm: this.calm, km: this.km };
+    // Only the cells are of another size: everything that was done to this weather is done again.
+    const same = !!was && model.ready && model.has({ ...setup, km: was.km });
+    if (same) this.hours = Math.floor(model.hours * 1e4) / 1e4;
+    model.begin({ ...setup, hours: this.hours, script: same && model.script.length ? model.savedScript() : [], suns: same ? model.suns : [], from: same ? this.hours : 0 });
   }
 
   private renew(calm: boolean): void {
@@ -405,13 +466,8 @@ export class SynopticPanel {
           ? "Air, clouds and rain of this weather come in through the edges, and the rain of your storms acts back on it. Drawn fronts, highs and lows are left out while it is on."
           : "Click the map to place your area. The run starts with the air and the clouds there, and the weather keeps moving around it. Drawn fronts, highs and lows are left out."
         : "Surrounds your area with a whole hemisphere of moving weather: highs, lows, fronts and a jet stream that form on their own and bring their air, clouds and rain into it.";
-    this.get("state").textContent = !this.on
-      ? ""
-      : model.failed
-        ? "Stopped. Switch it off and on to start again."
-        : model.ready
-          ? this.clock(model.hours)
-          : `Growing highs and lows, ${Math.floor(model.progress * 100)}%`;
+    this.showState();
+    if (!this.live) this.describeGrid();
     const wait = this.get("wait");
     wait.hidden = model.ready || model.failed;
     (this.get("wait-bar") as HTMLElement).style.width = `${(model.progress * 100).toFixed(1)}%`;
@@ -436,11 +492,29 @@ export class SynopticPanel {
     this.shaping.root.toggleAttribute("inert", this.locked);
     this.canvas.style.cursor = this.shaping.active ? "copy" : "";
     this.ask();
-    if (!this.on || !model.ready || model.playing || !this.mine()) return;
-    const airAt = `${this.seed} ${this.month} ${this.calm} ${model.hours} ${model.shaped} ${this.place.lon} ${this.place.lat}`;
+    if (!this.on || !model.ready || !this.mine()) return;
+    if (model.playing && !this.live && !model.sunWaits) {
+      this.hour = this.localHour();
+      this.opts.onHour?.(this.hour);
+    }
+    if (model.playing) return;
+    this.alignSun();
+    if (model.sunWaits) return;
+    const airAt = `${this.seed} ${this.month} ${this.calm} ${model.hours} ${model.shaped} ${this.km} ${model.suns.at(-1)} ${this.place.lon} ${this.place.lat}`;
     if (airAt === this.airAt) return;
     this.airAt = airAt;
     this.opts.onAir?.();
+  }
+
+  private showState(): void {
+    const { model } = this;
+    this.get("state").textContent = !this.on
+      ? ""
+      : model.failed
+        ? "Stopped. Switch it off and on to start again."
+        : model.ready
+          ? this.clock(this.live && model.following ? model.startHours : model.hours)
+          : `Growing highs and lows, ${Math.floor(model.progress * 100)}%${this.timeLeft()}`;
   }
 
   private press(btn: HTMLButtonElement, on: boolean): void {
@@ -449,8 +523,30 @@ export class SynopticPanel {
   }
 
   private clock(hours: number): string {
-    const day = Math.floor(hours / 24) + 1;
-    return `${MONTHS[this.month - 1]}, day ${day}, ${String(Math.floor(hours % 24)).padStart(2, "0")}:00`;
+    const here = this.live ? this.hour : this.localHour();
+    // The weather of a month begins in its middle.
+    let day = 15 + Math.floor((hours + ((((here - hours) % 24) + 24) % 24)) / 24 + 1e-6);
+    let month = this.month - 1;
+    for (; day > MONTH_LENGTHS[month]; month = (month + 1) % 12) day -= MONTH_LENGTHS[month];
+    return `${day} ${MONTHS[month]}, ${String(Math.floor(here)).padStart(2, "0")}:${String(Math.floor((here % 1) * 60)).padStart(2, "0")} in your area, ${this.model.km} km cells`;
+  }
+
+  private timeLeft(): string {
+    const s = this.model.secondsLeft();
+    return s < 10 ? "" : s < 90 ? `, about ${Math.round(s / 10) * 10} s left` : `, about ${Math.round(s / 60)} min left`;
+  }
+
+  /** What the chosen size of the cells means. */
+  private describeGrid(): void {
+    const { nx, ny } = gridFor(this.km);
+    (this.get("km") as HTMLInputElement).value = String(kmIndex(this.km));
+    this.get("km-val").textContent = `${this.km} km cells`;
+    const mb = (nx * ny * BYTES_PER_COLUMN) / 1e6;
+    const size = mb < 950 ? `${mb < 20 ? Math.ceil(mb) : Math.round(mb / 10) * 10} MB` : `${(mb / 1000).toFixed(1)} GB`;
+    const { model } = this;
+    this.get("km-hint").textContent = this.on && model.ready && this.mine() && model.km > this.km
+      ? `This computer runs it with ${model.km} km cells: ${model.km === 150 ? "finer ones need WebGPU on a graphics card" : "there is no room for finer ones on the graphics card"}.`
+      : `${nx.toLocaleString("en")} × ${ny} columns of air, ${size} on the graphics card. ${this.km < 40 ? "The weather takes minutes to grow and runs slowly. Close other programs that use the graphics card." : "Smaller cells show sharper fronts and take longer."}`;
   }
 
   /** The weather over the area, in numbers. */

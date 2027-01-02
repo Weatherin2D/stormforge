@@ -6,9 +6,10 @@ import type { LargeScaleFrame } from "../sim/largeScale";
 import type { SoundingLevel } from "../sim/thermo";
 import { clampLat, wrapLon, type Area } from "./area";
 import { isNeutral, neutral, readEvents, type Piece, type ShapeEvent, type Tuning } from "./shaping";
-import type { FromModel, MapState, ToModel, WorldSetup } from "./synoptic.worker";
+import { DEFAULT_KM, kmIndex, MODEL_KM } from "./grids";
+import type { FromModel, MapState, StormSun, ToModel, WorldSetup } from "./synoptic.worker";
 
-export type { MapState, WorldSetup };
+export type { MapState, StormSun, WorldSetup };
 
 /** The synoptic model as a run is saved with it. */
 export interface SavedWorld {
@@ -24,6 +25,12 @@ export interface SavedWorld {
   calm?: boolean;
   /** What was made by hand, in order. */
   script?: ShapeEvent[];
+  /** Width of a cell, km. */
+  km?: number;
+  /** Changes of the clock: hours of weather, and the hour at 0° of longitude from then on. */
+  suns?: [number, number][];
+  /** Hours of weather at which these cells took over from larger ones. */
+  from?: number;
 }
 
 /** A saved world with every number in its bounds, or nothing. */
@@ -42,6 +49,12 @@ export function readWorld(x: unknown): SavedWorld | null {
     air: w.air === true,
     calm: w.calm === true,
     script: readEvents(w.script),
+    km: MODEL_KM[kmIndex(num(w.km, 1, 1000, DEFAULT_KM))],
+    suns: (Array.isArray(w.suns) ? w.suns.slice(-200) : [])
+      .filter((s): s is [number, number] => Array.isArray(s) && s.length === 2 && s.every((v) => typeof v === "number" && Number.isFinite(v)))
+      .map(([at, utc]): [number, number] => [at, utc])
+      .sort((a, b) => a[0] - b[0]),
+    from: num(w.from, 0, 24 * 60, 0),
   };
 }
 
@@ -58,6 +71,17 @@ export class SynopticModel {
   /** Share of the way to the first weather that can be used. */
   progress = 0;
   hours = 0;
+  /** Hour of the day at 0° of longitude. */
+  utc = 0;
+  /** Changes of the clock so far, and those before the running simulation began. */
+  suns: [number, number][] = [];
+  startSuns: [number, number][] = [];
+  /** Another hour was asked for and has not arrived yet. */
+  sunWaits = false;
+  /** Width of the cells that the weather runs on now, km. */
+  km = DEFAULT_KM;
+  /** When the weather was asked for, ms. */
+  private begun = 0;
   /** Weather hours at which the running simulation began. */
   startHours = 0;
   playing = false;
@@ -101,9 +125,9 @@ export class SynopticModel {
   }
 
   /** Whether this weather, at whatever hour, is the one that is there. */
-  has(setup: Pick<WorldSetup, "seed" | "south" | "month" | "calm">): boolean {
+  has(setup: Pick<WorldSetup, "seed" | "south" | "month" | "calm" | "km">): boolean {
     const s = this.setup;
-    return !!s && !this.failed && s.seed === setup.seed && s.south === setup.south && s.month === setup.month && s.calm === setup.calm;
+    return !!s && !this.failed && s.seed === setup.seed && s.south === setup.south && s.month === setup.month && s.calm === setup.calm && s.km === setup.km;
   }
 
   /** Make this weather, unless it is the one that is there. */
@@ -122,12 +146,28 @@ export class SynopticModel {
     this.setup = { ...setup };
     this.ready = this.failed = this.following = this.playing = false;
     this.progress = this.hours = 0;
+    this.suns = setup.suns;
+    this.sunWaits = false;
+    this.begun = performance.now();
     this.map = null;
     this.drop("The weather was started again.");
     this.send({ type: "world", id: ++this.id, setup });
     this.send({ type: "play", on: false });
     this.send({ type: "watch", on: this.watchers.size > 0 });
     this.tell();
+  }
+
+  /** Seconds until the weather is there, as far as can be told, or 0. */
+  secondsLeft(): number {
+    const gone = (performance.now() - this.begun) / 1000;
+    return this.ready || this.progress < 0.04 || gone < 3 ? 0 : (gone * (1 - this.progress)) / this.progress;
+  }
+
+  /** Give the weather of now another hour of the day, as it is at 0° of longitude. */
+  setSun(utc: number): void {
+    if (!this.ready || this.following || this.sunWaits) return;
+    this.sunWaits = true;
+    this.send({ type: "sun", utc: ((utc % 24) + 24) % 24 });
   }
 
   /** Settles once there is weather to use, or none to be had. */
@@ -207,15 +247,16 @@ export class SynopticModel {
    * Tie the weather to the storm simulation at storm time `time`. `again` goes back
    * to where the last run began.
    */
-  async follow(area: Area, lv: Levels, time: number, again = false): Promise<LargeScaleFrame> {
+  async follow(area: Area, lv: Levels, sun: StormSun, again = false): Promise<LargeScaleFrame> {
     if (this.shapeWaits) this.sendShape();
-    const m = await this.ask((ask) => ({ type: "follow", ask, area, nz: lv.nz, zTop: lv.zTop, plan: lv.plan, time, again }));
+    const m = await this.ask((ask) => ({ type: "follow", ask, area, nz: lv.nz, zTop: lv.zTop, plan: lv.plan, time: sun.time, again, sun }));
     this.playing = false;
     this.following = true;
     this.storm = null;
     if (!again) {
       this.startHours = this.hours;
       this.startScript = this.script.slice();
+      this.startSuns = this.suns.slice();
     }
     this.tell();
     if (m.type !== "first") throw new Error("No answer from the synoptic model.");
@@ -223,16 +264,16 @@ export class SynopticModel {
   }
 
   /** Let the weather run on to a storm time. */
-  reach(time: number, area: Area): void {
-    if (this.following) this.send({ type: "reach", time, area });
+  reach(time: number, area: Area, sun: StormSun): void {
+    if (this.following) this.send({ type: "reach", time, area, sun });
   }
 
   /** The same, and wait until it is there. */
-  async reachAndWait(time: number, area: Area): Promise<void> {
+  async reachAndWait(time: number, area: Area, sun: StormSun): Promise<void> {
     if (!this.following) return;
     await new Promise<void>((done) => {
       this.reached = { time, done };
-      this.reach(time, area);
+      this.reach(time, area, sun);
     });
   }
 
@@ -295,6 +336,11 @@ export class SynopticModel {
         this.ready = m.ready;
         this.progress = m.progress;
         this.hours = m.hours;
+        // An answer changes the list, whatever hour it is.
+        if (m.suns.length !== this.suns.length || m.suns.some((x, i) => x[0] !== this.suns[i][0] || x[1] !== this.suns[i][1])) this.sunWaits = false;
+        this.suns = m.suns;
+        this.utc = m.utc;
+        this.km = m.km;
         if (m.failed) return this.fail();
         // Things made while the first weather was still growing.
         if (m.ready && !this.rev && !this.script.length && (this.pieces.length || !isNeutral(this.tuning))) this.sendShape();

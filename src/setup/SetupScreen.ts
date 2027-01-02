@@ -176,6 +176,12 @@ export function runGrid(v: SetupValues): Grid3D {
   );
 }
 
+function fmtHour(h: number): string {
+  const hh = Math.floor(h);
+  const mm = Math.round((h - hh) * 60);
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
 export class SetupScreen {
   readonly root: HTMLElement;
   private warnEl: HTMLElement;
@@ -396,6 +402,7 @@ export class SetupScreen {
       live: false,
       onToggle: () => this.updateWarn(),
       onPlace: ({ lat }) => this.writeLatitude(Math.round(lat)),
+      onHour: (hour) => this.writeHour(hour),
       onAir: () => void this.loadAir(),
     });
     this.root.querySelector("#sf-sec-world")!.prepend(this.world.root);
@@ -457,11 +464,6 @@ export class SetupScreen {
       "Jan", "Feb", "Mar", "Apr", "May", "Jun",
       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    const fmtHour = (h: number) => {
-      const hh = Math.floor(h);
-      const mm = Math.round((h - hh) * 60);
-      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
-    };
 
     const bind = () => this.updateWarn();
     for (const id of [
@@ -817,11 +819,6 @@ export class SetupScreen {
       "Jan", "Feb", "Mar", "Apr", "May", "Jun",
       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    const fmtHour = (h: number) => {
-      const hh = Math.floor(h);
-      const mm = Math.round((h - hh) * 60);
-      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
-    };
 
     (this.root.querySelector("#sf-name") as HTMLInputElement).value =
       v.name || "Stormforge Run";
@@ -1089,6 +1086,15 @@ export class SetupScreen {
     });
   }
 
+  /** The start time follows the synoptic model while its weather runs. */
+  private writeHour(hour: number): void {
+    const v = (Math.round(hour * 4) / 4) % 24;
+    const slider = this.root.querySelector("#sf-hour") as HTMLInputElement;
+    if (slider.value === String(v)) return;
+    slider.value = String(v);
+    (this.root.querySelector("#sf-hour-val") as HTMLElement).textContent = fmtHour(v);
+  }
+
   private updateWarn(): void {
     const v = this.readValues();
     this.drawBubbleSpot();
@@ -1116,7 +1122,7 @@ export class SetupScreen {
 
     const wrapHint = this.root.querySelector("#sf-wrap-hint") as HTMLElement | null;
     if (wrapHint) wrapHint.hidden = !v.wrapEdges;
-    this.world.setRun({ month: v.month, xKm: v.extentXKm ?? 64, yKm: v.extentYKm ?? 64, wrapped: v.wrapEdges === true });
+    this.world.setRun({ month: v.month, hour: v.startHour, xKm: v.extentXKm ?? 64, yKm: v.extentYKm ?? 64, wrapped: v.wrapEdges === true });
     const { drives } = this.world;
     (this.root.querySelector("#sf-fronts-hint") as HTMLElement).hidden = !drives;
     (this.root.querySelector("#sf-air-row") as HTMLElement).hidden = !this.world.on;
