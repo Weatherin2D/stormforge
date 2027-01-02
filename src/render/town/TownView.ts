@@ -508,6 +508,20 @@ export class TownView {
     return best;
   }
 
+  /** How built-up it is round here, 0 open country to 1 among houses. */
+  builtAt(x: number, z: number): number {
+    let houses = 0;
+    const seen = new Set<object>();
+    for (let i = -1; i <= 1; i++)
+      for (let j = -1; j <= 1; j++) {
+        const f = this.standing(x + i * 220, z + j * 220)?.footprints;
+        if (!f || seen.has(f)) continue;
+        seen.add(f);
+        for (let k = 0; k < f.length; k += 5) if (Math.hypot(x - f[k], z - f[k + 1]) < 220) houses++;
+      }
+    return Math.min(1, houses / 24);
+  }
+
   /** The nearest place outside a building. */
   outdoors(x: number, z: number): [number, number] {
     for (let i = -1; i <= 1; i++)

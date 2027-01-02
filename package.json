@@ -35,6 +35,7 @@
     "smoke-synoptic-shaping": "tsx scripts/smoke-synoptic-shaping.ts",
     "smoke-wind-direction": "tsx scripts/smoke-wind-direction.ts",
     "smoke-lightning": "tsx scripts/smoke-lightning.ts",
+    "smoke-sound": "tsx scripts/smoke-sound.ts",
     "smoke-sky": "tsx scripts/smoke-sky.ts",
     "smoke-day-length": "tsx scripts/smoke-day-length.ts",
     "smoke-daylight": "tsx scripts/smoke-daylight.ts",

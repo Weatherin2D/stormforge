@@ -105,6 +105,7 @@ const smooth = (a: number, b: number, x: number): number => {
   const t = clamp01((x - a) / (b - a));
   return t * t * (3 - 2 * t);
 };
+type SoundPlace = Pick<AudioWeather, "wood" | "green" | "town" | "water" | "waterPan" | "waves">;
 
 /** What the on-screen weather read-out shows. */
 export interface WeatherHud {
@@ -2580,8 +2581,15 @@ export class CloudRainRenderer {
         farPan: this.sidePan(Math.sin((this.roarDeg * Math.PI) / 180), -Math.cos((this.roarDeg * Math.PI) / 180)),
         force: smooth(0.0012, 0.012, this.murkNow.ext) * air,
         snow: this.wx.snow * air,
-        tor: this.tornadoes.roarAt(cam.x, cam.z) * Math.exp(-agl / 1500),
+        torDist: tor ? Math.hypot(tor.dist, agl) : Infinity,
+        torWind: tor ? tor.state.wind : 0,
+        torGround: !!tor?.state.onGround,
         torPan: tor ? this.sidePan(tor.x - cam.x, tor.z - cam.z) : 0,
+        sun: this.sunDir.y,
+        morning: this.dawn > 0.5,
+        // The air cools about 6.5 deg C a kilometre, so the freezing level says how warm it is here.
+        temp: Math.min(40, (this.lw.freezeM - this.landHeight(cam.x, cam.z) - agl) * 0.0065),
+        ...this.soundPlace(cam.x, cam.z, agl),
         vol: this.soundVol,
         walk: this.walkPace,
       };
@@ -2590,6 +2598,46 @@ export class CloudRainRenderer {
     this.prevCamX = cam.x;
     this.prevCamY = cam.y;
     this.prevCamZ = cam.z;
+  }
+
+  private place = { wood: 0, green: 0.6, town: 0, water: 0, waterPan: 0, waves: 0 };
+  private placeMs = 0;
+
+  /** What is round the listener that makes sounds of its own, looked up twice a second. */
+  private soundPlace(x: number, z: number, agl: number): SoundPlace {
+    const now = performance.now();
+    if (now - this.placeMs > 500) {
+      this.placeMs = now;
+      const land = this.land;
+      const ground = land ?? this.farm;
+      const low = 1 - smooth(60, 500, agl);
+      // The nearest water, by feeling out in eight directions.
+      let water = 0;
+      let wx = 0;
+      let wz = 0;
+      if (land?.hasWater) {
+        for (const d of [0, 60, 150, 320, 600]) {
+          for (let a = 0; a < 8; a++) {
+            const dx = d * Math.cos((a * Math.PI) / 4);
+            const dz = d * Math.sin((a * Math.PI) / 4);
+            const near = 1 - d / 750;
+            if (near <= water || !land.isWater(x + dx, z + dz) !== land.isWater(x, z)) continue;
+            water = near;
+            wx = dx;
+            wz = dz;
+          }
+        }
+      }
+      this.place = {
+        wood: ground ? ground.woodAt(x, z) * low : 0,
+        green: land ? land.greenAt(x, z) : 0.6,
+        town: this.town?.active ? this.town.builtAt(x, z) * low : 0,
+        water: water * low,
+        waterPan: wx || wz ? this.sidePan(wx, wz) : 0,
+        waves: this.sea.on ? this.sea.height : 0,
+      };
+    }
+    return this.place;
   }
 
   /** How far one can see through the rain, hail and snow here, and on which side it is thicker. */
