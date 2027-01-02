@@ -72,6 +72,8 @@ flat or painted) must stay the same model. Change both together and run `smoke-w
 - Level of detail in the march: `ClearAir` tells rays how far they may jump, and when a large grid still takes too long
   `chooseGrid` traces one ray of every 3x3 block. That last one brings nearly all of the gain. Leaving out fine puffs far
   away was tried and gained nothing on an Intel card: time such ideas with `GRIDS=2` before keeping them.
+- Under a sky full of storms there are tens of thousands of columns that can flash, and the page fires the flashes. Nothing in
+  `flashSpawn.ts` may compare every storm, column or flash with every other. Run `smoke-lightning`, which times it.
 - In the processor solver, work a face or a level out once and use it for all its cells, and allocate
   nothing per cell.
 - On Windows the browser builds a 3D shader in the background for one output only. With two outputs it builds it a second
