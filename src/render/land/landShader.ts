@@ -23,6 +23,8 @@ uniform vec4 uWind;
 
 /** Noise with one repeat every size metres, no finer than the pixel. */
 vec4 grm(vec2 p, float size, float foot) {
+  // Far off a whole repeat fits into a pixel, and all that is left of it is its mean.
+  if (foot >= size) return vec4(0.5);
   return textureLod(uGrain, p / size, max(log2(max(foot, 1e-3) * 256.0 / size), 0.0));
 }
 
@@ -91,6 +93,8 @@ float landHit(vec3 ro, vec3 rd) {
   }
   if (hit < 0.0) return plane;
   for (int k = 0; k < uN6 + uN2; k++) {
+    // Near enough: what is left is far smaller than a pixel, or than the map can show.
+    if (hit - prev < 0.0004 * hit) break;
     float m = 0.5 * (prev + hit);
     vec3 p = ro + rd * m;
     if (p.y - g < landAt(p.xz).r) hit = m;
@@ -133,7 +137,7 @@ vec3 landNormal(vec2 p, float foot, float water) {
   float z = landAt(p + vec2(0.0, e)).r - landAt(p - vec2(0.0, e)).r;
   vec2 d = vec2(x, z) / (2.0 * e);
   float steep = smoothstep(0.08, 0.5, length(d)) * (1.0 - water);
-  if (steep > 0.01) {
+  if (steep > 0.01 && foot < 70.0) {
     // Gullies and ledges too small for the map.
     float k1 = 1.0 - smoothstep(20.0, 70.0, foot);
     float k2 = 1.0 - smoothstep(5.0, 18.0, foot);
@@ -147,7 +151,7 @@ vec3 landNormal(vec2 p, float foot, float water) {
 }
 
 /** 1 in sunlight, 0 in the shadow of a hill. */
-float landSun(vec3 p) {
+float landSun(vec3 p, float foot) {
   if (uLandK.y < 1.0 || uSun.y < 0.005) return 1.0;
   float g = uBoxMin.y;
   float lit = 1.0;
@@ -159,7 +163,8 @@ float landSun(vec3 p) {
     vec3 q = p + uSun * t;
     float gap = q.y - g - landAt(q.xz).r;
     lit = min(lit, 0.5 + 9.0 * gap / t);
-    t += max(gap * 0.7, 0.35 * uLandK.w + 0.06 * t);
+    // Shadows far off are only a few pixels across, so longer steps will do.
+    t += max(gap * 0.7, 0.35 * uLandK.w + 0.06 * t + 2.0 * foot);
   }
   return smoothstep(0.0, 1.0, clamp(lit, 0.0, 1.0));
 }
