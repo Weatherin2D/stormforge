@@ -84,7 +84,7 @@ export interface SkyLight {
   top: Float32Array;
   round: Float32Array;
   toSun: Float32Array;
-  fill: Float32Array;
+  under: Float32Array;
   far: Float32Array;
   near: Float32Array;
 }
@@ -92,7 +92,7 @@ export interface SkyLight {
 /** No light at all, for skyLight() to fill in. */
 export function darkSky(): SkyLight {
   const none = () => new Float32Array(3);
-  return { top: none(), round: none(), toSun: none(), fill: none(), far: none(), near: none() };
+  return { top: none(), round: none(), toSun: none(), under: none(), far: none(), near: none() };
 }
 
 const step = (a: number, b: number, x: number) => {
@@ -142,13 +142,15 @@ export function skyLight(table: Float32Array, sunY: number, dawn: number, out: S
     }
     const share = (1 - 0.25 * day) * clean[k]!;
     const low = GLOW[0][k]!, high = GLOW[1][k]!;
-    out.top[k] = FROM_TOP * (share * (top / topW) + night * (low + (high - low) * 0.83));
+    // Sunlight that cloud and ground have passed on.
+    const fill = 0.15 * step(0, 0.35, sunY) * [1, 0.7 + 0.26 * day, 0.48 + 0.42 * day][k]!;
+    out.top[k] = FROM_TOP * (share * (top / topW) + night * (low + (high - low) * 0.83)) + fill;
     out.round[k] = FROM_ROUND * (share * (round / roundW) + night * (low + (high - low) * 0.55));
     out.toSun[k] = FROM_ROUND * share * (toSun / toSunW);
     const glow = night * (low + (high - low) * 0.7);
     out.far[k] = clean[k]! * far + glow;
     out.near[k] = clean[k]! * (near / nearW) + glow;
-    out.fill[k] = 0.15 * step(0, 0.35, sunY) * [1, 0.7 + 0.26 * day, 0.48 + 0.42 * day][k]!;
+    out.under[k] = out.round[k]! * 0.35 * (1 - day);
   }
   return out;
 }

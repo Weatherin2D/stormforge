@@ -659,7 +659,7 @@ export class CloudRainRenderer {
         uSkyTop: { value: this.skyShed.top },
         uSkyRound: { value: this.skyShed.round },
         uSkyToSun: { value: this.skyShed.toSun },
-        uSunFill: { value: this.skyShed.fill },
+        uSkyUnder: { value: this.skyShed.under },
         uSkyFar: { value: this.skyShed.far },
         uSkyNear: { value: this.skyShed.near },
         uAir: { value: fallback },
