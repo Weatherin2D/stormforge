@@ -72,7 +72,8 @@ import { StirPanel, stirAction, type ToolScene, type ToolUse } from "./render/St
 import { BUBBLE_RADIUS_FRAC, type MapSpot } from "./sim/InitFromSounding";
 import type { OverlayField } from "./render/fields";
 import { clampLat, worldObstacle, wrapLon, type Area } from "./synoptic/area";
-import { readWorld, SynopticModel, type SavedWorld } from "./synoptic/SynopticModel";
+import { DEFAULT_KM } from "./synoptic/grids";
+import { readWorld, SynopticModel, type SavedWorld, type StormSun } from "./synoptic/SynopticModel";
 import { SynopticPanel } from "./synoptic/SynopticPanel";
 import type { LargeScaleFrame } from "./sim/largeScale";
 
@@ -867,7 +868,7 @@ export class App {
     };
     try {
       const { grid, time } = this.solver;
-      const frame = await this.model.follow(this.worldArea(frameEast, frameNorth), grid.lv, time);
+      const frame = await this.model.follow(this.worldArea(frameEast, frameNorth), grid.lv, this.stormSun());
       if (ask !== this.worldAsk || !this.solver) return;
       this.worldOn = true;
       this.worldReach = time;
@@ -878,6 +879,12 @@ export class App {
     } catch (err) {
       console.warn("The synoptic model did not start:", err);
     }
+  }
+
+  /** The clock of the storm, for the sun over the weather around it. */
+  private stormSun(): StormSun {
+    const { time, radiation } = this.solver!;
+    return { time, hour: radiation.solarHour, rate: this.clockPaused ? 0 : radiation.diurnalSpeed, month: radiation.month };
   }
 
   private sendWorldFrames(): void {
@@ -907,7 +914,7 @@ export class App {
     values: SetupValues, world: SavedWorld, loaded: boolean,
   ): Promise<{ frame: LargeScaleFrame; sounding: SoundingLevel[] | null } | null | "stop"> {
     const { model } = this;
-    if (loaded) model.begin({ seed: world.seed, south: world.lat < 0, month: values.month, hours: world.hours, calm: world.calm === true, script: world.script ?? [] });
+    if (loaded) model.begin({ seed: world.seed, south: world.lat < 0, month: values.month, hours: world.hours, calm: world.calm === true, script: world.script ?? [], km: world.km ?? DEFAULT_KM, suns: world.suns ?? [], from: world.from ?? 0 });
     const ask = this.worldAsk;
     let answer: "go" | "without" | "stop" = "go";
     if (!model.ready && !model.failed) {
@@ -944,7 +951,10 @@ export class App {
         xExtent: (values.extentXKm ?? 64) * 1000, yExtent: (values.extentYKm ?? 64) * 1000,
       };
       model.play(false);
-      const frame = await model.follow(area, runGrid(values).lv, 0);
+      const frame = await model.follow(area, runGrid(values).lv, {
+        time: 0, hour: values.startHour, month: values.month,
+        rate: this.clockPaused ? 0 : diurnalSpeedFor(DAY_LENGTHS[dayLengthIndex(values.dayLengthH)]),
+      });
       return { frame, sounding: world.air ? await model.sounding(area.lon, area.lat, values.zTop) : null };
     } catch (err) {
       console.warn("The run starts without the synoptic model:", err);
@@ -1327,7 +1337,7 @@ export class App {
         const { grid } = this.solver;
         const ask = this.worldAsk;
         // Back to the weather this run began with.
-        largeScale = await this.model.follow(this.worldArea(), grid.lv, 0, true).catch(() => null);
+        largeScale = await this.model.follow(this.worldArea(), grid.lv, { ...this.stormSun(), time: 0 }, true).catch(() => null);
         if (ask !== this.worldAsk || !this.solver) return;
         this.worldReach = 0;
       }
@@ -2523,12 +2533,12 @@ export class App {
     this.worldPanel = new SynopticPanel({ model: this.model, live: true, onToggle: (on) => void this.setWorld(on) });
     const parent = this.solver!.grid;
     this.worldPanel.setRun({
-      month: this.solver!.radiation.month, xKm: parent.xExtent / 1000, yKm: parent.yExtent / 1000, wrapped: parent.wrap,
+      month: this.solver!.radiation.month, hour: this.solver!.radiation.solarHour, xKm: parent.xExtent / 1000, yKm: parent.yExtent / 1000, wrapped: parent.wrap,
     });
     this.worldPanel.restore(
       {
         seed: this.model.setup?.seed ?? readWorld(this.pendingSetup?.world)?.seed ?? 1,
-        hours: 0, ...this.worldPlace, on: this.worldOn, calm: this.model.setup?.calm,
+        hours: 0, ...this.worldPlace, on: this.worldOn, calm: this.model.setup?.calm, km: this.model.setup?.km,
       },
       this.solver!.radiation.month,
     );
@@ -2609,7 +2619,7 @@ export class App {
     if (this.worldOn) {
       if (status) status.textContent = "Running the synoptic model ahead of the storm…";
       await Promise.race([
-        this.model.reachAndWait(values.durationSec + 900, this.worldArea()),
+        this.model.reachAndWait(values.durationSec + 900, this.worldArea(), this.stormSun()),
         new Promise<void>((done) => {
           const look = window.setInterval(() => {
             if (!this.batchCancel && this.worldOn) return;
@@ -2710,6 +2720,9 @@ export class App {
         air: false,
         calm: this.model.setup?.calm === true,
         script: this.model.startScript,
+        km: this.model.setup?.km,
+        suns: this.model.startSuns,
+        from: this.model.setup?.from,
       },
       followStorm: this.followStorm,
       singleCell: this.singleCell,
@@ -3258,9 +3271,9 @@ export class App {
       const target = st.time + this.worldLead();
       if (target > this.worldReach + 120) {
         this.worldReach = target;
-        this.model.reach(target, area);
+        this.model.reach(target, area, this.stormSun());
       }
-      this.worldPanel?.moveTo(area.lon, area.lat);
+      this.worldPanel?.moveTo(area.lon, area.lat, st.solarHour);
     }
     const parent = this.solver.grid;
     this.liveStrikeGrid = st.nest
