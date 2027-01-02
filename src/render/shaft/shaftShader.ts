@@ -303,6 +303,11 @@ uniform sampler3D uTex;
 /** Previous packed volume; mixed with uTex via uVolumeMix for smooth updates. */
 uniform sampler3D uTexPrev;
 uniform float uVolumeMix;
+/** Distance to the nearest cloud or rain in either pack, quarters of a storm unit (ClearAir in packShapes.ts). */
+uniform sampler3D uClear;
+uniform float uClearOn;
+/** Share of that texture the box fills. */
+uniform vec3 uClearBy;
 /** Fine rain round each tornado (R now, G the pack before), patches one behind the other along z. */
 uniform sampler3D uWrapTex;
 uniform int uWrapN;
@@ -1336,7 +1341,7 @@ ${packedMain(`void main() {
     if (uLandK.x > 0.5) {
       // Slopes turned to the sun are brighter, and hills throw shadows.
       sunOn = max(dot(mix(gn, wn, water), uSun), 0.0) * smoothstep(-0.02, 0.02, uSun.y);
-      if (sunOn > 0.0 && sh > 0.02) sunOn *= landSun(gp);
+      if (sunOn > 0.0 && sh > 0.02) sunOn *= landSun(gp, foot0);
       ambG *= 0.62 + 0.38 * gn.y * gn.y;
     }
     vec3 g = alb * (ambG + sunC() * sunOn * sh * vis(gp.y) * 0.18);
@@ -1444,7 +1449,7 @@ ${packedMain(`void main() {
 
   // Turquoise peaks with the sun 5-25 deg up.
   float tqSun = mix(0.4, 1.0, smoothstep(0.0, 0.1, uSun.y) * (1.0 - smoothstep(0.35, 0.7, uSun.y)))
-    * smoothstep(-0.1, 0.08, uSun.y);
+    * smoothstep(-0.02, 0.2, uSun.y) * 0.4 * uTurq;
   vec3 span = uBoxMax - uBoxMin;
 
   vec4 bk = texelFetch(uBack, at, 0);
@@ -1467,6 +1472,8 @@ ${packedMain(`void main() {
     float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + uDither + 0.25 * mod(uCell.x * 2.0 + uCell.y * 3.0, 4.0));
     float inside = bk.a;
     // Hop over empty air by at most one coarse texel, so thin cloud is never jumped.
+    /** Width of a pixel of the march, for each metre of distance. */
+    float pixel = 2.0 * uTanHalfFov / (uRes.y * uGrid);
     vec3 cell = span / vec3(textureSize(uTex, 2));
     float least = min(cell.x, min(cell.y, cell.z));
     float hop = clamp(0.6 * least, dt, dt * 3.0);
@@ -1479,7 +1486,7 @@ ${packedMain(`void main() {
     // A face of a cloud turned to the viewer is lit by the sky behind the viewer: gold or rose across from a low sun,
     // blue and darker in front of it.
     float sunSide = dot(rd.xz, normalize(uSun.xz + 1e-4));
-    vec3 skyRound = max(uSkyRound - uSkyToSun * sunSide * 0.5, 0.0);
+    vec3 lowSky = max(uSkyRound - uSkyToSun * sunSide * 0.5, 0.0);
     // Moonlight: the moon is opposite the sun, soft and dim, only once the sky is dark.
     float nightK = uMoonK * (1.0 - smoothstep(-0.2, -0.06, uSun.y)) * smoothstep(0.0, 0.15, uMoon.y);
     float cm = dot(rd, uMoon);
@@ -1489,9 +1496,14 @@ ${packedMain(`void main() {
     vec3 horizon = texelFetch(uHazeSky, at, 0).rgb;
     // Some of the sky behind a cloud comes through it as well.
     vec3 skyBehind = mix(horizon, mix(uSkyFar, uSkyNear, (0.5 + 0.5 * sunSide) * (0.5 + 0.5 * sunSide)), smoothstep(0.0, 0.25, rd.y));
-    skyRound = mix(skyRound, mix(skyBehind, uSkyTop * 1.8, smoothstep(0.35, 0.9, rd.y)) * 0.38, 0.42);
+    lowSky = mix(lowSky, mix(skyBehind, uSkyTop * 1.8, smoothstep(0.35, 0.9, rd.y)) * 0.38, 0.42);
     // Under an anvil it is dark above, but the light from low down still comes in, most of all when the sun is low.
     float below = mix(0.45, 0.1, smoothstep(0.1, 0.4, uSun.y));
+    // The parts of it that no cloud hides, that cloud overhead hides, and that cloud on a slant hides.
+    vec3 am0 = (uSkyTop + uSunFill) * 0.2 + lowSky * below;
+    vec3 amUp = (uSkyTop + uSunFill) * 0.4;
+    vec3 amSlant = amUp + lowSky * (1.0 - below);
+    float rainAm = 0.6 + 0.3 * dusk;
     // What falls as rain or snow then is gold where the sun reaches it, and in the shade it has the rose and mauve of the
     // sky low down on that side.
     vec3 duskHue = mix(clamp(horizon / max(dot(horizon, vec3(0.3, 0.59, 0.11)), 1e-4), vec3(0.55), vec3(1.7)), vec3(1.2, 0.87, 1.16), 0.6);
@@ -1559,6 +1571,15 @@ ${packedMain(`void main() {
       if (uSun.y > -0.1) air = airC * (0.6 * exp(-lightVol(uvp).x) - 0.25) * exp(-t / U * 0.03) * vis(p.y)
         * (1.0 - smoothstep(0.3, 1.0, length(uvp.xz * 2.0 - 1.0)));
       if (emp) {
+        // Known to be clear for a while: on in one go, but not so far that the light and dark shafts in the air suffer.
+        float free = uClearOn * textureLod(uClear, uvp * uClearBy, 0.0).r * 63.75 * U;
+        if (free > 0.0 && (uWrapN == 0 || uvp.y > uWrapSize.y)) {
+          float ahead = max(max(min(free, 3.0 * dt), hop), due);
+          col += T * air * (ahead / U);
+          tPrev = t;
+          t += ahead;
+          continue;
+        }
         // Empty block: skip ahead.
         bool none = dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.001;
         if (none || dot(pack(uvp, 1.0).rgb, vec3(1.0)) < 0.002) {
@@ -1585,7 +1606,10 @@ ${packedMain(`void main() {
         ext = sc + sr;
         if (k > 0 || !(faint && sc > 0.12 && T > 0.3 && tPrev >= 0.0)) break;
         enter = true;
+        // Closer than a pixel is wide there is nothing more to find.
+        float close = t * pixel;
         for (int j = 0; j < uN4; j++) {
+          if (hi - lo < close) break;
           float m = 0.5 * (lo + hi);
           vec2 d = thick(ro + rd * m, 0.0);
           if (d.x * SC * uDens > 0.12) hi = m;
@@ -1610,7 +1634,7 @@ ${packedMain(`void main() {
       // The puffs' small creases may still be empty where the cloud begins. A full step from there would end up
       // somewhere else for each ray, seen as a weave all over the cloud.
       if (enter) {
-        walk = 0.1 * U;
+        walk = max(0.1 * U, t * pixel);
         probe = 4;
       }
       if ((sc > sr || probe > 0) && !veil) {
@@ -1642,9 +1666,7 @@ ${packedMain(`void main() {
         }
         // Cloud overhead and at 45 deg = how much sky this point sees.
         vec3 kk = SC * uDens * 1.4 * mix(vec3(1.0), vec3(1.55, 1.0, 1.15), G);
-        vec3 slant = exp(-tuP.y * kk);
-        vec3 open = mix(exp(-tuP.x * kk), slant, 0.5);
-        vec3 am = (uSkyTop + uSunFill) * (0.2 + 0.8 * open) + skyRound * mix(vec3(below), vec3(1.0), slant);
+        vec3 am = am0 + amUp * exp(-tuP.x * kk) + amSlant * exp(-tuP.y * kk);
         am *= 1.0 + 0.3 * upv;
         // Warm bounce from the ground onto cloud bases.
         am += vec3(0.30, 0.27, 0.19) * 0.06 * smoothstep(-0.1, 0.3, uSun.y)
@@ -1680,7 +1702,7 @@ ${packedMain(`void main() {
         float under = max(1.0 - smoothstep(uBase, uBase + 1.6, hU), 0.5 * (1.0 - smoothstep(0.03, 0.4, full)));
         vec3 side = horizon * under * mix(0.44, 0.3, clamp(hU / max(uBase, 0.5), 0.0, 1.0));
         vec3 sunny = Sv * exp(-tau * 0.8) * mix(rph * 0.8, 0.075 + 0.35 * hg(cs, 0.5), snw) * v;
-        vec3 Lrn = sunny + am * mix(0.6 + 0.3 * dusk, 1.3, snw) + side * mix(1.0, 0.5, snw);
+        vec3 Lrn = sunny + am * mix(rainAm, 1.3, snw) + side * mix(1.0, 0.5, snw);
         // Between the drops light bounces about until the blue of the sky has evened out to grey, though far rain is
         // seen through blue air. Warm light evens out as well where there is little of it, or dim rain looks like mud;
         // in full evening sun it is stronger than that, and the rain stays golden.
@@ -1696,7 +1718,7 @@ ${packedMain(`void main() {
         Lrn += (1.0 - snw) * Sv * bow * exp(-tau * 1.1) * v;
         // Patchy: drifting regions of the storm take the turquoise tint.
         vec3 pl = toLocal(p);
-        float tq = 0.4 * uTurq * tqSun * smoothstep(-0.02, 0.2, uSun.y) * clamp(smoothstep(0.8, 4.5, tau) * 0.85 + (sr / ext) * 0.7, 0.0, 1.0)
+        float tq = tqSun * clamp(smoothstep(0.8, 4.5, tau) * 0.85 + (sr / ext) * 0.7, 0.0, 1.0)
           * (0.55 + 0.45 * sin(pl.x * 0.62 + pl.z * 0.35 + uTime * 0.01) * sin(pl.z * 0.5 - pl.x * 0.2 + 1.7));
         Lcl = turquoise(Lcl, tq);
         Lrn = turquoise(Lrn, tq * 0.9);
