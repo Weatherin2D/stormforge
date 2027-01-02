@@ -303,6 +303,11 @@ uniform sampler3D uTex;
 /** Previous packed volume; mixed with uTex via uVolumeMix for smooth updates. */
 uniform sampler3D uTexPrev;
 uniform float uVolumeMix;
+/** Distance to the nearest cloud or rain in either pack, quarters of a storm unit (ClearAir in packShapes.ts). */
+uniform sampler3D uClear;
+uniform float uClearOn;
+/** Share of that texture the box fills. */
+uniform vec3 uClearBy;
 /** Fine rain round each tornado (R now, G the pack before), patches one behind the other along z. */
 uniform sampler3D uWrapTex;
 uniform int uWrapN;
@@ -1327,7 +1332,7 @@ ${packedMain(`void main() {
     if (uLandK.x > 0.5) {
       // Slopes turned to the sun are brighter, and hills throw shadows.
       sunOn = max(dot(mix(gn, wn, water), uSun), 0.0) * smoothstep(-0.02, 0.02, uSun.y);
-      if (sunOn > 0.0 && sh > 0.02) sunOn *= landSun(gp);
+      if (sunOn > 0.0 && sh > 0.02) sunOn *= landSun(gp, foot0);
       ambG *= 0.62 + 0.38 * gn.y * gn.y;
     }
     vec3 g = alb * (ambG + sunC() * sunOn * sh * vis(gp.y) * 0.18);
@@ -1458,6 +1463,8 @@ ${packedMain(`void main() {
     float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + uDither + 0.25 * mod(uCell.x * 2.0 + uCell.y * 3.0, 4.0));
     float inside = bk.a;
     // Hop over empty air by at most one coarse texel, so thin cloud is never jumped.
+    /** Width of a pixel of the march, for each metre of distance. */
+    float pixel = 2.0 * uTanHalfFov / (uRes.y * uGrid);
     vec3 cell = span / vec3(textureSize(uTex, 2));
     float least = min(cell.x, min(cell.y, cell.z));
     float hop = clamp(0.6 * least, dt, dt * 3.0);
@@ -1547,6 +1554,15 @@ ${packedMain(`void main() {
       if (uSun.y > -0.1) air = airC * (0.6 * exp(-lightVol(uvp).x) - 0.25) * exp(-t / U * 0.03) * vis(p.y)
         * (1.0 - smoothstep(0.3, 1.0, length(uvp.xz * 2.0 - 1.0)));
       if (emp) {
+        // Known to be clear for a while: on in one go, but not so far that the light and dark shafts in the air suffer.
+        float free = uClearOn * textureLod(uClear, uvp * uClearBy, 0.0).r * 63.75 * U;
+        if (free > 0.0 && (uWrapN == 0 || uvp.y > uWrapSize.y)) {
+          float ahead = max(max(min(free, 3.0 * dt), hop), due);
+          col += T * air * (ahead / U);
+          tPrev = t;
+          t += ahead;
+          continue;
+        }
         // Empty block: skip ahead.
         bool none = dot(pack(uvp, 2.0).rgb, vec3(1.0)) < 0.001;
         if (none || dot(pack(uvp, 1.0).rgb, vec3(1.0)) < 0.002) {
@@ -1573,7 +1589,10 @@ ${packedMain(`void main() {
         ext = sc + sr;
         if (k > 0 || !(faint && sc > 0.12 && T > 0.3 && tPrev >= 0.0)) break;
         enter = true;
+        // Closer than a pixel is wide there is nothing more to find.
+        float close = t * pixel;
         for (int j = 0; j < uN4; j++) {
+          if (hi - lo < close) break;
           float m = 0.5 * (lo + hi);
           vec2 d = thick(ro + rd * m, 0.0);
           if (d.x * SC * uDens > 0.12) hi = m;
@@ -1598,7 +1617,7 @@ ${packedMain(`void main() {
       // The puffs' small creases may still be empty where the cloud begins. A full step from there would end up
       // somewhere else for each ray, seen as a weave all over the cloud.
       if (enter) {
-        walk = 0.1 * U;
+        walk = max(0.1 * U, t * pixel);
         probe = 4;
       }
       if ((sc > sr || probe > 0) && !veil) {

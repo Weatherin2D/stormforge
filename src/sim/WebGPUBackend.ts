@@ -82,6 +82,7 @@ import { thunderstormFlashRates } from "./lightningStorms";
 import { rollProxyLightning, sampleProxyLightning } from "./proxyLightning";
 import type { StormLightningMemory } from "./lightningStorms";
 import { sliceSource, volumeDisplaySize } from "./Grid3D";
+import { GpuFetch, GpuPace, PACED_CELLS } from "./gpuPace";
 import { pressureRounds } from "./levels";
 import { LEVEL_ROWS, levelTable, pressureTable, sliceTable } from "./levelsWgsl";
 import {
@@ -951,7 +952,7 @@ export class WebGPUBackend implements SimBackend {
   private b: Buffers | null = null;
   private readback: {
     theta: GPUBuffer; qv: GPUBuffer; qc: GPUBuffer; qr: GPUBuffer; p: GPUBuffer;
-    qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer; ni: GPUBuffer;
+    qi: GPUBuffer; qs: GPUBuffer; qg: GPUBuffer; qh: GPUBuffer;
     u: GPUBuffer; v: GPUBuffer; w: GPUBuffer;
     rainAccum: GPUBuffer; precipRate: GPUBuffer; snowDepth: GPUBuffer;
   } | null = null;
@@ -1129,7 +1130,9 @@ export class WebGPUBackend implements SimBackend {
     const disp = volumeDisplaySize(g.nx, g.ny, g.nz, g.lv);
     const packCount = disp.nx * disp.ny * disp.nz; // u32 RGBA
     const colCount = g.nx * g.ny; // vec4 per column → 4 f32
-    const packReadback = d.createReadbackBuffer(packCount * 4);
+    // Large grids fetch through the few small buffers of GpuFetch instead, and these are never used.
+    const paced = g.n >= PACED_CELLS;
+    const packReadback = d.createReadbackBuffer(paced ? 4 : packCount * 4);
     const statsReadback = d.createReadbackBuffer(this.byteLen(colCount * 4));
     const mapReadback = d.createReadbackBuffer(colCount * 4);
     const groundReadback = d.createReadbackBuffer(colCount * 4);
@@ -1197,8 +1200,8 @@ export class WebGPUBackend implements SimBackend {
       traceUniforms: d.createBuffer(this.byteLen(UNIFORM_COUNT), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
       airBuf: mk(airCells * 4, "air")!,
       edgeBuf: mk(packCount, "edge")!,
-      airReadback: d.createReadbackBuffer(this.byteLen(airCells * 4)),
-      edgeReadback: d.createReadbackBuffer(this.byteLen(packCount)),
+      airReadback: d.createReadbackBuffer(paced ? 4 : this.byteLen(airCells * 4)),
+      edgeReadback: d.createReadbackBuffer(paced ? 4 : this.byteLen(packCount)),
     };
   }
 
@@ -1214,7 +1217,15 @@ export class WebGPUBackend implements SimBackend {
       for (const buf of Object.values(this.readback)) kill(buf);
       this.readback = null;
     }
+    this.fetcher?.destroy();
+    this.fetcher = null;
     this.bgCache.clear();
+  }
+
+  private fetcher: GpuFetch | null = null;
+  private fetching(): GpuFetch {
+    const d = this.dev();
+    return (this.fetcher ??= new GpuFetch(d.device, (bytes) => d.createReadbackBuffer(bytes)));
   }
 
   private ensureReadback(): NonNullable<typeof this.readback> | null {
@@ -1235,7 +1246,7 @@ export class WebGPUBackend implements SimBackend {
     if (!theta) return null;
     this.readback = {
       theta, qv: mk(g.n)!, qc: mk(g.n)!, qr: mk(g.n)!, p: mk(g.n)!,
-      qi: mk(g.n)!, qs: mk(g.n)!, qg: mk(g.n)!, qh: mk(g.n)!, ni: mk(g.n)!,
+      qi: mk(g.n)!, qs: mk(g.n)!, qg: mk(g.n)!, qh: mk(g.n)!,
       u: mk(g.nu)!, v: mk(g.nv)!, w: mk(g.nw)!,
       rainAccum: mk(g.nx * g.ny)!, precipRate: mk(g.nx * g.ny)!, snowDepth: mk(g.nx * g.ny)!,
     };
@@ -2045,6 +2056,17 @@ export class WebGPUBackend implements SimBackend {
     let pass = enc.beginComputePass();
     let passOpen = true;
 
+    const paced = g.n >= PACED_CELLS;
+    let full = false;
+    if (paced) this.pace.begin();
+    /** Large grids: when enough work has come together, hands it over and waits until the card has room for more. */
+    const breathe = async () => {
+      if (!full) return;
+      full = false;
+      flushPass();
+      await this.pace.handedOver(d.queue);
+      reopenPass();
+    };
     const flushPass = () => {
       if (!passOpen) return;
       pass.end();
@@ -2069,6 +2091,8 @@ export class WebGPUBackend implements SimBackend {
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, unifBG);
       pass.setBindGroup(1, this.cachedBG(key, bufs));
+      // Those that run over one layer mostly work on whole columns.
+      if (paced && this.pace.add(nxg * nyg * (nzg === 1 && nyg > 1 ? g.nz : nzg))) full = true;
       if (key === "copy") {
         pass.dispatchWorkgroups(...rowsOfGroups(nxg));
         return;
@@ -2098,15 +2122,17 @@ export class WebGPUBackend implements SimBackend {
     // Unequal layers: whole columns at once, one group for each patch of columns.
     const columns = !g.lv.even;
     const levels = columns ? 1 : g.nz;
-    const jacobiFine = (iters: number) => {
+    const jacobiFine = async (iters: number) => {
       for (let it = 0; it < iters; it++) {
+        if (full) await breathe();
         dispatch(columns ? "columnPressure" : "jacobi", g.nx, g.ny, levels, [b.p, b.div, b.rho0, b.rho0w, b.pNext]);
         this.trade(b, "p");
       }
     };
 
-    const jacobiCoarse = (iters: number) => {
+    const jacobiCoarse = async (iters: number) => {
       for (let it = 0; it < iters; it++) {
+        if (full) await breathe();
         dispatch(columns ? "coarseColumnPressure" : "coarseJacobi", this.coarseNx, this.coarseNy, levels, [
           b.coarseP, b.coarseRhs, b.rho0, b.rho0w, b.coarsePNext,
         ]);
@@ -2152,12 +2178,14 @@ export class WebGPUBackend implements SimBackend {
           const key = `anchor${part}`;
           dispatch(key, anchorsAlong(nx, clear.block), anchorsAlong(ny, clear.block), g.nz, [b.u, b.v, b.w, b.coarseWind, b.mask]);
         }
+        if (full) await breathe();
         const key = `advect${part}`;
         dispatch(key, nx, ny, nz, [b.u, b.v, b.w, out, b.mask, b.coarseWind, b.land]);
       }
       this.trade(b, "u");
       this.trade(b, "v");
       this.trade(b, "w");
+      if (full) await breathe();
       const rim = 2 * (g.nx + g.ny);
       const join = () => {
         if (g.wrap) dispatch("joinEdges", Math.max(g.nx, g.ny), g.nz, 1, [b.u, b.v]);
@@ -2176,15 +2204,16 @@ export class WebGPUBackend implements SimBackend {
 
       if (!isHydrostatic) {
         dispatch("fillDiv", g.nx, g.ny, g.nz, [b.u, b.v, b.w, b.rho0, b.rho0w, b.div, b.land]);
-        jacobiFine(preIters);
+        await jacobiFine(preIters);
         if (useMg) {
           dispatch("residual", g.nx, g.ny, g.nz, [b.p, b.div, b.rho0, b.rho0w, b.resid]);
           dispatch("restrictP", this.coarseNx, this.coarseNy, g.nz, [b.resid, b.coarseRhs]);
           copy1d(b.coarseZero, b.coarseP, this.coarseNx * this.coarseNy * g.nz);
-          jacobiCoarse(coarseIters);
+          await jacobiCoarse(coarseIters);
           dispatch("prolongAdd", g.nx, g.ny, g.nz, [b.coarseP, b.p]);
         }
-        jacobiFine(postIters);
+        await jacobiFine(postIters);
+        if (full) await breathe();
         dispatch("correctVel", g.nx, g.ny, g.nz, [b.p, b.rho0, b.u, b.v, b.w, b.land]);
         join();
       }
@@ -2197,12 +2226,14 @@ export class WebGPUBackend implements SimBackend {
       };
       overSlopes();
 
+      if (full) await breathe();
       // As on the CPU, no drafts or wind corrections are imposed here: vertical
       // motion comes only from momentum, buoyancy, and pressure.
       dispatch("advectScalars", g.nx, g.ny, g.nz, [
         b.u, b.v, b.w, b.warmPack, b.warmPackNext, b.colThermo, b.land,
       ]);
       this.trade(b, "warmPack");
+      if (full) await breathe();
       dispatch("advectCold", g.nx, g.ny, g.nz, [
         b.u, b.v, b.w, b.coldPack, b.coldPackNext, b.colThermo, b.land,
       ]);
@@ -2220,11 +2251,13 @@ export class WebGPUBackend implements SimBackend {
           reopenPass();
         }
         dispatch("warmSat", g.nx, g.ny, 1, [b.p0, b.exner, b.warmPack, b.land]);
+        if (full) await breathe();
         if (tog.enableWarmRain) {
           dispatch("warmKessler", g.nx, g.ny, 1, [
             b.p0, b.exner, b.rho0, b.warmPack, b.land,
           ]);
         }
+        if (full) await breathe();
         if (tog.enableColdMicro) {
           dispatch("coldMicro", g.nx, g.ny, 1, [
             b.colThermo, b.warmPack, b.coldPack, b.w, b.rainAccum, b.snowDepth, b.land,
@@ -2238,11 +2271,13 @@ export class WebGPUBackend implements SimBackend {
         microLeft -= mh;
       }
 
+      if (full) await breathe();
       if (tog.enableSponge || this.stormRoom) {
         dispatch("sponge", g.nx, g.ny, g.nz, [
           b.u, b.v, b.w, b.warmPack, b.colThermo, b.u0, b.v0,
         ]);
       }
+      if (full) await breathe();
       dispatch("moisture", g.nx, g.ny, g.nz, [b.warmPack, b.coldPack, b.colThermo]);
       if (tog.enableProfileNudge) {
         dispatch("profileRestore", g.nx, g.ny, g.nz, [
@@ -2250,17 +2285,20 @@ export class WebGPUBackend implements SimBackend {
         ]);
       }
       overSlopes();
+      if (full) await breathe();
       if (!isHydrostatic) {
         dispatch("mixWarm", g.nx, g.ny, g.nz, [
           b.warmPack, b.warmPackNext, b.u, b.v, b.w, b.land,
         ]);
         this.trade(b, "warmPack");
+        if (full) await breathe();
         dispatch("diffuseU", g.nx + 1, g.ny, g.nz, [b.u, b.uNext, b.land]);
         dispatch("diffuseV", g.nx, g.ny + 1, g.nz, [b.v, b.vNext, b.land]);
         this.trade(b, "u");
         this.trade(b, "v");
         join();
       }
+      if (full) await breathe();
       // Mixing changed the lowest open cells.
       fitHills();
       // Nonhydrostatic CPU does not overwrite the boundary faces after the
@@ -2347,7 +2385,9 @@ export class WebGPUBackend implements SimBackend {
     this.gpuStepped = true;
     const steer = this.followStorm && this.follower.due(this.time);
     // A change of course alters the winds once more, so then nothing may be read ahead.
-    if (!steer) submitted?.();
+    // Large grids are read piece by piece, so there it has to wait until nothing changes any more.
+    const ahead = steer ? undefined : submitted;
+    if (!paced) ahead?.();
     await winds;
     if (steer) {
       const lift = this.colLift;
@@ -2366,6 +2406,7 @@ export class WebGPUBackend implements SimBackend {
       if (patternStep() !== at) this.uploadEdgeWinds(b);
     }
     this.followLargeScale();
+    if (paced) ahead?.();
     if (this.fullReadback) await this.readbackFields();
   }
 
@@ -2395,6 +2436,7 @@ export class WebGPUBackend implements SimBackend {
 
   /** Time since the fronts were last looked for in the air (s). */
   private lookClock = 0;
+  private readonly pace = new GpuPace();
   private nearGround = { theta: new Float32Array(0), qv: new Float32Array(0) };
 
   /** `look`: fetch the air near the ground too. */
@@ -2471,10 +2513,20 @@ export class WebGPUBackend implements SimBackend {
     this.setPackUniforms(g);
     this.setUniforms(g, 1);
 
-    const enc = d.device.createCommandEncoder();
-    const pass = enc.beginComputePass();
+    let enc = d.device.createCommandEncoder();
+    let pass = enc.beginComputePass();
 
+    const paced = g.n >= PACED_CELLS;
+    /** On large grids each part goes to the card by itself, so that a frame fits in between. */
+    const part = () => {
+      if (!paced) return;
+      pass.end();
+      d.queue.submit([enc.finish()]);
+      enc = d.device.createCommandEncoder();
+      pass = enc.beginComputePass();
+    };
     this.passedOn(pass, "singles");
+    part();
     this.passedOn(pass, "packs");
     const packPipe = this.pipe.get("packVolume")!;
     pass.setPipeline(packPipe);
@@ -2485,6 +2537,7 @@ export class WebGPUBackend implements SimBackend {
     // 1-D dispatch: this device/driver drops compute z workgroups on this kernel.
     const packCount = disp.nx * disp.ny * disp.nz;
     pass.dispatchWorkgroups(Math.max(1, Math.ceil(packCount / COPY_TILE)), 1, 1);
+    part();
 
     this.setTraceUniforms(g, 0);
     const line = (key: string, unif: GPUBindGroup, tag: string, bufs: GPUBuffer[], count: number) => {
@@ -2500,8 +2553,10 @@ export class WebGPUBackend implements SimBackend {
     const airCells = airNx * airNy * airNz;
     line("packTrace", this.traceUnifBG!, `packTrace:${this.traceFlip}`,
       this.traceFlip ? [b.traceANext, b.traceBNext, b.airBuf, b.land] : [b.traceA, b.traceB, b.airBuf, b.land], airCells);
+    part();
     line("packEdge", this.traceUnifBG!, "packEdge",
       [b.warmPack, b.coldPack, b.colThermo, b.u, b.v, b.w, b.edgeBuf, b.land], packCount);
+    part();
 
     const statsPipe = this.pipe.get("columnStats")!;
     pass.setPipeline(statsPipe);
@@ -2527,32 +2582,41 @@ export class WebGPUBackend implements SimBackend {
     const groundBytes = g.nx * g.ny * 4;
     enc.copyBufferToBuffer(b.mapBuf, 0, b.groundReadback, 0, groundBytes);
     const packBytes = disp.nx * disp.ny * disp.nz * 4;
-    enc.copyBufferToBuffer(b.packBuf, 0, b.packReadback, 0, packBytes);
-    enc.copyBufferToBuffer(b.airBuf, 0, b.airReadback, 0, airCells * 16);
-    enc.copyBufferToBuffer(b.edgeBuf, 0, b.edgeReadback, 0, packBytes);
+    if (!paced) {
+      enc.copyBufferToBuffer(b.packBuf, 0, b.packReadback, 0, packBytes);
+      enc.copyBufferToBuffer(b.airBuf, 0, b.airReadback, 0, airCells * 16);
+      enc.copyBufferToBuffer(b.edgeBuf, 0, b.edgeReadback, 0, packBytes);
+    }
     const packedAt = this.time;
     enc.copyBufferToBuffer(b.colStats, 0, b.statsReadback, 0, this.byteLen(g.nx * g.ny * 4));
     enc.copyBufferToBuffer(b.theta, 0, b.surfReadback, 0, this.byteLen(g.nx * g.ny));
     d.queue.submit([enc.finish()]);
-    await Promise.all(
-      [b.packReadback, b.statsReadback, b.surfReadback, b.groundReadback, b.airReadback, b.edgeReadback].map((buf) => buf.mapAsync(GPUMapMode.READ)),
-    );
-    this.groundCache = new Uint8Array(b.groundReadback.getMappedRange()).slice(0, groundBytes);
+    const ground = new Uint8Array(groundBytes);
+    const pack = new Uint8Array(packBytes);
+    const edge = new Uint8Array(packBytes);
+    const air = new Uint16Array(airCells * 8);
+    const into = async (src: GPUBuffer, back: GPUBuffer, out: Uint8Array) => {
+      if (paced) return this.fetching().get(src, out.length, (from, at) => out.set(new Uint8Array(from), at));
+      await back.mapAsync(GPUMapMode.READ);
+      out.set(new Uint8Array(back.getMappedRange()).subarray(0, out.length));
+      back.unmap();
+    };
+    await Promise.all([
+      b.statsReadback.mapAsync(GPUMapMode.READ),
+      b.surfReadback.mapAsync(GPUMapMode.READ),
+      b.groundReadback.mapAsync(GPUMapMode.READ),
+      into(b.packBuf, b.packReadback, pack),
+      into(b.edgeBuf, b.edgeReadback, edge),
+      into(b.airBuf, b.airReadback, new Uint8Array(air.buffer)),
+    ]);
+    ground.set(new Uint8Array(b.groundReadback.getMappedRange()).subarray(0, groundBytes));
     b.groundReadback.unmap();
-    const packedView = new Uint8Array(b.packReadback.getMappedRange());
-    this.packCache = packedView.slice(0, packBytes);
+    this.groundCache = ground;
+    this.packCache = pack;
     this.packCacheNx = disp.nx;
     this.packCacheNy = disp.ny;
     this.packCacheNz = disp.nz;
-    b.packReadback.unmap();
-    const air = new Uint16Array(b.airReadback.getMappedRange());
-    this.airCache = {
-      nx: airNx, ny: airNy, nz: airNz, time: packedAt,
-      air: air.slice(0, airCells * 8),
-      edge: new Uint8Array(b.edgeReadback.getMappedRange()).slice(0, packBytes),
-    };
-    b.airReadback.unmap();
-    b.edgeReadback.unmap();
+    this.airCache = { nx: airNx, ny: airNy, nz: airNz, time: packedAt, air, edge };
 
     const colsView = new Float32Array(b.statsReadback.getMappedRange());
     const cols = colsView.slice(0);
@@ -2664,63 +2728,37 @@ export class WebGPUBackend implements SimBackend {
   }
 
   private async readbackFields(): Promise<void> {
-    const rb = this.ensureReadback();
-    if (!this.b || !rb) return;
-    const b = this.b;
-    const d = this.dev();
     const g = this.grid;
     const n = g.n;
+    const paced = n >= PACED_CELLS;
+    const rb = paced ? null : this.ensureReadback();
+    if (!this.b || (!paced && !rb)) return;
+    const b = this.b;
+    const d = this.dev();
+    const col = g.nx * g.ny;
+    const wanted = [
+      ["theta", n], ["qv", n], ["qc", n], ["qr", n], ["p", n], ["qi", n], ["qs", n], ["qg", n], ["qh", n],
+      ["u", g.nu], ["v", g.nv], ["w", g.nw], ["rainAccum", col], ["precipRate", col], ["snowDepth", col],
+    ] as const;
     const enc = d.device.createCommandEncoder();
     if (this.singlesOld) {
       const pass = enc.beginComputePass();
       this.passedOn(pass, "singles");
       pass.end();
     }
-    const copy = (src: GPUBuffer, dst: GPUBuffer, count: number) => {
-      enc.copyBufferToBuffer(src, 0, dst, 0, this.byteLen(count));
-    };
-    copy(b.theta, rb.theta, n);
-    copy(b.qv, rb.qv, n);
-    copy(b.qc, rb.qc, n);
-    copy(b.qr, rb.qr, n);
-    copy(b.p, rb.p, n);
-    copy(b.qi, rb.qi, n);
-    copy(b.qs, rb.qs, n);
-    copy(b.qg, rb.qg, n);
-    copy(b.qh, rb.qh, n);
-    copy(b.u, rb.u, g.nu);
-    copy(b.v, rb.v, g.nv);
-    copy(b.w, rb.w, g.nw);
-    const col = g.nx * g.ny;
-    copy(b.rainAccum, rb.rainAccum, col);
-    copy(b.precipRate, rb.precipRate, col);
-    copy(b.snowDepth, rb.snowDepth, col);
+    if (rb) for (const [name, count] of wanted) enc.copyBufferToBuffer(b[name], 0, rb[name], 0, this.byteLen(count));
     d.queue.submit([enc.finish()]);
     const groundNow = this.radiation.enabled && this.stepCount > 0 ? this.readGround() : null;
 
-    // Ask for all of them at once: one at a time, each waits its turn behind the picture being drawn.
-    const take = async (buf: GPUBuffer, dst: Float32Array, count: number) => {
-      await buf.mapAsync(GPUMapMode.READ);
-      dst.set(new Float32Array(buf.getMappedRange()).subarray(0, count));
-      buf.unmap();
-    };
-    await Promise.all([
-      take(rb.theta, this.fields.theta, n),
-      take(rb.qv, this.fields.qv, n),
-      take(rb.qc, this.fields.qc, n),
-      take(rb.qr, this.fields.qr, n),
-      take(rb.p, this.fields.p, n),
-      take(rb.qi, this.fields.qi, n),
-      take(rb.qs, this.fields.qs, n),
-      take(rb.qg, this.fields.qg, n),
-      take(rb.qh, this.fields.qh, n),
-      take(rb.u, this.fields.u, g.nu),
-      take(rb.v, this.fields.v, g.nv),
-      take(rb.w, this.fields.w, g.nw),
-      take(rb.rainAccum, this.fields.rainAccum, col),
-      take(rb.precipRate, this.fields.precipRate, col),
-      take(rb.snowDepth, this.fields.snowDepth, col),
-    ]);
+    // Ask for all of them at once: one at a time, each waits its turn behind the picture being drawn. Except on
+    // large grids, where half a gigabyte at once would hold that picture up. No step begins before they are all here.
+    await Promise.all(wanted.map(async ([name, count]) => {
+      const dst = this.fields[name];
+      if (!rb) return this.fetching().get(b[name], count * 4, (from, at) => dst.set(new Float32Array(from), at / 4));
+      await rb[name].mapAsync(GPUMapMode.READ);
+      dst.set(new Float32Array(rb[name].getMappedRange()).subarray(0, count));
+      rb[name].unmap();
+    }));
     for (let j = 0; j < g.ny; j++) {
       for (let i = 0; i < g.nx; i++) {
         const s = i + j * g.nx;
