@@ -25,7 +25,7 @@ const BY_STRENGTH: [number, Rgb][] = [
   [1.9, [0.34, 0.17, 1]],
 ];
 
-/** Colour of a channel of this strength (0..1, above 1 for the giants of a burst), before any air. */
+/** Colour of a channel of this strength (0..1, above 1 for the giants of the fiercest storms), before any air. */
 export function strikeColour(strength: number): Rgb {
   const top = BY_STRENGTH[BY_STRENGTH.length - 1];
   for (let i = 1; i < BY_STRENGTH.length; i++) {

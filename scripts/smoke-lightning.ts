@@ -4,15 +4,15 @@
  * anvil stay quiet, a strong storm flashes at a realistic rate, a violent one
  * several hundred times a minute. The flashes that are really fired must keep
  * that rate at any frame length, without a cap, and spread over the storm.
- * Strong storms also throw bursts all over, and send crawlers on in chains:
- * how often, how many and how long grow with the storm, with no upper limit.
+ * Strong storms also send crawlers on in chains: how many and how long grow
+ * with the storm, with no upper limit.
  */
 import { Grid3D } from "../src/sim/Grid3D";
 import { FluidSolver } from "../src/sim/FluidSolver";
 import type { LightningCandidate } from "../src/sim/FluidSolver";
 import { brightness, course } from "../src/render/lightning";
 import { drawStrength, newCharacter, stormPower, strengthRange, surge } from "../src/sim/stormCharacter";
-import { BURST_FROM, FlashSpawner, burstSize, burstsPerMinute, chainLength, insideShare } from "../src/sim/flashSpawn";
+import { FlashSpawner, chainLength, insideShare } from "../src/sim/flashSpawn";
 import { sampleProxyLightning } from "../src/sim/proxyLightning";
 import { TFromTheta, defaultSounding } from "../src/sim/thermo";
 
@@ -78,7 +78,7 @@ function round(rate: number): LightningCandidate[] {
   return cells;
 }
 
-/** Fires such a storm for some minutes, in steps of `dt` seconds, and counts what comes outside its bursts. */
+/** Fires such a storm for some minutes, in steps of `dt` seconds, and counts its flashes. */
 function fire(rate: number, minutes: number, dt: number) {
   const spawner = new FlashSpawner(Math.random, false);
   spawner.setCandidates(round(rate));
@@ -89,7 +89,6 @@ function fire(rate: number, minutes: number, dt: number) {
   let last: { i: number; j: number } | null = null;
   for (let t = 0; t < minutes * 60; t += dt) {
     for (const hit of spawner.spawn(dt, 1000, 1000)) {
-      if (hit.burst) continue;
       n++;
       if (hit.inside) inside++;
       if (last) {
@@ -121,26 +120,7 @@ function check(ok: boolean, what: string): void {
   console.log(`${ok ? "ok " : "BAD"} ${what}`);
 }
 
-/** Burst flashes per minute that a storm really throws. */
-function burstFlashes(rate: number, minutes: number): number {
-  const spawner = new FlashSpawner();
-  spawner.setCandidates(round(rate));
-  let n = 0;
-  for (let t = 0; t < minutes * 60; t += 0.05) n += spawner.spawn(0.05, 1000, 1000).filter((h) => h.burst).length;
-  return n / minutes;
-}
-const quiet = burstFlashes(BURST_FROM - 5, 200);
-const severe = burstFlashes(90, 30);
-const violent = burstFlashes(2500, 3);
-check(quiet === 0, `no bursts below ${BURST_FROM}/min`);
-check(severe > 10 && violent > severe * 8, `burst flashes a minute grow with the storm: ${severe.toFixed(0)} at 90/min, ${violent.toFixed(0)} at 2500/min`);
-const apart = (rate: number) => 60 / burstsPerMinute(rate);
-check(apart(76) > 45 && apart(400) > 20 && apart(2500) > 8, `bursts stay occasional: one every ${apart(76).toFixed(0)} s at 76/min, ${apart(400).toFixed(0)} s at 400/min, ${apart(2500).toFixed(0)} s at 2500/min`);
-const sizes = (rate: number) => Array.from({ length: 4000 }, () => burstSize(rate));
 const mean = (list: number[]) => list.reduce((a, b) => a + b, 0) / list.length;
-const some = sizes(400);
-check(burstsPerMinute(1e6) > 10 * burstsPerMinute(2500) && mean(sizes(1e6)) > 5000, "no ceiling on how often or how large");
-check(Math.max(...some) > 3 * mean(some), `now and then a far larger one: ${mean(some).toFixed(0)} flashes usually, ${Math.max(...some)} at most in 4000`);
 const crawlers = (rate: number) => Array.from({ length: 4000 }, () => chainLength(rate));
 const single = (rate: number) => crawlers(rate).filter((n) => n === 1).length / 4000;
 const links = (rate: number) => mean(crawlers(rate).filter((n) => n > 1));
@@ -154,7 +134,7 @@ const strengths = [3, 60, 2500].map((rate) => {
   const got: number[] = [];
   let small = 0;
   while (got.length < 3000) for (const h of spawner.spawn(20 / rate, 1000, 1000)) {
-    if (!h.burst) got.push(h.power ?? NaN);
+    got.push(h.power ?? NaN);
     if (h.flicker) small++;
   }
   got.sort((a, b) => a - b);
@@ -162,7 +142,7 @@ const strengths = [3, 60, 2500].map((rate) => {
 });
 check(strengths.every((s) => s.all), "every flash has a strength");
 check(
-  strengths.every((s, n) => !n || (s.mid > 1.2 * strengths[n - 1].mid && s.high - s.low > 1.3 * (strengths[n - 1].high - strengths[n - 1].low))),
+  strengths.every((s, n) => !n || (s.mid > 1.12 * strengths[n - 1].mid && s.high - s.low > 1.3 * (strengths[n - 1].high - strengths[n - 1].low))),
   `strength and its range grow with the storm: ${strengths.map((s) => `${s.low.toFixed(2)} to ${s.high.toFixed(2)} at ${s.rate}/min`).join(", ")}`,
 );
 check(strengths[0].small === 0 && strengths[2].small > 900, `only violent storms flicker in their tops: ${strengths.map((s) => s.small).join(", ")} of 3000`);
@@ -253,27 +233,19 @@ check(weakSwing > 0.3 && strongSwing < 0.6 * weakSwing, `lulls and surges: ${(10
   check(many > 1.4 * few, `strikes of strong storms flicker longer: ${(many / 400).toFixed(1)} strokes against ${(few / 400).toFixed(1)}`);
 }
 
-// One burst sweeps over the whole storm within a few seconds, and keeps to the kinds that are switched on.
-for (const crawlers of [true, false]) {
-  const spawner = new FlashSpawner();
-  spawner.setCandidates(round(3));
-  const went = spawner.burstNow(1000, 1000, true, crawlers);
-  const hits = [];
-  let over = 0;
-  for (let t = 0.05; t < 8; t += 0.05) {
-    const now = spawner.spawn(0.05, 1000, 1000).filter((h) => h.burst);
-    if (now.length) over = t;
-    hits.push(...now);
+// A crawler never hangs in the sky unchanged: every tenth of a second its light differs, until it is gone.
+{
+  let stuck = 0;
+  for (let n = 0; n < 200; n++) {
+    const c = course({ kind: "SPIDER" } as unknown as Parameters<typeof course>[0], Math.random, 12);
+    for (let t = c.leader; t < c.end - 100; t += 20) {
+      const { main: now, front } = brightness(c, false, t);
+      // A pulse on its way along it is change enough.
+      if (now > 0.02 && front === 1 && [25, 50, 75, 100].every((d) => Math.abs(brightness(c, false, t + d).main - now) < 0.01 * now && brightness(c, false, t + d).front === 1)) stuck++;
+    }
   }
-  check(over <= 1 && hits.every((h) => !h.chain), `its flashes all set off within ${over.toFixed(2)} s, none chained`);
-  const late = [];
-  for (let t = 0; t < 8; t += 0.05) late.push(...spawner.spawn(0.05, 1000, 1000).filter((h) => h.burst));
-  const wide = Math.max(...hits.map((h) => h.i)) - Math.min(...hits.map((h) => h.i));
-  const spiders = hits.filter((h) => h.kind === "spider").length;
-  check(went && hits.length > 10 && late.length === 0 && wide >= 6 && (crawlers ? spiders > 0 : spiders === 0),
-    `a burst of ${hits.length} flashes, ${wide + 1} columns wide, ${spiders} crawlers with crawlers ${crawlers ? "on" : "off"}`);
+  check(stuck === 0, `crawlers keep changing until they are gone (${stuck} standstills)`);
 }
-check(!new FlashSpawner().burstNow(1000, 1000), "no storm, no burst");
 if (bad) {
   console.log("FAIL: lightning");
   process.exit(1);

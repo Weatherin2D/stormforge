@@ -142,8 +142,6 @@ export interface LightningStrike {
   inside?: boolean;
   /** A crawler that runs on across the storm: how many stretches it has in all. */
   chain?: number;
-  /** One of a burst of flashes all over the storm. */
-  burst?: boolean;
   /** How powerful, 0 upward: above 1 is brighter and thicker than an ordinary flash. Left out: by chance. */
   power?: number;
   /** How many strokes a ground strike has, next to the usual number. */
