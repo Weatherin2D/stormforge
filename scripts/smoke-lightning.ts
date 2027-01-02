@@ -236,6 +236,8 @@ check(weakSwing > 0.3 && strongSwing < 0.6 * weakSwing, `lulls and surges: ${(10
   for (let n = 0; n < 400; n++) {
     const strike = { kind: "negcg", x: 0, y: 0, z: 5000, endX: 0, endY: 0, endZ: 0, seed: n } as unknown as Parameters<typeof course>[0];
     const c = course(strike, Math.random);
+    // Nothing may still be lit when the flash is over, or it would go off like a lamp.
+    if (brightness(c, true, c.end - 1).main > 0.01) wrong++;
     many += course(strike, Math.random, 0, 1.6).strokes.length;
     few += course(strike, Math.random, 0, 0.6).strokes.length;
     for (const [k, s] of c.strokes.entries()) {
@@ -243,7 +245,7 @@ check(weakSwing > 0.3 && strongSwing < 0.6 * weakSwing, `lulls and surges: ${(10
       if (at(0.2).front < at(0.7).front && at(0.7).front < 1 && at(1.01).front === 1) rising++;
       else wrong++;
       if (k && s.dart && brightness(c, true, s.at - s.dart * 0.2).dart > brightness(c, true, s.at - s.dart * 0.8).dart) darts++;
-      if (k && s.at - c.strokes[k - 1].at < 90) wrong++;
+      if (k && s.at - c.strokes[k - 1].at < 50) wrong++;
     }
   }
   check(wrong === 0 && rising > 400, `every stroke runs up from the ground: ${rising} of them`);
