@@ -327,7 +327,7 @@ uniform sampler3D uDet;
  */
 uniform sampler3D uAir;
 uniform sampler3D uAirPrev;
-/** R: cloud edge, 0.5 = exactly saturated. G: how smoothly the air rises. B: how steep the edge is. A: how far it may look stacked. */
+/** R: cloud edge, 0.5 = exactly saturated. G: how smoothly the air rises. B: how steep the edge is, or below 0.3 how idle the cold air. A: how far it may look stacked. */
 uniform sampler3D uEdge;
 uniform sampler3D uEdgePrev;
 /** Share of the first set in the picture; below 0 there is no air history. */
@@ -430,7 +430,7 @@ uniform float uFlashCap;
 
 /** Fixed loop lengths, as uniforms so the loops are not unrolled. */
 uniform int uN2;
-/** Where storms stand, seen from above: r, g the whole storm now and in the pack before, b, a its tower alone. */
+/** Where storms stand, seen from above: r now, g in the pack before. */
 uniform sampler2D uStorm;
 uniform int uN3;
 uniform int uN4;
@@ -454,8 +454,8 @@ float gSn = 0.0;
 float gUp = 0.0;
 /** 0..1: the last cloud sample was high ice, cirrus or anvil. */
 float gIce = 0.0;
-/** 0..1: inside the tower of a storm, at the last full sample. */
-float gTower = 0.0;
+/** Cold air here has stopped rising, so the wind draws its cloud out into threads. */
+float gIdle = 0.0;
 
 /** This pixel's place in the whole picture. */
 vec2 wholePixel() {
@@ -625,12 +625,12 @@ vec2 iceThreads(vec3 p) {
   ac += (bend.g - 0.43) * 1.7;
   al += (bend.b - 0.43) * 1.6 + p.y * 1.4;
   // Softer than the grid of rays can hold, or the threads turn into ripples.
-  float soft = 0.7 + 0.7 * gTight;
-  vec4 a = textureLod(uDet, vec3(al * 0.036, p.y * 0.12, ac * 0.42), max(gLod - 1.7, 0.0) + soft);
-  vec4 b = textureLod(uDet, vec3(al * 0.08 + 0.3, p.y * 0.2, ac * 1.15), gLod + soft);
-  // Whole patches with hardly any threads, others full of them.
-  float full_ = smoothstep(0.25, 0.65, bend.a * 0.6 + bend.r * 0.4);
-  return vec2(smoothstep(0.2, 0.7, a.g * 0.6 + a.b * 0.4) * (0.6 + 0.4 * full_), smoothstep(0.2, 0.7, b.g * 0.6 + b.b * 0.4));
+  float soft = 0.2 + 0.7 * gTight;
+  vec4 a = textureLod(uDet, vec3(al * 0.03, p.y * 0.4, ac * 0.6), max(gLod - 1.7, 0.0) + soft);
+  vec4 b = textureLod(uDet, vec3(al * 0.05 + 0.3, p.y * 0.8, ac * 1.9), gLod + soft);
+  // Whole patches are an even veil with hardly any threads, others full of them, or it would all look combed.
+  float combed = smoothstep(0.3, 0.6, bend.a * 0.6 + bend.r * 0.4);
+  return mix(vec2(0.36), smoothstep(0.2, 0.7, vec2(a.g * 0.6 + a.b * 0.4, b.g * 0.6 + b.b * 0.4)), 0.3 + 0.7 * combed);
 }
 
 /**
@@ -660,6 +660,11 @@ float heads(float e, float h) {
   return mix(e, min(0.72 * e + 0.4 * h * h, 1.0), gStorm);
 }
 
+/** Share of cloud (t) that is drawn as threads of ice: cirrus, the anvils of storms and what is left of old ones. */
+float iceOf(vec4 t) {
+  return smoothstep(0.5, 0.85, t.g / (t.r + t.g + 1e-4)) * gIdle;
+}
+
 /** What is left of the grid's cloud once the puffs (e: 0 top, 1 crease) are carved out of it. */
 float carve(float cloud, float dn, float e, float crisp) {
   float cut = 0.14 + e * 0.8;
@@ -686,14 +691,14 @@ vec2 thick(vec3 p, float ahead) {
   float cloud = gridCloud(wuv, t, head);
   falls += rainOf(t.b, cloud) * uRain * (0.6 + 0.45 * exp(-pl.y * 1.5));
   if (cloud < 0.004) return vec2(0.0, falls);
-  float icy = smoothstep(5800.0, 8000.0, pl.y * max(uUnit, 1.0)) * smoothstep(0.5, 0.85, t.g / (t.r + t.g + 1e-4)) * (1.0 - gTower);
+  float icy = iceOf(t);
   vec4 d = det(pl + gWarp, vec3(1.0), STAY, 0.31, 0.0, max(gLod - 2.1, 0.0));
   float e = mix(heads(billow(d), head), SMALL, gKnob) * mix(0.69, 0.95, gStorm) * mix(1.0, 0.15, gSmooth);
   float c = carve(cloud, mix(0.75 + 0.6 * (d.r - 0.5), 1.0, gSmooth), e, crispness(gSmooth));
   // Ice is far thinner than cloud of drops.
   if (icy > 0.01) {
     float thin = 1.0 - smoothstep(0.3, 0.9, cloud);
-    c = mix(c, clamp(cloud * 1.1 - 0.45 * mix(0.1, 0.5, thin), 0.0, 1.0) * mix(0.7, 0.075, thin) * 0.58 * uCirrus, icy);
+    c = mix(c, clamp(cloud * 1.1 - 0.45 * mix(0.4, 0.8, thin), 0.0, 1.0) * mix(0.18, 0.015, thin) * 0.45 * uCirrus, icy);
   }
   return vec2(c, falls);
 }
@@ -719,20 +724,20 @@ void dens(vec3 p, out float c, out float r) {
   float steep = 1.0;
   float storm = 0.0;
   float neck = 0.0;
-  gTower = 0.0;
+  gIdle = smoothstep(5800.0, 8000.0, high);
   gSmooth = 0.0;
   gStorm = 0.0;
   gMoist = 0.0;
   gLoose = aired ? 0.0 : 1.0;
   if (aired) {
     vec4 ed = mix(textureLod(uEdgePrev, uv, 0.0), textureLod(uEdge, uv, 0.0), clamp(uVolumeMix, 0.0, 1.6));
-    vec4 st4 = textureLod(uStorm, uv.xz, 0.0);
-    vec2 st = mix(st4.ga, st4.rb, clamp(uVolumeMix, 0.0, 1.0));
-    storm = st.x;
-    gTower = smoothstep(0.1, 0.7, st.y);
+    vec4 st = textureLod(uStorm, uv.xz, 0.0);
+    storm = mix(st.g, st.r, clamp(uVolumeMix, 0.0, 1.0));
     // Air lifted gently: a calm base, no tatters.
     calm = ed.y;
-    steep = max(4.0 * ed.z * ed.z, 0.15);
+    steep = max(ed.z - 0.3, 0.0) / 0.7;
+    steep = max(4.0 * steep * steep, 0.15);
+    gIdle = clamp(1.0 - ed.z / 0.3, 0.0, 1.0);
     // Smooth stacked plates belong to the turning, smoothly lifted air low in a mesocyclone. The rest of a storm is
     // puffy, however smoothly it rises. Stratus and other sheets away from storms are smooth too.
     neck = storm * smoothstep(3600.0, 5600.0, high);
@@ -741,7 +746,7 @@ void dens(vec3 p, out float c, out float r) {
     // A storm boils: its puffs stand where the air is now. The pattern the air has carried along is only for calm
     // cloud, and only until the wind has pulled it into smears.
     float loose = smoothstep(0.1, 0.6, storm);
-    if (loose < 1.0 || gSmooth > 0.02 || high > 5800.0) followAir(uv);
+    if (loose < 1.0 || gSmooth > 0.02 || gIdle > 0.01 || high > 5800.0) followAir(uv);
     loose = max(loose, smoothstep(0.35, 1.1, gTight)) * (1.0 - smoothstep(0.5, 0.9, gSmooth));
     gLoose = smoothstep(0.3, 0.7, loose);
   }
@@ -791,13 +796,30 @@ void dens(vec3 p, out float c, out float r) {
       gBend.y += (lobe - 0.35) * amp / span3().y * uUnit;
     }
   }
+  // Without air history the pattern drifts by itself.
+  vec3 w = aired ? vec3(0.0) : vec3(uTime * 0.06, 0.0, uTime * 0.02);
+  // Threads of ice, x broad and y fine. The wind has drawn each of them out as far as it happened to go.
+  vec2 f = vec2(0.0);
+  if (gIdle > 0.01) {
+    // One call in a loop whose length is not known beforehand. Written as branches, the graphics card
+    // worked out the threads for every sample of every cloud, ice or not.
+    bool both = uAirShare > 0.001 && uAirShare < 0.999;
+    int sets = both ? 2 : 1;
+    for (int k = 0; k < sets; k++) {
+      // Carried along by the high wind as a whole, with a gentle bend of its own from the air right here. Followed
+      // closely, the change of wind from one level of the grid to the next would cut the threads into bands.
+      bool setA = k == 0 && uAirShare > 0.001;
+      vec2 by = setA ? mix(uCarry.xy, gFromA.xz, 0.2) : mix(uCarry.zw, gFromB.xz, 0.2);
+      vec3 at = aired ? pl - vec3(by.x, 0.0, by.y) + (setA ? 0.0 : 7.3) : pl - w;
+      f += iceThreads(at) * (both ? (setA ? uAirShare : 1.0 - uAirShare) : 1.0);
+    }
+    gBend.xz += uHigh * (f.x * 0.4 + f.y * 0.6 - 0.45) * 2.0 * gIdle * uUnit / span3().xz;
+  }
   vec3 wuv = clamp(uv + gBend, 0.0, 1.0);
   vec4 t = pack(wuv, 0.0);
   float sp = snowPart(t, pl.y);
   float snow = snowOf(t.g * sp);
   t.g *= 1.0 - sp;
-  // Without air history the pattern drifts by itself.
-  vec3 w = aired ? vec3(0.0) : vec3(uTime * 0.06, 0.0, uTime * 0.02);
 
   // Moisture of the sheet of air here, about -0.5..0.5. The inflow is never evenly moist: it lies in thin sheets.
   // Each keeps its moisture as it is lifted, so it turns to cloud a little sooner or later than the next, which draws
@@ -815,8 +837,8 @@ void dens(vec3 p, out float c, out float r) {
   gFull = cloud;
 
   if (cloud > 0.004) {
-    // High ice: cirrus and the anvils of storms. The tower itself stays puffy to its very top.
-    float hiIce = smoothstep(5800.0, 8000.0, high) * smoothstep(0.5, 0.85, t.g / (t.r + t.g + 1e-4)) * (1.0 - gTower);
+    // A tower stays puffy to its very top while it still rises.
+    float hiIce = smoothstep(0.0, 0.7, iceOf(t));
     // Without air history the height alone tells cirrus, whose fibres lie along the wind.
     float ice = aired ? 0.0 : smoothstep(11.7, 12.1, pl.y);
     float ragY = 1.0;
@@ -899,27 +921,18 @@ void dens(vec3 p, out float c, out float r) {
     }
     c *= mix(1.0, 0.3 * uCirrus, ice);
     if (hiIce > 0.01) {
-      // One call in a loop whose length is not known beforehand. Written as branches, the graphics card
-      // worked out the threads for every sample of every cloud, ice or not.
-      bool both = uAirShare > 0.001 && uAirShare < 0.999;
-      int sets = both ? 2 : 1;
-      vec2 f = vec2(0.0);
-      for (int k = 0; k < sets; k++) {
-        // Carried along by the high wind as a whole, with a gentle bend of its own from the air right here. Followed
-        // closely, the change of wind from one level of the grid to the next would cut the threads into bands.
-        bool setA = k == 0 && uAirShare > 0.001;
-        vec2 by = setA ? mix(uCarry.xy, gFromA.xz, 0.2) : mix(uCarry.zw, gFromB.xz, 0.2);
-        vec3 at = aired ? pl - vec3(by.x, 0.0, by.y) + (setA ? 0.0 : 7.3) : pl - w;
-        f += iceThreads(at) * (both ? (setA ? uAirShare : 1.0 - uAirShare) : 1.0);
-      }
       // Thick by the storm, thinning outward until only threads are left of it.
-      float thin = 1.0 - smoothstep(0.3, 0.9, cloud);
+      // The grid blurred: how far inside the cloud this is, so that it fades out over a few cells and not at one.
+      float deep = min(pack(wuv, 1.5).g * uFieldGain, cloud);
+      float thin = 1.0 - smoothstep(0.2, 0.95, deep);
       float th = mix(f.x, f.x * 0.45 + f.y * 0.55, 0.55 + 0.4 * thin);
       th = mix(smoothstep(0.12, 0.85, th), 0.55, smoothstep(0.8, 2.4, gTight));
-      float ci = clamp(cloud * 1.1 - (1.0 - th) * mix(0.1, 0.5, thin), 0.0, 1.0);
+      float ci = clamp(deep * 1.1 - (1.0 - th) * mix(0.4, 0.8, thin), 0.0, 1.0);
       // Ice is far thinner than cloud of drops: the sky and the sun come through the outer anvil.
-      ci *= mix(0.7, 0.075, thin) * (0.25 + 1.1 * th * th) * uCirrus;
-      c = mix(c, min(ci, 1.0), hiIce);
+      ci *= mix(0.18, 0.015, sqrt(thin)) * (0.05 + 1.1 * th * th) * uCirrus;
+      // By factors: halfway between a puff and a thread a hundred times thinner would still look solid.
+      float less = min(ci / max(c, 1e-3), 1.0);
+      c = mix(c * mix(1.0, less, hiIce) * (1.0 - 0.75 * hiIce * (1.0 - hiIce)), min(ci, 1.0), hiIce * hiIce);
       gE = mix(gE, 0.8 - 0.65 * th, hiIce);
       gB *= 1.0 - 0.8 * hiIce;
       gIce = hiIce;

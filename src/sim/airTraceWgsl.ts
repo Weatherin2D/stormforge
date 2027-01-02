@@ -280,6 +280,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  * G: how smoothly the air rises. 1 where it is lifted against its own weight, as
  *    under and around a mesocyclone; 0 where it boils up by itself.
  * B: rotation about the vertical, 0.5 is none, 1 is 0.04 per second anticlockwise.
+ * A: 0 where the air is cold and has stopped rising, so that cloud in it is left to the wind, as cirrus is; 1 elsewhere.
  */
 export const packEdgeWgsl = /* wgsl */ `
 ${traceParams}
@@ -291,7 +292,7 @@ ${traceParams}
 @group(1) @binding(5) var<storage, read> w: array<f32>;
 @group(1) @binding(6) var<storage, read_write> outEdge: array<u32>;
 ${landWgsl(7)}
-fn edgeOf(i: i32, j: i32, layer: i32) -> vec3<f32> {
+fn edgeOf(i: i32, j: i32, layer: i32) -> vec4<f32> {
   let nx = i32(par.nx);
   // Inside a hill the lowest open cell stands in.
   let k = max(layer, floorAt(i + nx * j));
@@ -312,6 +313,9 @@ fn edgeOf(i: i32, j: i32, layer: i32) -> vec3<f32> {
   let buoy = 9.81 * ((a.x - th.w) / th.w + 0.61 * (a.y - env.x) - load);
   // Warm, freely rising air boils. Falling air and rain-filled air break up too.
   let smooth_ = (1.0 - smoothstep(0.004, 0.05, buoy)) * smoothstep(-1.5, 0.5, up) * (1.0 - smoothstep(0.0005, 0.003, a.w));
+  // A storm warms the air its anvil spreads into a little, so some warmth is allowed. A top that shoots past its level is
+  // heavy but still rises fast, and stays a puff.
+  let idle = (1.0 - smoothstep(-20.0, -6.0, Tc)) * (1.0 - smoothstep(0.05, 0.14, buoy)) * (1.0 - smoothstep(1.2, 4.5, up));
   let low = inGrid(vec3<i32>(i - 1, j - 1, k));
   let high = inGrid(vec3<i32>(i + 1, j + 1, k));
   let il = low.x;
@@ -323,7 +327,7 @@ fn edgeOf(i: i32, j: i32, layer: i32) -> vec3<f32> {
   let dv = v[ir + nx * (j + (ny + 1) * k)] - v[il + nx * (j + (ny + 1) * k)];
   let du = u[i + (nx + 1) * (jr + ny * k)] - u[i + (nx + 1) * (jl + ny * k)];
   let spin = dv / (apart.x * par.dx) - du / (apart.y * par.dy);
-  return clamp(vec3<f32>(0.5 + 0.5 * excess, smooth_, 0.5 + spin * 12.5), vec3<f32>(0.0), vec3<f32>(1.0));
+  return clamp(vec4<f32>(0.5 + 0.5 * excess, smooth_, 0.5 + spin * 12.5, 1.0 - idle), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -342,7 +346,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let j = min(ny - 1, (my - 1 - at / (mx * mz)) * max(1, ny / my));
   var e = edgeOf(i, j, k);
   if (slice.y > 0.0) { e = mix(e, edgeOf(i, j, min(k + 1, nz - 1)), slice.y); }
-  let q = vec3<u32>(e * 255.0 + 0.5);
-  outEdge[at] = q.x | (q.y << 8u) | (q.z << 16u) | (255u << 24u);
+  let q = vec4<u32>(e * 255.0 + 0.5);
+  outEdge[at] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
 }
 `;

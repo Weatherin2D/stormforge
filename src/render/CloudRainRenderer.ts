@@ -2,7 +2,7 @@ import { Levels } from "../sim/levels";
 import * as THREE from "three";
 import { boltResolutionScale } from "../sim/boltScale";
 import { GpuTimer } from "./gpuTimer";
-import { ClearAir, CloudColumns, StormMarks2D, markSteepness, TopLayers, type PackSize } from "./packShapes";
+import { ClearAir, CloudColumns, StormMarks2D, TopLayers, markSteepness, takeIdle, type PackSize } from "./packShapes";
 import { VolumeUpload } from "./volumeUpload";
 import { SKY_STOPS_ROUND, SKY_STOPS_UP, darkSky, skyColours, skyLight } from "./skyColours";
 import { HOLD_ON, ROOF_REACH, cloudRoof } from "../sim/cloudRoof";
@@ -163,6 +163,7 @@ interface Anvils {
 interface Staged {
   empty: boolean;
   bytes: Uint8Array;
+  edge: Uint8Array | null;
   wrap: PlacedRain | null;
   air: AirShown | null;
   base: number | null;
@@ -293,6 +294,7 @@ export class CloudRainRenderer {
   private airPrev: AirShown | null = null;
   private readonly rainWrap = new RainWrapView();
   private volumeData: Uint8Array | null = null;
+  private edgeData: Uint8Array | null = null;
   private volumeClear = false;
   /** Cloud base and top per column of the pack on screen; worked out when lightning first needs it. */
   private columns: CloudColumns | null = null;
@@ -453,6 +455,8 @@ export class CloudRainRenderer {
   private readonly lightSun = new THREE.Vector3();
   private readonly litFrom = new THREE.Vector3();
   private readonly markedEdges = new WeakSet<Uint8Array>();
+  /** Where the cold air of the pack being prepared has stopped rising. */
+  private idleAir = new Uint32Array(0);
   private lightSunMs = -Infinity;
   private readonly lightSpan = new THREE.Vector3();
   /** Main cloud base of the latest pack, storm units, and its eased display value. */
@@ -1807,9 +1811,12 @@ export class CloudRainRenderer {
       this.dropSpareAir();
       this.airSpare = this.next.air;
     }
+    const fits = !empty && air
+      && air.edge.length === texels * 4
+      && air.air.length === air.nx * air.ny * air.nz * 8;
     const steps: Staged["steps"] = [];
     const s: Staged = {
-      empty, bytes, wrap: empty ? null : wrap, air: null, base: null, marks: null, clear: null, columns: null, anvils: null, lookRev: -1, steps, left: 0, total: 0,
+      empty, bytes, edge: fits ? air.edge : null, wrap: empty ? null : wrap, air: null, base: null, marks: null, clear: null, columns: null, anvils: null, lookRev: -1, steps, left: 0, total: 0,
     };
     const add = (cost: number, run: () => void) => {
       steps.push({ cost, run });
@@ -1820,9 +1827,6 @@ export class CloudRainRenderer {
       const parts = Math.min(n, Math.max(1, Math.ceil(cost)));
       for (let k = 0; k < parts; k++) add(cost / parts, () => run(Math.floor((k * n) / parts), Math.floor(((k + 1) * n) / parts)));
     };
-    const fits = !empty && air
-      && air.edge.length === texels * 4
-      && air.air.length === air.nx * air.ny * air.nz * 8;
     const u = this.presentMat.uniforms;
     if (!empty) {
       const dy = this.spanY / Math.max(1, nUp);
@@ -1838,12 +1842,15 @@ export class CloudRainRenderer {
       const clear = (s.clear = new ClearAir(size, [span.x / nx, span.y / nUp, span.z / nz], CLEAR_FAR));
       pieces(nz, texels / 400_000, (a, b) => clear.measure(bytes, a, b));
       add(texels / 1_500_000, () => clear.spread());
-      if (fits) {
-        // Only once for each: the steepness takes the place of what the turning is read from.
-        if (!this.markedEdges.has(air.edge)) pieces(nz, texels / 250_000, (a, b) => marks.markTurning(air.edge, a, b));
-        add(0, () => this.markedEdges.add(air.edge));
+      // Only once for each: what this leaves behind takes the place of what it is read from.
+      if (fits && !this.markedEdges.has(air.edge)) {
+        this.markedEdges.add(air.edge);
+        if (this.idleAir.length !== texels) this.idleAir = new Uint32Array(texels);
+        const idle = this.idleAir;
         const cell = [span.x / nx, span.y / nUp, span.z / nz];
-        pieces(nz, texels / 150_000, (a, b) => markSteepness(air.edge, size, cell, a, b));
+        pieces(nz, texels / 400_000, (a, b) => takeIdle(air.edge, bytes, idle, size, a, b));
+        pieces(nz, texels / 250_000, (a, b) => marks.markTurning(air.edge, a, b));
+        pieces(nz, texels / 100_000, (a, b) => markSteepness(air.edge, idle, size, cell, a, b));
       }
       // Lightning looks these up. Worked out here if it did so for the pack on screen, or else when it first asks.
       if (this.columns) {
@@ -1853,7 +1860,7 @@ export class CloudRainRenderer {
       }
       if (this.anvils) {
         const layers = this.newLayers();
-        pieces(nz, texels / 400_000, (a, b) => layers.measure(bytes, a, b));
+        pieces(nz, texels / 400_000, (a, b) => layers.measure(bytes, s.edge, a, b));
         add(nx * nz / 30_000, () => (s.anvils = this.findAnvils(layers)));
       }
     }
@@ -1916,6 +1923,7 @@ export class CloudRainRenderer {
     this.air = s.air;
     if (this.bytesSpare === null) this.bytesSpare = this.volumeData;
     this.volumeData = s.bytes;
+    this.edgeData = s.edge;
     this.volumeClear = s.empty;
     if (!s.empty) {
       this.baseTarget = s.base ?? this.baseTarget;
@@ -1937,28 +1945,23 @@ export class CloudRainRenderer {
     u.uVolumeMix.value = from;
   }
 
-  /**
-   * Marks where storms stand, for the picture: cloud kilometres deep, not a sheet. Four values each: storm
-   * now and before, then its tower alone now and before, without the anvil that spreads away from it.
-   */
+  /** Marks where storms stand, now and before, for the picture: cloud kilometres deep, not a sheet. */
   private showStorms(marks: StormMarks2D | null): void {
     const nx = this.volNx;
     const nz = this.volNy;
     let tex = this.stormTex;
     if (!tex || tex.image.width !== nx || tex.image.height !== nz) {
       tex?.dispose();
-      tex = new THREE.DataTexture(new Uint8Array(nx * nz * 4), nx, nz, THREE.RGBAFormat, THREE.UnsignedByteType);
+      tex = new THREE.DataTexture(new Uint8Array(nx * nz * 2), nx, nz, THREE.RGFormat, THREE.UnsignedByteType);
       tex.minFilter = tex.magFilter = THREE.LinearFilter;
       tex.unpackAlignment = 1;
       this.stormTex = tex;
       this.presentMat.uniforms.uStorm.value = tex;
     }
     const out = tex.image.data as Uint8Array;
-    for (let c = 0, o = 0; c < nx * nz; c++, o += 4) {
+    for (let c = 0, o = 0; c < nx * nz; c++, o += 2) {
       out[o + 1] = out[o];
-      out[o + 3] = out[o + 2];
       out[o] = marks ? marks.near[c] : 0;
-      out[o + 2] = marks ? marks.trunk[c] : 0;
     }
     tex.needsUpdate = true;
   }
@@ -3062,7 +3065,7 @@ export class CloudRainRenderer {
     if (!vol || this.volumeClear) return null;
     if (!this.anvils) {
       const layers = this.newLayers();
-      layers.measure(vol, 0, this.volNy);
+      layers.measure(vol, this.edgeData, 0, this.volNy);
       this.anvils = this.findAnvils(layers);
     }
     return this.anvils;
@@ -4090,6 +4093,7 @@ export class CloudRainRenderer {
     this.dropAir();
     this.rainWrap.dispose();
     this.volumeData = null;
+    this.edgeData = null;
     this.bytesSpare = null;
     this.sea.dispose();
     this.plants?.dispose();
