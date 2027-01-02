@@ -91,5 +91,29 @@ export function landTempK(lat: number, month: number): number {
   return 273.15 + table(LAND_MEAN, a) + table(LAND_SWING, a) * season(month, lat < 0, 0.9);
 }
 
+/** Warming of bare land by the sun straight overhead, K, and how long the ground takes to follow the sun, hours. */
+const SUN_HEAT = 30;
+const GROUND_LAG = 1.8;
+
+/**
+ * Swing of the temperature of the ground through the day, K, as two waves: cosine and sine of the angle of the sun
+ * from noon, then of twice that angle. They are the first waves of the height of the sun above the
+ * horizon, smoothed by the ground. Long summer days swing widely, and polar winter not at all.
+ */
+export function daySwing(lat: number, month: number): [number, number, number, number] {
+  const phi = (lat * Math.PI) / 180;
+  const sun = ((23.45 * Math.PI) / 180) * Math.cos(((month - 6.2) / 12) * 2 * Math.PI);
+  const a = Math.sin(phi) * Math.sin(sun);
+  const b = Math.cos(phi) * Math.cos(sun);
+  const half = Math.acos(Math.min(1, Math.max(-1, -a / b)));
+  const first = (2 / Math.PI) * (a * Math.sin(half) + b * (half / 2 + Math.sin(2 * half) / 4));
+  const second = (2 / Math.PI) * ((a * Math.sin(2 * half)) / 2 + b * (Math.sin(half) / 2 + Math.sin(3 * half) / 6));
+  const wave = (size: number, n: number): [number, number] => {
+    const x = (n * 2 * Math.PI * GROUND_LAG) / 24;
+    return [(SUN_HEAT * size) / (1 + x * x), (SUN_HEAT * size * x) / (1 + x * x)];
+  };
+  return [...wave(first, 1), ...wave(second, 2)];
+}
+
 /** Months as the reader knows them. */
 export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

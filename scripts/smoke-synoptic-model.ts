@@ -60,6 +60,51 @@ const run = (seed: number) => {
   x.runTo(DAY);
   return x.maps().mslp;
 };
+// Seasons and the hour of the day.
+{
+  const of = (month: number) => {
+    const x = new ChannelModel({ nx: 96, ny: 22, south: false, month, seed: 3, calm: true });
+    x.runTo(86400);
+    return x;
+  };
+  /** Mean of a map over land, or the most of it. */
+  const overLand = (x: ChannelModel, f: Float32Array) => {
+    let sum = 0;
+    let n = 0;
+    for (let c = 96 * 9; c < 96 * 17; c++) if (x.land[c] > 0.95) { sum += f[c]; n++; }
+    return sum / n;
+  };
+  const jet = (x: ChannelModel) => x.maps().u250.reduce((a, b) => Math.max(a, b), 0);
+  const winter = of(1);
+  const summer = of(7);
+  check(overLand(summer, summer.maps().t2) > overLand(winter, winter.maps().t2) + 12, "summer is warmer than winter");
+  check(jet(winter) > jet(summer) + 5, `the jet is stronger in winter: ${jet(winter).toFixed(0)} and ${jet(summer).toFixed(0)} m/s`);
+  /** Widest range of the temperature through one day at any place. */
+  const range = (x: ChannelModel) => {
+    const lo = x.maps().t2.slice();
+    const hi = lo.slice();
+    for (let h = 3; h <= 24; h += 3) {
+      x.runTo(x.time + 3 * 3600);
+      x.maps().t2.forEach((t, c) => { lo[c] = Math.min(lo[c], t); hi[c] = Math.max(hi[c], t); });
+    }
+    return overLand(x, hi.map((t, c) => t - lo[c]));
+  };
+  const [cold, warm] = [range(winter), range(summer)];
+  check(warm > 3 && warm < 15 && cold < warm - 1, `days warm and nights cool the land, most in summer: ${warm.toFixed(1)} and ${cold.toFixed(1)} K`);
+  // The clock can be put to another hour and back without leaving a trace.
+  const was = summer.maps().t2;
+  const utc = summer.utc();
+  summer.setSun(utc + 12);
+  const other = summer.maps().t2;
+  check(other.some((t, c) => Math.abs(t - was[c]) > 2), "another hour, another temperature");
+  summer.setSun(utc);
+  check(summer.maps().t2.every((t, c) => Math.abs(t - was[c]) < 0.01), "the same hour, the same temperature");
+  const snap = summer.snapshot();
+  summer.setSun(5);
+  summer.restore(snap);
+  check(Math.abs(summer.utc() - utc) < 1e-6, "going back takes the clock along");
+}
+
 const one = run(7);
 const gap = (a: Float32Array, c: Float32Array) => a.reduce((most, x, i) => Math.max(most, Math.abs(x - c[i])), 0);
 check(gap(one, run(7)) === 0, "one seed, one weather");

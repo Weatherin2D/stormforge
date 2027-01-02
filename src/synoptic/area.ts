@@ -13,12 +13,13 @@ export interface Area {
   yExtent: number;
 }
 
-/** Distance between two columns of the lattice: half a cell of the fine grid, m. */
+/** Largest distance between two columns of the lattice, m. Finer grids send two for each of their cells. */
 const SPACING = 37_500;
 
 /** Columns along each side of the area. An odd number, so that one stands in the middle. */
-export function columnsAcross(area: Area): number {
-  return Math.min(41, Math.max(5, Math.ceil(Math.max(area.xExtent, area.yExtent) / SPACING) + 1)) | 1;
+export function columnsAcross(area: Area, m?: ChannelModel): number {
+  const apart = Math.min(SPACING, m ? (m.dLat * 111_195) / 2 : SPACING);
+  return Math.min(41, Math.max(5, Math.ceil(Math.max(area.xExtent, area.yExtent) / apart) + 1)) | 1;
 }
 
 /** Latitudes the area can lie at: off the walls of the model, and where the Earth turns the wind enough. */
@@ -60,12 +61,18 @@ function atHeight(c: ModelColumn, a: Float64Array, z: number): number {
   return a[k] + (a[k + 1] - a[k]) * Math.min(1, (z - c.z[k]) / (c.z[k + 1] - c.z[k]));
 }
 
+/** Rows of the model that `areaFrame` reads. */
+export function areaRows(m: ChannelModel, area: Area): [number, number] {
+  const half = area.yExtent / 2 / 111_195;
+  return m.rowsFor(area.lat - half, area.lat + half);
+}
+
 /** The air over the area now, at the levels of the storm simulation. */
 export function areaFrame(m: ChannelModel, area: Area, lv: Levels, time: number): LargeScaleFrame {
   const { nz } = lv;
-  const n = columnsAcross(area);
+  const n = columnsAcross(area, m);
   const data = new Float32Array(FIELDS * nz * n * n);
-  m.prepareColumns();
+  m.prepareColumns(areaRows(m, area));
   const perLat = 111_195;
   for (let j = 0; j < n; j++) {
     const lat = area.lat + ((j / (n - 1) - 0.5) * area.yExtent) / perLat;
@@ -84,7 +91,7 @@ export function areaFrame(m: ChannelModel, area: Area, lv: Levels, time: number)
 
 /** Sounding over a place, from the ground to at least zTop. Call it on a model that stands still. */
 export function soundingAt(m: ChannelModel, lon: number, lat: number, zTop: number): SoundingLevel[] {
-  m.prepareColumns();
+  m.prepareColumns(m.rowsFor(lat, lat));
   const c = m.column(lon, lat);
   const out: SoundingLevel[] = [];
   const steps = 40;

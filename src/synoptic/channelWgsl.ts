@@ -5,7 +5,7 @@
  * All numbers live in one buffer `s`; `layout` says where each field begins.
  */
 import { CP, G, LV, RD } from "../sim/thermo";
-import { ANVIL, DRIZZLE_FROM, EDGES, MOST_WIND, NZ, PT, RAIN_FROM, RAIN_OUT } from "./ChannelModel";
+import { ANVIL, DRIZZLE_FROM, EDGES, MOST_WIND, NZ, PT, RAIN_FROM, RAIN_OUT, SHADE, SHADE_FROM, wallRows } from "./ChannelModel";
 
 /** Where each field begins in the buffer, in numbers of four bytes. */
 export function layout(nx: number, ny: number) {
@@ -19,6 +19,8 @@ export function layout(nx: number, ny: number) {
     return from;
   };
   const row = () => at(ny + 1);
+  // The step never needs these at the same time.
+  const shared = { th1: 0, q1: 0 };
   return {
     // What comes back to the processor, in one piece.
     mu: at(n), th: at(cells), q: at(cells), cloud: at(cells), fall: at(cells),
@@ -26,8 +28,9 @@ export function layout(nx: number, ny: number) {
     ts: at(n), wet: at(n), land: at(n), stormShare: at(n), stormRain: at(n),
     thClim: at(ny * NZ), uClim: at(ny * NZ),
     dx: row(), cosC: row(), cosF: row(), tanC: row(), tanF: row(), fC: row(), fF: row(),
+    day1c: row(), day1s: row(), day2c: row(), day2s: row(),
     dMu: at(n), drag: at(n), mfx: at(cells), mfy: at(faces), sd: at(n * (NZ + 1)),
-    th1: at(cells), q1: at(cells), cloud1: at(cells), phi: at(cells), pi: at(cells),
+    th1: (shared.th1 = at(cells)), q1: (shared.q1 = at(cells)), cloud1: at(cells), phi: shared.th1, pi: shared.q1,
     gU: at(3 * cells), gV: at(3 * faces),
     size: end,
   };
@@ -65,7 +68,7 @@ struct Step {
   dt: f32, meanMu: f32, a: f32, b: f32,
   c: f32, g0: f32, g1: f32, g2: f32,
   bounded: f32, dtPhys: f32, damp: f32, rough: f32,
-  convection: f32, storms: f32, pad0: f32, pad1: f32,
+  convection: f32, storms: f32, turn: f32, pad: f32,
 }
 @group(0) @binding(0) var<storage, read_write> s: array<f32>;
 @group(0) @binding(1) var<uniform> par: Step;
@@ -398,6 +401,7 @@ fn physics(@builtin(global_invocation_id) id: vec3<u32>) {
   let c = i + j * NX;
   let dt = par.dtPhys;
   let m = s[O_mu + c];
+  var sheets = 0.0;
   for (var k = 0; k < NZ; k = k + 1) {
     P[k] = PT + SIG[k] * m;
     E[k] = exner(P[k]);
@@ -405,11 +409,14 @@ fn physics(@builtin(global_invocation_id) id: vec3<u32>) {
     Q[k] = s[O_q + c + k * N];
     C[k] = s[O_cloud + c + k * N];
     M[k] = DSIG[k] * m / G;
+    sheets = sheets + C[k] * M[k];
   }
   let land = s[O_land + c];
   let speed = length(vec2<f32>(0.5 * (s[O_u + c] + s[O_u + east(i) + j * NX]), 0.5 * (s[O_v + c] + s[O_v + c + NX])));
   let ps = PT + m;
-  let ts = s[O_ts + c];
+  let h = par.turn + 6.2831853 * (f32(i) + 0.5) / f32(NX);
+  let swing = s[O_day1c + j] * cos(h) + s[O_day1s + j] * sin(h) + s[O_day2c + j] * cos(2.0 * h) + s[O_day2s + j] * sin(2.0 * h);
+  let ts = s[O_ts + c] + land * swing * (1.0 - ${SHADE} * (1.0 - exp(-sheets / ${SHADE_FROM})));
   let thG = ts / exner(ps);
   let rho = P[0] / (RD * T[0] * E[0]);
   let ex = rho * (speed + 3.0) * (0.0012 + 0.0012 * land) * select(0.35, 1.0, thG > T[0]) * dt / M[0];
@@ -480,7 +487,7 @@ fn friction(@builtin(global_invocation_id) id: vec3<u32>) {
   let c = i + j * NX;
   let dt = par.dtPhys;
   let edge = min(j, NY - 1 - j);
-  let wall = select(0.0, dt / 21600.0 * (1.0 - f32(edge) / 4.0), edge < 4);
+  let wall = select(0.0, dt / 21600.0 * (1.0 - f32(edge) / ${f(wallRows(ny))}), edge < ${wallRows(ny)});
   let on = select(0.0, 1.0, j > 0);
   let low = c - select(0, NX, j > 0);
   let u0 = O_u + c;

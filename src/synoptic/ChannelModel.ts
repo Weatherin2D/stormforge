@@ -11,13 +11,16 @@
  * and evaporates again in drier air. Where a storm simulation runs inside, its
  * storms take the place of the guessed ones (`stormInside`).
  *
- * Kept simple on purpose: flat ground, no day and night (the storm model does
- * that), radiation as a slow pull toward the climate of the season.
+ * The sun is that of the season, the latitude and the hour: land warms by day and
+ * cools at night, less so under cloud, and the climate moves on through the year.
+ *
+ * Kept simple on purpose: flat ground, and radiation in the free air as a slow
+ * pull toward the climate of the season.
  *
  * Layers count upward from the ground, rows from south to north.
  */
 import { CP, G, LV, RD, exnerFromP, esatFast } from "../sim/thermo";
-import { landShare, landTempK, seaTempK } from "./earth";
+import { daySwing, landShare, landTempK, seaTempK } from "./earth";
 import { neutral, partsOf, TUNING, type Part, type Piece, type Shape, type Tuning } from "./shaping";
 
 const R_EARTH = 6.371e6;
@@ -47,6 +50,15 @@ export const DRIZZLE_FROM = 1e-4;
 export const ANVIL = 0.08;
 /** What a storm simulation reported last counts for this long, s. */
 const STORM_KEEPS = 3600;
+/** Days from the start of a model to the day its month stands for. */
+export const LEAD_DAYS = 9;
+const MONTH_DAYS = 30.44;
+/** How much of the day's warming of the ground the layers above it show, and how much later, hours. */
+const AIR_SWING = [0.2, 0.18, 0.12, 0.04];
+const AIR_LAG = 2;
+/** Share of the sun's warming and the night's cooling that thick cloud takes away, and how much cloud is thick, kg/m². */
+export const SHADE = 0.75;
+export const SHADE_FROM = 0.06;
 /** Strongest wind that shaping may leave, m/s. */
 export const MOST_WIND = 105;
 
@@ -123,7 +135,16 @@ export interface StormReport {
   rain: Float32Array;
 }
 
+/** Where the sun stands: the hour at 0° of longitude at one moment, and how fast the day goes from there. */
+export interface Sun {
+  at: number;
+  utc: number;
+  rate: number;
+}
+
 export interface ModelSnapshot {
+  sun: Sun;
+  monthFrom: number;
   mu: Float32Array;
   cloud: Float32Array;
   fall: Float32Array;
@@ -187,6 +208,10 @@ const zStd = Array.from(sig, (s) => 44331 * (1 - ((PT + s * (101325 - PT)) / 101
 function levels(f: Part["heat"]): number[] {
   return zStd.map((z, k) => (k === NZ - 1 ? 0 : f(z)));
 }
+
+const NONE = new Float32Array(0);
+/** Rows along each wall in which the weather fades into the climate: as wide on fine grids as on that of 75 km. */
+export const wallRows = (ny: number) => Math.max(4, Math.round(ny / 22));
 
 export class ChannelModel {
   readonly nx: number;
@@ -262,6 +287,17 @@ export class ChannelModel {
   private steps = 0;
   /** Ground and climate without any tuning. */
   private tsBase: Float32Array;
+  /** How far each cell follows the land and not the sea. */
+  private inland: Float32Array;
+  /** Swing of the ground through the day, by latitude: two waves, each as cosine and sine of the hour. */
+  private day1c: Float64Array;
+  private day1s: Float64Array;
+  private day2c: Float64Array;
+  private day2s: Float64Array;
+  private sun: Sun = { at: 0, utc: 0, rate: 1 };
+  /** Month at time 0, with its part, and the day the climate was worked out for. */
+  private monthFrom: number;
+  private seasonDay = NaN;
   private thBase: Float64Array;
   private tuning = neutral();
   private aim = neutral();
@@ -283,17 +319,16 @@ export class ChannelModel {
     const n = nx * ny;
     const nv = nx * (ny + 1);
     const f = (len: number) => new Float32Array(len);
+    this.monthFrom = o.month - LEAD_DAYS / MONTH_DAYS;
     this.mu = f(n); this.dMu = f(n);
-    this.th = f(n * NZ); this.q = f(n * NZ); this.dA = f(n * NZ);
+    this.th = f(n * NZ); this.q = f(n * NZ); this.dA = NONE;
     this.cloud = f(n * NZ); this.fall = f(n * NZ);
     this.stormShare = f(n); this.stormRain = f(n);
     this.u = f(n * NZ); this.dU = f(n * NZ);
     this.v = f(nv * NZ); this.dV = f(nv * NZ);
-    this.gU = [f(n * NZ), f(n * NZ), f(n * NZ)];
-    this.gV = [f(nv * NZ), f(nv * NZ), f(nv * NZ)];
+    this.gU = this.gV = [];
     this.phi = f(n * NZ); this.pi = f(n * NZ);
-    this.mfx = f(n * NZ); this.mfy = f(nv * NZ); this.sd = f(n * (NZ + 1));
-    this.fluxX = f(n); this.fluxY = f(nv);
+    this.mfx = this.mfy = this.sd = this.fluxX = this.fluxY = NONE;
     this.rainSum = f(n); this.rainRate = f(n);
     this.ts = f(n); this.wet = f(n);
     this.thClim = new Float64Array(ny * NZ);
@@ -303,6 +338,7 @@ export class ChannelModel {
     this.dy = R_EARTH * this.dLat * rad;
     const row = () => new Float64Array(ny + 1);
     this.dx = row(); this.cosC = row(); this.cosF = row(); this.tanC = row(); this.tanF = row(); this.fC = row(); this.fF = row();
+    this.day1c = row(); this.day1s = row(); this.day2c = row(); this.day2s = row();
     for (let j = 0; j <= ny; j++) {
       const c = (this.lat0 + (j + 0.5) * this.dLat) * rad;
       const s = (this.lat0 + j * this.dLat) * rad;
@@ -324,36 +360,90 @@ export class ChannelModel {
     this.dt = Math.floor((limit * 0.88) / 5) * 5;
 
     this.land = landShare(nx, ny, this.lat0, this.dLat);
-    this.setGround();
-    this.tsBase = this.ts.slice();
+    this.inland = this.farFromSea();
+    for (let c = 0; c < n; c++) this.wet[c] = 1 - 0.62 * this.land[c];
+    this.tsBase = f(n);
+    this.thBase = new Float64Array(ny * NZ);
+    this.setSeason();
     this.setAir(o.calm === true);
-    this.thBase = this.thClim.slice();
   }
 
-  /** Sea and land temperature. Land close to the sea is milder than land far inland. */
-  private setGround(): void {
+  /** Fields that only steps on the processor need. */
+  private makeRoom(): void {
+    if (this.dA.length) return;
+    const n = this.nx * this.ny;
+    const nv = n + this.nx;
+    const f = (len: number) => new Float32Array(len);
+    this.dA = f(n * NZ);
+    this.gU = [f(n * NZ), f(n * NZ), f(n * NZ)];
+    this.gV = [f(nv * NZ), f(nv * NZ), f(nv * NZ)];
+    this.mfx = f(n * NZ); this.mfy = f(nv * NZ); this.sd = f(n * (NZ + 1));
+    this.fluxX = f(n); this.fluxY = f(nv);
+  }
+
+  /** Land close to the sea is milder than land far inland. */
+  private farFromSea(): Float32Array {
     const { nx, ny, land } = this;
     const reach = Math.max(1, Math.round(9 / this.dLon));
+    const high = Math.max(1, Math.round(6.5 / this.dLat));
+    const along = new Float32Array(nx * ny);
+    const out = new Float32Array(nx * ny);
     for (let j = 0; j < ny; j++) {
-      const lat = this.lat0 + (j + 0.5) * this.dLat;
-      const sea = seaTempK(lat, this.month);
-      const ground = landTempK(lat, this.month);
+      const r = j * nx;
+      let sum = 0;
+      for (let a = -reach; a <= reach; a++) sum += land[r + ((a + nx * reach) % nx)];
       for (let i = 0; i < nx; i++) {
-        const c = i + j * nx;
-        let around = 0;
-        let count = 0;
-        for (let b = -reach; b <= reach; b++) {
-          const jj = Math.min(ny - 1, Math.max(0, j + b));
-          for (let a = -reach; a <= reach; a++) {
-            around += land[((i + a + nx) % nx) + jj * nx];
-            count++;
-          }
-        }
-        const far = land[c] * (0.35 + 0.65 * (around / count));
-        this.ts[c] = sea + (ground - sea) * far;
-        this.wet[c] = 1 - 0.62 * land[c];
+        along[r + i] = sum / (2 * reach + 1);
+        sum += land[r + ((i + reach + 1) % nx)] - land[r + ((i - reach + nx * reach) % nx)];
       }
     }
+    const inside = (j: number) => Math.min(ny - 1, Math.max(0, j)) * nx;
+    for (let i = 0; i < nx; i++) {
+      let sum = 0;
+      for (let b = -high; b <= high; b++) sum += along[i + inside(b)];
+      for (let j = 0; j < ny; j++) {
+        const c = i + j * nx;
+        out[c] = land[c] * (0.35 + (0.65 * sum) / (2 * high + 1));
+        sum += along[i + inside(j + high + 1)] - along[i + inside(j - high)];
+      }
+    }
+    return out;
+  }
+
+  /** Sea, land, air and sun of this day of the year. */
+  private setSeason(): void {
+    const { nx, ny } = this;
+    this.seasonDay = Math.floor(this.time / 86400);
+    const month = this.monthFrom + this.seasonDay / MONTH_DAYS;
+    const MU = 101300 - PT;
+    const means = new Float64Array(ny);
+    for (let j = 0; j < ny; j++) {
+      const lat = this.lat0 + (j + 0.5) * this.dLat;
+      const sea = seaTempK(lat, month);
+      const ground = landTempK(lat, month);
+      for (let c = j * nx; c < (j + 1) * nx; c++) {
+        this.tsBase[c] = sea + (ground - sea) * this.inland[c];
+        means[j] += this.tsBase[c] / nx;
+      }
+      [this.day1c[j], this.day1s[j], this.day2c[j], this.day2s[j]] = daySwing(lat, month);
+    }
+    // Coastlines make the means jump from row to row on a fine grid, which would give the climate narrow jets.
+    const wide = Math.floor(1.1 / this.dLat);
+    for (let j = 0; j < ny; j++) {
+      const lat = this.lat0 + (j + 0.5) * this.dLat;
+      let mean = 0;
+      for (let b = -wide; b <= wide; b++) mean += means[Math.min(ny - 1, Math.max(0, j + b))] / (2 * wide + 1);
+      const s2 = Math.sin((lat * Math.PI) / 180) ** 2;
+      // Drier and more stable toward the pole, with a lower and warmer tropopause.
+      const lapse = 0.0066 - 0.0018 * s2 - 0.0008 * Math.max(0, (273 - mean) / 25);
+      const strat = 203 + 17 * s2;
+      for (let k = 0; k < NZ; k++) {
+        const p = PT + sig[k] * MU;
+        const T0 = (mean - 1.5) * Math.pow(p / (PT + MU), (RD * lapse) / G);
+        this.thBase[j + k * ny] = (strat + 4 * Math.log1p(Math.exp((T0 - strat) / 4))) / exnerFromP(p);
+      }
+    }
+    this.setClimate(this.tuning);
   }
 
   /** Air at rest with its climate, wind in balance, and a first set of weak highs and lows. */
@@ -363,18 +453,9 @@ export class ChannelModel {
     const rnd = randomFrom(this.seed);
     const MU = 101300 - PT;
     for (let j = 0; j < ny; j++) {
-      const lat = Math.abs(this.lat0 + (j + 0.5) * this.dLat);
-      let mean = 0;
-      for (let i = 0; i < nx; i++) mean += this.ts[i + j * nx] / nx;
-      const s2 = Math.sin((lat * Math.PI) / 180) ** 2;
-      // Drier and more stable toward the pole, with a lower and warmer tropopause.
-      const lapse = 0.0066 - 0.0018 * s2 - 0.0008 * Math.max(0, (273 - mean) / 25);
-      const strat = 203 + 17 * s2;
       for (let k = 0; k < NZ; k++) {
         const p = PT + sig[k] * MU;
-        const T0 = (mean - 1.5) * Math.pow(p / (PT + MU), (RD * lapse) / G);
-        const T = strat + 4 * Math.log1p(Math.exp((T0 - strat) / 4));
-        this.thClim[j + k * ny] = T / exnerFromP(p);
+        const T = this.thClim[j + k * ny] * exnerFromP(p);
         const rh = 0.78 * Math.max(0.08, (sig[k] - 0.15) / 0.85);
         for (let i = 0; i < nx; i++) {
           const id = i + nx * (j + ny * k);
@@ -457,10 +538,10 @@ export class ChannelModel {
   }
 
   /** Exner function and height of every layer, integrated up from the ground. */
-  private pressure(): void {
+  private pressure(from = 0, to = this.ny - 1): void {
     const { nx, ny, mu, th, q, phi, pi } = this;
     const n = nx * ny;
-    for (let c = 0; c < n; c++) {
+    for (let c = from * nx; c < (to + 1) * nx; c++) {
       const m = mu[c];
       let below = exner(PT + m);
       let h = 0;
@@ -479,14 +560,14 @@ export class ChannelModel {
   }
 
   /** Adds the pressure force to the wind tendencies. */
-  private pressureForce(): void {
+  private pressureForce(from = 0, to = this.ny - 1): void {
     const { nx, ny, th, q, phi, pi, dU, dV, dx, dy, xm1 } = this;
     const n = nx * ny;
     const half = 0.5 * CP;
     for (let k = 0; k < NZ; k++) {
       const b = k * n;
       const vb = k * nx * (ny + 1);
-      for (let j = 0; j < ny; j++) {
+      for (let j = from; j <= to; j++) {
         const rx = 1 / dx[j];
         const ry = 1 / dy;
         const r = b + j * nx;
@@ -495,7 +576,7 @@ export class ChannelModel {
           const w = r + xm1[i];
           const tc = th[c] * (1 + 0.608 * q[c]);
           dU[c] -= rx * (phi[c] - phi[w] + half * (tc + th[w] * (1 + 0.608 * q[w])) * (pi[c] - pi[w]));
-          if (j === 0) continue;
+          if (j === from) continue;
           const s = c - nx;
           dV[vb + j * nx + i] -= ry * (phi[c] - phi[s] + half * (tc + th[s] * (1 + 0.608 * q[s])) * (pi[c] - pi[s]));
         }
@@ -709,6 +790,7 @@ export class ChannelModel {
    * taken from this step and the two before it (Adams-Bashforth).
    */
   step(): void {
+    this.makeRoom();
     const { nx, ny, mu, q, u, v, dMu, dU, dV, dt } = this;
     const n = nx * ny;
     this.gU.unshift(this.gU.pop()!);
@@ -739,6 +821,7 @@ export class ChannelModel {
     this.time += dt;
     if (++this.steps % PHYS_EVERY === 0) {
       this.physics(dt * PHYS_EVERY);
+      this.seasonIfDue();
       this.shapeIfDue();
     }
   }
@@ -799,10 +882,12 @@ export class ChannelModel {
     const rough = tuning.friction / 100;
     /** Pull of the humidity toward a drier or moister climate. */
     const wetter = (Math.abs(damp - 1) * dt) / (2 * 86400);
+    const turn = 2 * Math.PI * (this.utc() / 24);
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
         const c = i + j * nx;
         const m = mu[c];
+        let sheets = 0;
         for (let k = 0; k < NZ; k++) {
           P[k] = PT + sig[k] * m;
           E[k] = exner(P[k]);
@@ -810,19 +895,22 @@ export class ChannelModel {
           Q[k] = q[c + k * n];
           C[k] = cloud[c + k * n];
           dm[k] = (dSig[k] * m) / G;
+          sheets += C[k] * dm[k];
         }
+        const open = 1 - SHADE * (1 - Math.exp(-sheets / SHADE_FROM));
+        const ground = ts[c] + land[c] * open * this.swing(j, turn + (2 * Math.PI * (i + 0.5)) / nx);
         // Heat and vapour from the ground.
         const uu = 0.5 * (u[c] + u[xp1[i] + j * nx]);
         const vv = 0.5 * (v[c] + v[c + nx]);
         const speed = Math.hypot(uu, vv);
         const ps = PT + m;
-        const thG = ts[c] / exner(ps);
+        const thG = ground / exner(ps);
         const unstable = thG > T[0] ? 1 : 0.35;
         const rho = P[0] / (RD * T[0] * E[0]);
         const ex = (rho * (speed + 3) * (0.0012 + 0.0012 * land[c]) * unstable * dt) / dm[0];
         const f = ex / (1 + ex);
         T[0] += f * (thG - T[0]);
-        const qG = qSat(ts[c], ps);
+        const qG = qSat(ground, ps);
         if (qG * 0.98 > Q[0]) Q[0] += Math.min(1, wet[c] * damp) * f * (0.98 * qG - Q[0]);
         drag[c] = 1 / (1 + (rough * rho * (speed + 1) * (0.0013 + 0.0032 * land[c]) * dt) / dm[0]);
         // Turbulence near the ground, and overturning wherever warm air lies under cold.
@@ -896,10 +984,11 @@ export class ChannelModel {
         }
       }
     }
+    const walls = wallRows(ny);
     // Friction of the ground, shared with the layers it stirs.
     for (let j = 0; j < ny; j++) {
       const edge = Math.min(j, ny - 1 - j);
-      const wall = edge < 4 ? (dt / 21600) * (1 - edge / 4) : 0;
+      const wall = edge < walls ? (dt / 21600) * (1 - edge / walls) : 0;
       for (let i = 0; i < nx; i++) {
         const c = i + j * nx;
         const dU = 0.5 * (drag[c] + drag[xm1[i] + j * nx]);
@@ -988,18 +1077,19 @@ export class ChannelModel {
 
   /** Goes up when something other than a step has changed the air, the climate or the ground. */
   edits = 0;
+  /** The same for the ground and the climate alone. */
+  groundEdits = 0;
   /** The same for what the storms inside report. */
   stormEdits = 0;
 
   /** Everything a step works on, for the twin of `step` on the graphics card (gpuChannel.ts). */
   parts() {
     const { mu, th, q, cloud, fall, u, v, rainSum, rainRate, ts, wet, land, stormShare, stormRain, thClim, uClim } = this;
-    const { dx, dy, cosC, cosF, tanC, tanF, fC, fF, meanMu, tuning } = this;
-    const mean = mu.reduce((a, x) => a + x, 0) / mu.length || meanMu;
+    const { dx, dy, cosC, cosF, tanC, tanF, fC, fF, tuning, day1c, day1s, day2c, day2s } = this;
     return {
       air: { mu, th, q, cloud, fall, u, v, rainSum, rainRate },
       ground: { ts, wet, land }, storms: { stormShare, stormRain }, climate: { thClim, uClim },
-      rows: { dx, cosC, cosF, tanC, tanF, fC, fF }, dy, meanMu: mean, tuning, steps: this.steps,
+      rows: { dx, cosC, cosF, tanC, tanF, fC, fF }, days: { day1c, day1s, day2c, day2s }, dy, tuning, steps: this.steps,
       bounded: this.used.size > 0, stormsUntil: this.stormUntil,
     };
   }
@@ -1009,6 +1099,65 @@ export class ChannelModel {
     this.steps += count;
     this.time += count * this.dt;
     this.known = 0;
+  }
+
+  /** Mean mass of the columns. */
+  meanMass(): number {
+    let sum = 0;
+    for (const m of this.mu) sum += m;
+    return sum / this.mu.length;
+  }
+
+  /** Steps until the climate moves on by a day; the twin stops there. */
+  stepsToSeason(): number {
+    const left = Math.max(1, Math.ceil(((Math.floor(this.time / 86400) + 1) * 86400 - this.time) / this.dt - 1e-9));
+    return left + ((PHYS_EVERY - ((this.steps + left) % PHYS_EVERY)) % PHYS_EVERY);
+  }
+
+  /** Move the climate on once a day. */
+  seasonIfDue(): void {
+    if (Math.floor(this.time / 86400) !== this.seasonDay) this.setSeason();
+  }
+
+  /** Hour of the day at 0° of longitude. */
+  utc(time = this.time): number {
+    const { at, utc, rate } = this.sun;
+    return ((((utc + (rate * (time - at)) / 3600) % 24) + 24) % 24);
+  }
+
+  /** How much warmer than its mean for the day bare land is, K. `h` is the angle of the sun from noon. */
+  private swing(j: number, h: number): number {
+    return this.day1c[j] * Math.cos(h) + this.day1s[j] * Math.sin(h) + this.day2c[j] * Math.cos(2 * h) + this.day2s[j] * Math.sin(2 * h);
+  }
+
+  /**
+   * Put the sun where it stands at this hour (at 0° of longitude). The weather stays; only the low air over
+   * land becomes as much warmer or cooler as that hour asks for.
+   */
+  setSun(utc: number, rate = 1): void {
+    const { nx, ny } = this;
+    const turn = (h: number) => 2 * Math.PI * ((h - AIR_LAG) / 24);
+    const was = turn(this.utc());
+    const now = turn(utc);
+    this.sun = { at: this.time, utc, rate };
+    if (Math.abs(Math.sin((was - now) / 2)) < 1e-4) return;
+    this.edits++;
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const c = i + j * nx;
+        if (!this.land[c]) continue;
+        const lon = (2 * Math.PI * (i + 0.5)) / nx;
+        const warmer = this.land[c] * (this.swing(j, now + lon) - this.swing(j, was + lon));
+        for (let k = 0; k < AIR_SWING.length; k++) this.th[c + k * nx * ny] += AIR_SWING[k] * warmer;
+      }
+    }
+    this.known = 0;
+  }
+
+  /** Another month while the weather runs: the ground follows at once, the air in its own time. */
+  setMonth(month: number): void {
+    this.monthFrom = month - this.time / 86400 / MONTH_DAYS;
+    this.setSeason();
   }
 
   /** Whether hand-made weather or a slider on its way needs a look every now and then. */
@@ -1025,8 +1174,15 @@ export class ChannelModel {
 
   /** What `step` does once in a while, for the twin. */
   shapeIfDue(): void {
-    if (this.time - this.shapedAt < SHAPE_EVERY) return;
-    if (this.needsShaping()) this.keepShape();
+    if (this.shapeDue()) this.keepShape();
+  }
+
+  shapeDue(): boolean {
+    return this.time - this.shapedAt >= SHAPE_EVERY && this.needsShaping();
+  }
+
+  get sunRate(): number {
+    return this.sun.rate;
   }
 
   private tRef = new Float64Array(NZ);
@@ -1124,8 +1280,9 @@ export class ChannelModel {
 
   /** A copy to come back to with `restore`. */
   snapshot(): ModelSnapshot {
-    const { mu, th, q, u, v, cloud, fall, rainRate, time, uClim, steps, shapedAt } = this;
+    const { mu, th, q, u, v, cloud, fall, rainRate, time, uClim, steps, shapedAt, monthFrom } = this;
     return {
+      sun: { ...this.sun }, monthFrom,
       cloud: cloud.slice(), fall: fall.slice(),
       mu: mu.slice(), th: th.slice(), q: q.slice(), u: u.slice(), v: v.slice(), rainRate: rainRate.slice(), time,
       uClim: uClim.slice(), tuning: { ...this.tuning }, aim: { ...this.aim }, held: copyHeld(this.held), used: [...this.used], steps, shapedAt,
@@ -1141,7 +1298,11 @@ export class ChannelModel {
     this.held = copyHeld(s.held);
     this.used = new Set(s.used);
     this.aim = { ...s.aim };
-    this.setClimate(s.tuning);
+    this.sun = { ...s.sun };
+    this.monthFrom = s.monthFrom;
+    this.edits++;
+    this.tuning = { ...s.tuning };
+    this.setSeason();
     this.known = 0;
     // Zero times a number that has run away is not zero.
     for (const g of [...this.gU, ...this.gV]) g.fill(0);
@@ -1399,7 +1560,7 @@ export class ChannelModel {
   /** Climate of the ground and of the air for these sliders. */
   private setClimate(t: Tuning): void {
     const { nx, ny } = this;
-    this.edits++;
+    this.groundEdits++;
     this.tuning = { ...t };
     const pole = this.south ? -1 : 1;
     const row = (a: Float64Array, k: number, y: number) => {
@@ -1529,6 +1690,14 @@ export class ChannelModel {
       }
     }
     this.time = o.time;
+    this.tuning = { ...o.tuning };
+    this.aim = { ...o.aim };
+    this.held = copyHeld(o.held);
+    this.used = new Set(o.used);
+    this.shapedAt = o.shapedAt;
+    this.sun = { ...o.sun };
+    this.monthFrom = o.monthFrom;
+    this.setSeason();
     this.edits++;
     this.known = 0;
   }
@@ -1541,12 +1710,22 @@ export class ChannelModel {
     };
   }
 
-  /** Get ready for a round of `column` calls: heights and pressure forces of this moment. */
-  prepareColumns(): void {
-    this.pressure();
-    this.dU.fill(0);
-    this.dV.fill(0);
-    this.pressureForce();
+  /** Get ready for a round of `column` calls: heights and pressure forces of this moment, in these rows. */
+  prepareColumns(rows: [number, number] = [0, this.ny - 1]): void {
+    const { nx, ny } = this;
+    const [from, to] = rows;
+    this.pressure(from, to);
+    for (let k = 0; k < NZ; k++) {
+      this.dU.fill(0, nx * (k * ny + from), nx * (k * ny + to + 1));
+      this.dV.fill(0, nx * (k * (ny + 1) + from), nx * (k * (ny + 1) + to + 2));
+    }
+    this.pressureForce(from, to);
+  }
+
+  /** Rows of cells that the columns between two latitudes need. */
+  rowsFor(south: number, north: number): [number, number] {
+    const row = (lat: number) => Math.floor((lat - this.lat0) / this.dLat);
+    return [Math.min(this.ny - 4, Math.max(0, row(south) - 3)), Math.max(3, Math.min(this.ny - 1, row(north) + 3))];
   }
 
   /** The air over a place. Call `prepareColumns` first. */
@@ -1588,14 +1767,15 @@ export class ChannelModel {
     return out;
   }
 
-  /** Fields for the map. */
-  maps(): ModelMaps {
+  /** Fields for the map, from one of every so many cells each way. */
+  maps(every = 1): ModelMaps {
     const { nx, ny, mu, th, q, u, v, xp1 } = this;
     const n = nx * ny;
+    const mx = nx / every;
     const nxv = nx * (ny + 1);
-    const f = () => new Float32Array(n);
+    const f = () => new Float32Array((mx * ny) / every);
     const m: ModelMaps = {
-      mslp: f(), t2: f(), t850: f(), z500: f(), rain: this.rainRate.slice(), cloud: f(),
+      mslp: f(), t2: f(), t850: f(), z500: f(), rain: f(), cloud: f(),
       u10: f(), v10: f(), u250: f(), v250: f(), cape: f(),
     };
     this.pressure();
@@ -1603,8 +1783,10 @@ export class ChannelModel {
     const Q = new Float64Array(NZ);
     const P = new Float64Array(NZ);
     const E = new Float64Array(NZ);
-    for (let c = 0; c < n; c++) {
-      const i = c % nx;
+    for (let o = 0; o < m.rain.length; o++) {
+      const i = (o % mx) * every;
+      const c = i + Math.floor(o / mx) * every * nx;
+      m.rain[o] = this.rainRate[c];
       const e = c - i + xp1[i];
       let clear = 1;
       for (let k = 0; k < NZ; k++) {
@@ -1618,26 +1800,26 @@ export class ChannelModel {
         const broken = k > 0 && k < NZ - 2 ? 0.45 * Math.min(1, Math.max(0, (rh - 0.76) / 0.2)) ** 2 : 0;
         clear *= 1 - Math.max(sheet, broken);
       }
-      m.cloud[c] = 1 - clear;
-      m.mslp[c] = (PT + mu[c]) / 100;
-      m.t2[c] = T[0] * exner(PT + mu[c]) - 273.15;
+      m.cloud[o] = 1 - clear;
+      m.mslp[o] = (PT + mu[c]) / 100;
+      m.t2[o] = T[0] * exner(PT + mu[c]) - 273.15;
       const level = (p: number) => {
         let k = 0;
         while (k < NZ - 2 && P[k + 1] > p) k++;
         return { k, w: Math.min(1.5, Math.max(-0.5, Math.log(P[k] / p) / Math.log(P[k] / P[k + 1]))) };
       };
       const a = level(85000);
-      m.t850[c] = T[a.k] * E[a.k] * (1 - a.w) + T[a.k + 1] * E[a.k + 1] * a.w - 273.15;
+      m.t850[o] = T[a.k] * E[a.k] * (1 - a.w) + T[a.k + 1] * E[a.k + 1] * a.w - 273.15;
       const b = level(50000);
-      m.z500[c] = (this.phi[c + b.k * n] * (1 - b.w) + this.phi[c + (b.k + 1) * n] * b.w) / G;
+      m.z500[o] = (this.phi[c + b.k * n] * (1 - b.w) + this.phi[c + (b.k + 1) * n] * b.w) / G;
       const h = level(25000);
       const uAt = (k: number) => 0.5 * (u[c + k * n] + u[e + k * n]);
       const vAt = (k: number) => 0.5 * (v[c + k * nxv] + v[c + nx + k * nxv]);
-      m.u250[c] = uAt(h.k) * (1 - h.w) + uAt(h.k + 1) * h.w;
-      m.v250[c] = vAt(h.k) * (1 - h.w) + vAt(h.k + 1) * h.w;
-      m.u10[c] = uAt(0) * 0.8;
-      m.v10[c] = vAt(0) * 0.8;
-      m.cape[c] = this.lift(T, Q, P, E, 0).j;
+      m.u250[o] = uAt(h.k) * (1 - h.w) + uAt(h.k + 1) * h.w;
+      m.v250[o] = vAt(h.k) * (1 - h.w) + vAt(h.k + 1) * h.w;
+      m.u10[o] = uAt(0) * 0.8;
+      m.v10[o] = vAt(0) * 0.8;
+      m.cape[o] = this.lift(T, Q, P, E, 0).j;
     }
     return m;
   }
