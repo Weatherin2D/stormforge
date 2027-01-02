@@ -152,13 +152,25 @@ let waiting: ToModel[] = [];
 interface Follow {
   area: Area;
   lv: Levels;
-  /** Weather time that belongs to storm time 0. */
-  zero: number;
+  /**
+   * Weather seconds that pass in one storm second, as fast as the storm's day goes by, and a storm time
+   * with the weather time that belongs to it.
+   */
+  pace: number;
+  from: { storm: number; weather: number };
+  /** Storm times: how far to run, and when the next frame is due. */
   target: number;
   next: number;
   month: number;
 }
 let follow: Follow | null = null;
+/** The weather keeps to the storm's clock, and never goes slower than the storm itself. */
+const paceOf = (rate: number) => Math.max(1, rate);
+const weatherAt = (f: Follow, storm: number) => f.from.weather + f.pace * (storm - f.from.storm);
+const stormAt = (f: Follow, weather: number) => f.from.storm + (weather - f.from.weather) / f.pace;
+/** Since when the weather has been behind the storm, ms; and the most windows it is still given. */
+let behindSince = 0;
+let mostWindows = Infinity;
 /** What the storm simulation last said about its clock. */
 let newSun: StormSun | null = null;
 let origin: { snap: ModelSnapshot; script: number; wins: Map<ChannelModel, ModelSnapshot> } | null = null;
@@ -289,7 +301,7 @@ async function place(area: Area): Promise<void> {
   if (held) return;
   await home();
   if (!model) return;
-  grids = { root: grids.root, windows: [...grids.windows.slice(0, first), ...fresh.windows.slice(first)], km: fresh.km };
+  grids = { root: grids.root, windows: [...grids.windows.slice(0, first), ...fresh.windows.slice(first)].slice(0, mostWindows), km: fresh.km };
   const old = wins.splice(first);
   for (const was of old) {
     const i = wins.length;
@@ -299,6 +311,27 @@ async function place(area: Area): Promise<void> {
     const now = wins[i];
     if (now && Math.abs(now.level.dLon - was.level.dLon) < 1e-9 && now.level.dLon === level.dLon) now.model.keepFrom(was.model);
   }
+  dropEngines();
+  mapTime = -1;
+}
+
+/**
+ * A computer that cannot run the finest grid as fast as the storm's clock goes does without it, so that the
+ * weather keeps its pace.
+ */
+async function keepUp(now: number): Promise<void> {
+  if (!model || !follow || !grids || !wins.length || now - stormAt(follow, model.time) < 300) {
+    behindSince = 0;
+    return;
+  }
+  behindSince ||= performance.now();
+  if (performance.now() - behindSince < 10_000) return;
+  behindSince = 0;
+  await home();
+  const dropped = wins.pop()!;
+  mostWindows = wins.length;
+  grids.windows.length = wins.length;
+  console.warn(`Stormforge: the synoptic model was falling behind the storm, and goes on without its ${dropped.level.km.toFixed(1)} km cells.`);
   dropEngines();
   mapTime = -1;
 }
@@ -375,8 +408,15 @@ function sunNow(utc: number): void {
 /** The storm simulation has its own clock, which may run faster, and be changed by hand. */
 async function stormSun(sun: StormSun): Promise<void> {
   if (!model || !follow) return;
-  const rate = sun.rate;
-  const at = follow.zero + sun.time;
+  const pace = paceOf(sun.rate);
+  if (pace !== follow.pace) {
+    // From the weather that is there now on, so that no frame goes back in time.
+    follow.from = { storm: stormAt(follow, model.time), weather: model.time };
+    follow.pace = pace;
+  }
+  // The sun of the model goes once a day of weather, or stands when the storm's clock does.
+  const rate = sun.rate / pace;
+  const at = weatherAt(follow, sun.time);
   const wanted = sun.hour - follow.area.lon / 15;
   const off = ((((wanted - model.utc(at)) % 24) + 36) % 24) - 12;
   if (Math.abs(off) > 0.2 || model.sunRate !== rate) {
@@ -475,6 +515,8 @@ function begin(setup: WorldSetup, next: number): void {
   engine = null;
   // Large grids hold a lot of memory.
   wins = [];
+  mostWindows = Infinity;
+  behindSince = 0;
   for (const e of engines.splice(0)) {
     if (e.nx <= 384 && !e.nested) engines.push(e);
     else e.dispose();
@@ -646,10 +688,10 @@ async function some(): Promise<boolean> {
   if (follow) {
     if (newSun) await stormSun(newSun);
     newSun = null;
-    const end = follow.zero + follow.target;
-    if (model.time >= end) return false;
-    await advance(Math.min(end, follow.zero + follow.next));
-    const at = model.time - follow.zero;
+    const end = follow.target;
+    if (stormAt(follow, model.time) >= end - 1e-6) return false;
+    await advance(weatherAt(follow, Math.min(end, follow.next)));
+    const at = stormAt(follow, model.time);
     if (at >= follow.next - 1e-6) {
       const { area } = follow;
       const source = over(area.lon, area.lat, area.xExtent, area.yExtent);
@@ -708,7 +750,7 @@ async function work(): Promise<void> {
       continue;
     }
     if (mail.length) continue;
-    if (follow && model && ready) post({ type: "reached", time: model.time - follow.zero });
+    if (follow && model && ready) post({ type: "reached", time: stormAt(follow, model.time) });
     break;
   }
 }
@@ -770,7 +812,7 @@ async function handle(m: ToModel): Promise<void> {
       sendShape();
     } else origin = { snap: model.snapshot(), script: script.length, wins: new Map(wins.map((w) => [w.model, w.model.snapshot()])) };
     await place(m.area);
-    follow = { area: m.area, lv: new Levels(m.nz, m.zTop, m.plan), zero: model.time - m.time, target: m.time, next: m.time + FRAME_EVERY, month: m.sun.month };
+    follow = { area: m.area, lv: new Levels(m.nz, m.zTop, m.plan), pace: paceOf(m.sun.rate), from: { storm: m.time, weather: model.time }, target: m.time, next: m.time + FRAME_EVERY, month: m.sun.month };
     await stormSun(m.sun);
     const source = over(m.area.lon, m.area.lat, m.area.xExtent, m.area.yExtent);
     await home();
@@ -779,6 +821,7 @@ async function handle(m: ToModel): Promise<void> {
   } else if (m.type === "reach" && follow) {
     follow.target = Math.max(follow.target, m.time);
     follow.area = m.area;
+    await keepUp(m.sun.time);
     await place(m.area);
     newSun = m.sun;
   } else if (m.type === "sun") {
@@ -787,7 +830,7 @@ async function handle(m: ToModel): Promise<void> {
     rev = m.rev;
     shapeNow(m.shape);
   } else if (m.type === "storm") {
-    if (follow) for (const x of [model, ...wins.map((w) => w.model)]) x?.stormInside(m.report);
+    if (follow) for (const x of [model, ...wins.map((w) => w.model)]) x?.stormInside(m.report, follow.pace);
   } else if (m.type === "release") {
     for (const x of [model, ...wins.map((w) => w.model)]) x?.stormInside(null);
     follow = null;
