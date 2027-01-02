@@ -103,12 +103,13 @@ const LAST = 170
 export function brightness(c: Course, cg: boolean, t: number, slow = false, open = 0) {
   const reveal = Math.min(1, t / c.leader), fade = slow ? 3 : 15
   let main = t < c.leader ? slow ? .35 : c.leader > 100 ? .22 : .16 : 0, branch = main, old = main, fork = 0
-  let front = 1, before = 0, dart = -1, trail = 0
+  let front = 1, before = 0, dart = -1, trail = 0, last = c.leader
   for (const [k, s] of c.strokes.entries()) {
     if (t < s.at) {
       if (s.dart && dart < 0 && t > s.at - s.dart) { dart = (t - s.at) / s.dart + 1; trail = Math.max(.3, open / s.dart) }
       continue
     }
+    last = Math.max(last, s.at)
     const rise = s.rise ?? 0, since = t - s.at, after = Math.max(0, since - rise - open)
     // A current that goes on flowing does not do so evenly: it swells again and again.
     const flow = s.cc * (1 + .8 * Math.max(0, Math.sin(after * .085 + k)) ** 3)
@@ -121,7 +122,8 @@ export function brightness(c: Course, cg: boolean, t: number, slow = false, open
     else if (k === 0) branch = Math.max(branch, .85 * dying(after, slow ? 2 : 10))
   }
   const left = Math.min(1, Math.max(0, (c.end - t) / LAST))
-  if (!cg && t >= c.leader) main = branch = old = Math.max(main, .18)
+  // In the cloud a channel goes on glowing for a moment after each pulse, always less: a steady light would look frozen.
+  if (!cg && t >= c.leader) main = branch = old = Math.max(main, .18 * Math.exp((last - t) / 110))
   main *= left; branch *= left; old *= left; fork *= left
   return { main, branch, reveal, old, fork, front, before, dart, trail }
 }

@@ -393,6 +393,7 @@ uniform float uDawn;
 /** Per-slot flash intensity, and the colour of the cloud it lights up. */
 uniform float uFI[4];
 uniform vec3 uBC[4];
+uniform vec3 uFA[4];
 uniform vec3 uFB[4];
 /** How much of its light spreads far through the cloud: most of it from a flash that stays inside. */
 uniform float uFW[4];
@@ -1399,9 +1400,14 @@ uniform sampler2D uTorDist;
 vec4 o;
 /** Light that gets through to each lightning slot. */
 vec4 oB;
-/** How much cloud and rain dim a lightning channel, next to what they do to the view. */
-#define BOLT_CLOUD 0.34
-#define BOLT_RAIN 0.07
+/** How far along a ray the channel from a to a + ab is, where the two come closest: what lies before that hides it. */
+float boltAhead(vec3 a, vec3 ab, vec3 ro, vec3 rd) {
+  vec3 w = ro - a;
+  float b = dot(rd, ab);
+  float c = max(dot(ab, ab), 1.0);
+  float s = clamp((dot(ab, w) - b * dot(rd, w)) / max(c - b * b, 1e-4 * c), 0.0, 1.0);
+  return dot(a + ab * s - ro, rd);
+}
 
 ${packedMain(`void main() {
   float U = max(uUnit, 1.0);
@@ -1426,15 +1432,13 @@ ${packedMain(`void main() {
   bool land = tg < 2.9e4;
   tg = land ? tg * U : 1e9;
 
-  // Lightning is far brighter than anything behind rain or cloud, so it shows through much more of them than they do.
-  float TB = 1.0;
   float boltT[4];
   float boltDepth[4];
   for (int i = 0; i < 4; i++) {
     boltT[i] = 1.0;
     boltDepth[i] = 1e9;
     if (uFI[i] * uLtn < 0.02) continue;
-    float td = dot(uFB[i] - ro, rd);
+    float td = boltAhead(uFA[i], uFB[i] - uFA[i], ro, rd);
     if (td > 0.0) boltDepth[i] = td;
   }
 
@@ -1543,7 +1547,7 @@ ${packedMain(`void main() {
       due *= due;
       due *= due * (te - t) / float(maxI - i);
       for (int k = 0; k < 4; k++) {
-        if (t < boltDepth[k]) boltT[k] = TB;
+        if (t < boltDepth[k]) boltT[k] = T;
       }
       vec3 uvp = (p - uBoxMin) / span;
       // Air light fades with distance so wide domains do not wash out.
@@ -1713,8 +1717,6 @@ ${packedMain(`void main() {
         vec3 Ls = (sc * gHard * (Lcl + fl) + sr * mix(0.9, 0.95, snw) * (Lrn + fl * 0.6)) / (sc * gHard + sr);
         float a2 = 1.0 - exp(-(sc * gHard + sr) * dtU);
         col += T * Ls * a2;
-        float veilB = sc * gHard * BOLT_CLOUD + sr * BOLT_RAIN;
-        TB *= exp(-veilB * dtU);
         float wg = T * a2;
         hw += wg;
         ht += wg * t;
@@ -1728,8 +1730,7 @@ ${packedMain(`void main() {
           hy += max(T - 0.02, 0.0) * hU;
           T = min(T, 0.02);
           for (int k = 0; k < 4; k++) {
-            // The view ends here, the way to the channel may not: as much again of what there is here.
-            if (t < boltDepth[k]) boltT[k] = TB * exp(-veilB * min((boltDepth[k] - t) / U, 1.5));
+            if (t < boltDepth[k]) boltT[k] = T;
           }
           break;
         }
@@ -1750,7 +1751,7 @@ ${packedMain(`void main() {
   }
 
   for (int k = 0; k < 4; k++) {
-    if (te < boltDepth[k]) boltT[k] = min(boltT[k], TB);
+    if (te < boltDepth[k]) boltT[k] = min(boltT[k], T);
   }
 
   float tAv = hw > 1e-4 ? ht / hw : 0.0;
