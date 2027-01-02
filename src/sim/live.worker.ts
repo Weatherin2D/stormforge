@@ -1,7 +1,8 @@
 import { Grid3D, volumeDisplaySize, setVolumeDisplayCaps } from "./Grid3D";
 import type { LayerPlan } from "./levels";
 import type { ClearAirPlan } from "./clearAir";
-import { FluidSolver, type LightningStrike } from "./FluidSolver";
+import { FluidSolver, type LightningCandidate, type LightningStrike } from "./FluidSolver";
+import { thinnedOut } from "./lightningStorms";
 import type { AirPack, HydrostaticMode, SimBackend } from "./SimBackend";
 import { SoundingLevel } from "./thermo";
 import { BUBBLE_RADIUS_FRAC, InitOptions, type MapSpot } from "./InitFromSounding";
@@ -553,16 +554,19 @@ self.onmessage = (ev: MessageEvent) => {
     });
 };
 
+/** Storm columns handed to the page at a time. */
+const MOST_COLUMNS = 4000;
+
 function publishLightningMap(): void {
   if (!solver) return;
   lightningSync = lastFieldSyncMs;
   const live = asLive(solver) as ReturnType<typeof asLive> & {
-    sampleDisplayLightning?: () => unknown[];
+    sampleDisplayLightning?: () => LightningCandidate[];
   };
   const candidates = live.sampleDisplayLightning?.() ?? [];
   (self as unknown as { postMessage(message: unknown): void }).postMessage({
     type: "ltgmap",
-    candidates,
+    candidates: thinnedOut(candidates, MOST_COLUMNS),
   });
 }
 
