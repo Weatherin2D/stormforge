@@ -1,5 +1,6 @@
 /* Times the 3D view of a large map in several versions of the source, frame by frame in turns, on the graphics card.
    usage: electron cloud-race.cjs <frames> name=folderOfTheRepository ...
+   GRIDS=2 times only frames that trace one of every 2x2 rays; 0 is each version's own choice.
    Give folders relative to where you are (base=../old): Electron quits over what follows an argument with C:\\ in it. */
 const { app, BrowserWindow } = require("electron");
 const path = require("path"), fs = require("fs"), os = require("os");
@@ -25,7 +26,7 @@ app.whenReady().then(async () => {
     console.log("CARD " + await js("(() => { const g = document.createElement('canvas').getContext('webgl2'); return g.getParameter(g.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL); })()"));
     await js("(async () => { for (const [k, v] of versions.entries()) await v.open(document.getElementById('b' + k)); })()");
     // Grid 0: each version chooses for itself. The first rounds are not counted: a new shader is slow until it is tuned.
-    for (const grid of [2, 0]) for (const view of await js("versions[0].views")) {
+    for (const grid of (process.env.GRIDS ?? "2,0").split(",").map(Number)) for (const view of await js("versions[0].views")) {
       const r = await js(`(async () => { const t = versions.map(() => []); for (const v of versions) { v.fixGrid(${grid}); v.look("${view}"); }
         for (let i = -${grid ? 25 : 120}; i < ${frames}; i++) { for (const [k, v] of versions.entries()) { const ms = v.frame(); if (i >= 0) t[k].push(ms); } await new Promise((r) => setTimeout(r)); }
         return t.map((a, k) => [+a.sort((x, y) => x - y)[a.length >> 1].toFixed(1), versions[k].grid()]); })()`);
